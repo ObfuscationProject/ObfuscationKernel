@@ -323,6 +323,20 @@ A fault at a vector or page boundary returns the transferred prefix, or
 EFAULT before progress. Only that prefix advances the shared offset.
 Positioned transfers preserve it unless the v2 caller selects the shared
 position.
+
+Scalar positioned I/O checks the requested address bounds once. For a
+chunk within one ext4 cache page the mapped-file and provider gates
+cover the cache lookup and the user copy. The architecture checks the
+live permissions of each user leaf. On x86_64 it checks both leaves of a
+split range before changing either. Other backends stage split ranges.
+If the fast copy refuses the range, the gates open before user access
+resolves a fault. The staged transfer counts accessible bytes up to the
+faulting page, including when a write must wait for a checkpoint. A
+fault on the first byte returns EFAULT. Append, inline data, writes
+across a gap, chunks spanning cache pages and reads with a live mapped
+file overlay use the ordinary provider path. Descriptor writes still
+update mapped views under the same gate.
+
 `fsync` and `fdatasync` reach the node's synchronization operation. RAM nodes
 have no persistent backing. Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
 and waits for device FLUSH. Long file transfers use [scheduler

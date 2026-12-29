@@ -91,11 +91,28 @@ void cache_contract(Disk& disk, fs::Ext4FileSystem& volume, memory::MemoryManage
         bitmap ^= std::byte{1};
         CHECK(!volume.durable_report().staged_blocks && !vfs.lookup("/bad"));
     }
+    fs::path_metrics = {};
     CHECK(volume.durable_report().aborted_operations && root->create("bad", fs::NodeType::directory));
+    CHECK(fs::path_metrics.directory_searches == 1 && fs::path_metrics.directory_blocks == 1);
     fs::path_metrics = {};
     CHECK(root->remove("bad", true) && volume.sync());
-    // The durable erase locates the entry again after possible inline expansion.
-    CHECK(fs::path_metrics.directory_searches == 2);
+    // Check the child once for emptiness and search the parent once.
+    CHECK(fs::path_metrics.directory_searches == 1 && fs::path_metrics.directory_blocks == 2);
+
+    fs::path_metrics = {};
+    CHECK(root->create("small", fs::NodeType::regular));
+    CHECK(fs::path_metrics.directory_searches == 1 && fs::path_metrics.directory_blocks == 1);
+    auto* small = root->lookup("small");
+    CHECK(small && small->write(0, bytes("x")) && volume.sync());
+    CHECK(small->write(0, bytes("y")));
+    fs::path_metrics = {};
+    CHECK(small->write(0, bytes("z")) && !fs::path_metrics.undo_images);
+    CHECK(volume.sync() && !volume.durable_report().dirty_pages);
+    CHECK(fs::path_metrics.writeback_visits < 160 && fs::path_metrics.writeback_maps == 1);
+    CHECK(!fs::path_metrics.log_copies);
+    fs::path_metrics = {};
+    CHECK(root->remove("small", false) && volume.sync());
+    CHECK(fs::path_metrics.directory_searches == 1 && fs::path_metrics.directory_blocks == 1);
 
     CHECK(vfs.create("/sparse", fs::NodeType::regular));
     auto sparse = vfs.resolve({}, "/sparse");

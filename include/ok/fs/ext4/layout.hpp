@@ -273,6 +273,11 @@ struct Ext4DurableReport
 struct SyncTicket;
 class Ext4FileSystem;
 
+namespace mapped
+{
+struct Transfer;
+} // namespace mapped
+
 namespace notify
 {
 struct Change;
@@ -387,6 +392,7 @@ private:
     {
         usize accepted{}, committed{}, visible{};
         u64 commits{};
+        mapped::Transfer* transfer{};
 
         void observe(u64 count)
         {
@@ -398,6 +404,13 @@ private:
         }
     };
 
+    static Result<usize> transfer(Node& node, usize offset, mapped::Transfer& transfer);
+    Result<usize> write_counted(
+        usize& offset,
+        std::span<const std::byte> input,
+        bool at_end,
+        mapped::Transfer* transfer
+    );
     Status write_active(usize offset, std::span<const std::byte> data, WritePrefix* prefix = nullptr);
     Status truncate_active(usize size);
     Result<Node*> lookup_active(std::string_view child, bool retained, bool exposed);
@@ -625,6 +638,14 @@ private:
         bool root{}; // The htree root: only '.' and '..' are records.
     };
 
+    // Valid only inside the operation which searched this directory.
+    struct DirectoryEdit
+    {
+        Block data;
+        u32 physical{};
+        u16 offset{}, length{}, used{}, previous{};
+    };
+
     Result<DirectoryBlock> directory_block(u32 ino, const Inode& directory, u32 logical, Block& out) const;
     Status io_status(Status status) const;
     [[nodiscard]] bool data_block(u32 block) const;
@@ -637,7 +658,8 @@ private:
     Status check_data_write(u32 block);
     Status write_data_block(u32 block, const Block& data);
     Result<Inode> inode(u32 ino, FileAttributes* times = nullptr) const;
-    Status save_inode(u32 ino, const Inode& data);
+    Result<u64> allocated_sectors(const Inode& record) const;
+    Status save_inode(u32 ino, const Inode& data, bool accepting_page = false);
     // A nonzero owner verifies extent block checksums with its inode seed.
     Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0, bool writing = false) const;
     Status append(Inode& inode, u32 logical, u32 physical);
@@ -791,7 +813,7 @@ private:
     Status extent_truncate(u32 ino, Inode& inode, u32 keep, bool can_yield = false);
     Status continue_truncate(bool can_yield);
     Status orphan_add(u32 ino, Inode& record);
-    Status orphan_remove(u32 ino);
+    Status orphan_remove(u32 ino, const Inode& victim);
     Status release_inode(u32 ino, Inode& record);
     // Inline data (incompat inline_data): bytes in i_block plus system.data.
     static constexpr u32 inline_flag = 0x10000000;
@@ -823,11 +845,18 @@ private:
     Result<u32> allocate(bool inode, bool directory = false);
     Status free_number(u32 number, bool inode, bool directory = false);
     Status counts(u32 group, bool inode, int delta, bool directory);
-    Result<Location> find(u32 dir, const Inode& directory, std::string_view name) const;
+    Result<Location> find(u32 dir, const Inode& directory, std::string_view name, DirectoryEdit* edit = nullptr) const;
     Result<u32> child(u32 dir, const Inode& directory, std::string_view name) const;
-    Status insert(u32 parent, Inode& directory, std::string_view name, u32 ino, NodeType type);
+    Status insert(
+        u32 parent,
+        Inode& directory,
+        std::string_view name,
+        u32 ino,
+        NodeType type,
+        DirectoryEdit* edit = nullptr
+    );
     Status replace_entry(u32 dir, Inode& directory, std::string_view name, u32 ino, NodeType type);
-    Status erase_entry(u32 dir, Inode& directory, std::string_view name);
+    Status erase_entry(u32 dir, Inode& directory, std::string_view name, DirectoryEdit* edit = nullptr);
     Result<bool> empty_directory(u32 dir, const Inode& directory) const;
     Result<FixedString<name_capacity>> child_name(u32 dir, const Inode& directory, u32 ino) const;
     Status validate_move(u32 source, u32 destination_parent) const;
@@ -961,6 +990,8 @@ private:
     bool batch_clock_{false}, clock_known_{false};
     // A failed scan counts the remaining blocks once undo returns its allocations.
     bool blocks_counted_{false};
+    // Undo can leave this set. Only a completed batch can clear it.
+    bool batch_allocated_{};
     u32 blocks_left_{0}, undo_allocated_{0};
     std::array<u16, 8> block_groups_{};
     memory::MemoryManager* cache_memory_{nullptr};

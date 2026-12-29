@@ -21,6 +21,7 @@
 #include "mapped_file.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/fs/ext4/layout.hpp"
+#include "path_metrics.hpp"
 
 #include <new>
 
@@ -41,11 +42,6 @@ std::byte* bytes_of(const memory::PhysicalFrame& frame)
     return reinterpret_cast<std::byte*>(frame.address);
 }
 
-bool is_dirty(const FilePageCache& cache, u64 index)
-{
-    auto next = cache.next_dirty(index);
-    return next && next.value() == index;
-}
 } // namespace
 
 Status Ext4FileSystem::cache_bind(memory::MemoryManager* memory, u32 pages)
@@ -75,7 +71,8 @@ Status Ext4FileSystem::cache_bind(memory::MemoryManager* memory, u32 pages)
     static constexpr mapped::Provider provider{
         Ext4Node::sole_reference,
         Ext4Node::mapped_data_lost,
-        Ext4Node::check_mapping_write
+        Ext4Node::check_mapping_write,
+        Ext4Node::transfer
     };
     mapped::provider = &provider;
     return Status::success();
@@ -89,6 +86,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     bool fill
 )
 {
+    OK_PATH_COUNT(file_lookups);
     if (auto found = node.cache_.lookup(index); found)
     {
         return found;
@@ -172,6 +170,7 @@ Status Ext4FileSystem::cache_read(Ext4Node& node, u32 ino, const Inode& inode, u
         {
             length = out.size() - done;
         }
+        OK_PATH_COUNT(staged_copies);
         bulk::copy(out.data() + done, bytes_of(frame.value()) + within, length);
         done += length;
     }
@@ -190,15 +189,17 @@ Status Ext4FileSystem::cache_write(
     Ext4Node::WritePrefix* prefix
 )
 {
-    for (usize done = 0; done < in.size();)
+    auto* transfer = prefix ? prefix->transfer : nullptr;
+    const usize size = transfer ? transfer->size : in.size();
+    for (usize done = 0; done < size;)
     {
         const usize position = offset + done;
         const u64 index = position / page_bytes;
         const usize within = position % page_bytes;
         usize length = page_bytes - within;
-        if (length > in.size() - done)
+        if (length > size - done)
         {
-            length = in.size() - done;
+            length = size - done;
         }
         // A commit here exposes nothing of this page yet: reserve room for
         // all of its allocations before the first one.
@@ -235,13 +236,26 @@ Status Ext4FileSystem::cache_write(
                 return status;
             }
         }
-        const bool was_dirty = is_dirty(node.cache_, index);
-        bulk::copy(bytes_of(frame.value()) + within, in.data() + done, length);
-        if (auto status = node.cache_.mark_dirty(index); !status)
+        std::span destination{bytes_of(frame.value()) + within, length};
+        if (transfer)
         {
-            return status;
+            if (!transfer->copy(transfer->context, destination))
+            {
+                return transfer->decline();
+            }
+            OK_PATH_COUNT(direct_copies);
         }
-        if (!was_dirty)
+        else
+        {
+            OK_PATH_COUNT(staged_copies);
+            bulk::copy(destination.data(), in.data() + done, length);
+        }
+        auto dirty = node.cache_.dirty_frame(frame.value());
+        if (!dirty)
+        {
+            return dirty.status();
+        }
+        if (dirty.value())
         {
             ++report_.dirty_pages;
         }
@@ -255,7 +269,7 @@ Status Ext4FileSystem::cache_write(
             inode[6] = std::byte(size >> 16);
             inode[7] = std::byte(size >> 24);
         }
-        if (auto status = save_inode(ino, inode); !status.ok())
+        if (auto status = save_inode(ino, inode, true); !status.ok())
         {
             return status;
         }
@@ -268,7 +282,7 @@ Status Ext4FileSystem::cache_write(
         }
         if (mapped::operations)
         {
-            mapped::operations->written(node, position, in.subspan(done - length, length));
+            mapped::operations->written(node, position, destination);
         }
     }
     return Status::success();
@@ -329,7 +343,6 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
     auto& cursor = checkpoint_.cursor;
     const u32 per = page_bytes / block_size_;
     const u64 size = le32(inode.data() + 4);
-    auto& block = checkpoint_.data;
     auto& from = cursor.page;
     for (;;)
     {
@@ -353,6 +366,7 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
             {
                 break;
             }
+            OK_PATH_COUNT(writeback_maps);
             auto physical = map(inode, static_cast<u32>(logical), ino);
             if (!physical)
             {
@@ -375,14 +389,15 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
                     return WritebackStep::skipped;
                 }
             }
-            bulk::copy(block.data(), bytes_of(frame.value()) + k * block_size_, block_size_);
             if (auto status = check_data_write(physical.value()); !status)
             {
                 return status;
             }
+            // The frozen mount excludes writers and the dirty bit excludes
+            // reclaim until the driver returns ownership on completion.
             checkpoint_.writes[0] = {
                 static_cast<u64>(physical.value()) * (block_size_ / 512),
-                {block.data(), block_size_}
+                {bytes_of(frame.value()) + k * block_size_, block_size_}
             };
             return WritebackStep::write;
         }
@@ -401,6 +416,10 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
             --report_.dirty_pages;
         }
         ++report_.written_back_pages;
+        if (!report_.dirty_pages)
+        {
+            break;
+        }
         from = index + 1;
     }
     if (!fresh_only)
@@ -413,8 +432,9 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
 Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::next_writeback(bool fresh_only)
 {
     auto& cursor = checkpoint_.cursor;
-    for (; cursor.node < nodes_.size(); ++cursor.node)
+    for (; report_.dirty_pages && cursor.node < nodes_.size(); ++cursor.node)
     {
+        OK_PATH_COUNT(writeback_visits);
         auto& node = nodes_[cursor.node];
         if (!node.cache_dirty_ || !node.ino_)
         {

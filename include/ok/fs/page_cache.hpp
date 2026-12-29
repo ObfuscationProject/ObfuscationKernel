@@ -67,6 +67,10 @@ public:
     [[nodiscard]] PageCacheAccounting accounting() const;
 
 private:
+    friend class Ext4FileSystem;
+    // A frame borrowed under provider exclusion. Returns the clean-to-dirty transition.
+    Result<bool> dirty_frame(const memory::PhysicalFrame& frame);
+
     struct Entry
     {
         u64 index{};

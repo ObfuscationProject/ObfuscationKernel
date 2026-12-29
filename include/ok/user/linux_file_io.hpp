@@ -372,8 +372,58 @@ Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::a
     return request;
 }
 
-// pread(2) and pwrite(2) of a file at `offset`, staged as read and write are
-// but without the description's position. No byte is placed past `limit`.
+// A fault resolver can call back into a provider. Stage only after the
+// no-fault attempt has released its gates. Count whole accessible leaves.
+template <posix::PositionedWritePolicy Policy, Access A>
+[[gnu::noinline]] Result<usize> staged_positioned(
+    A& access,
+    const sched::OpenFileDescription& entry,
+    bool writing,
+    uptr user,
+    usize wanted,
+    usize at,
+    u64 limit,
+    bool append
+)
+{
+    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
+    const auto copy = [&](usize size)
+    {
+        usize done = 0;
+        while (done < size)
+        {
+            const usize left = hw::page_size - (user + done) % hw::page_size;
+            const usize part = size - done < left ? size - done : left;
+            const auto status = writing
+                                    ? uaccess::copy_from_user(access.space(), buffer.data() + done, user + done, part)
+                                    : uaccess::copy_to_user(access.space(), user + done, buffer.data() + done, part);
+            if (!status)
+            {
+                break;
+            }
+            done += part;
+        }
+        return done;
+    };
+    if (writing)
+    {
+        const usize count = copy(wanted);
+        if (!count && wanted)
+        {
+            return Status::fault("invalid positioned input");
+        }
+        return access.posix().template pwrite_held<Policy>(entry, {buffer.data(), count}, at, limit, append);
+    }
+    auto moved = access.posix().pread(entry, {buffer.data(), wanted}, at);
+    if (!moved || !moved.value())
+    {
+        return moved;
+    }
+    const usize count = moved.value() <= wanted ? copy(moved.value()) : 0;
+    return count ? Result<usize>{count} : Result<usize>{Status::fault("invalid positioned output")};
+}
+
+// No byte is placed past the profile's signed offset limit.
 template <posix::PositionedWritePolicy Policy, Access A, class Slice = Unbounded>
 i64 positioned_rw(
     A& access,
@@ -404,35 +454,42 @@ i64 positioned_rw(
     {
         return total ? static_cast<i64>(total) : failure(writer.status());
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
+    const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
+    const bool bounded = uaccess::user_bounds(address, requested);
     do
     {
-        const usize wanted = requested - total < buffer.size() ? requested - total : buffer.size();
+        const usize wanted = requested - total < sched::pipe_capacity ? requested - total : sched::pipe_capacity;
         const u64 at = offset + total;
         const uptr user = address + total;
-        const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
-        // Bound the admitted endpoint even when hosted models have wider usize.
         if (at > limit || wanted > limit - at)
         {
             return stopped(-75);
         }
-        if (!uaccess::user_bounds(address, requested)
-            || (writing && !uaccess::copy_from_user(space, buffer.data(), user, wanted)))
+        if (!bounded)
         {
             return stopped(-14);
         }
-        const std::span<std::byte> chunk{buffer.data(), wanted};
-        const auto moved =
-            writing
-                ? access.posix()
-                      .template pwrite_held<Policy>(*entry, chunk, static_cast<usize>(at), limit, slice.progress.append)
-                : access.posix().pread(*entry, chunk, static_cast<usize>(at));
+        const auto moved = [&]() -> Result<usize>
+        {
+            if constexpr (requires { slice.try_page(*entry, space, writing, user, wanted, usize{}); })
+            {
+                if (!slice.progress.append)
+                {
+                    if (auto direct = slice.try_page(*entry, space, writing, user, wanted, static_cast<usize>(at)))
+                    {
+                        return *direct;
+                    }
+                }
+            }
+            return staged_positioned<
+                Policy>(access, *entry, writing, user, wanted, static_cast<usize>(at), limit, slice.progress.append);
+        }();
         if (!moved)
         {
             return stopped(failure(moved.status()));
         }
         const auto count = moved.value();
-        if (count > wanted || (!writing && !uaccess::copy_to_user(space, user, buffer.data(), count)))
+        if (count > wanted)
         {
             return stopped(-14);
         }

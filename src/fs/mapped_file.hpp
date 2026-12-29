@@ -45,9 +45,27 @@ struct Operations
     Status (*shrink)(Node&, usize);
     void (*resized)(Node&, usize);
     Status (*flush)(const void* filesystem, Flush mode, const Node* target);
+    bool (*has_overlay)(const Node&){};
 };
 
 inline constinit const Operations* operations{};
+
+// The copy is synchronous and cannot enter the fault resolver. A refusal
+// leaves both buffers untouched so the caller can retry outside both gates.
+struct Transfer
+{
+    usize size;
+    bool writing;
+    void* context;
+    bool (*copy)(void*, std::span<std::byte>);
+    bool retry{};
+
+    Status decline()
+    {
+        retry = true;
+        return Status::fault("file transfer needs staging");
+    }
+};
 
 // Bound by the provider with its page cache, so before any file is mapped.
 struct Provider
@@ -58,6 +76,7 @@ struct Provider
     // Returns the inode number for the report.
     Result<u32> (*data_lost)(Node&);
     Status (*check_write)(Node&, usize offset, usize size);
+    Result<usize> (*transfer)(Node&, usize, Transfer&){};
 };
 
 inline constinit const Provider* provider{};

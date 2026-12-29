@@ -3848,6 +3848,7 @@ struct ReturnBudget
     u64 previous{start};
     unsigned stalled{};
     std::optional<i64> committed{};
+    bool file_pending{};
     smp::FreeSyscall transfer{smp::FreeSyscall::count};
     smp::KernelFamily committed_family{smp::KernelFamily::pipe};
     Classified classified{};
@@ -4093,36 +4094,49 @@ bool repeat_clock(const sched::ProcessControlBlock& process, uptr output, bool w
     return true;
 }
 
-// A one-chunk RAM read cannot park or take a position or writer claim.
-// Publish it to group stop and exec just like a resumable request.
-[[gnu::noinline]] std::optional<i64> repeat_pread(
+// No sibling can replace the installed description. Publish to stop and
+// exec, but only construct a continuation if a checkpoint actually parks.
+[[gnu::noinline]] std::optional<i64> repeat_file(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    const hw::UserFrame& frame
+    const hw::UserFrame& frame,
+    smp::FreeSyscall name,
+    ReturnBudget& budget
 )
 {
+    using S = smp::FreeSyscall;
     constexpr auto profile = lu::configured_native_profile();
     using Bridge = lu::NativeBridge<profile>;
     using Codec = lu::Codec<profile>;
+    const bool writing = name == S::pwrite64;
+    const bool syncing = name == S::fsync || name == S::fdatasync;
     constexpr usize arguments = Codec::profile.word_bytes == 8 ? 4 : (Codec::profile.aligned_64bit_pairs ? 6 : 5);
-    const auto call = Bridge::decode_call_copying_stack(
+    auto call = Bridge::decode_call_copying_stack(
         frame,
-        arguments,
+        syncing ? 1 : arguments,
         [](uptr, std::span<u8>) { return Status::fault("stack arguments need a capture"); }
     );
-    if (!call || !call.value().arguments[2] || call.value().arguments[2] > hw::page_size
-        || call.value().arguments[2] > sched::pipe_capacity)
+    if (!call
+        || (!syncing
+            && (!call.value().arguments[2] || call.value().arguments[2] > hw::page_size
+                || call.value().arguments[2] > sched::pipe_capacity)))
     {
         return {};
     }
     auto& scheduler = kernel.scheduler();
     const auto fd = static_cast<i32>(call.value().arguments[0]);
-    const auto pin = scheduler.pin_descriptor(process.resources(), fd, false);
-    if (!pin || !pin->node || !pin->node->ram_node() || !pin->node->concurrent_io() || pin->module_file
-        || pin->native_shared_file || locked_device(*pin.get()) || pin->control.kind != fs::ControlNodeKind::none
+    auto pin = scheduler.pin_descriptor(process.resources(), fd, writing || syncing);
+    if (!pin || !pin->node || !pin->node->concurrent_io() || pin->module_file || pin->native_shared_file
+        || locked_device(*pin.get()) || pin->control.kind != fs::ControlNodeKind::none
+        || pin->pipe != sched::invalid_description || pin->unix_write_pipe != sched::invalid_description
         || pin->pty_endpoint || pin->unix_endpoint || pin->unix_datagram || pin->native_udp_handle
         || pin->native_tcp_handle || kernel.vfs().shm_file(pin->node))
+    {
+        return {};
+    }
+    const bool ram = name == S::pread64 && pin->node->ram_node();
+    if (!ram && (!fs::mapped::provider || !fs::mapped::provider->transfer || !pin->node->page_cache()))
     {
         return {};
     }
@@ -4134,20 +4148,79 @@ bool repeat_clock(const sched::ProcessControlBlock& process, uptr output, bool w
     }
     file_io::publish(request, {process.pid(), thread.tid}, index);
     request.admitted = true;
-    const bool admitted = file_io::acquire(scheduler, request) && request.owns;
+    request.writer = writing ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
+    const bool admitted = file_io::acquire(scheduler, request, false) && request.owns;
     std::optional<i64> result;
     if (admitted)
     {
         linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, pin.get()};
-        result = linux_file_io::linux_positioned_io<profile>(access, false, call.value());
-        file_io::drop_claims(scheduler, request);
+        if (ram)
+        {
+            result = linux_file_io::linux_positioned_io<profile>(access, false, call.value());
 #ifdef OK_SERVICE_POINT
-        OK_SERVICE_POINT(ram_reads);
+            OK_SERVICE_POINT(ram_reads);
 #endif
+        }
+        else
+        {
+            auto& sync = request.sync;
+            sync.started = budget.sample;
+            sync.yield = file_io::sync_slice;
+            {
+                const fs::SyncScope scope(pin->node, sync);
+                if (syncing)
+                {
+                    result = file_io::sync_result(pin->node->sync(), false);
+                }
+                else
+                {
+                    file_io::Slice slice{scheduler, request};
+                    result = linux_file_io::linux_positioned_io<profile>(
+                        access,
+                        writing,
+                        call.value(),
+                        [&](i32, uptr address, usize size, u64 offset, u64 limit)
+                        {
+                            return linux_file_io::positioned_rw<posix::PositionedWritePolicy::linux_append>(
+                                access,
+                                writing,
+                                fd,
+                                address,
+                                size,
+                                offset,
+                                limit,
+                                slice
+                            );
+                        }
+                    );
+                }
+            }
+            if (sync.retry)
+            {
+                // No data crossed the gate. The captured path can join afresh.
+                result.reset();
+            }
+            else if (sync.mount)
+            {
+                // Only a write or barrier can own a checkpoint. All input
+                // is consumed. Wait registration must follow frame capture.
+                request.description = pin.take_reference();
+                request.fd = fd;
+                request.call.kind = syncing ? file_io::Kind::sync : file_io::Kind::linux_positioned;
+                request.call.writing = writing;
+                request.call.size = syncing ? 0 : static_cast<usize>(call.value().arguments[2]);
+                request.unlocked = true;
+                budget.file_pending = true;
+                return 0;
+            }
+            sync = {};
+            request.progress = {};
+        }
+        file_io::drop_claims(scheduler, request);
     }
-    // No vector, ticket or provider state was installed.
     request.caller = {};
     request.owns = request.admitted = false;
+    request.writer = 0;
     request.index = 0;
     file_io::active[index].store(0, std::memory_order_release);
     return result;
@@ -4442,9 +4515,12 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
             fd = static_cast<i32>(Bridge::argument<0>(frame));
             family = F::fd;
         }
-        else if (op == O::pread64)
+        else if (op == O::pread64 || op == O::pwrite64 || op == O::fsync || op == O::fdatasync)
         {
-            name = S::pread64;
+            name = op == O::pread64    ? S::pread64
+                   : op == O::pwrite64 ? S::pwrite64
+                   : op == O::fsync    ? S::fsync
+                                       : S::fdatasync;
             family = F::file_io;
         }
         else if (op == O::read || op == O::write)
@@ -4696,14 +4772,14 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         spill();
         const auto moved = family == F::net ? repeat_socket(socket, description)
                            : owns_image() && !process.departed() && !smp::return_work[cpu].pending()
-                               ? repeat_pread(kernel, *slot.process, thread, frame)
+                               ? repeat_file(kernel, *slot.process, thread, frame, name, *direct_budget)
                                : std::optional<i64>{};
         if (!moved)
         {
             --direct_budget->entries;
             return false;
         }
-        if (*moved < 0 || smp::return_work[cpu].pending())
+        if (direct_budget->file_pending || *moved < 0 || smp::return_work[cpu].pending())
         {
             direct_budget->committed = *moved;
             direct_budget->committed_family = family;
@@ -5483,6 +5559,17 @@ user_entry:
             if (budget.transfer != smp::FreeSyscall::count)
             {
                 smp::count_free_syscall(budget.transfer);
+            }
+            if (budget.file_pending)
+            {
+                running->syscall_pending = true;
+                step_guard.file_slice = true;
+                bool complete = true;
+                file_io::park_sync(kernel.scheduler(), file, complete);
+                file_io::settle_stop(kernel, *process);
+                settle_park(kernel, lock, cpu);
+                put_prev();
+                return runtime_failure.ok();
             }
             // Only UDP can commit an error in the local transport path. It is already target-numbered.
             const auto status = budget.committed_family == smp::KernelFamily::net && *budget.committed < 0

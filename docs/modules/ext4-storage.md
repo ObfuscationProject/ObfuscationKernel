@@ -53,6 +53,12 @@ before making the detached inode available for cleanup. Publication and
 reader wakes happen after provider admission ends. A suspended write or
 truncate reports its completed change when the sync ticket settles.
 
+For a linear directory, the duplicate search retains the first usable
+gap and its verified block until insertion. Removal retains the matching
+block and preceding record offset. Only the current provider operation
+can use these images. Inline expansion requires a new search and indexed
+insertion still uses the htree writer.
+
 The separate `Ext4MountedMetadata` provider orders successful namespace
 publications and orphan retirement at the verified epoch transition.
 It takes the queue lock before the mount lock. After dropping the mount
@@ -108,8 +114,8 @@ the provider gate. Between operations the frame allocator can also evict
 clean, unpinned data and metadata under the reclaim lock. An operation
 excludes eviction while it borrows cache pages. Pressure during this
 interval requests eviction at handoff. A suspended checkpoint retains
-its batch and scratch buffers, so clean pages are reclaimable between
-gate holds. Submitted pages stay dirty until write-back completes.
+its batch and borrows dirty data frames, so clean pages are reclaimable
+between gate holds. Submitted pages stay dirty until write-back completes.
 The next operation publishes the updated cache count.
 
 Recovery treats a torn trailing descriptor as the end of the log. A device
@@ -236,8 +242,17 @@ Ordered write-back tests freshness against committed ownership. The mount
 keeps the last group's home descriptor flag and bitmap across waits, separate
 from the data the driver borrows. The frozen transaction excludes mutations
 and home metadata writes have yet to start. A group change replaces the
-snapshot. Journal preparation reuses the buffer for payloads. Each checkpoint
+snapshot. Journal preparation writes staged images directly and reuses the
+bitmap buffer only for a payload needing JBD2 magic escaping. Each checkpoint
 starts with no group selected.
+
+The mount records whether the batch allocated any blocks. An undo may
+leave this flag set. Without allocations, ordered write-back has no new
+blocks to classify and skips its page walk. The overwrite pass stops
+after retiring the last dirty page. Neither shortcut removes a barrier.
+Staged inode reads verify and copy the requested record. Updates patch
+that record in place after saving undo, except at page acceptance where
+the next step irrevocably accepts the page into the batch.
 
 For a 4 KiB block, a completed ordered write covers the entire dirty
 page. The page stays dirty and ineligible for eviction. The first flush
@@ -448,9 +463,9 @@ A read-only mapping of an unsupported range cannot gain write access
 through mprotect. Admission reserves no space and cannot predict later
 changes to the file or failures during inline conversion.
 
-Captured writes resolve append, copy each accepted cache-page chunk and
+Descriptor writes resolve append, copy each accepted cache-page chunk and
 update its mapped aliases under the same `mapped_file` hold. The writer
-can then park with the mount's copy frozen. Resuming the ticket advances
+can then park with the dirty storage frame frozen. Resuming the ticket advances
 only the checkpoint. It never recopies input or updates an alias. A store
 made while the writer sleeps therefore survives its completion.
 
@@ -595,8 +610,10 @@ recovery and the shutdown seal run to completion.
 1. In ordered mode the mount visits dirty nodes, pages and filesystem
    blocks in order. It saves the inode image and all three positions. It
    classifies allocations against the committed home blocks synchronously.
-   Each fresh block goes home from an immutable mount-owned copy. The page
-   stays dirty throughout this pass.
+   The driver borrows the dirty cache frame directly. The pending checkpoint
+   excludes new writes to that frame and its dirty bit excludes reclaim.
+   Mapped user pages have separate backing. The page stays dirty throughout
+   this pass.
 2. The writer still prepares the journal synchronously under `fs_provider`.
    It updates the journal superblock, sets and flushes the recovery marker
    when required, writes payloads and descriptors, flushes, then writes the
@@ -734,13 +751,19 @@ open at depth six takes 25 cache hits and copies 29,440 bytes (19 inode
 records and six 4 KiB directory blocks). The model also checks the reads
 of a small static image (script probe, ELF prefix, one load segment),
 allocator pressure, replacement, abort, block reuse, concurrent gate
-owners, checksums and failed reads. It does not enter user mode.
+owners, checksums and failed reads. For a small linear directory it
+counts one parent block per create or removal. For a single dirty
+overwrite it checks one block mapping and no journal payload copy.
+It does not enter user mode.
 
 `python3 scripts/test_split_file_io.py` compares delayed and synchronous
 write and flush traces and final images, injects failed barriers and
 exercises an arriving writer with a two-page cache. It also checks report
 visibility during a flush, automatic commits, wait races, concurrent pollers,
 competing calls, cancellation and draining a periodic checkpoint before sealing.
+The cached scalar cases check the actual frame addresses at the user-copy
+and driver boundaries, a second-page fault followed by a delayed commit,
+descriptor close during the wait and visibility through a mapped alias.
 The truncate cases cover stop during admission, completion by path or
 descriptor and group exit during an unpublished `O_TRUNC` open.
 After a shrink inside a block, a captured append spans the retained block

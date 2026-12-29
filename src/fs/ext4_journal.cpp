@@ -15,6 +15,7 @@
 #include "ext4/credits.hpp"
 #include "ext4/latch.hpp"
 #include "ext4/metadata_cache.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "split_sync.hpp"
@@ -806,6 +807,7 @@ void Ext4FileSystem::journal_abort()
     batch_pending_ = 0;
     batch_clock_ = false;
     batch_freed_ = 0;
+    batch_allocated_ = false;
 }
 
 void Ext4FileSystem::undo_begin()
@@ -859,10 +861,8 @@ Status Ext4FileSystem::undo_save(usize slot)
     }
     undo_slot_[undo_count_] = static_cast<u32>(slot);
     undo_block_[undo_count_] = transaction_blocks_[slot];
-    for (usize i = 0; i < block_size_; ++i)
-    {
-        undo_data_[undo_count_][i] = transaction_data_[slot][i];
-    }
+    OK_PATH_COUNT(undo_images);
+    bulk::copy(undo_data_[undo_count_].data(), transaction_data_[slot].data(), block_size_);
     ++undo_count_;
     return Status::success();
 }
@@ -887,10 +887,7 @@ void Ext4FileSystem::undo_abort()
     for (usize i = 0; i < undo_count_; ++i)
     {
         transaction_blocks_[undo_slot_[i]] = undo_block_[i];
-        for (usize j = 0; j < block_size_; ++j)
-        {
-            transaction_data_[undo_slot_[i]][j] = undo_data_[i][j];
-        }
+        bulk::copy(transaction_data_[undo_slot_[i]].data(), undo_data_[i].data(), block_size_);
     }
     if (undo_count_ || transaction_count_ > undo_base_)
     {
@@ -1081,6 +1078,7 @@ Status Ext4FileSystem::prepare_journal()
         batch_pending_ = 0;
         batch_clock_ = false;
         batch_freed_ = 0;
+        batch_allocated_ = false;
         checkpoint_.phase = Phase::overwrites;
         return {};
     }
@@ -1097,7 +1095,7 @@ Status Ext4FileSystem::prepare_journal()
     }
     const u32 sequence = journal_.sequence;
     const auto next = [&](u32 position) { return position + 1 == journal_.last ? journal_.first : position + 1; };
-    Block block{};
+    Block block;
     // The journal superblock names this transaction as the log start.
     if (auto status = journal_read(0, block); !status)
     {
@@ -1145,14 +1143,14 @@ Status Ext4FileSystem::prepare_journal()
         for (usize index = first; index < last; ++index)
         {
             const auto& staged = transaction_data_[index];
-            for (usize i = 0; i < block_size_; ++i)
-            {
-                payload[i] = staged[i];
-            }
             u32 flags = index == first ? 0 : tag_same_uuid;
-            if (be32(payload.data()) == jbd2_magic)
+            const auto* image = &staged;
+            if (be32(staged.data()) == jbd2_magic)
             {
+                OK_PATH_COUNT(log_copies);
+                bulk::copy(payload.data(), staged.data(), block_size_);
                 put_be32(payload.data(), 0);
+                image = &payload;
                 flags |= tag_escape;
             }
             if (index + 1 == last)
@@ -1165,7 +1163,7 @@ Status Ext4FileSystem::prepare_journal()
             {
                 put_be32(t + 4, flags);
                 put_be32(t + 8, 0);
-                put_be32(t + 12, jbd2_tag_checksum(journal_.seed, sequence, payload.data(), block_size_));
+                put_be32(t + 12, jbd2_tag_checksum(journal_.seed, sequence, image->data(), block_size_));
             }
             else
             {
@@ -1185,7 +1183,7 @@ Status Ext4FileSystem::prepare_journal()
                 }
                 offset += 16;
             }
-            if (auto status = journal_write(position, payload); !status)
+            if (auto status = journal_write(position, *image); !status)
             {
                 return fail(status);
             }
@@ -1248,7 +1246,7 @@ Status Ext4FileSystem::journal_quiesce(SyncTicket* ticket)
 
 Status Ext4FileSystem::empty_log()
 {
-    Block super{};
+    Block super;
     if (auto status = journal_read(0, super); !status)
     {
         return status;
@@ -1335,7 +1333,7 @@ bool Ext4FileSystem::poll_submission(u64 serial, u64 request)
     return ready;
 }
 
-// The transport borrows only the frozen transaction or a mount-owned copy.
+// The transport borrows frozen transaction blocks and dirty cache frames.
 Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
 {
     auto& state = checkpoint_;
@@ -1398,7 +1396,11 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             if (data)
             {
                 const bool ordered = state.phase == Phase::ordered;
-                auto step = write_back() ? next_writeback(ordered) : Result<WritebackStep>{WritebackStep::done};
+                // Overwrites cannot go home before commit. Without any
+                // allocation there can be no work in the ordered pass.
+                auto step = write_back() && report_.dirty_pages && (!ordered || batch_allocated_)
+                                ? next_writeback(ordered)
+                                : Result<WritebackStep>{WritebackStep::done};
                 if (!step)
                 {
                     return fail(step.status());
@@ -1535,6 +1537,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                 batch_pending_ = 0;
                 batch_clock_ = false;
                 batch_freed_ = 0;
+                batch_allocated_ = false;
                 if (state.truncate_ino)
                 {
                     // A captured caller releases both gates before another tree walk.
@@ -1587,7 +1590,7 @@ Status Ext4FileSystem::update_group(
     {
         return io_status(Status::io_error("invalid ext4 metadata"));
     }
-    Block buffer{};
+    Block buffer;
     if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
     {
         return status;
@@ -1626,7 +1629,7 @@ Status Ext4FileSystem::update_group(
     {
         return status;
     }
-    Block super{};
+    Block super;
     if (auto status = read_block(1024 / block_size_, super); !status.ok())
     {
         return status;
@@ -1809,7 +1812,7 @@ Result<bool> Ext4FileSystem::committed_free(u32 group, u32 bit)
 // The ext4 orphan list: s_last_orphan heads a chain linked through i_dtime.
 Status Ext4FileSystem::orphan_add(u32 ino, Inode& record)
 {
-    Block super{};
+    Block super;
     if (auto status = read_block(1024 / block_size_, super); !status.ok())
     {
         return status;
@@ -1824,20 +1827,15 @@ Status Ext4FileSystem::orphan_add(u32 ino, Inode& record)
     return write_block(1024 / block_size_, super);
 }
 
-Status Ext4FileSystem::orphan_remove(u32 ino)
+Status Ext4FileSystem::orphan_remove(u32 ino, const Inode& victim)
 {
-    Block super{};
+    Block super;
     if (auto status = read_block(1024 / block_size_, super); !status.ok())
     {
         return status;
     }
     auto* s = super.data() + 1024 % block_size_;
-    auto victim = inode(ino);
-    if (!victim)
-    {
-        return victim.status();
-    }
-    const u32 after = le32(victim.value().data() + 20);
+    const u32 after = le32(victim.data() + 20);
     u32 current = le32(s + 232);
     if (current == ino)
     {
@@ -1889,7 +1887,7 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
                 return status;
             }
         }
-        if (auto status = orphan_remove(ino); !status)
+        if (auto status = orphan_remove(ino, record); !status)
         {
             return status;
         }
@@ -1931,7 +1929,7 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
             }
         }
     }
-    if (auto status = orphan_remove(ino); !status)
+    if (auto status = orphan_remove(ino, record); !status)
     {
         return status;
     }

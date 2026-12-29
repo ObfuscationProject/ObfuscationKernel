@@ -27,11 +27,20 @@ Small user copies check both leaves before touching either half of a
 split value. Mask and monotonic clock transfers have fixed-width helpers.
 All retain the translation window and live permission checks.
 
-A sole Linux caller can complete a one-chunk RAM `pread64` in the
-backend after FP spill. Stop and exec admission still apply. The
-installed descriptor stays live for the synchronous read. POSIX handles
-the read and notifications, and user access handles copy recovery.
-Requests that might park use captured file dispatch.
+A sole Linux caller can complete a one-chunk RAM `pread64`, cached
+ext4 `pread64` or `pwrite64`, or an ext4 `fsync` or `fdatasync` in
+the backend after FP spill. Stop and exec admission still apply. A
+synchronous read borrows the installed descriptor. Writes and barriers
+pin it and can hand the reference and any writer claim to a checkpoint
+continuation. Only the captured frame can register a wait. An older
+writer or a checkpoint that refused admission sends the call through
+ordinary dispatch before any bytes move.
+
+Scalar positioned calls can transfer directly between a cached ext4
+page and mapped user memory. The provider only tries a non-resolving
+copy. [File I/O](filesystem.md) describes the fallback and prefix rules.
+See the [cached read cost trace](../qualification/READ_COST.md) for
+the x86_64 path and the assumptions behind its estimates.
 
 The public downstream header is `include/ok/uapi/syscall.h`. It is C-compatible
 and freezes the 0.1.x syscall numbers, errno values, file flags, memory flags,

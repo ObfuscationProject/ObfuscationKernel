@@ -525,7 +525,7 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool can_
     checkpoint_.truncate_ino = 0;
     if (linked && continuing)
     {
-        if (auto status = orphan_remove(ino); !status)
+        if (auto status = orphan_remove(ino, node); !status)
         {
             return status;
         }

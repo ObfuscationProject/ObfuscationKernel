@@ -310,7 +310,7 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
         published_report_.write_back = cache_memory_ != nullptr;
         published_report_.staged_blocks = static_cast<u32>(transaction_count_);
         published_report_.cached_pages = static_cast<u32>(cache_account_.used());
-        // Suspended writes borrow the batch or checkpoint scratch, never a clean page.
+        // Suspended writes borrow staged blocks or dirty frames, never a clean page.
         set_cache_busy(false);
         gate_.leave();
     };
@@ -574,6 +574,16 @@ Result<usize> Ext4Node::append(std::span<const std::byte> input)
 
 Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> input, bool at_end)
 {
+    return write_counted(offset, input, at_end, nullptr);
+}
+
+Result<usize> Ext4Node::write_counted(
+    usize& offset,
+    std::span<const std::byte> input,
+    bool at_end,
+    mapped::Transfer* transfer
+)
+{
     if (!fs_)
     {
         return Status::not_found("ext4 node has no owner");
@@ -587,7 +597,8 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
     {
         return status;
     }
-    WritePrefix prefix{.commits = fs_->report_.commits};
+    const usize length = transfer ? transfer->size : input.size();
+    WritePrefix prefix{.commits = fs_->report_.commits, .transfer = transfer};
     const auto action = [&]() -> Status
     {
         if (at_end)
@@ -611,8 +622,8 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
         {
             ticket->mutation = true;
             ticket->offset = offset;
-            ticket->accepted = action ? input.size() : accepted;
-            ticket->length = input.size();
+            ticket->accepted = action ? length : accepted;
+            ticket->length = length;
             ticket->committed = prefix.committed;
         }
         else if (prefix.committed)
@@ -625,7 +636,7 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
     {
         return action;
     }
-    return action ? input.size() : accepted;
+    return action ? length : accepted;
 }
 
 Status Ext4Node::truncate(usize size)
@@ -1054,6 +1065,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
         undo_active_ = undo_overflow_ = false;
         batch_operations_ = 1;
         batch_seconds_ = batch_pending_ = batch_freed_ = 0;
+        batch_allocated_ = false;
         blocks_counted_ = false;
         batch_clock_ = clock_known_ = false;
         batch_started_ns_ = clock_ns_ = 0;
@@ -1960,7 +1972,6 @@ Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
 
 Status Ext4FileSystem::write_block(u32 block, const Block& data)
 {
-    MetadataCache::forget(nodes_[0].cache_, block);
     if (durable())
     {
         if (failed_)
@@ -1982,6 +1993,8 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
             {
                 return Status::overflow("ext4 durable transaction capacity exceeded");
             }
+            // A staged block bypasses the clean cache until this batch ends.
+            MetadataCache::forget(nodes_[0].cache_, block);
             slot = transaction_count_++;
             transaction_blocks_[slot] = block;
         }
@@ -2011,6 +2024,7 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
         }
         return Status::success();
     }
+    MetadataCache::forget(nodes_[0].cache_, block);
     if (failed_)
     {
         return Status::io_error("ext4 I/O failed; further writes disabled");
@@ -2078,29 +2092,40 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino, FileAttributes* tim
     const auto offset = ((ino - 1) % inodes_per_group_) * inode_size_;
     const auto block = table + offset / block_size_;
     const auto within = offset % block_size_;
-    MetadataCache cache(nodes_[0].cache_, cache_memory_, cache_account_);
-    if (auto status = cache.read(
-            {block, MetadataCache::Kind::table},
-            1u << (within / inode_size_),
-            {buffer.data(), block_size_},
-            failed_ || report_.frozen || checkpoint_.phase != Phase::idle
-                || transaction_slot(block) < transaction_count_,
-            [&] { return read_block(block, buffer); },
-            [&]() -> Status
-            {
-                if (metadata_csum_
-                    && !ext4_detail::inode_checksum_valid(csum_seed_, ino, buffer.data() + within, inode_size_))
-                {
-                    return Status::io_error("ext4 inode checksum mismatch");
-                }
-                return {};
-            },
-            within,
-            {out.data(), inode_size_}
-        );
-        !status)
+    const auto verify = [&](const std::byte* record) -> Status
     {
-        return status;
+        if (metadata_csum_ && !ext4_detail::inode_checksum_valid(csum_seed_, ino, record, inode_size_))
+        {
+            return Status::io_error("ext4 inode checksum mismatch");
+        }
+        return {};
+    };
+    if (const auto slot = transaction_slot(block); slot < transaction_count_)
+    {
+        const auto* record = transaction_data_[slot].data() + within;
+        if (auto status = verify(record); !status)
+        {
+            return status;
+        }
+        bulk::copy(out.data(), record, inode_size_);
+    }
+    else
+    {
+        MetadataCache cache(nodes_[0].cache_, cache_memory_, cache_account_);
+        if (auto status = cache.read(
+                {block, MetadataCache::Kind::table},
+                1u << (within / inode_size_),
+                {buffer.data(), block_size_},
+                failed_ || report_.frozen || checkpoint_.phase != Phase::idle,
+                [&] { return read_block(block, buffer); },
+                [&] { return verify(buffer.data() + within); },
+                within,
+                {out.data(), inode_size_}
+            );
+            !status)
+        {
+            return status;
+        }
     }
     if (r32(out.data() + 108))
     {
@@ -2116,28 +2141,45 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino, FileAttributes* tim
     return out;
 }
 
-Status Ext4FileSystem::save_inode(u32 ino, const Inode& data)
+Status Ext4FileSystem::save_inode(u32 ino, const Inode& data, bool accepting_page)
 {
     if (!ino || ino > inodes_)
     {
         return io_status(corrupt());
     }
-    Block buffer{};
     const auto table = group_layout_[(ino - 1) / inodes_per_group_].table;
     const auto offset = ((ino - 1) % inodes_per_group_) * inode_size_;
     const auto block = table + offset / block_size_;
-    if (auto status = read_block(block, buffer); !status.ok())
+    const auto update = [&](Block& buffer)
+    {
+        auto* record = buffer.data() + offset % block_size_;
+        bulk::copy(record, data.data(), inode_size_);
+        if (metadata_csum_ && !ext4_detail::all_zero(data.data(), inode_size_))
+        {
+            ext4_detail::seal_inode(csum_seed_, ino, record, inode_size_);
+        }
+    };
+    // First staging invalidated the clean tag. No reader can refill it
+    // before checkpoint or abort. Save the old image before patching.
+    if (const auto slot = transaction_slot(block); slot < transaction_count_ && !failed_ && writable_)
+    {
+        // Page acceptance checkpoints undo immediately after this infallible patch.
+        if (!accepting_page)
+        {
+            if (auto status = undo_save(slot); !status)
+            {
+                return status;
+            }
+        }
+        update(transaction_data_[slot]);
+        return {};
+    }
+    Block buffer;
+    if (auto status = read_block(block, buffer); !status)
     {
         return status;
     }
-    for (usize i = 0; i < inode_size_; ++i)
-    {
-        buffer[offset % block_size_ + i] = data[i];
-    }
-    if (metadata_csum_ && !ext4_detail::all_zero(data.data(), inode_size_))
-    {
-        ext4_detail::seal_inode(csum_seed_, ino, buffer.data() + offset % block_size_, inode_size_);
-    }
+    update(buffer);
     return write_block(block, buffer);
 }
 
@@ -2713,6 +2755,7 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
                 }
                 if (!is_inode)
                 {
+                    batch_allocated_ = true;
                     next_block_ = base + bit + 1;
                     const u32 slot = blocks_counted_ ? --blocks_left_ : undo_allocated_;
                     block_groups_[slot % block_groups_.size()] = static_cast<u16>(group);
@@ -2886,6 +2929,7 @@ Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::directory_block(
     Block& out
 ) const
 {
+    OK_PATH_COUNT(directory_blocks);
     if (is_inline(directory))
     {
         if (logical)
@@ -2944,7 +2988,12 @@ Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::directory_block(
     return info;
 }
 
-Result<Ext4FileSystem::Location> Ext4FileSystem::find(u32 dir, const Inode& directory, std::string_view name) const
+Result<Ext4FileSystem::Location> Ext4FileSystem::find(
+    u32 dir,
+    const Inode& directory,
+    std::string_view name,
+    DirectoryEdit* edit
+) const
 {
     OK_PATH_COUNT(directory_searches);
     if ((r16(directory.data()) & mode_type_mask) != mode_directory)
@@ -2959,7 +3008,10 @@ Result<Ext4FileSystem::Location> Ext4FileSystem::find(u32 dir, const Inode& dire
     const bool indexed = durable() && (r32(directory.data() + 32) & index_flag);
     const auto search = [&](u32 logical) -> Result<Location>
     {
-        Block data{};
+        // Keep the first gap while checking the rest for duplicates.
+        Block scratch;
+        auto& data = edit && !edit->physical ? edit->data : scratch;
+        u16 previous = static_cast<u16>(block_size_);
         auto info = directory_block(dir, directory, logical, data);
         if (!info)
         {
@@ -2977,10 +3029,30 @@ Result<Ext4FileSystem::Location> Ext4FileSystem::find(u32 dir, const Inode& dire
                 {
                     if (entry.inode && entry.name == name)
                     {
+                        if (edit)
+                        {
+                            if (&data != &edit->data)
+                            {
+                                bulk::copy(edit->data.data(), data.data(), block_size_);
+                            }
+                            edit->physical = info.value().physical;
+                            edit->offset = static_cast<u16>(entry.offset);
+                            edit->length = entry.length;
+                            edit->previous = previous;
+                        }
                         found =
                             Location{info.value().physical, static_cast<u16>(entry.offset), entry.length, entry.inode};
                         return false;
                     }
+                    if (edit && !edit->physical && !indexed
+                        && entry.length - entry.used() >= aligned_entry(name.size()))
+                    {
+                        edit->physical = info.value().physical;
+                        edit->offset = static_cast<u16>(entry.offset);
+                        edit->length = entry.length;
+                        edit->used = entry.used();
+                    }
+                    previous = static_cast<u16>(entry.offset);
                     return true;
                 }
             ))
@@ -3038,7 +3110,14 @@ Result<u32> Ext4FileSystem::child(u32 dir, const Inode& directory, std::string_v
     return location.value().inode;
 }
 
-Status Ext4FileSystem::insert(u32 parent, Inode& directory, std::string_view name, u32 ino, NodeType type)
+Status Ext4FileSystem::insert(
+    u32 parent,
+    Inode& directory,
+    std::string_view name,
+    u32 ino,
+    NodeType type,
+    DirectoryEdit* edit
+)
 {
     if (auto status = inline_expand(parent, directory); !status)
     {
@@ -3052,17 +3131,16 @@ Status Ext4FileSystem::insert(u32 parent, Inode& directory, std::string_view nam
         }
         const auto needed = aligned_entry(name.size());
         const auto count = file_size(directory.data()) / block_size_;
-        const auto place = [&](Block& data, const ext4_detail::Dirent& entry)
+        const auto place = [&](Block& data, usize offset, u16 length, u16 used)
         {
-            auto* record = data.data() + entry.offset;
-            const auto used = entry.used();
+            auto* record = data.data() + offset;
             if (used)
             {
                 w16(record + 4, used);
                 record += used;
             }
             w32(record, ino);
-            w16(record + 4, static_cast<u16>(entry.length - used));
+            w16(record + 4, static_cast<u16>(length - used));
             record[6] = std::byte(name.size());
             record[7] = std::byte(directory_type(type));
             for (usize i = 0; i < name.size(); ++i)
@@ -3070,9 +3148,26 @@ Status Ext4FileSystem::insert(u32 parent, Inode& directory, std::string_view nam
                 record[8 + i] = std::byte(name[i]);
             }
         };
-        for (u32 logical = 0; logical < count; ++logical)
+        const auto publish = [&](u32 physical, Block& data) -> Status
         {
-            Block data{};
+            if (auto status = write_directory_block(parent, directory, physical, data); !status)
+            {
+                return status;
+            }
+            if (type == NodeType::directory)
+            {
+                w16(directory.data() + 26, r16(directory.data() + 26) + 1);
+            }
+            return save_inode(parent, directory);
+        };
+        if (edit && edit->physical)
+        {
+            place(edit->data, edit->offset, edit->length, edit->used);
+            return publish(edit->physical, edit->data);
+        }
+        for (u32 logical = 0; !edit && logical < count; ++logical)
+        {
+            Block data;
             auto info = directory_block(parent, directory, logical, data);
             if (!info)
             {
@@ -3088,7 +3183,7 @@ Status Ext4FileSystem::insert(u32 parent, Inode& directory, std::string_view nam
                         {
                             return true;
                         }
-                        place(data, entry);
+                        place(data, entry.offset, entry.length, entry.used());
                         placed = true;
                         return false;
                     }
@@ -3098,15 +3193,7 @@ Status Ext4FileSystem::insert(u32 parent, Inode& directory, std::string_view nam
             }
             if (placed)
             {
-                if (auto status = write_directory_block(parent, directory, info.value().physical, data); !status)
-                {
-                    return status;
-                }
-                if (type == NodeType::directory)
-                {
-                    w16(directory.data() + 26, r16(directory.data() + 26) + 1);
-                }
-                return save_inode(parent, directory);
+                return publish(info.value().physical, data);
             }
         }
         // A full single-block directory becomes an htree, as on Linux.
@@ -3130,16 +3217,8 @@ Status Ext4FileSystem::insert(u32 parent, Inode& directory, std::string_view nam
         w32(directory.data() + 4, (count + 1) * block_size_);
         Block data{};
         w16(data.data() + 4, static_cast<u16>(directory_end()));
-        place(data, ext4_detail::Dirent{0, 0, static_cast<u16>(directory_end()), 0, 0, {}});
-        if (auto status = write_directory_block(parent, directory, allocation.value(), data); !status)
-        {
-            return status;
-        }
-        if (type == NodeType::directory)
-        {
-            w16(directory.data() + 26, r16(directory.data() + 26) + 1);
-        }
-        return save_inode(parent, directory);
+        place(data, 0, static_cast<u16>(directory_end()), 0);
+        return publish(allocation.value(), data);
     }
     const auto needed = aligned_entry(name.size());
     const auto count = file_size(directory.data()) / block_size_;
@@ -3764,12 +3843,7 @@ Result<Metadata> Ext4Node::query_metadata_active() const
     }
     metadata.attributes.inode = ino_;
     metadata.attributes.mark(Attribute::inode);
-    auto allocation = ext4_allocated_blocks512(
-        std::span<const std::byte>{data.value()}.first(fs_->inode_size_),
-        fs_->block_size_,
-        fs_->blocks_,
-        [&](u32 start, u32 count) { return fs_->data_range(start, count); }
-    );
+    auto allocation = fs_->allocated_sectors(data.value());
     if (allocation)
     {
         metadata.blocks = allocation.value();
@@ -3787,6 +3861,84 @@ Result<Metadata> Ext4Node::query_metadata_active() const
         }
     }
     return metadata;
+}
+
+Result<u64> Ext4FileSystem::allocated_sectors(const Inode& record) const
+{
+    return ext4_allocated_blocks512(
+        std::span{record}.first(inode_size_),
+        block_size_,
+        blocks_,
+        [&](u32 start, u32 count) { return data_range(start, count); }
+    );
+}
+
+// The caller holds mapped_file and the description. Keep the entire
+// chunk under one provider admission, including both user leaves.
+Result<usize> Ext4Node::transfer(Node& node, usize offset, mapped::Transfer& transfer)
+{
+    auto& self = static_cast<Ext4Node&>(node);
+    auto& fs = *self.fs_;
+    if (!transfer.size || transfer.size > 4096 - offset % 4096 || !fs.write_back())
+    {
+        return transfer.decline();
+    }
+    if (transfer.writing)
+    {
+        return self.write_counted(offset, {}, false, &transfer);
+    }
+    if (mapped::operations && (!mapped::operations->has_overlay || mapped::operations->has_overlay(node)))
+    {
+        return transfer.decline();
+    }
+    return fs.operation(
+        &self,
+        [&]() -> Result<usize>
+        {
+            auto record = fs.inode(self.ino_);
+            if (!record)
+            {
+                return record.status();
+            }
+            auto& data = record.value();
+            if ((r16(data.data()) & mode_type_mask) != mode_regular || fs.is_inline(data))
+            {
+                return transfer.decline();
+            }
+            // Preserve the corruption checks of the separate stat query.
+            if (auto allocation = fs.allocated_sectors(data);
+                !allocation && allocation.status().code() != StatusCode::unsupported)
+            {
+                return fs.io_status(allocation.status());
+            }
+            const auto size = file_size(data.data());
+            const usize count = offset >= size ? 0 : (size - offset < transfer.size ? size - offset : transfer.size);
+            if (!count)
+            {
+                if (auto status = fs.access_event(self.ino_, data); !status)
+                {
+                    return status;
+                }
+                return usize{0};
+            }
+            auto frame = fs.cache_page(self, self.ino_, data, offset / 4096, true);
+            if (!frame)
+            {
+                return frame.status();
+            }
+            if (auto status = fs.access_event(self.ino_, data); !status)
+            {
+                return status;
+            }
+            auto* bytes = reinterpret_cast<std::byte*>(frame.value().address);
+            if (!transfer.copy(transfer.context, {bytes + offset % 4096, count}))
+            {
+                return transfer.decline();
+            }
+            OK_PATH_COUNT(direct_copies);
+            return count;
+        }
+    );
 }
 
 Result<usize> Ext4Node::read_active(usize offset, std::span<std::byte> out) const
@@ -3957,24 +4109,36 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, Wr
     {
         return status;
     }
-    if (offset > 0xffffffffu || input.size() > 0xffffffffu - offset)
+    auto* transfer = prefix ? prefix->transfer : nullptr;
+    const usize length = transfer ? transfer->size : input.size();
+    if (offset > 0xffffffffu || length > 0xffffffffu - offset)
     {
         return Status::overflow("ext4 file too large");
     }
-    if (input.empty())
+    if (!length)
     {
         return Status::success();
     }
-    const auto first_blocks = fs_->write_back() ? 4096 / fs_->block_size_ : 1;
-    if (auto status =
-            fs_->journal_reserve(credits::write(first_blocks, fs_->is_inline(node)), fs_->is_inline(node) ? 1 : 0);
-        !status)
+    const bool converting = fs_->is_inline(node);
+    if (transfer && (converting || offset > file_size(node.data())))
     {
-        return status;
+        return transfer->decline();
     }
-    if (auto status = fs_->inline_expand(ino_, node); !status)
+    // cache_write reserves the page before its first allocation.
+    if (converting || !fs_->write_back() || offset > file_size(node.data()))
     {
-        return status;
+        const auto first_blocks = fs_->write_back() ? 4096 / fs_->block_size_ : 1;
+        if (auto status = fs_->journal_reserve(credits::write(first_blocks, converting), converting ? 1 : 0); !status)
+        {
+            return status;
+        }
+        if (converting)
+        {
+            if (auto status = fs_->inline_expand(ino_, node); !status)
+            {
+                return status;
+            }
+        }
     }
     if (fs_->maintained() && !fs_->durable())
     {
@@ -4511,7 +4675,12 @@ Result<Node*> Ext4Node::create_active(
     {
         return Status::not_found("ext4 creation parent is unlinked");
     }
-    auto exists = fs_->child(ino_, parent.value(), name);
+    Ext4FileSystem::DirectoryEdit edit;
+    // Inline expansion and htree insertion choose their own destination.
+    auto* plan = fs_->is_inline(parent.value()) || (fs_->durable() && (r32(parent.value().data() + 32) & index_flag))
+                     ? nullptr
+                     : &edit;
+    auto exists = fs_->find(ino_, parent.value(), name, plan);
     if (exists)
     {
         return Status::already_exists("ext4 node exists");
@@ -4538,56 +4707,9 @@ Result<Node*> Ext4Node::create_active(
         return status;
     }
 
-    // Read-only insertion planning distinguishes logical capacity failures
-    // from uncertain publication. The old insert helper also allocates, and
-    // therefore cannot provide that boundary to this operation.
-    Ext4FileSystem::Block entry_block{};
-    const auto needed = aligned_entry(name.size());
     const auto parent_blocks = file_size(parent.value().data()) / fs_->block_size_;
-    u32 entry_physical = 0;
-    u16 entry_offset = 0, entry_length = 0, entry_used = 0;
-    for (u32 logical = 0; logical < parent_blocks && !entry_physical; ++logical)
-    {
-        auto physical = fs_->map(parent.value(), logical);
-        if (!physical)
-        {
-            return physical.status();
-        }
-        if (!physical.value())
-        {
-            return fs_->io_status(corrupt());
-        }
-        if (auto status = fs_->read_block(physical.value(), entry_block); !status.ok())
-        {
-            return status;
-        }
-        for (u32 offset = 0; offset < fs_->block_size_;)
-        {
-            if (fs_->block_size_ - offset < 8)
-            {
-                return fs_->io_status(corrupt());
-            }
-            const auto* entry = entry_block.data() + offset;
-            const auto length = r16(entry + 4);
-            const auto namelen = std::to_integer<u8>(entry[6]);
-            if (length < 8 || length % 4 || length > fs_->block_size_ - offset || namelen > length - 8)
-            {
-                return fs_->io_status(corrupt());
-            }
-            const auto used = r32(entry) ? aligned_entry(namelen) : 0;
-            if (length - used >= needed)
-            {
-                entry_physical = physical.value();
-                entry_offset = static_cast<u16>(offset);
-                entry_length = length;
-                entry_used = used;
-                break;
-            }
-            offset += length;
-        }
-    }
-    const bool grow_parent = !entry_physical;
-    if (grow_parent && parent_blocks >= 0xffffffffu / fs_->block_size_)
+    const bool grow_parent = !edit.physical;
+    if (!fs_->durable() && grow_parent && parent_blocks >= 0xffffffffu / fs_->block_size_)
     {
         return Status::no_space("ext4 directory size capacity exceeded");
     }
@@ -4637,7 +4759,7 @@ Result<Node*> Ext4Node::create_active(
             }
             after = available.value();
         }
-        auto insertion = fs_->preflight_insert(parent.value(), name, after);
+        auto insertion = grow_parent ? fs_->preflight_insert(parent.value(), name, after) : Result<u32>{0};
         if (!insertion)
         {
             return insertion.status().code() == StatusCode::no_memory
@@ -4704,7 +4826,7 @@ Result<Node*> Ext4Node::create_active(
         {
             return status;
         }
-        if (auto status = fs_->insert(ino_, parent.value(), name, ino, type); !status.ok())
+        if (auto status = fs_->insert(ino_, parent.value(), name, ino, type, plan); !status.ok())
         {
             return storage_status(status);
         }
@@ -4793,9 +4915,9 @@ Result<Node*> Ext4Node::create_active(
             );
         }
         w32(parent.value().data() + 4, (parent_blocks + 1) * fs_->block_size_);
-        entry_physical = parent_block;
-        entry_block = {};
-        entry_length = static_cast<u16>(fs_->block_size_);
+        edit.physical = parent_block;
+        edit.data = {};
+        edit.length = static_cast<u16>(fs_->block_size_);
     }
     if (directory)
     {
@@ -4820,14 +4942,14 @@ Result<Node*> Ext4Node::create_active(
         return status;
     }
 
-    auto* entry = entry_block.data() + entry_offset;
-    if (entry_used)
+    auto* entry = edit.data.data() + edit.offset;
+    if (edit.used)
     {
-        w16(entry + 4, entry_used);
-        entry += entry_used;
+        w16(entry + 4, edit.used);
+        entry += edit.used;
     }
     w32(entry, ino);
-    w16(entry + 4, entry_length - entry_used);
+    w16(entry + 4, edit.length - edit.used);
     entry[6] = std::byte(name.size());
     entry[7] = std::byte(directory_type(type));
     for (usize i = 0; i < name.size(); ++i)
@@ -4836,7 +4958,7 @@ Result<Node*> Ext4Node::create_active(
     }
     // From this point even a failed write may have published the child. Keep
     // its allocations and enter write-failed state rather than freeing them.
-    if (auto status = fs_->write_block(entry_physical, entry_block); !status.ok())
+    if (auto status = fs_->write_block(edit.physical, edit.data); !status.ok())
     {
         return status;
     }
@@ -5103,53 +5225,33 @@ Status Ext4FileSystem::replace_entry(u32 dir, Inode& directory, std::string_view
 
 // Durable removal merges the record into its predecessor, as Linux does; the
 // legacy writer clears the inode number in place.
-Status Ext4FileSystem::erase_entry(u32 dir, Inode& directory, std::string_view name)
+Status Ext4FileSystem::erase_entry(u32 dir, Inode& directory, std::string_view name, DirectoryEdit* edit)
 {
-    if (auto status = inline_expand(dir, directory); !status)
+    DirectoryEdit current;
+    if (!edit)
     {
-        return status;
+        if (auto status = inline_expand(dir, directory); !status)
+        {
+            return status;
+        }
+        if (auto location = find(dir, directory, name, &current); !location)
+        {
+            return location.status();
+        }
+        edit = &current;
     }
-    auto location = find(dir, directory, name);
-    if (!location)
+    auto* bytes = edit->data.data();
+    if (durable() && edit->previous < block_size_)
     {
-        return location.status();
-    }
-    Block block{};
-    if (auto status = read_block(location.value().block, block); !status.ok())
-    {
-        return status;
-    }
-    const auto offset = location.value().offset;
-    if (!durable())
-    {
-        w32(block.data() + offset, 0);
-        return write_block(location.value().block, block);
-    }
-    usize previous = block_size_;
-    if (!ext4_detail::walk_dirents(
-            block.data(),
-            directory_end(),
-            [&](const ext4_detail::Dirent& entry)
-            {
-                if (entry.offset + entry.length == offset)
-                {
-                    previous = entry.offset;
-                }
-                return entry.offset < offset;
-            }
-        ))
-    {
-        return io_status(corrupt());
-    }
-    if (previous < block_size_)
-    {
-        w16(block.data() + previous + 4, static_cast<u16>(r16(block.data() + previous + 4) + location.value().length));
+        auto* length = bytes + edit->previous + 4;
+        w16(length, static_cast<u16>(r16(length) + edit->length));
     }
     else
     {
-        w32(block.data() + offset, 0);
+        w32(bytes + edit->offset, 0);
     }
-    return write_directory_block(dir, directory, location.value().block, block);
+    return durable() ? write_directory_block(dir, directory, edit->physical, edit->data)
+                     : write_block(edit->physical, edit->data);
 }
 
 Result<bool> Ext4FileSystem::empty_directory(u32 dir, const Inode& directory) const
@@ -5844,7 +5946,9 @@ Status Ext4Node::remove_active(
     {
         return status;
     }
-    auto location = fs_->find(ino_, parent.value(), name);
+    Ext4FileSystem::DirectoryEdit edit;
+    auto* plan = fs_->is_inline(parent.value()) ? nullptr : &edit;
+    auto location = fs_->find(ino_, parent.value(), name, plan);
     if (!location)
     {
         return location.status();
@@ -5899,14 +6003,6 @@ Status Ext4Node::remove_active(
     {
         return fs_->io_status(corrupt());
     }
-    Ext4FileSystem::Block block;
-    if (!fs_->durable())
-    {
-        if (auto status = fs_->read_block(location.value().block, block); !status)
-        {
-            return status;
-        }
-    }
     Ext4FileSystem::TimestampEvent event;
     const Ext4FileSystem::TimestampTarget times[]{
         {&parent.value(), Ext4TimestampFields::modification | Ext4TimestampFields::change},
@@ -5921,20 +6017,9 @@ Status Ext4Node::remove_active(
         return status;
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
-    if (fs_->durable())
+    if (auto status = fs_->erase_entry(ino_, parent.value(), name, plan); !status)
     {
-        if (auto status = fs_->erase_entry(ino_, parent.value(), name); !status.ok())
-        {
-            return status;
-        }
-    }
-    else
-    {
-        w32(block.data() + location.value().offset, 0);
-        if (auto status = fs_->write_block(location.value().block, block); !status.ok())
-        {
-            return status;
-        }
+        return status;
     }
     w16(data.value().data() + 26, directory ? 0 : links - 1);
     if (fs_->durable() && !r16(data.value().data() + 26))

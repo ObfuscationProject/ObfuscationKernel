@@ -42,6 +42,10 @@ usize outputs{};
 usize partial_output{};
 uptr last_input{};
 usize last_input_size{};
+#ifdef OK_FILE_IRQ_MODEL
+const void* input_destination{};
+const void* output_source{};
+#endif
 void (*input_hook)(uptr, usize){};
 u64 now = 3000000042;
 bool clock_fail{};
@@ -349,6 +353,9 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
         mock::before_input(address);
     }
 #endif
+#ifdef OK_FILE_IRQ_MODEL
+    mock::input_destination = out;
+#endif
     ++mock::copies;
     mock::now += mock::copy_clock_step;
     mock::last_input = address;
@@ -371,6 +378,9 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
 
 Status copy_to_user(const AddressSpace& s, uptr address, const void* in, usize size)
 {
+#ifdef OK_FILE_IRQ_MODEL
+    mock::output_source = in;
+#endif
     ++mock::outputs;
     auto* bytes = user_bytes(s, address, size, true);
     if (size && !bytes)
