@@ -17,6 +17,11 @@ built-in timer driver.
 
 ## Platform interrupt lines
 
+The optional x86_64 [liblinux boot worker](liblinux.md) temporarily borrows
+the PIC and PIT before this service starts. Its dedicated INTx line stays
+masked until the worker acknowledges the matching event. The supervisor
+resets the device and restores the controller before native handoff.
+
 `ok/interrupt/platform.hpp` is the platform interrupt service over the
 profile's `PlatformIrqChip`, selected at compile time: the 8259A pair (i386),
 the I/O APIC with the 8259A pair as fallback (x86_64), GICv2 (arm32, aarch64), the PLIC (rv64, rv32), EIOINTC with PCH-PIC

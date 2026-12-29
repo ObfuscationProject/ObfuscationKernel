@@ -128,6 +128,27 @@ def virtio_disk_args(disk: Path) -> list[str]:
     ]
 
 
+def domain_disk(command: list[str], disk: Path) -> None:
+    with disk.open("r+b") as handle:
+        handle.write(bytes((i ^ 0xa5) & 255 for i in range(512)))
+    start = command.index("virtio-blk-pci,drive=fsdisk") - 3
+    command[start:start + 4] = [
+        "-m", "512M", "-nic", "none", "-drive", f"file={disk},format=raw,readonly=on,if=none,id=fixture",
+        "-device", "virtio-blk-pci,disable-legacy=on,addr=0x6,drive=fixture",
+    ]
+
+
+def domain_passed(arch: str, stdout: str) -> bool:
+    expected = [
+        "OK_LIBLINUX admission=checked",
+        "OK_LIBLINUX spin=retired",
+        "OK_LIBLINUX guard=retired",
+        "OK_LIBLINUX dma_timeout=reset",
+        "OK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0",
+    ] if arch == "x86_64" else ["OK_LIBLINUX refused=unsupported-architecture"]
+    return [line for line in stdout.splitlines() if line.startswith("OK_LIBLINUX ")] == expected
+
+
 def ramfb_args() -> list[str]:
     return ["-device", "ramfb"]
 
@@ -300,6 +321,7 @@ def run_kernel(
     debug_exit: bool,
     timeout: float | None,
     cpus: int = 1,
+    liblinux: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory(prefix="okernel-qemu-") as tmp:
         runnable_kernel = Path(tmp) / "kernel.bin"
@@ -307,6 +329,8 @@ def run_kernel(
         shutil.copyfile(kernel, runnable_kernel)
         create_virtual_disk(scratch_disk)
         command = qemu_command(arch, qemu, runnable_kernel, display, debug_exit, scratch_disk, cpus)
+        if liblinux and arch == "x86_64":
+            domain_disk(command, scratch_disk)
         if not debug_exit:
             return run_until_marker(command, timeout)
         return subprocess.run(command, text=True, capture_output=True, check=False, timeout=timeout)
@@ -960,6 +984,7 @@ def main() -> int:
     parser.add_argument("--qemu", required=True, type=Path, help="SysToolchain QEMU executable")
     parser.add_argument("--display", default="none")
     parser.add_argument("--no-debug-exit", action="store_true")
+    parser.add_argument("--liblinux", action="store_true", help="require the opt-in early driver domain probe")
     parser.add_argument("--timeout", type=float, default=DEFAULT_QEMU_TIMEOUT_SECONDS)
     parser.add_argument("--smp", type=smp_cpu_count, default=1,
                         help=f"QEMU vCPU count (1..{MAX_QEMU_CPUS}); above 1 requires the hardware OK_SMP marker")
@@ -985,7 +1010,7 @@ def main() -> int:
             file=sys.stderr,
         )
     try:
-        result = run_kernel(arch, qemu, kernel, args.display, use_debug_exit, args.timeout, args.smp)
+        result = run_kernel(arch, qemu, kernel, args.display, use_debug_exit, args.timeout, args.smp, args.liblinux)
     except QemuConfigurationError as error:
         print(str(error), file=sys.stderr)
         write_summary(kernel, arch, "", 127, 11, args.smp)
@@ -1010,6 +1035,9 @@ def main() -> int:
         print(result.stderr, end="", file=sys.stderr)
     validation_code = validate_output(arch, result.stdout, result.returncode, use_debug_exit, args.smp,
                                       args.tsc_skew_test)
+    if args.liblinux and not domain_passed(arch, result.stdout):
+        print("missing or unexpected liblinux boot result", file=sys.stderr)
+        validation_code = validation_code or 13
     write_summary(kernel, arch, result.stdout, result.returncode, validation_code, args.smp)
     return validation_code
 

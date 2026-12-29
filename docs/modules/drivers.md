@@ -110,6 +110,11 @@ existing PCI shim and its tests live there as a behavior model, consuming the
 exported native Kernel SDK. The native fake PCI driver is a test fixture under
 `tests/kernel/roadmap`, not part of the public driver interface.
 
+The experimental [liblinux supervisor](liblinux.md) owns a separate early
+lease on one dedicated x86_64 Virtio block function when explicitly enabled.
+The MIT C fixture tests a read-only split queue before native probe. The
+Linux-facing runtime belongs in the separate liblinux repository.
+
 The ABI is still in-kernel and fixed-capacity. It is stable enough for 0.1.x
 driver bring-up tests, but external driver loading, relocation, signing,
 hotplug, real MSI/MSI-X routing, and full DMA isolation are future work.

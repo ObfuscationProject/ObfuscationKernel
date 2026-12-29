@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Run the MIT block loop with model PCI/DMA/IRQ and the native supervisor. No VM."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import qemu_test
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"))
+    parser.add_argument("--sanitize", action="store_true")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    cc = os.environ.get("CC", "gcc")
+    with tempfile.TemporaryDirectory(prefix="liblinux-") as tmp:
+        out = Path(tmp)
+        flags = ["-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Iinclude", "-Isrc", "-I", tmp]
+        if args.sanitize:
+            flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all"]
+        subprocess.run([sys.executable, "-B", "tools/build_domain.py", tmp, cc, "ld"], check=True, cwd=root)
+        subprocess.run([cc, "-std=c11", "-DLL_HOST", *flags, "-c", "tests/fixtures/liblinux/block.c",
+                        "-o", out / "model.o"], check=True, cwd=root)
+        subprocess.run([args.cxx, "-std=c++23", *flags, "-pthread", "-no-pie", "-fno-exceptions",
+                        "tests/host/liblinux_tests.cpp", "src/domain/image.cpp", "src/domain/boot.cpp", out / "model.o",
+                        "-o", out / "model"], check=True, cwd=root)
+        subprocess.run([out / "model"], check=True, cwd=root)
+        disk = out / "scratch"
+        qemu_test.create_virtual_disk(disk)
+        command = qemu_test.qemu_command("x86_64", Path("unused"), Path("kernel"), "none", True, disk)
+        qemu_test.domain_disk(command, disk)
+        assert "virtio-blk-pci,disable-legacy=on,addr=0x6,drive=fixture" in command
+        assert not any("fsdisk" in arg for arg in command)
+        with disk.open("rb") as handle:
+            assert handle.read(512) == bytes((i ^ 0xa5) & 255 for i in range(512))
+        assert not qemu_test.domain_passed("x86_64", "OK_TEST_PASS\n")
+        passed = ("OK_LIBLINUX admission=checked\nOK_LIBLINUX spin=retired\nOK_LIBLINUX guard=retired\n"
+                  "OK_LIBLINUX dma_timeout=reset\nOK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0\n")
+        assert qemu_test.domain_passed("x86_64", passed)
+        assert not qemu_test.domain_passed("x86_64", passed.replace("irq=2", "irq=1"))
+        assert qemu_test.domain_passed("ppc", "OK_LIBLINUX refused=unsupported-architecture\n")
+
+
+if __name__ == "__main__":
+    main()
