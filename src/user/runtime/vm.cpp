@@ -5308,6 +5308,7 @@ i64 fork_attempt(
             private_condemn_pending(kernel, *parent, *caller);
         }
     }
+    const bool cpu_limited = child->resources().limits.other[0].current != ~u64{0};
 #endif
     if (auto status = kernel.scheduler().publish_fork(pid, child_pid, control); !status)
     {
@@ -5319,6 +5320,13 @@ i64 fork_attempt(
         complete = false;
         return 0;
     }
+#ifdef OK_PRIVATE_POLL_MASK
+    // The child now has a visible timer slot. Signal admission still excludes entry.
+    if (cpu_limited)
+    {
+        cpu_limit_changed(kernel, *child);
+    }
+#endif
     if (pidfd)
     {
         pidfd->publish_pidfd(static_cast<u32>(child_pid));

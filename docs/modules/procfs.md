@@ -51,7 +51,9 @@ and the [proc manual](https://man7.org/linux/man-pages/man5/proc.5.html).
 | `PID/environ`, `PID/auxv` | Initial environment range and saved binary auxiliary vector in target word order |
 | `PID/mountinfo` | Mount slots with escaped paths, parent links and inferred types. Per-mount options and propagation are incomplete |
 
-Housekeeping samples runnable user threads at five-second intervals.
+Housekeeping and system readers sample runnable user threads in five-second
+periods. The first sample for a new period advances the averages once,
+even when CPU 0 has spent the whole interval in user mode.
 The load averages use exponential decay, applying the current sample over
 missed intervals. The scheduler has no separate count of tasks in disk
 wait. Kernel records for idle, drivers and modules appear as I and do not
@@ -229,8 +231,8 @@ A slice without a start timestamp contributes no time.
   child times. Thread stat uses the selected thread's own counters.
 - `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
   a backend invocation through its final trap or refusal, including any
-  intermediate immediate returns. The process and thread count through
-  the last successful trap, as described in
+  intermediate immediate returns. Process and thread readers settle long
+  open entries and omit a short unclassified tail as described in
   [Linux CPU accounting](process-resources.md#cpu-accounting).
   Idle spans only the CPU 0 scheduler halt or
   the secondary loop's local wait, including an ongoing wait. The interrupt

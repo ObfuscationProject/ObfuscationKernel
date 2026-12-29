@@ -7,6 +7,13 @@
 #define OK_TIMER_SIGNAL_MODEL 1
 #include "native_clock_model.hpp"
 
+// Include architecture SMP hooks after the runtime's execution-space definitions.
+#include "../../src/arch/x86_common/pit.hpp"
+#include "../../src/smp/cpu_time.hpp"
+#include "../../src/smp/rcu_lifecycle.hpp"
+#include "ok/fs/procfs.hpp"
+#include "ok/sched/kernel_task_loop.hpp"
+
 #include <source_location>
 
 namespace
@@ -56,7 +63,7 @@ void reset_frame(sched::ThreadControlBlock& t)
     }
 }
 
-Group create(Kernel& kernel, bool init = false)
+Group create(Kernel& kernel, bool init = false, usize members = 2)
 {
     const auto context = kernel.arch().make_user_context({site, hw::user_begin + 8192});
     auto made = init ? kernel.scheduler().create_init_process(context)
@@ -66,8 +73,13 @@ Group create(Kernel& kernel, bool init = false)
     p->resources().personality = sched::UserPersonality::linux;
     p->resources().native_space = {0x100000 + p->pid() * 4096, static_cast<u32>(p->pid() % 16), 1};
     CHECK(native::allocate(p->resources().native_pages, hw::user_begin, hw::page_read | hw::page_execute));
-    const auto peer = kernel.scheduler().create_thread(p->pid(), p->leader().context);
-    CHECK(peer);
+    sched::ThreadId peer{};
+    for (usize i = 1; i < members; ++i)
+    {
+        const auto added = kernel.scheduler().create_thread(p->pid(), p->leader().context);
+        CHECK(added);
+        peer = added.value();
+    }
     for (auto& t : p->thread_records())
     {
         CHECK(native::prepare_native_thread(t));
@@ -77,7 +89,7 @@ Group create(Kernel& kernel, bool init = false)
     CHECK(kernel.scheduler().set_runnable(p->pid()));
     native::runtime_kernel = &kernel;
     native::started = true;
-    return {p->pid(), peer.value()};
+    return {p->pid(), peer};
 }
 
 void retire(Kernel& kernel, Group g)
@@ -527,7 +539,7 @@ void posix_timers(Kernel& kernel)
     // Ids count up per process; a NULL sigevent means SIGALRM carrying the id.
     expect(call(kernel, g, g.pid, Op::timer_create, {1, 0, id_out}) == 0 && get(id_out, 4) == 0);
     expect(call(kernel, g, g.pid, Op::timer_create, {1, 0, id_out}) == 0 && get(id_out, 4) == 1);
-    expect(call(kernel, g, g.pid, Op::timer_create, {2, 0, id_out}) == -22);
+    expect(call(kernel, g, g.pid, Op::timer_create, {4, 0, id_out}) == -22);
     expect(call(kernel, g, g.pid, Op::timer_create, {1, 8, id_out}) == -14);
     // A refused sigevent still consumes its id, as in Linux.
     sigevent(0x55, 40, 3);
@@ -1242,6 +1254,617 @@ void lifecycle(Kernel& kernel)
     process.resources().personality = sched::UserPersonality::linux;
     retire(kernel, g);
 }
+
+using Entry = sched::SchedulerState::UserEntry;
+constexpr auto profile = lu::Profile::x86_64;
+using Codec = lu::Codec<profile>;
+
+u32 named_clock(u64 id, u32 which)
+{
+    return (~static_cast<u32>(id) << 3) | which;
+}
+
+void advertise(smp::CpuId cpu)
+{
+    smp::cpu_record(cpu).ipi_pending.store(0);
+    smp::return_work[cpu].begin();
+    expect(smp::return_work[cpu].try_user(cpu));
+}
+
+void kicked(smp::CpuId cpu, u32 reason = smp::ipi_kick)
+{
+    expect(smp::return_work[cpu].pending());
+    if (cpu != smp::current_cpu())
+    {
+        expect((smp::cpu_record(cpu).ipi_pending.exchange(0) & reason) == reason);
+    }
+    expect(!smp::return_work[cpu].try_user(cpu));
+}
+
+void run_group(Kernel& kernel, Group g)
+{
+    auto& s = kernel.scheduler();
+    smp::CpuId cpu = 0;
+    for (auto& task : s.find(g.pid)->live_threads())
+    {
+        const smp::ScopedHostedCpu here{cpu};
+        CHECK(s.activate_thread(g.pid, task.tid, cpu));
+        s.account_user_mode(Entry::begin);
+        advertise(cpu++);
+    }
+}
+
+void end_group(Kernel& kernel, smp::CpuId count)
+{
+    for (smp::CpuId cpu = 0; cpu < count; ++cpu)
+    {
+        const smp::ScopedHostedCpu here{cpu};
+        smp::return_work[cpu].leave_user();
+        kernel.scheduler().account_user_mode(Entry::trapped);
+        kernel.scheduler().put_prev(cpu);
+    }
+}
+
+// Run the Linux adapter over the model's target-endian memory.
+i64 linux_call(Kernel& kernel, Group g, u32 number, std::array<u64, 4> args, bool& done)
+{
+    auto& frame = thread(kernel, g.pid, g.pid).native_frame;
+    frame.registers[14] = number;
+    frame.registers[9] = args[0];
+    frame.registers[10] = args[1];
+    frame.registers[11] = args[2];
+    frame.registers[5] = args[3];
+    return user::linux_bootstrap::dispatch<profile>(
+        kernel,
+        g.pid,
+        frame,
+        done,
+        [&](hw::Syscall request, bool& complete) { return native::dispatch(kernel, g.pid, request, complete); }
+    );
+}
+
+void cpu_budgets(Kernel& kernel, smp::CpuId count)
+{
+    auto& s = kernel.scheduler();
+    const auto g = create(kernel, false, count);
+    auto& process = *s.find(g.pid);
+    for (u32 signal : {24, 26, 27, 40, 41})
+    {
+        action(kernel, g, signal);
+    }
+    // A fresh group consumes at most count ns per wall ns. The first
+    // entry must have a finite budget even with no wall keys or peers.
+    put(spec, 1);
+    put(spec + 8, 3);
+    bool done = true;
+    expect(linux_call(kernel, g, *Codec::syscall_number(Op::prlimit64), {0, 0, spec}, done) == 0);
+    itimerval(spec, 0, 500000);
+    expect(call(kernel, g, g.pid, Op::setitimer, {1, spec}) == 0);
+    itimerval(spec, 0, 750000);
+    expect(call(kernel, g, g.pid, Op::setitimer, {2, spec}) == 0);
+    sigevent(13, 40, 0);
+    expect(call(kernel, g, g.pid, Op::timer_create, {2, event, id_out}) == 0);
+    itimerspec(spec, 250 * ms, 250 * ms);
+    expect(call(kernel, g, g.pid, Op::timer_settime, {get(id_out, 4), 0, spec}) == 0);
+    sigevent(14, 41, 0);
+    expect(call(kernel, g, g.pid, Op::timer_create, {3, event, id_out}) == 0);
+    itimerspec(spec, 0, 125 * ms / count);
+    expect(call(kernel, g, g.peer ? g.peer : g.pid, Op::timer_settime, {get(id_out, 4), 1, spec}) == 0);
+    expect(s.earliest_deadline() == ~u64{0});
+    const auto start = mock::now;
+    run_group(kernel, g);
+    for (smp::CpuId cpu = 0; cpu < count; ++cpu)
+    {
+        const smp::ScopedHostedCpu here{cpu};
+        expect(native::private_timer_cpu_deadline(kernel) == start + (cpu ? 250 : 125) * ms / count);
+    }
+    // Model the earliest one-shot. No timer may report an early expiry.
+    mock::now = native::private_timer_cpu_deadline(kernel) - 1;
+    native::private_timer_service_due(kernel, mock::now, {});
+    expect(!pending(kernel, g, 41));
+    ++mock::now;
+    native::private_timer_service_due(kernel, mock::now, {});
+    expect(take(kernel, g).signal == 41);
+    mock::now = native::private_timer_cpu_deadline(kernel);
+    expect(mock::now == start + 250 * ms / count);
+    native::private_timer_service_due(kernel, mock::now, {});
+    expect(pending(kernel, g, 40) && !pending(kernel, g, 26));
+    mock::now = native::private_timer_cpu_deadline(kernel);
+    expect(mock::now == start + 500 * ms / count);
+    native::private_timer_service_due(kernel, mock::now, {});
+    expect(take(kernel, g).signal == 26 && !pending(kernel, g, 27));
+    mock::now = native::private_timer_cpu_deadline(kernel);
+    expect(mock::now == start + 750 * ms / count);
+    native::private_timer_service_due(kernel, mock::now, {});
+    expect(take(kernel, g).signal == 27);
+    auto occurrence = take(kernel, g);
+    native::private_timer_preview(g.pid, occurrence);
+    expect(occurrence.signal == 40 && occurrence.value == 13 && occurrence.overrun == 2);
+    for (smp::CpuId cpu = 0; cpu < count; ++cpu)
+    {
+        advertise(cpu);
+    }
+    native::private_timer_dequeued(g.pid, occurrence, true);
+    for (smp::CpuId cpu = 0; cpu < count; ++cpu)
+    {
+        kicked(cpu);
+    }
+    expect(call(kernel, g, g.pid, Op::timer_gettime, {0, old_spec}) == 0 && spec_value(old_spec) == 250 * ms);
+    expect(call(kernel, g, g.pid, Op::timer_delete, {0}) == 0);
+    for (u64 seconds : {1, 2, 3})
+    {
+        mock::now = native::private_timer_cpu_deadline(kernel);
+        expect(mock::now == start + seconds * 1000 * ms / count);
+        native::private_timer_service_due(kernel, mock::now, {});
+        if (seconds != 3)
+        {
+            const auto info = take(kernel, g);
+            expect(info.signal == 24 && info.code == 128 && native::SignalInfoCodec<profile>::frame_valid(info));
+            expect(!s.pending_exit(g.pid));
+        }
+    }
+    expect(s.pending_exit(g.pid) && s.pending_exit(g.pid)->signal == 9);
+    end_group(kernel, count);
+    expect(s.process_cpu_ns(process) == 3000 * ms);
+    retire(kernel, g);
+}
+
+// Lower the limit from CPU 0 after a target has already used a second.
+// On UP the target has parked. On SMP it is still in an unbounded entry.
+void lower_limit(Kernel& kernel, smp::CpuId count)
+{
+    auto& s = kernel.scheduler();
+    const auto reader = create(kernel, false, 1);
+    const auto worker = create(kernel, false, 1);
+    thread(kernel, worker.pid, worker.pid).native_signal_mask.set(24);
+    const smp::CpuId last = count - 1;
+    {
+        const smp::ScopedHostedCpu here{last};
+        CHECK(s.activate_thread(worker.pid, worker.pid, last));
+        s.account_user_mode(Entry::begin);
+        advertise(last);
+        mock::now += 1200 * ms;
+        if (!last)
+        {
+            end_group(kernel, 1);
+            CHECK(s.block_process(worker.pid));
+        }
+    }
+    bool done = true;
+    for (u64 hard : {2, 1})
+    {
+        if (last)
+        {
+            advertise(last);
+        }
+        put(spec, 1);
+        put(spec + 8, hard);
+        expect(linux_call(kernel, reader, *Codec::syscall_number(Op::prlimit64), {worker.pid, 0, spec}, done) == 0);
+        if (last)
+        {
+            kicked(last);
+        }
+        expect(native::private_timer_review_pending(false));
+        CHECK(native::service_deadlines(kernel));
+        expect(pending(kernel, worker, 24));
+        expect(s.pending_exit(worker.pid).has_value() == (hard == 1));
+    }
+    expect(s.pending_exit(worker.pid)->signal == 9);
+    if (last)
+    {
+        const smp::ScopedHostedCpu here{last};
+        s.account_user_mode(Entry::trapped);
+        s.put_prev(last);
+    }
+    retire(kernel, worker);
+    retire(kernel, reader);
+}
+
+void live_readers(Kernel& kernel, smp::CpuId count)
+{
+    auto& s = kernel.scheduler();
+    const auto g = create(kernel, false, count);
+    const auto source = kernel_proc_source(kernel);
+    const auto before = source.system(source.context);
+    run_group(kernel, g);
+    arch::x86::Shot shot{};
+    shot.earlier(native::private_timer_cpu_deadline(kernel));
+    expect(shot.delay(mock::now) == arch::x86::Shot::never);
+    mock::now += 6000 * ms;
+    bool done = true;
+    expect(linux_call(kernel, g, *Codec::syscall_number(Op::sysinfo), {scratch}, done) == 0);
+    const auto system = source.system(source.context);
+    for (usize i = 0; i < system.load.size(); ++i)
+    {
+        expect(get(scratch + (i + 1) * 8) == (u64{system.load[i]} << 16) / 100);
+    }
+    expect(system.running == count && system.online_cpus == (1u << count) - 1);
+    expect(system.load[0] && source.system(source.context).load == system.load);
+    for (smp::CpuId cpu = 0; cpu < count; ++cpu)
+    {
+        expect(system.times[cpu].user == before.times[cpu].user + 6000 * ms);
+    }
+    fs::ProcProcess stats{};
+    expect(source.process(source.context, g.pid, stats));
+    expect(stats.cpu_ns == count * 6000 * ms && !stats.system_ns);
+    expect(source.task(source.context, g.pid, 0, stats) && stats.cpu_ns == 6000 * ms);
+    using Usage = lu::UsageCodec<profile>;
+    expect(linux_call(kernel, g, Usage::getrusage, {0, scratch}, done) == 0);
+    expect(get(scratch) == count * 6u && !get(scratch + 16));
+    expect(linux_call(kernel, g, Usage::times, {scratch}, done) >= 0 && get(scratch) == count * 600u);
+    end_group(kernel, count);
+    expect(s.cpu_usage(*s.find(g.pid), 0).user == count * 6000 * ms);
+    retire(kernel, g);
+}
+
+void foreign_clock(Kernel& kernel, smp::CpuId count)
+{
+    auto& s = kernel.scheduler();
+    const auto reader = create(kernel, false, 1);
+    const auto worker = create(kernel, false, 1);
+    const smp::CpuId last = count - 1;
+    const auto clock = named_clock(worker.pid, 1);
+    CHECK(s.block_process(worker.pid));
+    CHECK(s.activate_thread(reader.pid, reader.pid));
+    action(kernel, reader, 42);
+    sigevent(123, 42, 0);
+    expect(call(kernel, reader, reader.pid, Op::timer_create, {clock, event, id_out}) == 0);
+    itimerspec(spec, 0, 10 * ms);
+    expect(call(kernel, reader, reader.pid, Op::timer_settime, {0, 0, spec}) == 0);
+    auto& sleeper = thread(kernel, reader.pid, reader.pid);
+    sleeper.syscall_pending = true;
+    bool done = true;
+    expect(
+        linux_call(kernel, reader, *Codec::syscall_number(Op::clock_nanosleep), {clock, 0, spec + 16}, done) == 0
+        && !done
+    );
+    const auto ticket = sleeper.wait_registration.ticket();
+    s.put_prev(0);
+    // Time on the wall never satisfies a CPU sleep or a foreign timer.
+    mock::now += 1000 * ms;
+    for (bool active : {false, true})
+    {
+        CHECK(native::service_deadlines(kernel));
+        if (active && !last)
+        {
+            s.account_user_mode(Entry::trapped);
+            s.put_prev(0);
+        }
+        const auto pick = s.pick(0);
+        CHECK(pick && pick->ref.pid == reader.pid && pick->probed);
+        {
+            const native::SignalHold hold;
+            expect(
+                native::resume_interrupted_wait(kernel, pick->ref, mock::now, true) != native::InterruptedWait::failed
+            );
+        }
+        expect(pending(kernel, reader, 42) == active && s.wait_pending(ticket) != active);
+        if (!active)
+        {
+            s.put_prev(0);
+            CHECK(s.set_runnable(worker.pid));
+            {
+                const smp::ScopedHostedCpu here{last};
+                CHECK(s.activate_thread(worker.pid, worker.pid, last));
+                s.account_user_mode(Entry::begin);
+            }
+            expect(s.earliest_deadline() == mock::now + 10 * ms);
+            mock::now = s.earliest_deadline();
+        }
+    }
+    expect(sleeper.wait_registration.completion() == sched::WaitCompletion::timeout);
+    sleeper.native_deadline.cancel();
+    sleeper.syscall_pending = false;
+    expect(take(kernel, reader).value == 123);
+    done = true;
+    for (u32 kind : {0, 1, 2})
+    {
+        expect(
+            linux_call(
+                kernel,
+                reader,
+                *Codec::syscall_number(Op::clock_gettime),
+                {named_clock(worker.pid, kind), scratch},
+                done
+            )
+            == 0
+        );
+        expect(get(scratch) == 0 && get(scratch + 8) == 10 * ms);
+    }
+    if (last)
+    {
+        const smp::ScopedHostedCpu here{last};
+        s.account_user_mode(Entry::trapped);
+        s.put_prev(last);
+    }
+    s.put_prev(0);
+    retire(kernel, worker);
+    expect(!user::linux_bootstrap::cpu_time(s, reader.pid, clock));
+    retire(kernel, reader);
+}
+
+void arrival(Kernel& kernel, smp::CpuId count)
+{
+    auto& s = kernel.scheduler();
+    const auto first = create(kernel, false, 1);
+    const auto second = create(kernel, false, 1);
+    const smp::CpuId cpu = count - 1;
+    CHECK(s.block_process(second.pid));
+    CHECK(s.set_cpu_affinity(first.pid, 1u << cpu) && s.set_cpu_affinity(second.pid, 1u << cpu));
+    {
+        const smp::ScopedHostedCpu here{cpu};
+        CHECK(s.activate_thread(first.pid, first.pid, cpu));
+        s.account_user_mode(Entry::begin);
+        advertise(cpu);
+        expect(native::private_timer_cpu_deadline(kernel) == ~u64{0});
+    }
+    mock::now += 60000 * ms;
+    CHECK(s.set_runnable(second.pid));
+    kicked(cpu, smp::ipi_reschedule);
+    {
+        const smp::ScopedHostedCpu here{cpu};
+        mock::now += ms;
+        s.account_user_mode(Entry::trapped);
+        s.put_prev(cpu);
+        const auto& old = thread(kernel, first.pid, first.pid);
+        expect(old.cpu_ns == 60001 * ms && old.fair_lag_ns == static_cast<i64>(ms));
+        const auto next = s.pick(cpu);
+        CHECK(next && next->ref.pid == second.pid);
+        mock::now += 10 * ms;
+        s.put_prev(cpu);
+        const auto again = s.pick(cpu);
+        expect(again && again->ref.pid == first.pid);
+        s.put_prev(cpu);
+    }
+    retire(kernel, first);
+    retire(kernel, second);
+}
+
+void signal_suspend(Kernel& kernel, smp::CpuId count)
+{
+    auto& s = kernel.scheduler();
+    const auto g = create(kernel, false, 1);
+    auto& p = *s.find(g.pid);
+    auto& t = p.leader();
+    CHECK(s.set_cpu_affinity(g.pid, 1) && s.activate_thread(g.pid, g.pid));
+    action(kernel, g, 10);
+    put(scratch, 0);
+    t.native_frame.registers[14] = *Codec::syscall_number(Op::rt_sigsuspend);
+    t.native_frame.registers[9] = scratch;
+    t.native_frame.registers[10] = 8;
+    t.syscall_pending = true;
+    bool complete = true;
+    i64 result{};
+    expect(native::private_signal_call(kernel, p, t, complete, result) && !complete);
+    s.put_prev(0);
+    expect(s.earliest_deadline() == ~u64{0} && !native::private_signal_wait_ready(kernel, p, t, mock::now));
+    advertise(0);
+    {
+        const smp::ScopedHostedCpu here{static_cast<smp::CpuId>(count - 1)};
+        expect(native::private_generate_signal(kernel, p, {{10}}) == native::JobSignalOutcome::accepted);
+        kicked(0, smp::ipi_reschedule);
+    }
+    const auto picked = s.pick(0);
+    CHECK(picked && picked->ref.pid == g.pid && picked->probed);
+    expect(native::private_signal_wait_complete(kernel, p, t, mock::now));
+    expect(!t.syscall_pending && t.native_frame.registers[14] == static_cast<u64>(-4));
+    s.put_prev(0);
+    retire(kernel, g);
+}
+
+void transitions(Kernel& kernel, smp::CpuId count)
+{
+    auto& s = kernel.scheduler();
+    using Kind = sched::GroupTransition;
+    // Use none for the separate vfork freeze path.
+    for (auto kind : {Kind::exec, Kind::exit, Kind::none})
+    {
+        const auto g = create(kernel, false, count);
+        run_group(kernel, g);
+        s.account_user_mode(Entry::trapped);
+        smp::return_work[0].leave_user();
+        if (count > 1)
+        {
+            // At the first sample in the wait, let the signalled CPUs return.
+            mock::clock_hook = []
+            {
+                auto& scheduler = native::runtime_kernel->scheduler();
+                for (smp::CpuId cpu = 1; cpu < scheduler.cpu_count(); ++cpu)
+                {
+                    kicked(cpu);
+                    const smp::ScopedHostedCpu here{cpu};
+                    scheduler.account_user_mode(Entry::trapped);
+                    scheduler.put_prev(cpu);
+                }
+            };
+        }
+        if (kind == Kind::none)
+        {
+            expect(native::freeze_vfork(s, g.pid, g.pid, true) == sched::SchedulerState::ClaimOutcome::claimed);
+        }
+        else
+        {
+            expect(native::quiesce_group(kernel, g.pid, g.pid, kind) == sched::QuiesceResult::quiesced);
+        }
+        expect(!mock::clock_hook && s.frozen(g.pid) && s.group_quiesced(g.pid, g.pid));
+        if (kind != Kind::exit)
+        {
+            s.unfreeze(g.pid, g.pid);
+            expect(!s.frozen(g.pid));
+        }
+        s.put_prev(0);
+        retire(kernel, g);
+    }
+    const auto g = create(kernel, false, count);
+    run_group(kernel, g);
+    auto& p = *s.find(g.pid);
+    expect(native::private_generate_signal(kernel, p, {{19}}) == native::JobSignalOutcome::accepted);
+    expect(p.job_control().stopped);
+    for (smp::CpuId cpu = 0; cpu < count; ++cpu)
+    {
+        kicked(cpu);
+    }
+    end_group(kernel, count);
+    expect(!s.pick(0));
+    CHECK(s.continue_process(g.pid));
+    run_group(kernel, g);
+    expect(native::private_generate_signal(kernel, p, {{9}}) == native::JobSignalOutcome::accepted);
+    expect(s.pending_exit(g.pid) && s.pending_exit(g.pid)->signal == 9);
+    for (smp::CpuId cpu = 0; cpu < count; ++cpu)
+    {
+        kicked(cpu);
+    }
+    end_group(kernel, count);
+    retire(kernel, g);
+}
+
+// The model stops at IPI publication. Only a simulated receiver closes
+// its own user/idle window or retires its RCU membership.
+void quiet_cpus(Kernel& kernel, smp::CpuId count)
+{
+    for (smp::CpuId cpu = 1; cpu < count; ++cpu)
+    {
+        native::runtime_step_active[cpu].store(true);
+        smp::return_work[cpu].begin();
+        smp::cpu_record(cpu).ipi_pending.store(0);
+    }
+    // The kick arrives before try_user. Its post must survive IPI service.
+    const auto sender = smp::detail::ipi_sender;
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        kicked(cpu);
+        native::runtime_step_active[cpu].store(false);
+    };
+    CHECK(native::wait_other_steps(kernel));
+    expect(native::steps_closed.load());
+    native::steps_drained_by = sched::no_cpu;
+    native::steps_closed.store(false);
+    smp::detail::ipi_sender = sender;
+
+    for (smp::CpuId cpu = 1; cpu < count; ++cpu)
+    {
+        const smp::ScopedHostedCpu here{cpu};
+        CHECK(smp::rcu_join());
+    }
+    for (auto mode : {smp::RcuMode::user, smp::RcuMode::idle})
+    {
+        for (smp::CpuId cpu = 1; cpu < count; ++cpu)
+        {
+            const smp::ScopedHostedCpu here{cpu};
+            CHECK(smp::rcu_enter(mode));
+        }
+        static bool ran;
+        ran = false;
+        sched::RcuHead head{};
+        advertise(0);
+        {
+            const smp::ScopedHostedCpu here{static_cast<smp::CpuId>(count - 1)};
+            smp::call_rcu(head, [](auto*) { ran = true; });
+            kicked(0);
+        }
+        expect(sched::kernel_tasks_pending());
+        for (usize pass = 0; pass < 2; ++pass)
+        {
+            static_cast<void>(sched::run_kernel_tasks());
+        }
+        expect(ran);
+        for (smp::CpuId cpu = 1; cpu < count; ++cpu)
+        {
+            const smp::ScopedHostedCpu here{cpu};
+            smp::rcu_resume();
+        }
+    }
+    auto& scheduler = kernel.scheduler();
+    expect(!scheduler.offline_cpu(0));
+    for (smp::CpuId cpu = 1; cpu < count; ++cpu)
+    {
+        advertise(0);
+        {
+            const smp::ScopedHostedCpu here{cpu};
+            const auto request = smp::hotplug::submit(0, {.cpu = cpu, .pid = 99, .tid = 99, .count = 1});
+            expect(request.armed && smp::hotplug::pending() == 1);
+            kicked(0);
+            smp::hotplug::abandon(0, 99, 99);
+            advertise(cpu);
+            smp::begin_user(0x1000, cpu);
+        }
+        CHECK(scheduler.offline_cpu(cpu));
+        expect(smp::detail::request_park(cpu) & 1);
+        kicked(cpu, smp::ipi_kick | smp::ipi_reschedule);
+        expect(smp::rcu_participating(cpu));
+        {
+            const smp::ScopedHostedCpu here{cpu};
+            smp::end_user(cpu);
+            CHECK(smp::rcu_depart());
+        }
+        expect(!smp::rcu_participating(cpu));
+        smp::cpu_record(cpu).state.store(static_cast<u8>(smp::CpuState::offline));
+    }
+}
+
+void output_before_entry(Kernel& kernel)
+{
+    const auto g = create(kernel, false, 1);
+    static bool reached;
+    reached = false;
+    mock::owned_hook = [](auto&, auto&, const auto&)
+    {
+        reached = true;
+        expect(!native::emit_stages[0].size);
+    };
+    native::shared_capture.set_entry(native::enter_unlocked);
+    native::emit("partial");
+    expect(native::emit_stages[0].size != 0);
+    static_cast<void>(native::step(kernel));
+    expect(reached);
+    native::shared_capture.set_entry(nullptr);
+    mock::owned_hook = nullptr;
+    retire(kernel, g);
+    smp::return_work[0].begin();
+    const auto line = kernel.record_oom({.pid = 123, .pages = 42});
+    expect(smp::return_work[0].pending());
+    const auto length = line.size();
+    kernel.flush_oom_log();
+    const auto file = kernel.vfs().read_file("/tmp/kernel.log");
+    expect(file && file.value().size > length);
+    const auto* bytes = reinterpret_cast<const char*>(file.value().data.data());
+    expect(std::string_view{bytes, file.value().size}.find("killed pid=123 pages=42") != std::string_view::npos);
+}
+
+void tickless(Kernel& kernel)
+{
+    static_assert(smp::concurrent_locks);
+    auto& s = kernel.scheduler();
+    s.set_accounting_clock([]() noexcept -> u64 { return mock::now; });
+    smp::detail::ipi_sender = [](smp::CpuId, u64) noexcept {};
+    for (smp::CpuId count : {1, 2, 4})
+    {
+        mock::now += 100000 * ms;
+        const auto mask = (1u << count) - 1;
+        CHECK(s.configure_cpus(count) && s.set_online_cpus(mask));
+        smp::detail::online.store(mask);
+        smp::detail::started.store(mask);
+        for (smp::CpuId cpu = 0; cpu < count; ++cpu)
+        {
+            smp::cpu_record(cpu).state.store(static_cast<u8>(smp::CpuState::online));
+        }
+        cpu_budgets(kernel, count);
+        lower_limit(kernel, count);
+        live_readers(kernel, count);
+        foreign_clock(kernel, count);
+        arrival(kernel, count);
+        transitions(kernel, count);
+        signal_suspend(kernel, count);
+        output_before_entry(kernel);
+        quiet_cpus(kernel, count);
+        std::printf("CPU_CLOCKS_PASS scope=model cpus=%u\n", count);
+    }
+    smp::detail::ipi_sender = nullptr;
+    smp::detail::online.store(1);
+    smp::detail::started.store(1);
+    CHECK(s.configure_cpus(1) && s.set_online_cpus(1));
+    s.set_accounting_clock(nullptr);
+}
 } // namespace
 
 int main()
@@ -1266,7 +1889,8 @@ int main()
     departed_target(kernel);
     lifecycle(kernel);
     ignored_dequeue(kernel, false);
-    ignored_dequeue(kernel, true);
+    tickless(kernel);
+    ignored_dequeue(kernel, true); // Leaves init resident.
     const auto counters = native::private_timer_counters();
     expect(counters.armed && counters.expired && counters.signalled && counters.dequeued && counters.retried);
     expect(native::entry_stacks.accounting().leased_slots == 0);

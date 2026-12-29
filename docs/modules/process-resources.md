@@ -347,11 +347,19 @@ Linux-personality processes have `prlimit64`, `getrlimit`, `ugetrlimit` and
 profiles keep a limit in 32 bits, name unlimited `0xffffffff`, or `0x7fffffff`
 on MIPS, and their old `getrlimit` saturates at `0x7fffffff`). The other Linux resource pairs retain their
 values across fork and exec. They default to unlimited except for a
-zero core soft limit and zero NICE and RTPRIO pairs. Only the five
-resources above have enforcement hooks. Linux prlimit64 accepts zero or a
+zero core soft limit and zero NICE and RTPRIO pairs. Linux prlimit64 accepts zero or a
 live TID. A foreign group requires matching real, effective and saved IDs
 against the caller's real IDs, or effective UID 0. Denial gives EPERM and
 an unknown target gives ESRCH.
+
+Linux RLIMIT_CPU uses whole seconds of aggregate process residency. Fork
+copies the limits and starts a new budget. Exec keeps the consumed time.
+The soft threshold generates SIGXCPU (SI_KERNEL), then advances internally
+to the next whole CPU second. The configured soft value remains visible
+to getrlimit. A reached hard threshold takes precedence and requests
+group exit by SIGKILL even with blocked signals or a full queue. Values
+beyond the nanosecond counter's range act as unlimited. Changing the limit
+posts work to running owners and requests a review if it is already due.
 
 Linux PR_SET_PDEATHSIG and PR_GET_PDEATHSIG use the calling thread's
 setting. The child remembers which parent thread created it. Exit of that
@@ -373,9 +381,11 @@ for self and children at 100 Hz and returns monotonic elapsed ticks.
 CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID read total CPU time
 in the caller's timespec layout. The [scheduler](scheduler.md) measures
 CPU residency and tracks user entry separately. Total process CPU time
-includes live residency. For getrusage and times, each thread contributes
-only through the start of any pending entry. Under the task lock, a
-returned trap commits the backend interval as user time. A refused entry
+includes live residency. VIRT clock samples include an open backend
+interval provisionally. For getrusage, times and procfs, a reader under
+the task lock commits an open user interval once it reaches 100 ms and
+moves its start forward. Shorter unclassified tails wait for a later read
+or a trap. A returned trap commits the remaining user time. A refused entry
 charges the thread only through the last successful immediate trap, if any.
 The rest counts as system time. The interval includes entry and immediate
 return work. Ordinary dispatch and task-lock waits stay outside it. Parked time is excluded.

@@ -19,6 +19,7 @@
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/process.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/user/linux_route_dump.hpp"
 #include "ok/user/native_futex_wake_operation_sdk_profile.hpp"
 #include "ok/user/runtime.hpp"
@@ -2420,6 +2421,8 @@ std::string_view Kernel::record_oom(const memory::Victim& victim)
     static_cast<void>(append_unsigned(line, victim.score < 0 ? -victim.score : victim.score));
     static_cast<void>(console_driver_.write(line.view()));
     static_cast<void>(console_driver_.write("\n"));
+    // The log writer has already run this turn. Request its next pass.
+    smp::return_work[0].post();
     return line.view();
 }
 

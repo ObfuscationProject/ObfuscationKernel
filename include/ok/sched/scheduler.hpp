@@ -2923,7 +2923,7 @@ public:
     };
 
     [[nodiscard]] TaskCounts task_counts();
-    void sample_load(u64 now);
+    void sample_load(u64 now, std::optional<u32> runnable = {});
 
     [[nodiscard]] std::array<u32, 3> load_average() const
     {
@@ -3428,7 +3428,7 @@ private:
     friend struct SchedulerIdentityTestAccess;
     u64 next_task_id_{2};
     std::atomic<u32> published_id_{};
-    u64 load_at_{};
+    std::atomic<u32> load_period_{};
     std::array<u64, 3> load_fixed_{};
     std::array<std::atomic<u32>, 3> load_average_{};
     u64 next_address_space_id_{1};
