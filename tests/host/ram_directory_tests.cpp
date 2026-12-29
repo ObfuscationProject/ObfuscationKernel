@@ -4,6 +4,7 @@
 #include "../../src/fs/ram_lookup_stats.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
+#include "ok/user/native_shared_files.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -52,6 +53,137 @@ void missing(RamNode& parent, std::string_view name)
     const auto before = locks();
     assert(parent.lookup_child_retained(name).status().code() == StatusCode::not_found);
     assert(locks() == before + 1);
+}
+
+void namespace_cost()
+{
+    auto fs = std::make_unique<VirtualFileSystem>();
+    auto scheduler = std::make_unique<sched::Scheduler>();
+    driver::ConsoleDriver console;
+    auto service = std::make_unique<posix::PosixService>();
+    assert(console.start() && service->initialize(*fs, console, *scheduler));
+    static unsigned clocks;
+    fs->set_ram_clock(
+        [](EpochTimestamp& t)
+        {
+            t.seconds = ++clocks;
+            return true;
+        }
+    );
+    const auto once = [](unsigned probes)
+    {
+        const auto& m = path_metrics;
+        assert(m.ram_probes == probes && !m.leaf_copies);
+        assert(!m.notify_names && !m.notify_keys && !m.notify_slots && !m.notify_locks);
+    };
+    for (auto flags : {posix::o_CREAT, posix::o_CREAT | posix::o_EXCL, posix::o_CREAT | posix::o_NOFOLLOW})
+    {
+        clocks = 0;
+        path_metrics = {};
+        auto file = service->open("/once", flags | posix::o_RDWR, 0600);
+        assert(file && service->close(file.value()));
+        once(1);
+        assert(clocks == 2 && !path_metrics.entry_copies && path_metrics.walks == 1);
+        assert(
+            path_metrics.description_slots == 1 && !path_metrics.description_retains && path_metrics.credentials == 1
+        );
+        path_metrics = {};
+        assert(service->truncate("/once", 12));
+        once(1);
+        path_metrics = {};
+        assert(service->unlink("/once"));
+        once(1);
+        assert(path_metrics.ram_metadata == 1 && clocks == 5);
+    }
+    path_metrics = {};
+    assert(service->mkdir("/empty"));
+    once(1);
+    assert(!path_metrics.entry_copies && path_metrics.credentials == 1);
+    path_metrics = {};
+    assert(service->rmdir("/empty"));
+    once(1);
+    path_metrics = {};
+    assert(service->symlinkat("destination", posix::at_FDCWD, "/sym"));
+    once(1);
+    assert(!path_metrics.entry_copies && path_metrics.credentials == 1);
+    path_metrics = {};
+    std::array<std::byte, 4> prefix;
+    assert(service->readlinkat(posix::at_FDCWD, "/sym", prefix).value() == prefix.size());
+    assert(prefix.back() == std::byte{'t'} && !path_metrics.path_copies);
+    once(1);
+#if !defined(OK_RAM_DIRECTORY_INDEX)
+    assert(!path_metrics.ram_metadata);
+#endif
+    path_metrics = {};
+    assert(service->link("/sym", "/second"));
+    once(2);
+    assert(path_metrics.entry_copies == 1);
+    path_metrics = {};
+    assert(service->rename("/second", "/third"));
+    once(2);
+    assert(path_metrics.walks == 1);
+    assert(service->unlink("/sym") && service->unlink("/third"));
+    // The missing target outlives the walk's expansion buffer.
+    assert(service->symlinkat("target", posix::at_FDCWD, "/dangling"));
+    path_metrics = {};
+    const auto through = service->open("/dangling", posix::o_CREAT);
+    assert(through && service->close(through.value()) && path_metrics.leaf_copies == 1);
+    assert(service->unlink("/target") && service->unlink("/dangling"));
+}
+
+void large_directory()
+{
+    using namespace user::native;
+
+    struct Pages
+    {
+        alignas(4096) std::array<std::byte, 512 * 4096> bytes;
+        memory::FrameMetadataStorage<512> metadata;
+        memory::FrameAllocator frames;
+        NativePagePool pool;
+        SharedMemoryFiles files;
+    };
+
+    auto pages = std::make_unique<Pages>();
+    const memory::MemoryRegion region{
+        reinterpret_cast<uptr>(pages->bytes.data()),
+        pages->bytes.size(),
+        memory::RegionType::usable
+    };
+    assert(pages->frames.initialize({&region, 1}, 4096, pages->metadata.bytes));
+    assert(pages->pool.activate(pages->frames, NativePagePool::Source::linker_reserved, 400));
+    assert(pages->files.bind(pages->pool));
+    auto fs = std::make_unique<VirtualFileSystem>();
+    assert(fs->mount_shm(pages->files.storage()) && fs->create("/many", NodeType::directory));
+    for (unsigned i = 0; i < 1000; ++i)
+    {
+        assert(fs->create("/many/" + std::to_string(i), NodeType::directory));
+    }
+    auto held = fs->resolve({}, "/many");
+    assert(held);
+    auto* directory = held.value().node();
+    path_metrics = {};
+    for (usize start = 0; start < 1000;)
+    {
+        auto page = directory->list_from(start, DirectoryReadIntent::dirents);
+        assert(page && page.value().count);
+        for (usize i = 0; i < page.value().count; ++i)
+        {
+            const auto& item = page.value().entries[i];
+            assert(item.name.view() == std::to_string(start++));
+            assert(item.metadata.type == NodeType::directory && item.metadata.attributes.inode);
+        }
+    }
+    assert(!path_metrics.directory_skips && path_metrics.directory_entries == 1000 && !path_metrics.ram_metadata);
+    assert(directory->list_from(990).value().entries[0].name.view() == "990" && path_metrics.directory_skips <= 10);
+    path_metrics = {};
+    assert(fs->rmdir("/many/998"));
+    assert(path_metrics.ram_candidates < 16 && path_metrics.ram_probes <= 2);
+    assert(directory->list_from(998).value().entries[0].name.view() == "999");
+    assert(fs->rename("/many/999", "/many/changed"));
+    assert(!directory->lookup_child_retained("999"));
+    auto changed = directory->lookup_child_retained("changed");
+    assert(changed && changed.value()->release());
 }
 
 void walk_cost()
@@ -425,7 +557,7 @@ void open_probe()
         static_cast<unsigned long long>(rcu),
         static_cast<unsigned long long>(locked)
     );
-    assert(!rcu && locked == 2);
+    assert(!rcu && locked == 1);
     const auto before_exclusive = ram_lookups[0].change_hits.read();
     auto exclusive = service->open("/tmp/once", posix::o_CREAT | posix::o_EXCL);
     assert(exclusive && service->close(exclusive.value()));
@@ -849,7 +981,9 @@ int main()
     timestamps();
 #if defined(OK_RAM_DIRECTORY_INDEX)
     for (auto test :
-         {walk_cost,
+         {namespace_cost,
+          large_directory,
+          walk_cost,
           mutations,
           validation,
           reconfiguration,
@@ -876,6 +1010,8 @@ int main()
         sizeof(directory_indexes)
     );
 #else
+    namespace_cost();
+    large_directory();
     walk_cost();
     counters();
 #endif

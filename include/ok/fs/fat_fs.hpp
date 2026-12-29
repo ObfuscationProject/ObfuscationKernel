@@ -140,7 +140,8 @@ private:
     Status scan_exfat(FatNode& directory);
     Status initialize_exfat();
     Result<u32> free_slots(FatNode& directory, u32 count);
-    Status extend(FatNode& node, usize clusters);
+    Status extend(FatNode& node, Chain& list, usize clusters);
+    Status grow(FatNode& node, Chain& list, u64 size);
     Status publish(FatNode& node);
     Result<Node*> create(FatNode& directory, std::string_view name, const InitialNodeAttributes& attributes);
     Status remove(
@@ -152,9 +153,9 @@ private:
     );
     Status resize(FatNode& node, u64 size);
     Status write(FatNode& node, u64 offset, std::span<const std::byte> bytes);
-    Status zero(FatNode& node, u64 begin, u64 end);
+    Status zero(const Chain& list, u64 begin, u64 end);
     Result<FileBuffer> read(const FatNode& node, u64 offset, usize count) const;
-    Result<u32> lookup(const FatNode& directory, std::string_view name) const;
+    Result<u32> lookup(const FatNode& directory, std::string_view name, const Node* expected = nullptr) const;
     Result<u32> add(
         FatNode& directory,
         std::string_view name,
@@ -174,6 +175,7 @@ private:
     FatMountInfo info_{};
     driver::BlockDevice* device_{};
     std::array<FatNode, max_nodes> nodes_{};
+    std::array<u32, (max_nodes + 31) / 32> orphans_{};
     std::array<u8, (max_clusters + 7) / 8> owners_{};
     usize used_{1};
     u64 write_sequence_{};

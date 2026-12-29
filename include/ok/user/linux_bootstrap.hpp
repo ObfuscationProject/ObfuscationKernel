@@ -2385,7 +2385,7 @@ i64 dispatch(
                 {
                     return Status::fault("Linux directory output range");
                 }
-                std::array<u8, Directory::capacity> bytes{};
+                std::array<u8, Directory::capacity> bytes;
                 auto encoded = Directory::encode(entry, cookie, bytes);
                 if (!encoded)
                 {
@@ -2397,7 +2397,8 @@ i64 dispatch(
                 }
                 written += size;
                 return size;
-            }
+            },
+            true
         );
         return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status());
     }

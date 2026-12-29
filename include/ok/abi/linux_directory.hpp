@@ -56,7 +56,7 @@ struct DirectoryCodec final
         {
             return Status::invalid_argument("directory record buffer too small");
         }
-        for (usize i = 0; i < size; ++i)
+        for (usize i = 19 + name.size(); i < size; ++i)
         {
             out[i] = 0;
         }

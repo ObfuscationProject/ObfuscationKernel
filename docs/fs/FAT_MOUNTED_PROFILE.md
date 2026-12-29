@@ -56,8 +56,18 @@ This is not SMP filesystem qualification.
 
 ## Sync and failure policy
 
-Writes mark the media dirty before changing allocation or namespace state.
-Ordinary sync flushes changes, publishes the clean flag, then flushes again.
+Checked removal validates the retained slot against the live parent,
+long name and short alias under the volume gate. A mismatch requires a
+fresh lookup. Writes mark the media dirty before changing allocation or
+namespace state. Growth extends a validated chain in memory as each
+new cluster is cleared and linked. Only the exposed gap in old clusters
+needs another clear before publishing size. A full sector overwrite can
+skip reading that sector. Unchanged stream fields need no republication.
+
+Ordinary dirty sync flushes changes, publishes the clean flag, then flushes
+again. Clean sync still flushes the device. A bitmap records unlinked slots
+through the final release or successful reclamation, including retained
+empty files that may grow later. Both checks and retries visit only these slots.
 Sync returns `busy` while an unlinked retained file still owns clusters, so an
 orphan allocation cannot be published as clean. It decides this before its
 first device access, whatever else is pending. If final release fails before

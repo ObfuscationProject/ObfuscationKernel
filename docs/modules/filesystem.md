@@ -79,14 +79,18 @@ for the expansion length check, including repeated and trailing slashes.
 A successful open transfers the pending description reference to its
 reserved descriptor slot. If publication fails the opener still owns the
 reference. Deferred truncation keeps it in the request until completion
-or cancellation.
+or cancellation. A pending path truncate takes over the retained RAM
+node from the walk. Other providers keep the explicit path cleanup check.
 
-An exclusive create of an ordinary leaf uses the no-follow creation walk
+The pending description receives its diagnostic path directly. An ordinary
+nonexclusive create uses one walk for an existing node or a missing target.
+It follows a final link unless the caller selected `O_NOFOLLOW`. A conflicting
+creation can still restart the walk. An exclusive create of an ordinary leaf uses the no-follow creation walk
 after reserving the descriptor. Special components, trailing separators and
 deferred creation retain the preliminary lookup. Rename shares the retained
 parent for identical prefixes with ordinary leaves, matching roots, starting
 handles and search credentials. Both parent access checks still run. Mount
-protection skips regular nodes in the local RAM pool, including replacement
+protection skips non-directories in the local RAM pool, including replacement
 targets. Only directories can cover a mount or be an ancestor of one.
 
 `FileSystemMode` records the configured stack rather than performing a mount:
@@ -106,7 +110,17 @@ first 512 (`built_in_ram_nodes`) are part of the VFS. Once the runtime has
 bound its [storage](#contents-of-ram-files), more come one page at a time, and
 these pages stay until the VFS goes away. A directory holds as many names as
 there are nodes. Its entry is a list record embedded in the node, and only a
-further hard link takes one of 64 pooled records.
+further hard link takes one of 64 pooled records. The primary entry can read
+the inode's original name directly. Renames and additional links store their
+own names. A VFS-wide table of 4096 buckets links entries by parent and name
+under the topology lock. Directories of up to eight entries use their list
+for lookup. Longer ones search the bucket and verify the parent and full name.
+
+RAM enumeration remembers one list position per directory. A short output
+buffer can resume by walking back within the last page. Any edit invalidates
+the position. Cookies still count entries, so interleaved readers and edits
+can cost an extra walk. Linux getdents64 asks RAM for only the name, type and
+inode. The ordinary listing interface still returns full metadata.
 
 Each new RAM symlink owns a storage page through its last name and
 reference. Before the page provider is bound, standalone targets own
@@ -150,9 +164,9 @@ The borrowed `VirtualFileSystem::lookup()` walks retained components that
 can use the index before exposing the final identity.
 
 A retained lookup in the local RAM pool returns the child type under the
-child lock on both paths. With the default locked lookup, ordinary stat
-and open check search permission inside the directory lookup and query
-full metadata once on the final file. The final parent also supplies the
+child lock on both paths. The default locked lookup checks search permission
+inside the directory lookup, including on ordinary mutation prefixes.
+Stat and open query full metadata once on the final file. The final parent also supplies the
 inotify rename count before looking up the name. The indexed path checks
 parent metadata separately before the optimistic lookup. It uses 2, 4
 and 7 full queries at depths 1, 3 and 6. POSIX stat holds one namespace
@@ -184,9 +198,15 @@ advance construction. This also applies to the hard-link source and the
 initial lookup and retry of an `O_CREAT` open, even when the file exists.
 Mutation intent is independent of symlink policy. Hard links retain the
 final symlink itself and open still honors `O_NOFOLLOW` and `O_EXCL`.
-Mutation walks try the parent lock before loading and searching a published
-table. This keeps it alive without entering RCU for each ancestor. They use
+Mutation walks can try the parent lock before loading and searching a published
+table for an ancestor. This keeps it alive without entering RCU for each ancestor. They use
 the same inode and reference checks and fall back to topology on contention.
+
+The final lookup for a local RAM edit records a list position or absence
+and the retained parent's revision. Commit can reuse it while the revision
+matches. An intervening edit forces a fresh search under the directory lock.
+Access checks and comparison with the retained victim still run. Creation
+initializes the inode, mode, ownership, times and first reference together.
 
 Every entry change clears the publication before editing the list, once its
 entry and access checks have passed. A repeated walk after a name conflict
@@ -327,7 +347,9 @@ EFAULT before progress. Only that prefix advances the shared offset.
 Positioned transfers preserve it unless the v2 caller selects the shared
 position.
 `fsync` and `fdatasync` reach the node's synchronization operation. RAM nodes
-have no persistent backing. Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
+have no persistent backing. The runtime uses its current description pin for
+the immediate RAM sync. A persistent sync still fails as unsupported.
+Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
 and waits for device FLUSH. Long file transfers use [scheduler
 continuations](scheduler.md#file-syscall-continuations).
 
@@ -439,11 +461,15 @@ usual RAM paths. All opens share the same contents and size. Truncation,
 positioned I/O and append operate on the backing file. F_GET_SEALS returns
 F_SEAL_SEAL (1), as on Linux tmpfs. Further seals are refused.
 
+The store can hold a single named file inline. It uses a free list and
+an unused suffix in larger tables. A reservation, open file or pending
+retirement keeps its slot occupied. The last release returns the table pages.
 An empty file uses no payload frames or index after retirement completes.
 Growth adds [index pages](memory.md#linux-file-mappings) individually and
 preserves existing mapped frames and alias counts. A failed allocation
-leaves the old size and bytes intact. Growth allocates a zeroed frame per
-additional page and clears newly exposed bytes in the old partial page,
+leaves the old size and bytes intact. Growth fills each private new frame
+from the write and zeroes all remaining bytes before publication. It also
+clears the newly exposed gap in the old partial page,
 even if a mapping wrote past EOF. A positioned write beyond EOF leaves a
 zero-filled gap. A zero-length append leaves the description offset unchanged.
 The allocated count in stat uses 512-byte units. Statfs
@@ -459,7 +485,9 @@ Shared-file reads check all frames in the published interval before
 copying. While a sizing owner builds the extension, readers may still
 use the old extent. An overwrite of published bytes runs under the
 shared-file lock or sets `writing` while outside it. Readers in `settled`
-wait for that flag to clear. Writers wait for `sizing`.
+wait for that flag to clear. Writers wait for `sizing`. A one-page overwrite
+of a named file can use a plain copy when the page has a single reference,
+no pins and the file has no aliases or mappings.
 
 A writable mapping can still race a file operation. Aligned, complete
 native words in the shared view use relaxed atomic accesses. Short edges

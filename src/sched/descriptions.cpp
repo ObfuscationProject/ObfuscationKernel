@@ -1178,7 +1178,6 @@ static Status finish_open(OpenFileDescription* open, const SchedulerState::FileO
     open->flags = file.flags;
     open->mount_id = file.mount_id;
     open->control = file.control;
-    static_cast<void>(open->path.assign(file.path.view()));
     return {};
 }
 

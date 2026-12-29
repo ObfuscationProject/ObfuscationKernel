@@ -988,6 +988,62 @@ i64 begin(
     {
         return -16;
     }
+    // A single RAM write cannot park in the provider or yield between chunks.
+    // Borrow the syscall pin, but join the same writer and stop protocol.
+    if (!source && call.writing && !call.vectors.count && !call.vector_flags && call.size <= sched::pipe_capacity
+        && (call.kind == Kind::sequential || call.kind == Kind::positioned || call.kind == Kind::linux_positioned)
+        && pin->node && pin->node->ram_node() && static_cast<fs::RamNode*>(pin->node)->type() == fs::NodeType::regular
+        && pin->pipe == sched::invalid_description && !pin->native_shared_file && !scheduler.shutdown_admission_closed()
+        && !exec_drain[process.process_slot()])
+    {
+        {
+            const Lock::Guard guard(lock);
+            if (!owners && !stops[process.process_slot()].load(std::memory_order_relaxed))
+            {
+                publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
+                request.admitted = request.owns = true;
+                request.description = pin.id();
+                request.position = call.kind == Kind::sequential;
+                request.writer = sched::lock_file_key(pin.id(), *pin.get());
+                owners = &request;
+            }
+        }
+        if (request.owns)
+        {
+            linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, pin.get()};
+            using Policy = posix::PositionedWritePolicy;
+            bool blocked{};
+            const auto result = call.kind == Kind::sequential
+                                    ? linux_file_io::regular_rw(access, true, fd, call.address, call.size, blocked)
+                                : call.kind == Kind::linux_positioned
+                                    ? linux_file_io::positioned_rw<Policy::linux_append>(
+                                          access,
+                                          true,
+                                          fd,
+                                          call.address,
+                                          call.size,
+                                          call.offset,
+                                          call.limit
+                                      )
+                                    : linux_file_io::positioned_rw<Policy::native>(
+                                          access,
+                                          true,
+                                          fd,
+                                          call.address,
+                                          call.size,
+                                          call.offset,
+                                          call.limit
+                                      );
+            drop_claims(scheduler, request);
+            request.caller = {};
+            request.admitted = request.owns = request.position = false;
+            request.description = sched::invalid_description;
+            request.writer = 0;
+            active[request.index].store(0, std::memory_order_release);
+            return result;
+        }
+    }
+    OK_PATH_COUNT(file_requests);
     if (auto status = scheduler.retain_description(pin.id()); !status)
     {
         return error(status);
@@ -1021,7 +1077,7 @@ inline i64 sync(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, boo
 {
     auto& service = kernel.posix();
     const auto pin = service.pin(fd);
-    if (!pin || !pin->node)
+    if (!pin || !pin->node || pin->node->ram_node())
     {
         const posix::PosixService::FileBinding binding(service, fd, &pin);
         return sync_result(persistent ? service.sync_persistent(fd) : service.fsync(fd), persistent);

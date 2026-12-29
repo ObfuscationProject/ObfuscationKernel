@@ -235,11 +235,12 @@ Result<Fd> PosixService::openat_limited(
     context.value().for_change = (flags & o_CREAT) != 0;
     auto* alias = path_only ? nullptr : scheduler_->name_description(description.value());
     context.value().alias = alias;
+    context.value().defer_alias = alias && !fs::notify::watches.load(std::memory_order_acquire);
     // A rename or unlink finds the name from here on, however long the open
     // takes. False if one came between the lookup and this.
     const auto named = [&](fs::PathReference& file) -> Result<bool>
     {
-        if (!alias->self.filesystem)
+        if (!alias->original && !alias->self.filesystem)
         {
             const auto info = file.node()->query_metadata();
             if (!info)
@@ -256,7 +257,9 @@ Result<Fd> PosixService::openat_limited(
     {
         // Creation already checks the leaf without following a final link.
         const auto leaf = exclusive ? path.substr(path.rfind('/') + 1) : std::string_view{};
-        const bool look = leaf.empty() || leaf == "." || leaf == ".." || (deferred && deferred->defer_create);
+        const bool drain = deferred && deferred->defer_create;
+        const bool combined = (flags & o_CREAT) && !exclusive && !drain;
+        const bool look = !combined && (leaf.empty() || leaf == "." || leaf == ".." || drain);
         // Another CPU can create the name after the lookup, and remove it again
         // before the next one. Bounded, should a provider contradict itself.
         for (usize attempt = 0;; ++attempt)
@@ -265,11 +268,33 @@ Result<Fd> PosixService::openat_limited(
             {
                 alias->reset();
             }
-            if (look)
+            if (look || combined)
             {
-                auto existing = vfs_->resolve(context.value(), path, policy, &walked);
+                walked = {};
+                auto existing = combined ? vfs_->create_file(
+                                               context.value(),
+                                               path,
+                                               mode & ~resources().file_mode_mask,
+                                               context.value().credentials.uid,
+                                               context.value().credentials.gid,
+                                               policy == fs::FinalComponent::follow,
+                                               &created,
+                                               &walked
+                                           )
+                                         : vfs_->resolve(context.value(), path, policy, &walked);
                 if (existing)
                 {
+                    if (created)
+                    {
+                        if (!fs::notify::tracked(*alias))
+                        {
+                            if (const auto listed = named(existing.value()); !listed)
+                            {
+                                return listed.status();
+                            }
+                        }
+                        return existing;
+                    }
                     if (exclusive)
                     {
                         return Status::already_exists("exclusive open path exists");
@@ -301,7 +326,12 @@ Result<Fd> PosixService::openat_limited(
                     }
                     continue;
                 }
-                if (existing.status().code() != StatusCode::not_found || !(flags & o_CREAT) || attempt == 16)
+                if (combined && existing.status().code() == StatusCode::already_exists && attempt < 16)
+                {
+                    continue;
+                }
+                if (combined || existing.status().code() != StatusCode::not_found || !(flags & o_CREAT)
+                    || attempt == 16)
                 {
                     return existing.status();
                 }
@@ -315,8 +345,8 @@ Result<Fd> PosixService::openat_limited(
                 context.value(),
                 path,
                 mode & ~resources().file_mode_mask,
-                euid(),
-                egid(),
+                context.value().credentials.uid,
+                context.value().credentials.gid,
                 policy == fs::FinalComponent::follow
             );
             if (fresh)
@@ -344,6 +374,12 @@ Result<Fd> PosixService::openat_limited(
         return resolved.status();
     }
     auto* node = resolved.value().node();
+    const auto mount_id = resolved.value().handle().mount_id;
+    if (node->ram_node())
+    {
+        // Keep the immutable name alive through withdrawal even on a failed open.
+        reserved->node = resolved.value().take_node();
+    }
     if (service_open)
     {
         const auto device = node->module_device();
@@ -352,7 +388,6 @@ Result<Fd> PosixService::openat_limited(
             return Status::no_device("window service node");
         }
     }
-    const auto mount_id = resolved.value().handle().mount_id;
     // Before the metadata: a device filesystem uses its nodes again, and the
     // open below fails unless the node still names what the access check saw.
     const auto terminal = node->terminal_node();
@@ -464,11 +499,7 @@ Result<Fd> PosixService::openat_limited(
         return Status::overflow("regular file exceeds selected open size policy");
     }
     // A RAM lookup already owns the node. Other providers can fail path cleanup.
-    if (node->ram_node())
-    {
-        reserved->node = resolved.value().take_node();
-    }
-    else
+    if (!node->ram_node())
     {
         if (auto status = node->retain(); !status.ok())
         {
@@ -552,21 +583,21 @@ Result<Fd> PosixService::openat_limited(
             known = directory && directory->node == start.node && !directory->path.empty();
             if (known)
             {
-                entry.path = directory->path;
+                reserved->path = directory->path;
             }
         }
         else if (start.node)
         {
-            known = working_path(start, entry.path);
+            known = working_path(start, reserved->path);
         }
-        if (known && (entry.path.empty() || entry.path.view().back() != '/'))
+        if (known && (reserved->path.empty() || reserved->path.view().back() != '/'))
         {
-            known = static_cast<bool>(entry.path.append('/'));
+            known = static_cast<bool>(reserved->path.append('/'));
         }
     }
-    if (!known || !entry.path.append(path))
+    if (!known || !reserved->path.append(path))
     {
-        entry.path.clear();
+        reserved->path.clear();
     }
     // Only a FIFO or deferred truncation needs the finished file before publication.
     const auto number = fd.fd();
@@ -1627,7 +1658,8 @@ Status PosixService::truncate(std::string_view path, usize size, Truncation* pen
         }
     } guard{&alias};
 
-    auto resolved = resolve_node(at_FDCWD, path, fs::FinalComponent::follow, &alias);
+    const bool reporting = pending || fs::notify::watches.load(std::memory_order_acquire);
+    auto resolved = resolve_node(at_FDCWD, path, fs::FinalComponent::follow, reporting ? &alias : nullptr);
     if (!resolved)
     {
         return resolved.status();
@@ -1654,20 +1686,29 @@ Status PosixService::truncate(std::string_view path, usize size, Truncation* pen
     {
         return Status::denied("kernel attribute is read-only");
     }
-    if (!alias.self.filesystem)
+    if (reporting && !alias.self.filesystem)
     {
         alias.self = fs::notify::identify(*node, metadata.value());
     }
     if (pending)
     {
-        if (auto status = node->retain(); !status)
+        if (node->ram_node())
         {
-            return status;
+            // Keep the walk's reference through any wait for the writer.
+            pending->node = resolved.value().take_node();
         }
-        if (auto status = resolved.value().release(); !status)
+        else
         {
-            static_cast<void>(node->release());
-            return status;
+            if (auto status = node->retain(); !status)
+            {
+                return status;
+            }
+            if (auto status = resolved.value().release(); !status)
+            {
+                static_cast<void>(node->release());
+                return status;
+            }
+            pending->node = node;
         }
         // The wait can outlast the first watch.
         if (!alias.followed && !fs::notify::follow(alias))
@@ -1675,11 +1716,10 @@ Status PosixService::truncate(std::string_view path, usize size, Truncation* pen
             alias.name.clear();
         }
         guard.alias = nullptr;
-        pending->node = node;
         return Status::would_block("path awaits truncation");
     }
     const auto status = node->truncate(size);
-    if (status)
+    if (status && reporting)
     {
         fs::notify::report(alias, fs::notify::modify);
     }

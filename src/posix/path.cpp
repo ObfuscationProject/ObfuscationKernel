@@ -94,7 +94,14 @@ Status PosixService::mkfifoat(Fd dirfd, std::string_view path, u32 mode)
     {
         return context.status();
     }
-    return vfs_->create(context.value(), path, fs::NodeType::fifo, mode & ~resources().file_mode_mask, euid(), egid());
+    return vfs_->create(
+        context.value(),
+        path,
+        fs::NodeType::fifo,
+        mode & ~resources().file_mode_mask,
+        context.value().credentials.uid,
+        context.value().credentials.gid
+    );
 }
 
 Status PosixService::mkdirat(Fd dirfd, std::string_view path, u32 mode)
@@ -104,8 +111,14 @@ Status PosixService::mkdirat(Fd dirfd, std::string_view path, u32 mode)
     {
         return context.status();
     }
-    return vfs_
-        ->create(context.value(), path, fs::NodeType::directory, mode & ~resources().file_mode_mask, euid(), egid());
+    return vfs_->create(
+        context.value(),
+        path,
+        fs::NodeType::directory,
+        mode & ~resources().file_mode_mask,
+        context.value().credentials.uid,
+        context.value().credentials.gid
+    );
 }
 
 Status PosixService::symlinkat(std::string_view target, Fd dirfd, std::string_view path)
@@ -115,7 +128,15 @@ Status PosixService::symlinkat(std::string_view target, Fd dirfd, std::string_vi
     {
         return context.status();
     }
-    return vfs_->create(context.value(), path, fs::NodeType::symlink, 0777u, euid(), egid(), target);
+    return vfs_->create(
+        context.value(),
+        path,
+        fs::NodeType::symlink,
+        0777u,
+        context.value().credentials.uid,
+        context.value().credentials.gid,
+        target
+    );
 }
 
 Result<usize> PosixService::readlinkat(Fd dirfd, std::string_view path, std::span<std::byte> out)
@@ -144,6 +165,13 @@ Result<usize> PosixService::readlinkat(Fd dirfd, std::string_view path, std::spa
     if (!resolved)
     {
         return resolved.status();
+    }
+    if (auto* node = resolved.value().node(); node->ram_node())
+    {
+        // RAM checks the type and bounds before copying and cannot fail afterwards.
+        auto read = node->read_link(out);
+        const auto released = resolved.value().release();
+        return read && !released ? Result<usize>{released} : read;
     }
     auto metadata = resolved.value().node()->query_metadata();
     if (!metadata)

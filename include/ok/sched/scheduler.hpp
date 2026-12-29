@@ -1423,7 +1423,6 @@ public:
         fs::notify::Alias* alias{};
         usize mount_id{};
         fs::ControlNode control{};
-        FixedString<96> path{};
         u32 flags{};
         bool readable{}, writable{}, large_file{};
     };

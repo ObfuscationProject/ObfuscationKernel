@@ -547,7 +547,7 @@ public:
     requires requires(Consumer consumer, const fs::DirectoryEntry& entry, u64 cookie) {
         { consumer(entry, cookie) } -> std::same_as<Result<usize>>;
     }
-    Result<usize> enumerate_directory(Fd fd, Consumer&& consumer);
+    Result<usize> enumerate_directory(Fd fd, Consumer&& consumer, bool dirents = false);
     [[nodiscard]] ClockTime clock_gettime() const;
     [[nodiscard]] ClockTime clock_getres() const;
     Status nanosleep(ClockTime requested, ClockTime* remaining = nullptr);
@@ -679,7 +679,7 @@ template <DirectoryPolicy Policy, typename Consumer>
 requires requires(Consumer consumer, const fs::DirectoryEntry& entry, u64 cookie) {
     { consumer(entry, cookie) } -> std::same_as<Result<usize>>;
 }
-Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
+Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer, bool dirents)
 {
     auto pinned = pin(fd);
     auto* description = pinned.get();
@@ -713,7 +713,11 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
     // Entries arrive one listing (page) at a time from the stream position.
     const auto page_at = [&](usize start) -> Result<fs::DirectoryListing>
     {
-        auto page = description->node->list_from(start);
+        auto page = description->node->list_from(
+            start,
+            dirents && description->node->ram_node() ? fs::DirectoryReadIntent::dirents
+                                                     : fs::DirectoryReadIntent::access
+        );
         if (page && page.value().count > page.value().entries.size())
         {
             return Status::io_error("directory provider exceeded listing capacity");

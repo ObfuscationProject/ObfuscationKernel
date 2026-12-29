@@ -500,10 +500,14 @@ public:
         return live(frame, memory::PageKind::native_user);
     }
 
-    [[nodiscard]] bool referenced(const memory::PhysicalFrame& frame) const
+    [[nodiscard]] bool referenced(const memory::PhysicalFrame& frame, bool* exclusive = nullptr) const
     {
         const Guard guard(lock_);
         const auto* descriptor = state(frame, memory::PageKind::native_user);
+        if (exclusive)
+        {
+            *exclusive = descriptor && descriptor->references == 1 && !descriptor->pins;
+        }
         return descriptor && descriptor->references;
     }
 

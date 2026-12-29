@@ -81,7 +81,7 @@ has them all.
 | 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, prefix revision and on-demand pages (inner lock `page_pool`) |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
-| 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists and the hard link entry pool of its RAM trees, index construction and locked lookup fallback |
+| 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists, hash buckets, list cursors and the hard link entry pool of its RAM trees, index construction and locked lookup fallback |
 | 40 | `page_cache` | A | 1 | Mapped file reverse links, dirty lists and deferred retirement. The ext4 storage cache itself stays under `fs_provider` |
 | 41 | `inotify` | A | 1 | Weak watches, staged records and instance queues. Never nested with the window lock. Copies and wakes run outside. |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it a file reference (`module_files`) or the lock deadline sample (`monotonic_clock` on UP) |
@@ -282,11 +282,14 @@ In RAM, under `ram_topology` and the locks of the directories being changed:
   change, under the same directory locks. Its storage is queued for
   reclamation after the locks and the name gate are released. A refused or
   conflicting change keeps the index.
+- A lookup can pass a list position to the same operation's commit. The
+  retained directory's revision must still match under the locks before
+  any use of the pointer. An edit advances the revision and drops the cursor.
 - Only a holder of `ram_topology` can wait for a RAM node lock while holding
   another. An indexed lookup holds the directory lock and only tries the
   lock of the child.
-  Enumeration takes `ram_topology` and no directory lock, since it takes the
-  lock of each child.
+  Enumeration takes `ram_topology` and no directory lock. Full metadata
+  requires each child's lock. Name, type and inode need only topology.
 
 A VFS rename calls `rename_checked` with the retained source, the retained
 target or its absence, and the callers' access contexts. A mounted RAM tree
@@ -346,7 +349,11 @@ range. Truncation claims the writer. The rank 47 lock protects a FIFO of
 owners and contenders. Each request acquires both claims together when
 no older request conflicts. A departing request wakes its successors.
 The lock drops before provider calls. Only the request record holds
-claims between slices.
+claims between slices. When this queue is empty, a scalar RAM write of at
+most one transfer buffer can claim the same keys using its syscall pin.
+It publishes the owner under rank 47, checks stop admission and wakes
+contenders on release. A blocked admission or an older request uses the
+ordinary continuation path. RAM sync completes under the descriptor pin.
 
 Fork checks reference capacity and retains its descriptor snapshot under
 one hold of `files` then `ofd_table`. A failed fork drops the snapshot

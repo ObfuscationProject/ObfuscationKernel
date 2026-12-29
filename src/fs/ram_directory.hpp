@@ -136,7 +136,7 @@ inline void RamDirectoryIndex::remember(RamNode& parent, RamNode& held)
         {
             return;
         }
-        const auto name = child->name.view();
+        const auto name = child->label();
         // Never publish a partial index or borrow mutable entry bytes.
         if (name.size() > index->names.size() - used_bytes)
         {

@@ -1,6 +1,11 @@
 #pragma once
 #include "ok/core/fixed.hpp"
 
+namespace ok::fs
+{
+class RamNode;
+} // namespace ok::fs
+
 namespace ok::fs::notify
 {
 struct Key
@@ -14,6 +19,7 @@ struct Key
 struct Alias
 {
     Key self{}, parent{};
+    const RamNode* original{}; // Pinned by the opening or installed description.
     FixedString<256> name{};
     u32 changes{}; // The parent's count of moves and removals before the lookup.
     u16 slot{};    // Of the open description. A path operation has none.
@@ -22,6 +28,7 @@ struct Alias
     void reset()
     {
         self = parent = {};
+        original = nullptr;
         name.clear();
         changes = 0;
         directory = unlinked = opened = truncated = false;

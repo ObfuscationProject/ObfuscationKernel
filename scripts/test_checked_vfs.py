@@ -25,7 +25,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ok-checked-vfs-") as directory:
         for arch in ARCHITECTURES if args.arch == "all" else (args.arch,):
             output = Path(directory) / arch
-            command = [*shlex.split(args.cxx), "-std=c++23", "-O1" if args.sanitize else "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []), f"-I{root / 'include'}", f"-DOK_ARCH_TARGET_{arch.upper()}", *(str(root / name) for name in sources), str(root / f"src/arch/{arch}/ops.cpp"), "-o", str(output)]
+            command = [*shlex.split(args.cxx), "-std=c++23", "-O1" if args.sanitize else "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-DOK_HOST_PATH_METRICS", *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []), f"-I{root / 'include'}", f"-DOK_ARCH_TARGET_{arch.upper()}", *(str(root / name) for name in sources), str(root / f"src/arch/{arch}/ops.cpp"), "-o", str(output)]
             subprocess.run(command, check=True)
             subprocess.run([str(output)], check=True)
             print(f"PASS {arch}: checked-vfs ownership model", flush=True)

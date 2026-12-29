@@ -1,6 +1,7 @@
 #include "ok/fs/fat_fs.hpp"
 
 #include "inotify.hpp"
+#include "ok/core/lowest_bit.hpp"
 
 namespace ok::fs
 {
@@ -555,7 +556,7 @@ Status FatFileSystem::put_entry(const FatNode& directory, u32 slot, const Entry&
     return write_sector(sector, s);
 }
 
-Result<u32> FatFileSystem::lookup(const FatNode& directory, std::string_view name) const
+Result<u32> FatFileSystem::lookup(const FatNode& directory, std::string_view name, const Node* expected) const
 {
     if (!directory.live_ || !directory.directory_)
     {
@@ -574,11 +575,24 @@ Result<u32> FatFileSystem::lookup(const FatNode& directory, std::string_view nam
     {
         return directory.parent_;
     }
+    const auto matches = [&](u32 i)
+    {
+        return nodes_[i].live_ && nodes_[i].parent_ == parent
+               && (same(name, nodes_[i].name_.view())
+                   || (!nodes_[i].alias_.empty() && same(name, nodes_[i].alias_.view())));
+    };
+    if (expected)
+    {
+        const auto index = (reinterpret_cast<uptr>(expected) - reinterpret_cast<uptr>(nodes_.data())) / sizeof(FatNode);
+        if (index && index < used_ && &nodes_[index] == expected && matches(index))
+        {
+            return static_cast<u32>(index);
+        }
+    }
+    OK_PATH_COUNT(fat_searches);
     for (u32 i = 1; i < used_; ++i)
     {
-        if (nodes_[i].live_ && nodes_[i].parent_ == parent
-            && (same(name, nodes_[i].name_.view())
-                || (!nodes_[i].alias_.empty() && same(name, nodes_[i].alias_.view()))))
+        if (matches(i))
         {
             return i;
         }
@@ -1235,6 +1249,8 @@ Status FatFileSystem::reclaim_orphan(FatNode& node)
     if (status)
     {
         node.first_ = 0;
+        const auto index = &node - nodes_.data();
+        orphans_[index / 32] &= ~(1u << (index % 32));
     }
     else if (write_sequence_ != before)
     {
@@ -1259,24 +1275,30 @@ Status FatFileSystem::sync()
     {
         return device_->flush();
     }
-    // Refuse before the first write: an open deleted file keeps the volume dirty anyway.
-    for (usize i = 1; i < used_; ++i)
+    // Check every retained chain before the first reclamation write.
+    for (bool reclaim : {false, true})
     {
-        const auto& node = nodes_[i];
-        if (!node.live_ && node.first_ && node.references_)
+        for (usize word = 0; word < orphans_.size(); ++word)
         {
-            return Status::busy("FAT retained unlinked data prevents clean publication");
-        }
-    }
-    for (usize i = 1; i < used_; ++i)
-    {
-        // An allocated orphan keeps its slot until reclamation succeeds.
-        auto& node = nodes_[i];
-        if (!node.live_ && node.first_)
-        {
-            if (auto status = reclaim_orphan(node); !status)
+            for (auto bits = orphans_[word]; bits; bits &= bits - 1)
             {
-                return status;
+                OK_PATH_COUNT(orphan_checks);
+                auto& node = nodes_[word * 32 + lowest_bit(bits)];
+                if (!node.first_)
+                {
+                    continue;
+                }
+                if (node.references_)
+                {
+                    return Status::busy("FAT retained unlinked data prevents clean publication");
+                }
+                if (reclaim)
+                {
+                    if (auto status = reclaim_orphan(node); !status)
+                    {
+                        return status;
+                    }
+                }
             }
         }
     }
@@ -1303,30 +1325,21 @@ Status FatFileSystem::sync()
     return {};
 }
 
-Status FatFileSystem::extend(FatNode& node, usize wanted)
+Status FatFileSystem::extend(FatNode& node, Chain& list, usize wanted)
 {
-    auto list = chain(node.first_, node.contiguous_, node.size_);
-    if (!list)
-    {
-        return list.status();
-    }
     if (wanted > max_chain)
     {
         return Status::overflow("FAT file chain capacity");
     }
-    if (list.value().count >= wanted)
+    if (list.count >= wanted)
     {
         return {};
     }
     if (node.contiguous_)
     {
-        for (usize i = 0; i < list.value().count; ++i)
+        for (usize i = 0; i < list.count; ++i)
         {
-            if (auto st = set_fat(
-                    list.value().values[i],
-                    i + 1 < list.value().count ? list.value().values[i + 1] : 0xffffffff
-                );
-                !st)
+            if (auto st = set_fat(list.values[i], i + 1 < list.count ? list.values[i + 1] : 0xffffffff); !st)
             {
                 return st;
             }
@@ -1337,8 +1350,8 @@ Status FatFileSystem::extend(FatNode& node, usize wanted)
             return st;
         }
     }
-    u32 last = list.value().count ? list.value().values[list.value().count - 1] : 0;
-    for (usize i = list.value().count; i < wanted; ++i)
+    u32 last = list.count ? list.values[list.count - 1] : 0;
+    for (usize i = list.count; i < wanted; ++i)
     {
         auto next = allocate_cluster();
         if (!next)
@@ -1357,6 +1370,7 @@ Status FatFileSystem::extend(FatNode& node, usize wanted)
             node.first_ = next.value();
         }
         last = next.value();
+        list.values[list.count++] = last;
     }
     return {};
 }
@@ -1432,14 +1446,14 @@ Result<u32> FatFileSystem::free_slots(FatNode& directory, u32 count)
             {
                 return list.status();
             }
-            if (auto s = extend(directory, list.value().count + 1); !s)
+            if (auto s = extend(directory, list.value(), list.value().count + 1); !s)
             {
                 return s;
             }
             if (info_.variant == FatVariant::exfat && &directory != &nodes_[0])
             {
                 directory.size_ = directory.valid_ =
-                    (list.value().count + 1) * static_cast<u64>(info_.sectors_per_cluster) * 512;
+                    list.value().count * static_cast<u64>(info_.sectors_per_cluster) * 512;
                 if (auto s = publish(directory); !s)
                 {
                     return s;
@@ -1462,25 +1476,20 @@ Result<u32> FatFileSystem::free_slots(FatNode& directory, u32 count)
     return Status::overflow("FAT directory full");
 }
 
-Status FatFileSystem::zero(FatNode& node, u64 begin, u64 end)
+Status FatFileSystem::zero(const Chain& list, u64 begin, u64 end)
 {
     if (begin > end)
     {
         return corrupt();
     }
-    auto c = chain(node.first_, node.contiguous_, node.size_);
-    if (!c)
-    {
-        return c.status();
-    }
     const u64 cb = static_cast<u64>(info_.sectors_per_cluster) * 512;
     while (begin < end)
     {
-        if (begin / cb >= c.value().count)
+        if (begin / cb >= list.count)
         {
             return corrupt();
         }
-        auto base = cluster_sector(c.value().values[begin / cb]);
+        auto base = cluster_sector(list.values[begin / cb]);
         if (!base)
         {
             return base.status();
@@ -1508,6 +1517,24 @@ Status FatFileSystem::zero(FatNode& node, u64 begin, u64 end)
     return {};
 }
 
+Status FatFileSystem::grow(FatNode& node, Chain& list, u64 size)
+{
+    const u64 cb = static_cast<u64>(info_.sectors_per_cluster) * 512;
+    const u64 existing = list.count * cb;
+    if (auto st = extend(node, list, static_cast<usize>((size + cb - 1) / cb)); !st)
+    {
+        return st;
+    }
+    // Each new cluster was cleared before it was linked. Only old slack can expose bytes.
+    node.size_ = size;
+    if (auto st = zero(list, node.valid_, size < existing ? size : existing); !st)
+    {
+        return st;
+    }
+    node.valid_ = size;
+    return publish(node);
+}
+
 Status FatFileSystem::resize(FatNode& node, u64 size)
 {
     if ((!node.live_ && !node.references_) || node.directory_ || node.readonly_)
@@ -1532,22 +1559,11 @@ Status FatFileSystem::resize(FatNode& node, u64 size)
     {
         return list.status();
     }
-    const usize wanted = static_cast<usize>((size + cb - 1) / cb);
     if (size > node.size_)
     {
-        if (auto st = extend(node, wanted); !st)
-        {
-            return st;
-        }
-        const u64 old = node.valid_;
-        node.size_ = size;
-        if (auto st = zero(node, old, size); !st)
-        {
-            return st;
-        }
-        node.valid_ = size;
-        return publish(node);
+        return grow(node, list.value(), size);
     }
+    const usize wanted = static_cast<usize>((size + cb - 1) / cb);
     const u32 oldfirst = node.first_;
     const bool contiguous = node.contiguous_;
     const u64 oldsize = node.size_;
@@ -1670,26 +1686,30 @@ Status FatFileSystem::write(FatNode& node, u64 offset, std::span<const std::byte
         return st;
     }
     const u64 end = offset + bytes.size();
-    if (end > node.size_)
+    const u64 cb = static_cast<u64>(info_.sectors_per_cluster) * 512;
+    if (end > max_chain * cb)
     {
-        if (auto st = resize(node, end); !st)
-        {
-            return st;
-        }
-    }
-    if (offset > node.valid_)
-    {
-        if (auto st = zero(node, node.valid_, offset); !st)
-        {
-            return st;
-        }
+        return Status::overflow("FAT file size limit");
     }
     auto c = chain(node.first_, node.contiguous_, node.size_);
     if (!c)
     {
         return c.status();
     }
-    const u64 cb = static_cast<u64>(info_.sectors_per_cluster) * 512;
+    if (end > node.size_)
+    {
+        if (auto st = grow(node, c.value(), end); !st)
+        {
+            return st;
+        }
+    }
+    else if (offset > node.valid_)
+    {
+        if (auto st = zero(c.value(), node.valid_, offset); !st)
+        {
+            return st;
+        }
+    }
     for (usize copied = 0; copied < bytes.size();)
     {
         const u64 at = offset + copied;
@@ -1703,15 +1723,18 @@ Status FatFileSystem::write(FatNode& node, u64 offset, std::span<const std::byte
             return base.status();
         }
         const u64 sector = base.value() + (at % cb) / 512;
-        Sector s{};
-        if (auto st = read_sector(sector, s); !st)
-        {
-            return st;
-        }
         usize chunk = 512 - at % 512;
         if (chunk > bytes.size() - copied)
         {
             chunk = bytes.size() - copied;
+        }
+        Sector s;
+        if (chunk != s.size())
+        {
+            if (auto st = read_sector(sector, s); !st)
+            {
+                return st;
+            }
         }
         for (usize i = 0; i < chunk; ++i)
         {
@@ -1726,8 +1749,9 @@ Status FatFileSystem::write(FatNode& node, u64 offset, std::span<const std::byte
     if (end > node.valid_)
     {
         node.valid_ = end;
+        return publish(node);
     }
-    return publish(node);
+    return {};
 }
 
 Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, const InitialNodeAttributes& attributes)
@@ -1986,7 +2010,7 @@ Status FatFileSystem::remove(
     {
         return Status::invalid_argument();
     }
-    auto found = lookup(parent, name);
+    auto found = lookup(parent, name, check ? &check->victim : nullptr);
     if (!found)
     {
         return found.status();
@@ -2040,6 +2064,10 @@ Status FatFileSystem::remove(
     change.dead = !node.references_;
     change.nameless = true;
     node.live_ = false;
+    // Even an empty retained file can grow after unlink.
+    auto& word = orphans_[found.value() / 32];
+    const auto bit = 1u << (found.value() % 32);
+    word |= bit;
     if (node.references_)
     {
         return {};
@@ -2048,6 +2076,7 @@ Status FatFileSystem::remove(
     if (status)
     {
         node.first_ = 0;
+        word &= ~bit;
     }
     return status;
 }
@@ -2184,9 +2213,14 @@ Status FatNode::release()
         const notify::Lock::Guard hold(notify::lock);
         batch.emplace().emit({fs_, reinterpret_cast<uptr>(this)}, notify::delete_self);
     }
-    if (!references_ && !live_ && first_)
+    if (!references_ && !live_)
     {
-        return fs_->reclaim_orphan(*this);
+        if (first_)
+        {
+            return fs_->reclaim_orphan(*this);
+        }
+        const auto index = this - fs_->nodes_.data();
+        fs_->orphans_[index / 32] &= ~(1u << (index % 32));
     }
     return {};
 }

@@ -380,8 +380,13 @@ cleanup failures remain errors.
 The block writer finds and retains or exposes an ordinary cache hit
 under one identity lock. The provider gate protects a new reservation
 until publication. Removal uses the inode number from the initial search.
-Durable erase locates the record again after possible inline expansion.
-Only the legacy writer reads the original block for an in-place edit.
+Durable erase reuses the record location under the same operation gate.
+An inline directory is searched again after expansion. Rename can reuse the
+destination location for replacement and the source location if the edit
+cannot move it. Insertion into the source directory and inline conversion
+there require reloading the parent and finding the source again. Directory
+emptiness uses the validated record walk. Journal reservations, block
+validation and the order of namespace and orphan updates still apply.
 
 For VFS removal both providers compare the current entry with the retained
 victim before preparing a write. A replacement makes the VFS restart the

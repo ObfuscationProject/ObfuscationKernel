@@ -1,4 +1,5 @@
 // Hosted fallible VFS boundary tests; no guest CPU or device transport.
+#include "../../src/fs/path_metrics.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/syscall/linux.hpp"
@@ -867,8 +868,30 @@ void open_uses_the_checked_name()
     CHECK(table.unregister_region(0, other_region));
 }
 
+#ifdef OK_HOST_PATH_METRICS
+static void truncate_hold()
+{
+    auto scheduler = std::make_unique<sched::Scheduler>();
+    auto vfs = std::make_unique<fs::VirtualFileSystem>();
+    driver::ConsoleDriver console;
+    posix::PosixService service;
+    CHECK(console.start() && service.initialize(*vfs, console, *scheduler));
+    CHECK(vfs->create("/held", fs::NodeType::regular));
+    posix::PosixService::Truncation pending;
+    fs::path_metrics = {};
+    CHECK(service.truncate("/held", 7, &pending).code() == StatusCode::would_block);
+    CHECK(pending.node && fs::path_metrics.ram_retains == 1 && !fs::path_metrics.ram_releases);
+    CHECK(service.rename("/held", "/moved"));
+    CHECK(service.finish_truncate(pending, 7) && !pending.node);
+    CHECK(service.stat("/moved").value().size == 7);
+}
+#endif
+
 int main()
 {
+#ifdef OK_HOST_PATH_METRICS
+    truncate_hold();
+#endif
     open_uses_the_checked_name();
     descriptors();
     path_cleanup();
