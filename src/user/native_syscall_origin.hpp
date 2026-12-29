@@ -2066,7 +2066,7 @@ private:
         {
             hold.reset();
             const bool readable = uaccess::user_range(space, words, socketcall_head);
-            hold.emplace(process.resources().mm);
+            hold.emplace(process.resources().vm().mm);
             if (!readable || arch::execution::user_range(space, words, socketcall_head, false))
             {
                 return;
@@ -3206,7 +3206,7 @@ private:
         for (uptr page = address & ~(hw::page_size - 1); page < end; page += hw::page_size)
         {
             bool found = false;
-            for (const auto& mapping : resources.native_pages)
+            for (const auto& mapping : resources.vm().native_pages)
             {
                 if (mapping.virtual_address == page && (mapping.flags & hw::page_execute))
                 {

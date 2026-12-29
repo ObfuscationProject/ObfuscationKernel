@@ -520,6 +520,13 @@ i64 linux_statfs(Kernel& kernel, const hw::AddressSpace& space, bool by_fd, bool
 // picks without the big kernel lock another CPU may start it at once, which
 // must not happen on the parent's stack (take_vfork_stack).
 inline constinit std::array<uptr, smp::max_cpus> vfork_stacks{};
+inline constinit std::array<bool, smp::max_cpus> vfork_requests{};
+
+[[nodiscard]] inline bool take_vfork_request() noexcept
+{
+    const auto cpu = smp::current_cpu();
+    return cpu < smp::max_cpus && std::exchange(vfork_requests[cpu], false);
+}
 
 [[nodiscard]] inline uptr take_vfork_stack() noexcept
 {
@@ -527,20 +534,19 @@ inline constinit std::array<uptr, smp::max_cpus> vfork_stacks{};
     return cpu < smp::max_cpus ? std::exchange(vfork_stacks[cpu], uptr{0}) : 0;
 }
 
-// vfork and clone(CLONE_VFORK) run as a copy-on-write fork: the child has its
-// own copy of memory, so a caller cannot observe the difference except that
-// the parent is not suspended. A clone stack becomes the child's stack. A
-// fork that did not take the stack (a hosted model's) gets it written here,
-// after the fact.
+// The native runtime consumes both fields before publishing the borrower.
+// A hosted callback that only models fork gets the stack written here.
 template <lu::Profile Profile, typename Fork>
-i64 linux_vfork(Kernel& kernel, sched::ProcessId, uptr stack, Fork&& fork)
+i64 linux_vfork(Kernel& kernel, sched::ProcessId, uptr stack, Fork&& fork, bool borrow = true)
 {
     const auto cpu = smp::current_cpu();
     if (cpu < smp::max_cpus)
     {
         vfork_stacks[cpu] = stack;
+        vfork_requests[cpu] = borrow;
     }
     const i64 child = fork();
+    static_cast<void>(take_vfork_request());
     const uptr pending = take_vfork_stack();
     if (child <= 0 || !stack || !pending)
     {
@@ -3088,7 +3094,8 @@ i64 dispatch(
                 kernel,
                 pid,
                 static_cast<uptr>(a[1]),
-                [&] { return shared(syscall::Number::fork); }
+                [&] { return shared(syscall::Number::fork); },
+                (flags & clone_flags::vm) != 0
             );
         }
         if ((flags & clone_flags::shared_group) != clone_flags::shared_group || (flags & ~clone_flags::supported))
@@ -3443,7 +3450,7 @@ i64 dispatch(
         // Linux's raw syscall returns the unchanged break on failure. Libc
         // translates a failed request; errno encoding must not touch this value.
         const auto result = shared(syscall::Number::brk);
-        return result < 0 ? static_cast<i64>(process->resources().program_break) : result;
+        return result < 0 ? static_cast<i64>(process->resources().vm().program_break) : result;
     }
     if (is(Operation::mmap) || is(Operation::mmap2))
     {
@@ -3452,10 +3459,11 @@ i64 dispatch(
         constexpr u64 noreserve = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x400
                                   : Profile == lu::Profile::ppc                                  ? 0x40
                                                                                                  : 0x4000;
+        constexpr u64 populate = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x10000 : 0x8000;
         const bool anonymous_mapping = (a[3] & anonymous) != 0;
         const u64 mapping_type = a[3] & 3;
         if ((mapping_type != 1 && mapping_type != 2)
-            || (a[3] & ~(fixed | noreserve)) != (mapping_type | (anonymous_mapping ? anonymous : 0))
+            || (a[3] & ~(fixed | noreserve | populate)) != (mapping_type | (anonymous_mapping ? anonymous : 0))
             || (anonymous_mapping && a[5] != 0))
         {
             return -22;
@@ -3480,6 +3488,10 @@ i64 dispatch(
         }
         call.arguments[3] = (mapping_type == 1 ? OK_MAP_SHARED : OK_MAP_PRIVATE)
                             | (anonymous_mapping ? OK_MAP_ANONYMOUS : 0) | ((a[3] & fixed) ? OK_MAP_FIXED : 0);
+        if (a[3] & populate)
+        {
+            call.arguments[3] |= OK_MAP_POPULATE;
+        }
         call.arguments[5] = static_cast<uptr>(byte_offset);
         return native(call, complete);
     }

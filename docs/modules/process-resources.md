@@ -17,6 +17,18 @@ Fork copies the ordered memory areas with the scheduler snapshot. The native
 copy takes the parent's `mm` gate and refreshes that snapshot if the translation
 sequence changed, for example during sibling stack growth. The areas describe
 intended permissions even while copy-on-write withholds write access.
+Private reservations pass to the child with their own quota charge. A
+shared anonymous reservation acquires its common backing before normal
+fork. Each batch of up to 64 resident private frames uses one pool hold
+and one allocator hold to validate exact tokens and take references.
+
+Linux vfork and the shared-VM spawn clone borrow the live root and VM
+directory. The scheduler freezes the lender group through the reversible
+exec claim and may return EAGAIN if a sibling still runs on another CPU.
+Descriptors and signal state belong to the child. Failed exec keeps the
+loan. Committed exec, exit and publication rollback clear the child handle
+before thawing the parent. No borrowed frame, alias or table is retired
+by the child.
 
 The scheduler allocates one process block before publishing the PID.
 The kernel binds native signal actions, owed signals, timers, file requests
@@ -218,8 +230,8 @@ makes it: open, pipe, socket, accept, `SCM_RIGHTS`, `dup2`, `fcntl(F_DUPFD)`.
 It is the lowest free number, 0 to 2 included. Lowering the limit closes
 nothing, and what needs no new number still works at it: `dup2` of a descriptor
 to itself, `truncate` of a path. Linux `poll` takes at most as many records as
-the soft limit. Native mappings are eager, so the process's
-charge is its mapped user page count: `native_mmap` (and therefore brk), growth
+the soft limit. The charge includes reserved and resident user pages.
+`native_mmap` (and therefore brk), growth
 of the main stack, and the replacement image at exec, are admitted only while
 the result fits the soft address-space limit and the backend's per-space mapping
 capacity. brk growth
@@ -227,7 +239,9 @@ must also stay within the data limit. A failed admission returns `ENOMEM` and
 leaves the existing mappings unchanged. Lowering a soft limit below current
 usage is allowed; only later growth fails.
 
-The main stack starts with the 16 pages exec gives it and grows down when a
+Exec reserves at least 16 pages for the main stack. It populates enough for
+the initial arguments, path, auxiliary vector and one working page. The
+remaining pages start cold. The stack grows down when a
 thread, or a kernel copy for one, touches an address below it. One step adds 16
 pages, or only what the touch needs where a limit has no room for more. The stack may reach `RLIMIT_STACK` below its end, and at most an
 eighth of the user window (`stack_floor`); 256 pages (`stack_gap`) stay free

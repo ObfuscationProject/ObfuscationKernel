@@ -616,7 +616,7 @@ private:
         for (const auto& page : saved.pages)
         {
             smp::rcu_checkpoint();
-            if (!owned_frame(saved.pages, page))
+            if (!page.reservation() && !owned_frame(saved.pages, page))
             {
                 saved.reset(QuarantinedSpace::Ownership::pending);
                 return Status::fault("native image retirement lost an exact owner token");
@@ -642,6 +642,10 @@ private:
         for (usize index = 0; index < saved.pages.size(); ++index)
         {
             smp::rcu_checkpoint();
+            if (saved.pages[index].reservation())
+            {
+                continue;
+            }
             const auto* frame = owned_frame(saved.pages, saved.pages[index]);
             if (!frame)
             {
@@ -795,6 +799,7 @@ Status populate_segment(
     Pages& pages,
     fs::Node& source,
     std::span<const std::byte> prefix,
+    std::span<const std::byte> archive,
     uptr begin,
     uptr end,
     uptr address,
@@ -803,6 +808,31 @@ Status populate_segment(
     u8 flags
 )
 {
+    if (!(flags & hw::page_write) && !archive.empty() && offset <= archive.size()
+        && file_size <= archive.size() - offset)
+    {
+        const usize start = address - begin;
+        const usize count = file_size ? (start + file_size + hw::page_size - 1) / hw::page_size : 0;
+        if (count)
+        {
+            if (auto status = reserve_pages(
+                    pages,
+                    begin,
+                    count,
+                    hw::PageMapping::demand_image | flags,
+                    archive.subspan(offset, file_size),
+                    start
+                );
+                !status)
+            {
+                return status;
+            }
+            begin += count * hw::page_size;
+        }
+        return begin == end
+                   ? Status{}
+                   : reserve_pages(pages, begin, (end - begin) / hw::page_size, hw::PageMapping::demand_zero | flags);
+    }
     std::array<std::span<std::byte>, image_batch_pages> batch;
     usize count = 0;
     usize next = offset;
@@ -1026,6 +1056,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
                           uptr bias,
                           bool main_program) -> Status
     {
+        const auto archive = kernel.vfs().archive_bytes(source, linked_archive);
         bool entry_executable = false;
         const uptr load_limit = stack_top - stack_size - hw::page_size;
         if (loaded.entry > ~uptr{0} - bias)
@@ -1080,6 +1111,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
                     image.pages,
                     *source,
                     head,
+                    archive,
                     begin,
                     end,
                     address,
@@ -1185,7 +1217,24 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     {
         return fail(status);
     }
-    for (uptr address = stack_top - stack_size; address < stack_top; address += hw::page_size)
+    // Keep the first call's working space above the lazy part of the stack.
+    const usize needed = argument_bytes + path.size() + 1 + 16 + LinuxExec::max_auxv_bytes + 15;
+    const usize hot = 1 + (needed + hw::page_size - 1) / hw::page_size;
+    const usize cold = hot < stack_size / hw::page_size ? stack_size / hw::page_size - hot : 0;
+    if (cold)
+    {
+        if (auto status = reserve_pages(
+                image.pages,
+                stack_top - stack_size,
+                cold,
+                hw::PageMapping::demand_zero | hw::page_read | hw::page_write
+            );
+            !status)
+        {
+            return fail(status);
+        }
+    }
+    for (uptr address = stack_top - stack_size + cold * hw::page_size; address < stack_top; address += hw::page_size)
     {
         if (auto status = allocate(image.pages, address, hw::page_read | hw::page_write); !status.ok())
         {
@@ -1357,7 +1406,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         // before this new page executes on the serialized boot CPU.
     }
 #endif
-    // All image pages are private. The admitted ranges already describe their final access.
+    // The admitted ranges describe intended access, including cold pages.
     image.memory.merge_neighbours();
     auto space = create_page_space(image.pages, image.personality == Personality::linux ? &image.frames : nullptr);
     if (!space)
@@ -2332,6 +2381,7 @@ i64 exec_image(
         return 0;
     }
     std::array<char, sched::max_command_line> command_line;
+    release_vfork(*process);
     if (auto status = retire_then_install(
             process->resources(),
             image.value(),
@@ -2385,6 +2435,7 @@ Result<sched::ProcessId> install_init(Kernel& kernel, const fs::BootArchive& arc
     {
         return status;
     }
+    linked_archive = {archive.data, archive.size};
     auto image = load(kernel, archive.initial_program, arguments);
     const auto restored = kernel.posix().set_credentials(user::root_credentials());
     if (!restored)

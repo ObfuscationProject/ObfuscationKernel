@@ -198,7 +198,8 @@ void count_entry(std::atomic<uptr> EntryCpu::* counter);
 struct ProcessCost
 {
     void (*after_snapshot)(sched::ProcessResources&){};
-    usize owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{}, protected_pages{};
+    usize fork_batches{}, owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{},
+        protected_pages{};
 };
 
 inline thread_local ProcessCost process_cost;
@@ -1527,6 +1528,7 @@ Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners = true);
 Status retry_quarantined_retirement();
 void release(hw::AddressSpace& space, Pages& pages);
 // Teardown of an exiting process's memory: release() plus its seat0 retirement.
+void release_vfork(sched::ProcessControlBlock& process);
 void release_process_memory(sched::ProcessControlBlock& process);
 Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false, std::span<std::byte>* unpublished = nullptr);
 
@@ -1538,6 +1540,16 @@ struct ImageFrames
 
 Result<hw::AddressSpace> create_page_space(const Pages& pages, ImageFrames* range = nullptr);
 bool shared_pool_page(const Pages& pages, const hw::PageMapping& page);
+
+inline constinit std::span<const std::byte> linked_archive{};
+Status reserve_pages(
+    Pages& pages,
+    uptr address,
+    usize count,
+    u8 mode,
+    std::span<const std::byte> image = {},
+    usize start = 0
+);
 
 Status store(Pages& pages, uptr address, const void* data, usize count);
 
@@ -1552,7 +1564,8 @@ Result<uptr> native_mmap(
     fs::Node* source = nullptr,
     usize file_size = 0,
     SharedFileHandle shared_file = {},
-    bool writable = true
+    bool writable = true,
+    std::span<const std::byte> archive = {}
 );
 
 Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size);

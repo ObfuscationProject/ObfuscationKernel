@@ -126,6 +126,25 @@ public:
     [[nodiscard]] PageDescriptor* descriptor(const PhysicalFrame& frame);
     [[nodiscard]] const PageDescriptor* descriptor(const PhysicalFrame& frame) const;
 
+    // The caller holds the kind owner's lock. The visitor must not wait.
+    template <typename Visit>
+    Status visit_descriptors(std::span<const PhysicalFrame> frames, Visit visit)
+    {
+        const Guard guard(lock_);
+        for (const auto& frame : frames)
+        {
+            if (!exact(frame))
+            {
+                return Status::fault("frame batch lost exact authority");
+            }
+            if (auto status = visit(descriptors_[frame.index]); !status)
+            {
+                return status;
+            }
+        }
+        return {};
+    }
+
     [[nodiscard]] bool live(const PhysicalFrame& frame) const
     {
         return descriptor(frame) != nullptr;

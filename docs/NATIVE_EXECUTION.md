@@ -108,10 +108,11 @@ The code's whitelist is authoritative. The syscall numbers are this project's
 common UAPI (based on x86_64 Linux numbering), including on the other CPUs;
 this is not Linux binary compatibility.
 
-Private and shared anonymous `mmap`, eager private file `mmap`, `mprotect` and
-partial `munmap` now modify native page tables. Shared anonymous frames survive
-fork by reference; private pages are shared copy-on-write. Protection faults and
-transactional failure rollback remain supported.
+Private and shared anonymous `mmap` and heap growth reserve quota before
+first touch. `MAP_POPULATE` requests immediate backing. Read-only linked
+archive text can fault from the immutable file cache. Shared anonymous
+frames survive fork by reference and private pages use copy-on-write.
+Protection changes and partial unmaps update the affected translations.
 See [bounded native VM](qualification/NATIVE_VM.md) for supported flags and fixed limits.
 The [object pathname resolver](PATH_RESOLUTION.md) also serves cwd-relative exec,
 RAM symbolic links and search checks; ext4 symbolic-link creation is unsupported.

@@ -9,6 +9,7 @@
 
 #include <array>
 #include <span>
+#include <utility>
 
 namespace ok::arch::execution
 {
@@ -124,6 +125,7 @@ public:
 
     Result<KernelEntryStackHandle> reserve(KernelEntryStackOwner owner)
     {
+        bool clean = false;
         auto reserved = [&]() -> Result<KernelEntryStackHandle>
         {
             const Guard guard(lock_);
@@ -158,7 +160,8 @@ public:
                 uptr base{};
                 if (provider_)
                 {
-                    const auto run = acquire_(provider_, run_pages());
+                    clean = spare_ != 0;
+                    const auto run = clean ? Result<uptr>{std::exchange(spare_, 0)} : acquire_(provider_, run_pages());
                     if (!run)
                     {
                         return run.status();
@@ -234,9 +237,9 @@ public:
             if (provider_)
             {
                 auto base = records_[slot].lower - canary_bytes;
-                for (auto& byte : std::span{reinterpret_cast<std::byte*>(base), slot_stride})
+                if (!clean)
                 {
-                    byte = {};
+                    scrub(base + canary_bytes, usable_bytes);
                 }
                 if (prepare_)
                 {
@@ -351,16 +354,25 @@ public:
                 rows_.set(handle.slot, 0);
             }
         }
-        auto* base = reinterpret_cast<std::byte*>(records_[handle.slot].lower - canary_bytes);
-        auto bytes = std::span{base, provider_ ? run_pages() * page_size : slot_stride};
-        for (auto& byte : bytes)
-        {
-            byte = std::byte{};
-        }
+        const auto base = records_[handle.slot].lower - canary_bytes;
+        scrub(base, provider_ ? run_pages() * page_size : slot_stride);
         const Guard guard(lock_);
         if (provider_)
         {
-            if (auto status = release_(provider_, reinterpret_cast<uptr>(base), run_pages()); !status)
+            // Keep one scrubbed run while there are other live leases.
+            if (leased_ == 1 && spare_)
+            {
+                if (auto status = release_(provider_, spare_, run_pages()); !status)
+                {
+                    return quarantine(records_[handle.slot], status);
+                }
+                spare_ = 0;
+            }
+            if (leased_ > 1 && !spare_)
+            {
+                spare_ = base;
+            }
+            else if (auto status = release_(provider_, base, run_pages()); !status)
             {
                 return quarantine(records_[handle.slot], status);
             }
@@ -478,7 +490,7 @@ public:
             .active_slots = active,
             .quarantined_slots = quarantined_,
             .peak_slots = peak_,
-            .backing_bytes = provider_      ? (registry_pages_ + leased_ * run_pages()) * page_size
+            .backing_bytes = provider_      ? (registry_pages_ + (leased_ + (spare_ != 0)) * run_pages()) * page_size
                              : initialized_ ? arena_bytes
                                             : 0,
             .leased_usable_bytes = leased_ * usable_bytes,
@@ -648,6 +660,19 @@ private:
         }
     } records_{};
 
+    static void scrub(uptr base, usize bytes)
+    {
+        using Word [[gnu::may_alias]] = uptr;
+        auto* words = reinterpret_cast<volatile Word*>(base);
+        for (usize i = 0; i < bytes / sizeof(Word); i += 8)
+        {
+            for (usize j = 0; j < 8; ++j)
+            {
+                words[i + j] = 0;
+            }
+        }
+    }
+
     usize run_pages() const
     {
         return slot_stride / page_size + rows_.pages();
@@ -659,6 +684,7 @@ private:
     }
 
     Rows rows_{}, indexes_{};
+    uptr spare_{};
     void* provider_{};
     Result<uptr> (*acquire_)(void*, usize){};
     Status (*release_)(void*, uptr, usize){};

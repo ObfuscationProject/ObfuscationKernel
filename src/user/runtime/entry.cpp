@@ -1113,7 +1113,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             source,
             file_size,
             {},
-            pinned && pinned->get()->writable
+            pinned && pinned->get()->writable,
+            source ? kernel.vfs().archive_bytes(source, linked_archive) : std::span<const std::byte>{}
         );
         return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
     }
@@ -2749,7 +2750,7 @@ void bind_descriptor_wait(
         return;
     }
     // A sibling's mmap moves the captured origin holding mm.
-    const sched::AddressSpaceGate::Hold space(process.resources().mm);
+    const sched::AddressSpaceGate::Hold space(process.resources().vm().mm);
     const auto origin = syscall_origins.identity(process, thread);
     const auto call = lu::NativeBridge<lu::configured_native_profile()>::decode_call(thread.native_frame, 1);
     if (!origin.capture || !call)
@@ -4235,7 +4236,7 @@ user_entry:
         OK_RETURN_POINT(translations);
 #endif
         // Before the entry: a fault on a translation changed meanwhile resumes.
-        const auto translations = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
+        const auto translations = process->resources().vm().mm.translation_sequence.load(std::memory_order_acquire);
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(capture);
 #endif
@@ -4391,7 +4392,7 @@ user_entry:
                 executable_address(resources, pc) ? resolve_shm_fault(resources, pc) : ModuleFaultResult::segmentation;
             if (fault == ModuleFaultResult::resolved
                 || (fault == ModuleFaultResult::none && trap.status().code() == StatusCode::not_found
-                    && resources.mm.translation_sequence.load(std::memory_order_acquire) != translations))
+                    && resources.vm().mm.translation_sequence.load(std::memory_order_acquire) != translations))
             {
             }
             else if (fault != ModuleFaultResult::none)

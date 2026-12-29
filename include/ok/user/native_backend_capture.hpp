@@ -190,12 +190,12 @@ public:
         OK_RETURN_POINT(frame);
 #endif
         Frame frame = thread->native_frame;
-        const auto translations = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
+        const auto translations = process->resources().vm().mm.translation_sequence.load(std::memory_order_acquire);
         auto trap =
             entry_ ? entry_(space, frame, view, lease, pid, tid) : arch::execution::enter_owned(space, frame, view);
         if (space_hold && process->live_count() > 1)
         {
-            space_hold->emplace(process->resources().mm);
+            space_hold->emplace(process->resources().vm().mm);
         }
         if (!trap && trap.status().code() == StatusCode::no_process)
         {
@@ -235,10 +235,10 @@ public:
             // or a page of a shared file that a shrink revoked. The backends that
             // report it as not_found check the rest of the frame before; for the
             // others a page of a shared file is taken as the reason.
-            auto& resources = process->resources();
+            auto& resources = process->resources().vm();
             const sched::AddressSpaceGate::Hold hold(resources.mm);
             const auto* page = resources.native_pages.view().find(frame.pc);
-            if (trap.status().code() == StatusCode::not_found || (page && page->shm))
+            if (trap.status().code() == StatusCode::not_found || (page && (page->shm || page->deferred)))
             {
                 if (resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations && page
                     && (page->flags & arch::execution::page_execute))

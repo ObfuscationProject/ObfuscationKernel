@@ -1162,6 +1162,25 @@ public:
         return ram ? ram->backing_ : user::native::SharedFileHandle{};
     }
 
+    // The loader only keeps spans inside the linked, immutable boot archive.
+    [[nodiscard]] std::span<const std::byte> archive_bytes(Node* node, std::span<const std::byte> archive)
+    {
+        const auto* ram = ram_node(node);
+        if (!ram || archive.empty())
+        {
+            return {};
+        }
+        const smp::ScopedSpinLock guard(ram->lock_);
+        const auto bytes = ram->readonly_data_;
+        const uptr offset = reinterpret_cast<uptr>(bytes.data()) - reinterpret_cast<uptr>(archive.data());
+        if (!ram->readonly_ || ram->metadata_.type != NodeType::regular || offset > archive.size()
+            || bytes.size() > archive.size() - offset)
+        {
+            return {};
+        }
+        return bytes;
+    }
+
     Status allocate_ram(Node* node, usize end, bool keep)
     {
         auto* ram = ram_node(node);

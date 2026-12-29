@@ -244,6 +244,10 @@ bool permits(u64 entry, bool write)
 
 bool admissible(const PageMapping& mapping)
 {
+    if (mapping.deferred)
+    {
+        return mapping.reservation();
+    }
     return mapping.virtual_address >= user_begin && mapping.virtual_address < user_end
            && (mapping.virtual_address & (page_size - 1)) == 0 && mapping.physical_address >= ram_begin
            && mapping.physical_address < ram_end && (mapping.physical_address & (page_size - 1)) == 0

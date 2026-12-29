@@ -204,6 +204,10 @@ Status release_tables(Space& space)
 
 bool admissible(const PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.reservation();
+    }
     return page.virtual_address >= user_begin && page.virtual_address < user_end
            && (page.virtual_address & (page_size - 1)) == 0 && page.physical_address != 0
            && (page.physical_address & (page_size - 1)) == 0 && (page.flags == 0 || (page.flags & page_read) != 0)

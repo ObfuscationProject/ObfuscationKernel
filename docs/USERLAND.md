@@ -131,9 +131,9 @@ unchanged. `fsync` and `fdatasync` synchronize mounted ext4 through device FLUSH
 RAM files have no persistent backing.
 
 The trusted-buffer `mmap` handler allocates bounded kernel memory-map records.
-The native boundary independently implements private anonymous `mmap`,
-`mprotect`, partial `munmap` and `brk` through real architecture mappings. It
-retains the static ELF loader and shares private pages copy-on-write at fork. See
+The native boundary implements demand-zero anonymous `mmap`, explicit
+`MAP_POPULATE`, `mprotect`, partial `munmap` and `brk` through the architecture
+backends. Fork shares resident private pages copy-on-write. See
 [native VM](qualification/NATIVE_VM.md) for the supported protections and resource bounds.
 
 ## What Is Still Missing
