@@ -46,7 +46,8 @@ struct PageMapping
     // Named tmpfs file slot or ordinary file alias across EOF invalidation.
     u8 shm{};
     u16 shm_slot{};
-    bool private_anonymous{};
+    bool private_anonymous : 1 {};
+    bool sealed_readonly : 1 {}; // FUTURE_WRITE preserves older aliases.
     // No frame or PTE yet. Low bits hold intended access.
     u8 deferred{};
     u32 shm_page{};

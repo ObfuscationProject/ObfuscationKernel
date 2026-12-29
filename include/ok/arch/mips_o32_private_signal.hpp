@@ -103,7 +103,8 @@ enum class CaptureKind : u8
     unverified,
     syscall_normalized,
     interrupted_non_bd,
-    interrupted_bd
+    interrupted_bd,
+    synchronous
 };
 
 class Observation final

@@ -211,12 +211,12 @@ int main()
         return active.value();
     };
     auto deactivate = [&]() { CHECK(pool.deactivate_entry(handle, {1, 1}, 0)); };
-    auto capture = [&](hw::TrapKind kind, u64 cause = 0)
+    auto capture = [&](hw::TrapKind kind, u64 cause = 0, u32 vector = 0)
     {
         auto view = activate();
         CHECK(ready.begin_entry(id, f, space, view, tracker.capability()));
         tracker.invalidate();
-        hw::Trap trap{kind, 0, cause, 0, view.top() - 832};
+        hw::Trap trap{kind, vector, cause, 0, view.top() - 832};
         tracker.publish_owned(f, space, view, trap);
         auto observation = tracker.query(f);
         CHECK(observation.sequence() > 0);
@@ -332,6 +332,12 @@ int main()
         CHECK(!tracker.query(f).sequence());
         deactivate();
         ready.revoke(id);
+    }
+    for (u32 vector : {4u, 5u, 9u, 10u, 12u, 13u, 15u})
+    {
+        const auto pc = f.pc;
+        capture(vector < 9 ? hw::TrapKind::page_fault : hw::TrapKind::exception, 0x80000000, vector);
+        CHECK(f.pc == pc && ready.ready(id, f, tracker.capability()));
     }
     sched::PendingSignals<128> pending;
     CHECK(pending.reset({1, 1, handle.generation}));

@@ -881,17 +881,22 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         complete = false;
         return 0;
     }
-    if (call.kind == Kind::copy && call.copy.stream)
+    if (call.kind == Kind::copy && (call.copy.stream || call.copy.pipe_reader))
     {
+        auto* reader = call.copy.pipe_reader ? scheduler.open_description(request.source) : nullptr;
         if (result == -32)
         {
             queue_pipe_sigpipe(kernel, process, request.caller.tid);
         }
-        if (result == -11 && !(open->flags & posix::o_NONBLOCK))
+        if (result == -11 && !call.copy.nonblocking && !((reader ? reader : open)->flags & posix::o_NONBLOCK))
         {
             using Reason = sched::ThreadWaitReason;
             const auto arm = [&]() -> Result<sched::WaitTicket>
             {
+                if (reader)
+                {
+                    return scheduler.arm_pipe_wait(Reason::pipe_read, reader->pipe);
+                }
                 if (open->native_tcp_handle)
                 {
                     const net::ServiceScope scope;
@@ -930,7 +935,9 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
             request.owns = request.admitted = false;
             request.call.copy.started = false;
             request.ticket = ticket.value();
-            request.stream_wait = open->native_tcp_handle ? Reason::tcp_stream : Reason::pipe_write;
+            request.stream_wait = reader                    ? Reason::pipe_read
+                                  : open->native_tcp_handle ? Reason::tcp_stream
+                                                            : Reason::pipe_write;
             complete = false;
             return result;
         }
@@ -1010,7 +1017,7 @@ i64 begin(
     publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
     request.description = pin.id();
     request.source = source ? source->id() : sched::invalid_description;
-    request.source_position = source && !call.copy.source_placed;
+    request.source_position = source && !call.copy.source_placed && !call.copy.pipe_reader;
     request.fd = fd;
     request.call = call;
     if (call.vector_flags)

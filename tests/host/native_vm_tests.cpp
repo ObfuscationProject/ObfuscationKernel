@@ -1903,12 +1903,46 @@ void check_write_seal_mapping_refusals_are_read_only()
         file
     );
     CHECK(before_seal);
+    CHECK(native::shared_files.add_linux_seals(file, 16));
+    CHECK(native::shared_files.check_write(file, 1).code() == StatusCode::permission);
+    CHECK(
+        native::native_mprotect(
+            fixture.resources,
+            before_seal.value(),
+            hw::page_size,
+            posix::prot_READ | posix::prot_WRITE
+        )
+    );
+    auto after = native::native_mmap(
+        fixture.resources,
+        0,
+        hw::page_size,
+        posix::prot_READ,
+        posix::map_SHARED,
+        3,
+        0,
+        nullptr,
+        hw::page_size,
+        file
+    );
+    CHECK(
+        after
+        && native::native_mprotect(
+               fixture.resources,
+               after.value(),
+               hw::page_size,
+               posix::prot_READ | posix::prot_WRITE
+           )
+                   .code()
+               == StatusCode::denied
+    );
+    CHECK(native::native_munmap(fixture.resources, after.value(), hw::page_size));
     CHECK(native::shared_files.add_seals(file, 8 | 1).code() == StatusCode::busy);
-    CHECK(native::shared_files.info(file).value().seals == 6);
+    CHECK(native::shared_files.info(file).value().seals == 22);
     CHECK(native::native_mprotect(fixture.resources, before_seal.value(), hw::page_size, posix::prot_NONE));
     CHECK(!mock::page(fixture.resources.native_space, before_seal.value()));
     CHECK(native::shared_files.add_seals(file, 8).code() == StatusCode::busy);
-    CHECK(native::shared_files.info(file).value().seals == 6);
+    CHECK(native::shared_files.info(file).value().seals == 22);
     CHECK(native::native_munmap(fixture.resources, before_seal.value(), hw::page_size));
     CHECK(native::shared_files.info(file).value().aliases == 0 && native::page_pool.pin_count(frame).value() == 0);
     CHECK(native::shared_files.add_seals(file, 8));
@@ -1996,7 +2030,7 @@ void check_write_seal_mapping_refusals_are_read_only()
     CHECK(native::page_pool.user_count() == users && native::page_pool.object_count() == objects);
     CHECK(
         native::shared_files.info(file).value().aliases == aliases
-        && native::shared_files.info(file).value().seals == 14
+        && native::shared_files.info(file).value().seals == 30
     );
     CHECK(
         native::page_pool.reference_count(frame.address) == references

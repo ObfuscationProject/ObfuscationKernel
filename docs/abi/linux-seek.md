@@ -59,12 +59,22 @@ faulting `_llseek` output, and failed-copy position retention on actual 32-bit
 MMU mappings. Hosted models, QEMU execution and physical hardware remain
 separate evidence categories.
 
+Linux splice between a regular file and a plain pipe uses the file-copy
+path and 64-bit explicit offsets. A pipe offset gives ESPIPE. NONBLOCK
+requests EAGAIN on a full or empty live pipe. MOVE, MORE and GIFT are
+hints. Unknown bits and pipe-to-pipe requests give EINVAL. A pipe source
+reserves its prefix during the provider write and consumes only the bytes
+accepted. No provider callback runs under the pipe lock.
+
 ## Allocation and access hints
 
 Linux fallocate mode zero reserves space in fixed RAM files and grows
 page-backed shared files through the existing zeroed-page reservation.
 Neither changes the file position or shrinks existing contents. KEEP_SIZE
-works within already committed capacity. Other modes and providers without
+works within already committed capacity. PUNCH_HOLE with KEEP_SIZE zeroes
+the range within EOF on RAM and shared files. Fixed and mapped pages remain
+allocated. ZERO_RANGE with optional KEEP_SIZE works on fixed RAM files.
+Other modes and providers without
 a reservation operation return EOPNOTSUPP. In particular, sparse ext4
 truncate does not reserve disk blocks.
 

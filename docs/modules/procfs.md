@@ -15,6 +15,10 @@ model in the hosted tests.
 | `meminfo` | total and free memory; buffers, cache and swap are 0 |
 | `uptime` | uptime, then all CPUs' idle time, in seconds |
 | `loadavg` | load averages 0.00 (not kept), running/total processes, the newest PID |
+| `cpuinfo` | Online processor numbers and the architecture name |
+| `sys/kernel/pid_max` | Exclusive task number limit |
+| `sys/kernel/random/boot_id`, `sys/kernel/random/uuid` | Version 4 UUID from trusted random bytes, cached for the boot or fresh per read. EAGAIN without entropy |
+| `sys/vm/overcommit_memory` | Read-only 0 for ordinary admission. Quotas and backing availability still apply |
 | `version` | the kernel's name and release |
 | `self` | a symlink to the reading process's PID |
 | `PID/fd/N` | Descriptor links, also under `self/fd` and through the devfs link `/dev/fd` |
@@ -22,6 +26,10 @@ model in the hosted tests.
 | `PID/statm`, `PID/status` | sizes in pages; name, state, IDs, memory, threads |
 | `PID/cmdline` | the arguments of the last exec with their NULs |
 | `PID/comm` | The leader's current name, initially the last component of the executed path, up to 15 bytes |
+| `PID/maps` | User area ranges, permissions, private/shared mode and stack or heap markers. File offsets, devices and inode numbers are placeholders |
+| `PID/limits` | Linux resource names, current and maximum values and units |
+| `PID/environ`, `PID/auxv` | Initial environment range and saved binary auxiliary vector in target word order |
+| `PID/mountinfo` | Mount slots with escaped paths, parent links and inferred types. Per-mount options and propagation are incomplete |
 | `PID/exe` | Symlink to the recorded absolute exec path, where available |
 | `PID/task/TID/` | Live threads, with `stat`, `statm`, `status`, `comm` and `cmdline` |
 
@@ -48,6 +56,12 @@ Field 22 of `PID/stat` records uptime at process creation in 1/100 s ticks
 and is independent of wall-clock settings.
 
 ## Who may read what
+
+Maps, environ and auxv use the private-link credential check. Exec records
+the environment addresses and a copy of the auxiliary vector. Reading
+environ uses the current bytes at those original addresses under the
+address-space gate. Changing the libc environment pointer does not move
+that range. Fork copies the vector information with the image.
 
 The executable link uses the descriptor access check. Exec saves the
 selected file's path under the address-space gate. A script names its

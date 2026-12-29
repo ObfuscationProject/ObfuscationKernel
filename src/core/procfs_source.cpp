@@ -274,6 +274,193 @@ bool private_links(bool self, user::Credentials reader, user::Credentials ids)
                && ids.egid == ids.gid && ids.sgid == ids.gid);
 }
 
+Status mount_information(Kernel& kernel, fs::ProcText& text)
+{
+    for (u32 slot = 0; slot < fs::mount_snapshot_capacity; ++slot)
+    {
+        fs::MountSnapshot mount;
+        if (auto status = kernel.vfs().mount_snapshot(slot, mount); !status)
+        {
+            return status;
+        }
+        if (mount.state == fs::MountSnapshotState::unused || mount.state == fs::MountSnapshotState::detached)
+        {
+            continue;
+        }
+        const std::string_view path{mount.path.data(), mount.path_length};
+        const auto type = path == "/proc"                                             ? "proc"
+                          : path == "/sys"                                            ? "sysfs"
+                          : path == "/dev"                                            ? "devfs"
+                          : !slot || mount.state == fs::MountSnapshotState::owned_ram ? "ramfs"
+                                                                                      : "none";
+        text.number(slot).put(' ').number(mount.parent_id).put(" 0:").number(slot).put(" / ");
+        for (char c : path)
+        {
+            if (c == ' ' || c == '\n' || c == '\t' || c == '\\')
+            {
+                text.put('\\').put('0' + ((c >> 6) & 7)).put('0' + ((c >> 3) & 7)).put('0' + (c & 7));
+            }
+            else
+            {
+                text.put(c);
+            }
+        }
+        text.put(" rw - ").put(type).put(" none rw\n");
+    }
+    return {};
+}
+
+void show_limits(fs::ProcText& text, sched::ResourceLimits& limits)
+{
+    constexpr std::array<std::string_view, 16> names{
+        "CPU time",
+        "file size",
+        "data size",
+        "stack size",
+        "core file size",
+        "resident set",
+        "processes",
+        "open files",
+        "locked memory",
+        "address space",
+        "file locks",
+        "pending signals",
+        "msgqueue size",
+        "nice priority",
+        "realtime priority",
+        "realtime timeout"
+    };
+    constexpr std::array<std::string_view, 16> units{
+        "seconds",
+        "bytes",
+        "bytes",
+        "bytes",
+        "bytes",
+        "bytes",
+        "processes",
+        "files",
+        "bytes",
+        "bytes",
+        "locks",
+        "signals",
+        "bytes",
+        "",
+        "",
+        "us"
+    };
+    auto field = [&](u64 n)
+    {
+        if (n == ~u64{0})
+        {
+            text.put("unlimited");
+        }
+        else
+        {
+            text.number(n);
+        }
+        text.put(' ');
+    };
+    text.put("Limit                     Soft Limit           Hard Limit           Units\n");
+    for (usize i = 0; i < names.size(); ++i)
+    {
+        const auto limit = limits.linux_limit(i);
+        text.put("Max ").put(names[i]);
+        for (usize j = names[i].size() + 4; j < 26; ++j)
+        {
+            text.put(' ');
+        }
+        field(limit.current);
+        field(limit.maximum);
+        text.put(units[i]).put('\n');
+    }
+}
+
+Status process_detail(void* context, u64 pid, fs::ProcDetail what, fs::ProcText& text)
+{
+    auto& kernel = kernel_of(context);
+    auto& scheduler = kernel.scheduler();
+    auto pin = scheduler.pin(pid);
+    if (!pin || pin->departed())
+    {
+        return Status::no_process("process ended");
+    }
+    if (what == fs::ProcDetail::mountinfo)
+    {
+        return mount_information(kernel, text);
+    }
+    const auto reader = kernel.posix().user_credentials();
+    const bool self = scheduler.current_pid() == pid;
+    auto& resources = pin->resources();
+    const sched::AddressSpaceGate::Hold mm{resources.mm};
+    {
+        const sched::TaskGuard task{*pin.slot()};
+        if (what != fs::ProcDetail::limits && !private_links(self, reader, pin->credentials()))
+        {
+            return Status::denied("private process detail");
+        }
+    }
+    if (what == fs::ProcDetail::limits)
+    {
+        show_limits(text, resources.limits);
+        return {};
+    }
+    const auto& vectors = resources.vectors;
+    if (what == fs::ProcDetail::auxv)
+    {
+        for (usize i = 0; i < vectors.auxiliary_bytes; ++i)
+        {
+            text.put(static_cast<char>(vectors.auxiliary[i]));
+        }
+        return {};
+    }
+    if (what == fs::ProcDetail::environ)
+    {
+        if (text.offset() >= vectors.environment_bytes)
+        {
+            return {};
+        }
+        const auto left = vectors.environment_bytes - text.offset();
+        const auto bytes = left < text.capacity() ? left : text.capacity();
+        if (auto status = arch::execution::copy_from_user(
+                resources.native_space,
+                text.buffer().data(),
+                vectors.environment + text.offset(),
+                bytes
+            );
+            !status)
+        {
+            return status;
+        }
+        text.size(bytes);
+        return {};
+    }
+    for (usize i = 0; i < resources.memory.area_count(); ++i)
+    {
+        const auto& area = *resources.memory.area(i);
+        const auto permissions = area.permissions;
+        if (!(permissions & memory::page_user))
+        {
+            continue;
+        }
+        text.hex(area.base, 2 * sizeof(uptr)).put('-').hex(area.base + area.length, 2 * sizeof(uptr)).put(' ');
+        text.put(permissions & memory::page_read ? 'r' : '-')
+            .put(permissions & memory::page_write ? 'w' : '-')
+            .put(permissions & memory::page_execute ? 'x' : '-')
+            .put(permissions & memory::page_shared ? 's' : 'p')
+            .put(" 00000000 00:00 0");
+        if (area.base < resources.stack_end && area.base + area.length > resources.stack_begin)
+        {
+            text.put(" [stack]");
+        }
+        else if (area.base < resources.program_break && area.base + area.length > resources.program_break_base)
+        {
+            text.put(" [heap]");
+        }
+        text.put('\n');
+    }
+    return {};
+}
+
 Result<PathString> executable_path(void* context, u64 pid)
 {
     auto& kernel = kernel_of(context);
@@ -396,7 +583,10 @@ fs::ProcSource kernel_proc_source(Kernel& kernel)
         .descriptor = descriptor,
         .executable = executable_path,
         .task = [](void* context, u64 pid, u64 after, fs::ProcProcess& out)
-        { return describe(context, pid, out, after); }
+        { return describe(context, pid, out, after); },
+        .detail = process_detail,
+        .random = [](void* context, std::span<std::byte> bytes) { return kernel_of(context).posix().getrandom(bytes); },
+        .machine = kernel.arch().name()
     };
 }
 } // namespace ok

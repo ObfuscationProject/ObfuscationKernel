@@ -378,6 +378,43 @@ void receive_flow_and_close()
     none(c, 110);
 }
 
+void output_options()
+{
+    Connection<> c;
+    establish(c);
+    check(c.snapshot().rtt_us == 100000 && c.snapshot().send_mss > 0, "TCP_INFO reports measured RTT and MSS");
+    c.configure_output(true, true, 80);
+    std::array<std::byte, 2> bytes{};
+    check(c.write(bytes).value() == 2, "queue corked bytes");
+    none(c, 101);
+    none(c, 299);
+    check(take(c, 300).parsed().payload.size() == 2, "cork flush deadline");
+    check(bool(c.tick(379)) && c.snapshot().state == State::established, "user timeout waits for progress");
+    check(bool(c.tick(380)) && c.snapshot().failure == Failure::timed_out, "unacknowledged data timed out");
+
+    Connection<> idle;
+    establish(idle);
+    idle.configure_output(false, false, 0, {1, 1, 2, true});
+    check(idle.next_deadline() == 1100, "keepalive starts after idle");
+    none(idle, 1099);
+    auto probe = take(idle, 1100).parsed();
+    check(probe.fields.sequence == 1000 && probe.payload.empty() && idle.snapshot().probes == 1, "old byte probe");
+    input(idle, peer_packet({0, 0, 2001, 1001, tcp_ack, 60000}), 1110);
+    check(!idle.snapshot().probes && idle.next_deadline() == 2110, "ACK restarts idle time");
+    take(idle, 2110);
+    take(idle, 3110);
+    check(bool(idle.tick(4110)) && idle.snapshot().failure == Failure::timed_out, "idle peer timeout");
+    Connection<> peer;
+    establish(peer);
+    peer.configure_output(true, false, 0);
+    check(peer.write(bytes).value() == 2, "queue second cork");
+    none(peer, 101);
+    peer.configure_output(false, true, 0);
+    check(take(peer, 102).parsed().payload.size() == 2, "uncork flush");
+    input(peer, peer_packet({0, 0, 2001, 1003, tcp_ack, 60000}, bytes), 103);
+    check(take(peer, 103).parsed().fields.acknowledgment == 2003, "quick ACK");
+}
+
 void active_close_and_time_wait()
 {
     Connection<> c;
@@ -632,6 +669,7 @@ int main()
     ownership_and_handshake();
     passive_and_simultaneous();
     receive_flow_and_close();
+    output_options();
     active_close_and_time_wait();
     time_wait_reset_preserves_unread_bytes();
     adversarial_and_rto();

@@ -482,8 +482,9 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
         }
         else
         {
-            const u32 expected =
-                result == -38 ? *lu::Codec<P>::errno_number(lu::Error::e_nosys) : static_cast<u32>(-result);
+            const u32 expected = result == -38   ? *lu::Codec<P>::errno_number(lu::Error::e_nosys)
+                                 : result == -95 ? *lu::Codec<P>::errno_number(lu::Error::e_opnotsupp)
+                                                 : static_cast<u32>(-result);
             CHECK(returned.value().error == lu::OpenCodec<P>::pathname_errno(expected));
         }
         return result;
@@ -508,7 +509,7 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
         == 1
     );
     CHECK(kernel.posix().close(3));
-    CHECK(raw(Memfd::number, {name, 6, 0, 0}) == -22);
+    CHECK(raw(Memfd::number, {name, 6, 0, 0}) == -95);
     CHECK(raw(Memfd::number, {hw::user_end, 2, 0, 0}) == -14);
     const auto fd = raw(Memfd::number, {name, 3, 0, 0});
     CHECK(fd == 3);
@@ -531,7 +532,7 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
         }
     }
     CHECK(call(truncation, truncate_arguments) == 0);
-    CHECK(fcntl(Memfd::f_add_seals, Memfd::f_seal_grow | Memfd::f_seal_future_write) == -38);
+    CHECK(fcntl(Memfd::f_add_seals, Memfd::f_seal_grow | 0x80000000u) == -22);
     CHECK(fcntl(Memfd::f_get_seals) == 0);
     CHECK(fcntl(Memfd::f_add_seals, Memfd::f_seal_grow | Memfd::f_seal_shrink) == 0);
     CHECK(fcntl(Memfd::f_get_seals) == 6);
@@ -549,6 +550,7 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
     CHECK(native::shared_files.retain_alias(frame));
     CHECK(fcntl(Memfd::f_add_seals, Memfd::f_seal_write) == 0);
     CHECK(fcntl(Memfd::f_get_seals) == 14);
+    CHECK(!fcntl(Memfd::f_add_seals, Memfd::f_seal_future_write) && fcntl(Memfd::f_get_seals) == 30);
     CHECK(call(lu::Operation::write, {3, name, 1, 0}) == -1);
     CHECK(call(lu::Operation::write, {3, name, 0, 0}) == 0);
     CHECK(kernel.posix().seek(4, 0, posix::SeekWhence::current).value() == 7);
@@ -659,6 +661,8 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
     CHECK(native::prepare_native_thread(thread));
     native::Arguments args;
     CHECK(args.push_argv("loaded-cleanup"));
+    // The tiny image owns one text frame and one hot stack frame.
+    constexpr usize resident = 2;
     auto load = [&]() { return native::load(kernel, "/loaded-cleanup", args); };
     auto retire = [&](hw::AddressSpace identity)
     {
@@ -703,8 +707,8 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
             == StatusCode::busy
         );
         CHECK(!calls && resources.native_pages.empty() && !resources.native_space.root);
-        CHECK(!native::page_pool.valid(new_frame) && native::page_pool.pending_count() == 17);
-        CHECK(mock::live_spaces() == 1 && native::page_pool.pinned_count() == 17);
+        CHECK(!native::page_pool.valid(new_frame) && native::page_pool.pending_count() == resident);
+        CHECK(mock::live_spaces() == 1 && native::page_pool.pinned_count() == resident);
         mock::fail_destroy_root = 0;
         retire(old_space);
         CHECK(!native::page_pool.used_count() && !mock::live_spaces());
@@ -834,9 +838,7 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
                 saved = &row;
             }
         }
-        CHECK(
-            saved && saved->pages.size() == frames.size() && saved->pin_complete && saved->pinned_count == frames.size()
-        );
+        CHECK(saved && saved->pages.size() == frames.size() && saved->pin_complete && saved->pinned_count == resident);
         for (usize index = 0; index < frames.size(); ++index)
         {
             const auto* token = saved->pages.frame(index);
@@ -845,11 +847,12 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
                 token->owner == frames[index].owner && token->address == frames[index].address
                 && token->index == frames[index].index && token->generation == frames[index].generation
             );
-            CHECK(saved->pin_held(index) && saved->ownership(index) == native::QuarantinedSpace::Ownership::discharged);
+            CHECK(saved->pin_held(index) == !saved->pages[index].reservation());
+            CHECK(saved->ownership(index) == native::QuarantinedSpace::Ownership::discharged);
         }
         CHECK(
-            native::page_pool.allocations() == allocations && native::page_pool.pending_count() == 17
-            && native::page_pool.pinned_count() == 17 && mock::live_spaces() == 1
+            native::page_pool.allocations() == allocations && native::page_pool.pending_count() == resident
+            && native::page_pool.pinned_count() == resident && mock::live_spaces() == 1
         );
         mock::fail_destroy_root = 0;
         retire(identity);
@@ -916,9 +919,7 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
                 saved = &row;
             }
         }
-        CHECK(
-            saved && saved->pages.size() == frames.size() && saved->pin_complete && saved->pinned_count == frames.size()
-        );
+        CHECK(saved && saved->pages.size() == frames.size() && saved->pin_complete && saved->pinned_count == resident);
         for (usize index = 0; index < frames.size(); ++index)
         {
             const auto* token = saved->pages.frame(index);
@@ -927,10 +928,11 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
                 token->owner == frames[index].owner && token->address == frames[index].address
                 && token->generation == frames[index].generation
             );
-            CHECK(saved->pin_held(index) && saved->ownership(index) == native::QuarantinedSpace::Ownership::discharged);
+            CHECK(saved->pin_held(index) == !saved->pages[index].reservation());
+            CHECK(saved->ownership(index) == native::QuarantinedSpace::Ownership::discharged);
         }
         CHECK(
-            native::page_pool.allocations() == allocations && native::page_pool.pending_count() == 17
+            native::page_pool.allocations() == allocations && native::page_pool.pending_count() == resident
             && mock::live_spaces() == 1
         );
         mock::fail_destroy_root = 0;
@@ -1042,7 +1044,7 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
     );
     std::puts(
         "PASS native preparation cleanup: actual_loader=1 actual_install=1 actual_thread_prepare=1 origin_retired=1 "
-        "vfs_overflow=1 exact_tokens=17 hosted_backend=1 guest=0"
+        "vfs_overflow=1 exact_tokens=2 lazy_stack=15 hosted_backend=1 guest=0"
     );
 }
 

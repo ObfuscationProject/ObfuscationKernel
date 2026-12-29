@@ -211,7 +211,11 @@ struct Mips64N64SignalFrame
         Image& out
     )
     {
-        const u32 fcsr = static_cast<u32>(backend_word(frame, 256, 4));
+        u32 fcsr = static_cast<u32>(backend_word(frame, 256, 4));
+        if (info.signal == 8 && info.code > 0 && info.code != 128)
+        {
+            fcsr &= ~enabled_causes(fcsr);
+        }
         if (!capture(frame, contract) || !program(frame.pc, begin, end) || !valid_info(info) || (fcsr & fcsr_reserved)
             || (fcsr & enabled_causes(fcsr)))
         {
@@ -262,7 +266,11 @@ struct Mips64N64SignalFrame
         Frame& out
     )
     {
-        const u32 fcsr = static_cast<u32>(backend_word(current, 256, 4));
+        u32 fcsr = static_cast<u32>(backend_word(current, 256, 4));
+        if (info.signal == 8 && info.code > 0 && info.code != 128)
+        {
+            fcsr &= ~enabled_causes(fcsr);
+        }
         if (!capture(current, contract) || !valid_info(info) || (fcsr & fcsr_reserved) || (fcsr & enabled_causes(fcsr))
             || !program(handler, begin, end) || !program(restorer, begin, end) || !range(restorer, 8, begin, end)
             || (placement.address & 15) || !range(placement.address, frame_bytes, begin, end))
@@ -270,6 +278,7 @@ struct Mips64N64SignalFrame
             return false;
         }
         Frame candidate = current;
+        set_backend_word(candidate, 256, fcsr, 4);
         candidate.pc = candidate.registers[25] = static_cast<uptr>(handler);
         candidate.sp = candidate.registers[29] = static_cast<uptr>(placement.address);
         candidate.registers[0] = 0;
@@ -823,6 +832,7 @@ public:
             case Kind::syscall_normalized:
                 remember(frame, State::syscall_normalized, true);
                 return true;
+            case Kind::synchronous:
             case Kind::interrupted_non_bd:
                 remember(frame, State::interrupted_non_bd);
                 return true;

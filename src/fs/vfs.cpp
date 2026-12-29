@@ -1223,7 +1223,7 @@ Status RamNode::write_locked(usize offset, std::span<const std::byte> data)
     return Status::success();
 }
 
-Status RamNode::allocate_to(usize end, bool keep)
+Status RamNode::allocate_to(usize end, bool keep, usize clear_from)
 {
     smp::ScopedSpinLock guard(lock_);
     if (readonly_)
@@ -1237,6 +1237,12 @@ Status RamNode::allocate_to(usize end, bool keep)
     if (end > max_file_data)
     {
         return Status::no_space("RAM file capacity exceeded");
+    }
+    const usize stop = metadata_.size < end ? metadata_.size : end;
+    if (clear_from < stop)
+    {
+        bulk::fill(data_->data.data() + clear_from, 0, stop - clear_from);
+        changed_locked(true);
     }
     // The whole buffer is already reserved.
     if (!keep && end > metadata_.size)

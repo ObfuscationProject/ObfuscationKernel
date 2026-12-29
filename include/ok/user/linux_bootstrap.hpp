@@ -209,10 +209,7 @@ i64 linux_sysinfo(Kernel& kernel, const hw::AddressSpace& space, uptr output)
     return uaccess::copy_to_user(space, output, bytes.data(), bytes.size()) ? 0 : -14;
 }
 
-// prlimit64, getrlimit, ugetrlimit and setrlimit of the caller. The process
-// has limits of its own for memory, the stack and open files. Nothing enforces
-// the others: they read as unlimited (no core file is ever written, no
-// priority may be raised) and a request may only keep the soft value.
+// The target may be named by any live thread in the group.
 template <lu::Profile Profile>
 i64 linux_resource_limit(
     Kernel& kernel,
@@ -240,32 +237,36 @@ i64 linux_resource_limit(
         }
         requested = Limits::decode(record);
     }
-    if (wide && caller && static_cast<u64>(caller) != process.pid()
-        && (caller < 0 || !kernel.scheduler().find_thread(process.pid(), static_cast<sched::ThreadId>(caller))))
+    auto* target = &process;
+    if (wide && caller && static_cast<u64>(caller) != process.pid())
     {
-        return -3; // Only the caller's own limits, by the number of any of its threads.
+        auto* thread = kernel.scheduler().find_thread_by_tid(static_cast<sched::ThreadId>(caller));
+        target = thread ? kernel.scheduler().find(thread->owner) : nullptr;
+        if (!target)
+        {
+            return -3;
+        }
+        const auto& acred = process.credentials();
+        const auto& bcred = target->credentials();
+        if (target != &process && acred.euid
+            && (acred.uid != bcred.uid || acred.uid != bcred.euid || acred.uid != bcred.suid || acred.gid != bcred.gid
+                || acred.gid != bcred.egid || acred.gid != bcred.sgid))
+        {
+            return -1;
+        }
     }
     if (!resource)
     {
         return -22;
     }
-    auto* own = process.resources().limits.find(*resource);
-    const bool none = *resource == 4 || *resource == 13 || *resource == 14; // CORE, NICE, RTPRIO
-    const auto saved = own ? *own : none ? sched::ResourceLimit{0, 0} : sched::ResourceLimit{};
+    auto& limit = target->resources().limits.linux_limit(*resource);
+    const auto saved = limit;
     if (input)
     {
-        if (own)
+        if (auto changed = sched::change_limit(target->resources(), limit, requested, process.credentials().euid == 0);
+            changed)
         {
-            if (const auto changed =
-                    sched::change_limit(process.resources(), *own, requested, process.credentials().euid == 0);
-                changed)
-            {
-                return changed;
-            }
-        }
-        else if (requested.current > requested.maximum || requested.current != saved.current)
-        {
-            return -22;
+            return changed;
         }
     }
     if (output || !(wide || input))
@@ -1519,7 +1520,7 @@ i64 dispatch(
     {
         count = 4;
     }
-    else if (is(Operation::copy_file_range))
+    else if (is(Operation::copy_file_range) || number == lu::LinuxNumbers<Profile>::splice)
     {
         count = 6;
     }
@@ -1608,7 +1609,7 @@ i64 dispatch(
     {
         count = 5;
     }
-    else if (is(Operation::clone))
+    else if (is(Operation::clone) || number == lu::LinuxNumbers<Profile>::clone3)
     {
         count = 2;
     }
@@ -2198,7 +2199,8 @@ i64 dispatch(
         }
         if (credential_call)
         {
-            const auto uid = process->credentials().uid;
+            const auto ids = process->credentials();
+            const auto uid = ids.uid;
             const auto changed = linux_credentials::dispatch<Profile>(
                 *process,
                 *credential_call,
@@ -2206,6 +2208,13 @@ i64 dispatch(
                 [&](u64 address, std::span<const u8> bytes)
                 { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
             );
+            if (!changed && (ids.euid != process->credentials().euid || ids.egid != process->credentials().egid))
+            {
+                for (auto& thread : process->thread_records())
+                {
+                    thread.parent_death_signal = 0;
+                }
+            }
             if (!changed && uid != process->credentials().uid)
             {
                 process->resources().nproc_exceeded = kernel.scheduler().exceeds_nproc(*process, false);
@@ -2463,8 +2472,10 @@ i64 dispatch(
         );
         return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status());
     }
-    if (is(Operation::sendfile) || is(Operation::sendfile64) || is(Operation::copy_file_range))
+    if (is(Operation::sendfile) || is(Operation::sendfile64) || is(Operation::copy_file_range)
+        || number == lu::LinuxNumbers<Profile>::splice)
     {
+        sched::SchedulerState* splice = number == lu::LinuxNumbers<Profile>::splice ? &kernel.scheduler() : nullptr;
         const bool range = is(Operation::copy_file_range), wide = is(Operation::sendfile64);
         if constexpr (!std::is_void_v<FileCalls>)
         {
@@ -2475,10 +2486,11 @@ i64 dispatch(
                 range,
                 wide,
                 [&](const auto& source, const auto& target, const auto& copy, usize size, u64 limit)
-                { return FileCalls::copy(kernel, *process, source, target, copy, size, limit, complete); }
+                { return FileCalls::copy(kernel, *process, source, target, copy, size, limit, complete); },
+                splice
             );
         }
-        return linux_file_io::linux_copy_file<Profile>(kernel.posix(), space, a, range, wide);
+        return linux_file_io::linux_copy_file<Profile>(kernel.posix(), space, a, range, wide, splice);
     }
     if (is(Operation::preadv) || is(Operation::pwritev) || is(Operation::preadv2) || is(Operation::pwritev2))
     {
@@ -2987,13 +2999,32 @@ i64 dispatch(
                     command == 1031 ? std::optional<u32>{argument} : std::nullopt
                 ));
             case Memfd::f_add_seals:
-            {
-                auto seals = Memfd::decode_seals(argument);
-                return seals ? result_value(kernel.posix().fcntl(fd, posix::f_ADD_SEALS, seals.value()))
-                             : -syscall::ErrnoMapper::errno_for(seals.status());
-            }
             case Memfd::f_get_seals:
-                return result_value(kernel.posix().fcntl(fd, posix::f_GET_SEALS, 0));
+            {
+                const auto handle = description->native_shared_file ? description->native_shared_file
+                                                                    : kernel.vfs().shm_file(description->node);
+                auto* files = kernel.scheduler().shared_memory_files();
+                if (!handle || !files)
+                {
+                    return -22;
+                }
+                if (command == Memfd::f_get_seals)
+                {
+                    auto info = files->info(handle);
+                    return info ? static_cast<i64>(info.value().seals)
+                                : -syscall::ErrnoMapper::errno_for(info.status());
+                }
+                if (!description->writable)
+                {
+                    return -1;
+                }
+                if (!Memfd::decode_seals(argument & ~Memfd::f_seal_future_write))
+                {
+                    return -22;
+                }
+                const auto status = files->add_linux_seals(handle, argument);
+                return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
+            }
             default:
                 return -22; // No pointer/locking command is interpreted as a scalar.
         }
@@ -3257,8 +3288,17 @@ i64 dispatch(
     {
         return shared(syscall::Number::fork);
     }
-    if (is(Operation::clone))
+    if (is(Operation::clone) || number == lu::LinuxNumbers<Profile>::clone3)
     {
+        const bool versioned = number == lu::LinuxNumbers<Profile>::clone3;
+        bool clear_handlers = false;
+        if (versioned)
+        {
+            if (const auto error = decode_clone3<Profile>(space, decoded.value(), clear_handlers))
+            {
+                return error;
+            }
+        }
         // Native O32 entry rejects a stack whose 32-bit SP+32 is negative.
         // Its individual stack-word faults become zero, unlike generic copies.
         if constexpr (Profile == lu::Profile::mips)
@@ -3274,28 +3314,56 @@ i64 dispatch(
         if (((flags & clone_flags::thread) && (!(flags & clone_flags::sighand) || (flags & (new_user | new_pid))))
             || ((flags & clone_flags::sighand) && !(flags & clone_flags::vm))
             || ((flags & clone_flags::fs) && (flags & (new_mount | new_user)))
-            || ((flags & pidfd) && (flags & (clone_flags::parent_settid | clone_flags::detached))))
+            || ((flags & pidfd)
+                && ((flags & clone_flags::detached) || (!versioned && (flags & clone_flags::parent_settid)))))
         {
             return -22;
         }
-        if (flags == child_exit_signal)
-        {
-            if (a[1] != 0)
-            {
-                return -22;
-            }
-            return shared(syscall::Number::fork);
-        }
         constexpr u32 vfork = 0x4000;
-        if (flags == (vfork | child_exit_signal) || flags == (clone_flags::vm | vfork | child_exit_signal))
+        const u32 base =
+            flags & ~(clone_flags::child_settid | clone_flags::child_cleartid | clone_flags::parent_settid | pidfd);
+        if (base == child_exit_signal || base == (vfork | child_exit_signal)
+            || base == (clone_flags::vm | vfork | child_exit_signal))
         {
-            return linux_vfork<Profile>(
+            auto args = decoded.value();
+            if (!versioned && base != flags)
+            {
+                auto full = Bridge::decode_call_copying_stack(
+                    frame,
+                    5,
+                    [&](uptr address, std::span<u8> bytes)
+                    { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); }
+                );
+                if (!full)
+                {
+                    return -14;
+                }
+                args = full.value();
+            }
+            constexpr usize child_slot = Profile == lu::Profile::x86_64 || Profile == lu::Profile::loongarch64 ? 3 : 4;
+            fork_attributes[smp::current_cpu()] = {
+                static_cast<uptr>(args.arguments[child_slot]),
+                !!(flags & clone_flags::child_settid),
+                !!(flags & clone_flags::child_cleartid),
+                clear_handlers,
+                static_cast<uptr>(args.arguments[versioned ? 5 : 2]),
+                !!(flags & pidfd)
+            };
+            const auto child = linux_vfork<Profile>(
                 kernel,
                 pid,
                 static_cast<uptr>(a[1]),
                 [&] { return shared(syscall::Number::fork); },
                 (flags & clone_flags::vm) != 0
             );
+            static_cast<void>(take_fork_attributes());
+            if (child > 0 && (flags & clone_flags::parent_settid))
+            {
+                std::array<u8, 4> bytes{};
+                lu::UnixPathCodec<Profile>::store(bytes, child);
+                static_cast<void>(uaccess::copy_to_user(space, args.arguments[2], bytes.data(), bytes.size()));
+            }
+            return child;
         }
         if ((flags & clone_flags::shared_group) != clone_flags::shared_group || (flags & ~clone_flags::supported))
         {
@@ -3303,6 +3371,10 @@ i64 dispatch(
         }
         auto arguments = [&]() -> Result<lu::Call>
         {
+            if (versioned)
+            {
+                return decoded.value();
+            }
             if constexpr (Profile != lu::Profile::mips)
             {
                 return Bridge::decode_call(frame, 5);
@@ -3844,6 +3916,22 @@ i64 dispatch(
         if (!process || !thread || thread->owner != pid)
         {
             return -22;
+        }
+        if (option == 1 || option == 2)
+        {
+            if (option == 1)
+            {
+                const auto signal = static_cast<u32>(a[1]);
+                if (signal > job::linux_numbering<Profile>.max)
+                {
+                    return -22;
+                }
+                thread->parent_death_signal = static_cast<u8>(signal);
+                return 0;
+            }
+            std::array<u8, 4> bytes{};
+            lu::UnixPathCodec<Profile>::store(bytes, thread->parent_death_signal);
+            return uaccess::copy_to_user(space, a[1], bytes.data(), bytes.size()) ? 0 : -14;
         }
         if (option == 38 || option == 39)
         {

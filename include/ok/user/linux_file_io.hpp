@@ -508,7 +508,8 @@ struct FileCopy
     u64 source_offset{}, target_offset{};
     uptr source_address{}, target_address{}; // Where the caller's offsets go back.
     u8 width{};
-    bool big_endian{}, range{}, source_placed{}, target_placed{}, started{}, stream{};
+    bool big_endian{}, range{}, source_placed{}, target_placed{}, started{}, stream{}, nonblocking{};
+    sched::SchedulerState* pipe_reader{};
 };
 
 [[nodiscard]] inline i64 copy_endpoint_error(const sched::OpenFileDescription* entry, bool range)
@@ -560,7 +561,10 @@ i64 copy_files(
                 offset = entry.offset;
             }
         };
-        base(source, false, copy.source_placed, copy.source_offset);
+        if (!copy.pipe_reader)
+        {
+            base(source, false, copy.source_placed, copy.source_offset);
+        }
         if (!copy.stream)
         {
             base(target, true, copy.target_placed, copy.target_offset);
@@ -593,7 +597,9 @@ i64 copy_files(
         {
             return stopped(-75);
         }
-        const auto got = read(std::span<std::byte>{buffer.data(), wanted}, static_cast<usize>(from));
+        auto chunk = std::span<std::byte>{buffer.data(), wanted};
+        const auto got = copy.pipe_reader ? copy.pipe_reader->read_pipe(source.pipe, chunk, true, true)
+                                          : read(chunk, static_cast<usize>(from));
         if (!got || !got.value())
         {
             return got ? static_cast<i64>(total) : stopped(failure(got.status()));
@@ -613,18 +619,25 @@ i64 copy_files(
             }
             continue;
         }
-        const sched::DescriptionPositionGuard position(
-            copy.target_placed ? nullptr : posix.file_position_lock(&target, true)
-        );
-        const posix::FileWriteGuard writer(&target);
-        if (!writer.status())
+        auto write = [&]() -> Result<usize>
         {
-            return stopped(failure(writer.status()));
+            const sched::DescriptionPositionGuard position(
+                copy.target_placed ? nullptr : posix.file_position_lock(&target, true)
+            );
+            const posix::FileWriteGuard writer(&target);
+            if (!writer.status())
+            {
+                return writer.status();
+            }
+            constexpr auto policy = posix::PositionedWritePolicy::linux_append;
+            return copy.target_placed ? posix.pwrite_held<policy>(target, bytes, static_cast<usize>(to), limit, false)
+                                      : posix.write_held(target, bytes, false);
+        };
+        const auto moved = write();
+        if (copy.pipe_reader)
+        {
+            copy.pipe_reader->finish_splice(source.pipe, moved ? moved.value() : 0);
         }
-        constexpr auto policy = posix::PositionedWritePolicy::linux_append;
-        const auto moved = copy.target_placed
-                               ? posix.pwrite_held<policy>(target, bytes, static_cast<usize>(to), limit, false)
-                               : posix.write_held(target, bytes, false);
         if (!moved)
         {
             return stopped(failure(moved.status()));
@@ -645,7 +658,7 @@ inline void settle_source(
     usize done
 )
 {
-    if (done && !copy.source_placed)
+    if (done && !copy.source_placed && !copy.pipe_reader)
     {
         const sched::DescriptionPositionGuard position(lock);
         source.offset = copy.source_offset + done;
@@ -681,29 +694,52 @@ i64 linux_copy_file(
     const std::array<u64, 6>& a,
     bool range,
     bool wide,
-    Transfer transfer
+    Transfer transfer,
+    sched::SchedulerState* splice = nullptr
 )
 {
     using Codec = lu::Codec<Profile>;
-    const auto source = posix.pin(static_cast<i32>(static_cast<u32>(a[range ? 0 : 1])));
-    const auto target = posix.pin(static_cast<i32>(static_cast<u32>(a[range ? 2 : 0])));
+    const bool paired = range || splice;
+    const auto source = posix.pin(static_cast<i32>(static_cast<u32>(a[paired ? 0 : 1])));
+    const auto target = posix.pin(static_cast<i32>(static_cast<u32>(a[paired ? 2 : 0])));
     if (!source || !source->used || !target || !target->used || !source->readable || !target->writable)
     {
         return -9;
+    }
+    const auto pipe = [](const auto& pin)
+    {
+        return pin->pipe != sched::invalid_description && pin->unix_write_pipe == sched::invalid_description
+               && !pin->unix_endpoint;
+    };
+    const bool reading = splice && pipe(source);
+    if (splice)
+    {
+        if (!a[4])
+        {
+            return 0;
+        }
+        if ((a[5] & ~u32{15}) || reading == pipe(target))
+        {
+            return -22;
+        }
+        if (a[reading ? 1 : 3])
+        {
+            return -29;
+        }
     }
     if (range && static_cast<u32>(a[5]))
     {
         return -22;
     }
     constexpr u64 limit = Codec::word_mask >> 1;
-    const u64 count = a[range ? 4 : 3] & Codec::word_mask;
+    const u64 count = a[paired ? 4 : 3] & Codec::word_mask;
     const bool stream =
         !target->unix_datagram && (target->pipe != sched::invalid_description || target->native_tcp_handle);
     if (count > limit)
     {
         return -22;
     }
-    if (const auto error = copy_endpoint_error(source.get(), range))
+    if (const auto error = reading ? 0 : copy_endpoint_error(source.get(), range))
     {
         return error;
     }
@@ -725,12 +761,14 @@ i64 linux_copy_file(
         return range ? -9 : -22;
     }
     FileCopy copy{
-        .source_address = static_cast<uptr>(a[range ? 1 : 2] & Codec::word_mask),
-        .target_address = static_cast<uptr>(range ? a[3] & Codec::word_mask : 0),
-        .width = static_cast<u8>(range || wide ? 8 : Codec::profile.word_bytes),
+        .source_address = static_cast<uptr>(a[paired ? 1 : 2] & Codec::word_mask),
+        .target_address = static_cast<uptr>(paired ? a[3] & Codec::word_mask : 0),
+        .width = static_cast<u8>(paired || wide ? 8 : Codec::profile.word_bytes),
         .big_endian = Codec::profile.big_endian,
         .range = range,
-        .stream = stream
+        .stream = stream,
+        .nonblocking = splice && (a[5] & 2),
+        .pipe_reader = reading ? splice : nullptr
     };
     const auto load = [&](uptr address, bool& placed, u64& offset) -> i64
     {
@@ -772,7 +810,8 @@ i64 linux_copy_file(
     const hw::AddressSpace& space,
     const std::array<u64, 6>& a,
     bool range,
-    bool wide
+    bool wide,
+    sched::SchedulerState* splice = nullptr
 )
 {
     return linux_copy_file<Profile>(
@@ -793,7 +832,8 @@ i64 linux_copy_file(
                 moved > 0 ? static_cast<usize>(moved) : 0
             );
             return store_offsets(space, copy, moved);
-        }
+        },
+        splice
     );
 }
 

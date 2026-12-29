@@ -83,6 +83,14 @@ struct PreparedPacket
     u64 token{};
 };
 
+struct KeepAlive
+{
+    u16 idle{7200}, interval{75};
+    u8 count{9};
+    bool enabled{};
+    friend constexpr bool operator==(const KeepAlive&, const KeepAlive&) = default;
+};
+
 struct Snapshot
 {
     State state{};
@@ -102,6 +110,10 @@ struct Snapshot
     bool error_pending{};
     u64 receive_consumed{};
     usize send_capacity{}, receive_capacity{};
+    u32 rtt_us{}, variance_us{};
+    u16 send_mss{}, local_mss{};
+    u8 probes{};
+    u32 total_retransmissions{};
 };
 
 // One executor owns this noncopyable control block. Input and write bytes are
@@ -142,6 +154,32 @@ public:
     Connection(Connection&&) = delete;
     Connection& operator=(Connection&&) = delete;
 
+    void configure_output(bool cork, bool quick, u32 timeout, KeepAlive keep = {}, bool flush = false)
+    {
+        if (quick && ack_deadline_)
+        {
+            pending_ack_ = true;
+        }
+        if (cork && !cork_ && tx_size_ > sent_data())
+        {
+            cork_until_ = deadline(last_now_, 200);
+        }
+        if (flush)
+        {
+            cork_until_ = 0;
+        }
+        if (keep.enabled != keep_.enabled)
+        {
+            probes_ = 0;
+            last_receive_ = last_now_;
+        }
+        keep_ = keep;
+        cork_ = cork;
+        quick_ack_ = quick;
+        user_timeout_ = timeout;
+        timed_.reset();
+    }
+
     [[nodiscard]] Snapshot snapshot() const
     {
         return {
@@ -173,7 +211,13 @@ public:
             failure_ != Failure::none && !error_reported_,
             receive_consumed_,
             tx_.size(),
-            rx_.size()
+            rx_.size(),
+            static_cast<u32>(srtt8_ * 125),
+            static_cast<u32>(variance4_ * 250),
+            static_cast<u16>(segment()),
+            local_mss_,
+            probes_,
+            total_retransmissions_
         };
     }
 
@@ -318,6 +362,10 @@ public:
             return Status::would_block("TCP send buffer is full");
         }
         copy_in(tx_, tx_head_ + tx_size_, input.first(count));
+        if (cork_ && tx_size_ == sent_data())
+        {
+            cork_until_ = deadline(last_now_, 200);
+        }
         tx_size_ += count;
         return count;
     }
@@ -409,6 +457,10 @@ public:
             if (auto status = copy(ring.subspan(start, first), ring.first(count - first)); !status)
             {
                 return status;
+            }
+            if (cork_ && tx_size_ == sent_data())
+            {
+                cork_until_ = deadline(last_now_, 200);
             }
             tx_size_ += count;
             return count;
@@ -693,6 +745,7 @@ private:
             {
                 acknowledge(f.acknowledgment, now);
                 state_ = State::established;
+                last_receive_ = now;
                 if (syn_retried_ && rto_ < 3000)
                 {
                     rto_ = 3000;
@@ -833,6 +886,8 @@ private:
         {
             return Ingress::accepted;
         }
+        last_receive_ = now;
+        probes_ = 0;
         if (between(f.acknowledgment, snd_una_, snd_max_)
             && (after(f.sequence, wl1_) || (f.sequence == wl1_ && !before(f.acknowledgment, wl2_))))
         {
@@ -949,9 +1004,28 @@ public:
     }
 
 private:
+    [[nodiscard]] u64 keep_deadline() const
+    {
+        if (!keep_.enabled || tx_size_ || write_shutdown_
+            || (state_ != State::established && state_ != State::close_wait))
+        {
+            return ~u64{0};
+        }
+        return probes_ ? deadline(last_probe_, u64{keep_.interval} * 1000)
+                       : deadline(last_receive_, u64{keep_.idle} * 1000);
+    }
+
     [[nodiscard]] u64 timer_deadline() const
     {
-        u64 next = ~u64{0};
+        u64 next = keep_deadline();
+        if (next <= last_now_)
+        {
+            next = ~u64{0};
+        }
+        if (cork_ && cork_until_ > last_now_ && tx_size_ > sent_data())
+        {
+            next = cork_until_;
+        }
         if (state_ == State::time_wait)
         {
             next = time_wait_deadline_;
@@ -964,6 +1038,10 @@ private:
         {
             next = min64(next, rtx_.deadline);
         }
+        if (user_timeout_ && rtx_.active && sending())
+        {
+            next = min64(next, deadline(progress_at_, user_timeout_));
+        }
         if (ack_deadline_ && !pending_ack_)
         {
             next = min64(next, ack_deadline_);
@@ -973,7 +1051,8 @@ private:
 
     [[nodiscard]] u64 output_deadline() const
     {
-        if (reset_pending_ || pending_syn_ || pending_ack_ || rtx_.due)
+        if (reset_pending_ || pending_syn_ || pending_ack_ || rtx_.due
+            || (keep_.enabled && last_now_ >= keep_deadline()))
         {
             return route_.deadline;
         }
@@ -1004,6 +1083,17 @@ public:
         }
         timed_ = now;
         last_now_ = now;
+        if (keep_.enabled && probes_ && now >= keep_deadline()
+            && (user_timeout_ ? now - last_receive_ >= user_timeout_ : probes_ >= keep_.count))
+        {
+            terminate(Failure::timed_out);
+            return {};
+        }
+        if (user_timeout_ && rtx_.active && sending() && now >= deadline(progress_at_, user_timeout_))
+        {
+            terminate(Failure::timed_out);
+            return {};
+        }
         if (ack_deadline_ && now >= ack_deadline_)
         {
             pending_ack_ = true;
@@ -1164,6 +1254,15 @@ private:
                 honored_ = advertised_;
             }
         }
+        if (sent.kind == Kind::keepalive)
+        {
+            if (probes_ < 255)
+            {
+                ++probes_;
+            }
+            last_probe_ = now;
+            return {};
+        }
         if (sent.kind == Kind::probe)
         {
             // SND.MAX accepts an advancing ACK. Keep SND.NXT usable for replies.
@@ -1205,6 +1304,10 @@ private:
             }
             pending_syn_ = false;
             return Status::success();
+        }
+        if (sent.kind == Kind::retry || sent.kind == Kind::fast || sent.kind == Kind::rescue)
+        {
+            ++total_retransmissions_;
         }
         if (sent.kind == Kind::retry)
         {
@@ -1276,6 +1379,7 @@ private:
         reset,
         fast,
         rescue,
+        keepalive,
         probe
     };
 
@@ -1589,6 +1693,10 @@ private:
             dupacks_ = 0;
             snd_nxt_ = snd_una_;
             rtt_timing_ = retransmit_head_ = false;
+            if (!rtx_.active)
+            {
+                progress_at_ = now;
+            }
             rtx_ = {true, deadline(now, rto_), 0, false, state, rto_};
         }
         else if (previous != Persist::off && state == Persist::off)
@@ -1621,6 +1729,7 @@ private:
 #ifdef OK_NET_POINT
             OK_NET_POINT(arms, 1);
 #endif
+            progress_at_ = now;
             rtx_ = {true, deadline(now, rto_), 0};
         }
     }
@@ -1743,6 +1852,13 @@ private:
                 next.fields.sequence = tx_size_ ? snd_una_ : snd_una_ - 1;
                 next.fields.flags = tx_size_ ? tcp_ack | tcp_psh : tcp_ack;
             }
+            else if (keep_.enabled && now >= keep_deadline())
+            {
+                // An old sequence elicits a fresh ACK without consuming send credit.
+                next.kind = Kind::keepalive;
+                next.fields.sequence = snd_una_ - 1;
+                next.fields.flags = tcp_ack;
+            }
             else
             {
                 return false;
@@ -1793,6 +1909,10 @@ private:
         next.fields.sequence = snd_nxt_;
         if (unsent && usable)
         {
+            if (cork_ && !write_shutdown_ && unsent < segment() && last_now_ < cork_until_)
+            {
+                return false;
+            }
             next.kind = Kind::data;
             next.fields.flags = tcp_ack | tcp_psh;
             next.offset = sent;
@@ -2002,6 +2122,7 @@ private:
         {
             score_.advance(ack - snd_una_);
         }
+        progress_at_ = now;
         snd_una_ = ack;
         // A late ACK can retire the last work that needed the failed route.
         if (snd_una_ == snd_max_ && !tx_size_ && (!write_shutdown_ || fin || fin_acknowledged_) && !pending_ack_
@@ -2119,7 +2240,7 @@ private:
             return;
         }
         // RFC 5681 4.2: ACK above a hole and on every partial or complete fill.
-        if (local_.address.loopback() || pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_
+        if (quick_ack_ || local_.address.loopback() || pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_
             || f.sequence != rcv_nxt_ || seg.payload.size() < local_mss_ || !can_delay_ack(seg.payload.size())
             || seg.payload.size() >= 2u * local_mss_)
         {
@@ -2304,6 +2425,13 @@ private:
         rtx_ = {};
         plan_ = {};
         rto_ = 1000;
+        keep_ = {};
+        probes_ = 0;
+        total_retransmissions_ = 0;
+        last_receive_ = last_probe_ = 0;
+        cork_ = quick_ack_ = false;
+        user_timeout_ = 0;
+        progress_at_ = cork_until_ = 0;
         srtt8_ = variance4_ = time_wait_deadline_ = fin_wait_deadline_ = 0;
         passive_ = pending_syn_ = pending_ack_ = reset_pending_ = eof_ = write_shutdown_ = rtt_known_ = syn_retried_ =
             false;
@@ -2344,6 +2472,13 @@ private:
     bool scaled_{}, sack_{}, sack_recovery_{};
     Scoreboard score_{};
     u64 receive_consumed_{};
+    // Keep the dynamic control block in the 1024-byte slab class.
+    KeepAlive keep_{};
+    u8 probes_{};
+    bool cork_ : 1 {}, quick_ack_ : 1 {};
+    u32 total_retransmissions_{}, user_timeout_{};
+    u64 last_receive_{}, last_probe_{};
+    u64 progress_at_{}, cork_until_{};
     u64 rtt_sent_at_{}, ack_deadline_{};
     bool read_shutdown_{}, orphaned_{};
     bool passive_{}, pending_syn_{}, pending_ack_{}, reset_pending_{}, eof_{}, write_shutdown_{}, rtt_known_{},

@@ -716,13 +716,12 @@ TIOCNOTTY from another member only detaches that member.
   signals stay queued until the syscall completes. The wait stays armed.
   Directed timer service follows the target's thread slot lifetime
   across file wakes.
-- A caught signal sent by a user to a running Linux process whose unblocked
-  threads are all in waits that allow neither interruption nor deferred
-  delivery returns EOPNOTSUPP and has no effect. SIGCONT and stop signals
-  are exceptions. They discard opposing signals at generation and SIGCONT
-  continues the process. The signals queue and the call returns 0.
-  For waits that reject a user signal, the kernel retries its own signals
-  until the wait completes. These owed signals stay out of `rt_sigpending`
+- Caught user signals sent during other uninterruptible waits stay
+  pending on the process or named thread until a delivery point. They
+  leave the wait armed and return success on enqueue. SIGCONT and stop
+  signals still discard opposing signals at generation and SIGCONT
+  continues the process. For an uninterruptible target the kernel can
+  retry its own signals until the wait completes. These owed signals stay out of `rt_sigpending`
   and survive exec only within the same personality. Each housekeeping
   pass retries at most eight signals, resuming at the next process slot
   and signal number so a blocked prefix cannot starve later recipients.

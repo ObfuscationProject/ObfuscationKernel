@@ -415,6 +415,15 @@ public:
         return connection_handle(i);
     }
 
+    void configure_output(Handle handle, bool cork, bool quick, u32 timeout, KeepAlive keep, bool flush)
+    {
+        if (auto* slot = connection(handle))
+        {
+            slot->core->configure_output(cork, quick, timeout, keep, flush);
+            schedule(handle.slot);
+        }
+    }
+
     Status set_buffer(Handle handle, bool send, u32 size)
     requires dynamic
     {

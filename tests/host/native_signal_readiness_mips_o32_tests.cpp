@@ -257,6 +257,7 @@ int main()
     for (auto [kind, gate] : {
              std::pair{cpu::CaptureKind::syscall_normalized, n::MipsO32HandlerGate::proceed},
              std::pair{cpu::CaptureKind::interrupted_non_bd, n::MipsO32HandlerGate::proceed},
+             std::pair{cpu::CaptureKind::synchronous, n::MipsO32HandlerGate::proceed},
              std::pair{cpu::CaptureKind::interrupted_bd, n::MipsO32HandlerGate::defer_handler},
          })
     {

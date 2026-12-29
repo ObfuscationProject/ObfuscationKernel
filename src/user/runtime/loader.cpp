@@ -725,6 +725,7 @@ struct Image
         frame = other.frame;
         memory = std::move(other.memory);
         program_break = other.program_break;
+        vectors = other.vectors;
         stack_begin = other.stack_begin;
         stack_end = other.stack_end;
     }
@@ -769,6 +770,7 @@ struct Image
     sched::MemoryMap memory{&page_pool};
     uptr program_break{hw::user_begin};
     uptr stack_begin{}, stack_end{};
+    sched::ExecVectors vectors{};
 };
 
 namespace
@@ -1450,6 +1452,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return fail(status);
         }
+        image.vectors.environment = string;
         for (usize i = 0; i < args.envc(); string += args.envp(i).size() + 1, ++i)
         {
             if (auto status = word(string); !status.ok())
@@ -1461,6 +1464,10 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return fail(status);
         }
+        image.vectors.environment_bytes = string - image.vectors.environment;
+        static_assert(auxv_capacity <= std::tuple_size_v<decltype(image.vectors.auxiliary)>);
+        image.vectors.auxiliary_bytes = auxv_bytes;
+        copy_bytes(image.vectors.auxiliary.data(), auxv.data(), auxv_bytes);
         if (auto status = store(image.pages, cursor, auxv.data(), auxv_bytes); !status.ok())
         {
             return fail(status);
@@ -1673,6 +1680,7 @@ Status install(
     sched::publish_native_space(resources, image.space);
     resources.program_break_base = image.program_break;
     resources.program_break = image.program_break;
+    resources.vectors = image.vectors;
     resources.stack_begin = image.stack_begin;
     resources.stack_end = image.stack_end;
     resources.program_break_limit = stack_floor(resources) - stack_gap;

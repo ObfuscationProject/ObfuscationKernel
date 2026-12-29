@@ -200,6 +200,7 @@ struct ThreadControlBlock
     FixedString<max_command_name> name{};
     bool named{false};
     bool no_new_privs{};
+    u8 parent_death_signal{};
     arch::CpuContext context{};
     arch::execution::UserFrame native_frame{};
     bool native_active{false};
@@ -338,9 +339,15 @@ public:
         return has_execed_;
     }
 
-    void set_parent(ProcessId parent)
+    void set_parent(ProcessId parent, ThreadId creator = 0)
     {
         parent_pid_ = parent;
+        parent_thread_ = creator;
+    }
+
+    [[nodiscard]] ThreadId parent_thread() const
+    {
+        return parent_thread_;
     }
 
     void set_exit_code(i32 code)
@@ -844,6 +851,7 @@ private:
     ProcessId pid_{0};
     u32 console_epoch_{}; // Only the scheduler may issue or inherit membership.
     ProcessId parent_pid_{0};
+    ThreadId parent_thread_{};
     ProcessGroup group_{};
     Session session_{};
     bool ctty_detached_{}; // TIOCNOTTY by a non-leader (S8); fork inherits, setsid clears.
@@ -1881,7 +1889,8 @@ public:
     );
     // Diagnostic collection has the same serialized ownership boundary as fd close.
     Status collect_unix_rights();
-    Result<usize> read_pipe(u16 pipe, std::span<std::byte> out, bool nonblocking = false);
+    Result<usize> read_pipe(u16 pipe, std::span<std::byte> out, bool nonblocking = false, bool reserve = false);
+    void finish_splice(u16 pipe, usize consumed);
     Result<usize> write_pipe(
         u16 pipe,
         std::span<const std::byte> in,

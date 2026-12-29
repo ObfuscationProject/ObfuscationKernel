@@ -1109,6 +1109,18 @@ void socket_options(Kernel& kernel, bool linux, u16 port)
     }
     else
     {
+        expect(read(6, 4) == 7200 && read(6, 5) == 75 && read(6, 6) == 9);
+        expect(set_option(kernel, group, f, 6, 6, 128) == -22 && set_option(kernel, group, f, 6, 4, 0) == -22);
+        for (u32 option : {3u, 4u, 5u, 6u, 12u, 18u})
+        {
+            const u32 value = option == 18 ? 1200 : 1;
+            expect(set_option(kernel, group, f, 6, option, value) == 0 && read(6, option) == value);
+        }
+        expect(set_option(kernel, group, f, 6, 18, -1) == -22 && read(6, 18) == 1200);
+        expect(set_option(kernel, group, f, 6, 11, 1) == -92);
+        const auto info = option_call(kernel, group, f, 6, 11, 256);
+        expect(info.result == 0 && info.length == 104 && (info.value & 255) == 7);
+        expect(option_call(kernel, group, f, 6, 11, 1).length == 1);
         // Flags are booleans. Buffer sizes are in whole pages.
         expect(
             set_option(kernel, group, f, OK_SOL_SOCKET, OK_SO_REUSEADDR, 1) == 0
@@ -1156,6 +1168,10 @@ void socket_options(Kernel& kernel, bool linux, u16 port)
     expect(invoke(kernel, group, 49, {static_cast<uptr>(fd), address_pointer, 16}) == 0);
     expect(invoke(kernel, group, 50, {static_cast<uptr>(fd), 2}) == 0);
     expect(read(OK_SOL_SOCKET, OK_SO_ACCEPTCONN) == 1);
+    if (linux)
+    {
+        expect((read(6, 11) & 255) == 10);
+    }
     expect(invoke(kernel, group, 3, {static_cast<uptr>(fd)}) == 0);
     retire(kernel, group);
 }

@@ -160,7 +160,22 @@ struct Model
                     }
                 }
                 return false;
-            }
+            },
+            .detail = [](void*, u64, fs::ProcDetail kind, fs::ProcText& text) -> Status
+            {
+                text.put("record ").number(static_cast<u8>(kind));
+                return {};
+            },
+            .random = [](void*, std::span<std::byte> bytes) -> Result<usize>
+            {
+                static u8 seed = 0;
+                for (auto& b : bytes)
+                {
+                    b = static_cast<std::byte>(++seed);
+                }
+                return bytes.size();
+            },
+            .machine = "test"
         };
     }
 };
@@ -248,7 +263,7 @@ void tree()
     {
         CHECK(!at(constant, name));
     }
-    for (const auto name : {"environ", "maps", "mem", "cwd", "root"})
+    for (const auto name : {"mem", "cwd", "root"})
     {
         CHECK(!at(constant, "1", name));
     }
@@ -257,11 +272,25 @@ void tree()
     CHECK(at(constant, "42")->lookup("..") == &constant.root() && constant.root().lookup("..") == &constant.root());
     auto listing = constant.root().list();
     CHECK(
-        listing && listing.value().count == 9 && listing.value().entries[6].name.view() == "1"
-        && listing.value().entries[7].name.view() == "7" && listing.value().entries[8].name.view() == "42"
-        && listing.value().entries[8].metadata.uid == 1000
+        listing && listing.value().count == 11 && listing.value().entries[8].name.view() == "1"
+        && listing.value().entries[9].name.view() == "7" && listing.value().entries[10].name.view() == "42"
+        && listing.value().entries[10].metadata.uid == 1000
     );
-    CHECK(at(constant, "42")->list().value().count == 8);
+    CHECK(at(constant, "42")->list().value().count == 13);
+    CHECK(has(text(at(constant, "cpuinfo")), "processor\t: 2"));
+    auto* sys = at(constant, "sys");
+    CHECK(sys && sys->list().value().count == 2);
+    auto* random = sys->lookup("kernel")->lookup("random");
+    CHECK(random && random->lookup("..") == sys->lookup("kernel"));
+    CHECK(text(random->lookup("uuid")) != text(random->lookup("uuid")));
+    auto id = text(random->lookup("boot_id"));
+    CHECK(id.size() == 37 && id[14] == '4' && id == text(random->lookup("boot_id")));
+    CHECK(text(sys->lookup("vm")->lookup("overcommit_memory")) == "0\n");
+    unsigned index = 0;
+    for (const auto name : {"maps", "limits", "environ", "auxv", "mountinfo"})
+    {
+        CHECK(text(at(constant, "42", name)) == "record " + std::to_string(index++));
+    }
     auto* exe = at(constant, "1", "exe");
     std::array<std::byte, 4> bytes{};
     CHECK(

@@ -467,6 +467,7 @@ int main()
             CHECK(f.store.info(handle).value().seals == 6);
             CHECK(f.store.release_alias(frame));
             CHECK(f.store.add_seals(handle, 8 | 16).code() == StatusCode::unsupported);
+            CHECK(f.store.add_linux_seals(handle, 8 | 0x80000000u).code() == StatusCode::unsupported);
             CHECK(f.store.info(handle).value().seals == 6);
             CHECK(f.store.add_seals(handle, 8));
             CHECK(f.store.check_write(handle, 1).code() == StatusCode::permission);

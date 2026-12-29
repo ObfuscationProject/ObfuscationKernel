@@ -38,6 +38,9 @@ struct TcpSocketOptions
 {
     bool reuse_address{}, keep_alive{}, no_delay{}, reuse_port{};
     u64 send_timeout_us{}, receive_timeout_us{};
+    bool cork{}, quick_ack{};
+    u32 user_timeout_ms{};
+    tcp::KeepAlive keep{};
     friend constexpr bool operator==(const TcpSocketOptions&, const TcpSocketOptions&) = default;
 };
 
@@ -352,6 +355,7 @@ public:
             return endpoint.status();
         }
         entry->endpoint = endpoint.value();
+        apply_output(*entry);
         entry->state = TcpSocketState::connecting;
         return {};
     }
@@ -457,7 +461,9 @@ public:
         {
             return Status::invalid_argument("TCP reuse group is fixed at bind");
         }
+        const bool flush = options.no_delay && !entry->options.no_delay;
         entry->options = options;
+        apply_output(*entry, flush);
         return {};
     }
 
@@ -489,6 +495,7 @@ public:
         const auto stream = allocate(selected.value(), state.value().local, accepted.value());
         streams_[stream.slot].state = TcpSocketState::connected;
         streams_[stream.slot].options = options;
+        apply_output(streams_[stream.slot]);
         return stream;
     }
 
@@ -571,6 +578,7 @@ public:
         entry.state = TcpSocketState::connected;
         entry.automatic = false;
         entry.options = find(reservation.listener)->options;
+        apply_output(entry);
         return reservation.stream;
     }
 
@@ -812,6 +820,23 @@ private:
         entry.automatic = false;
         entry.options = {};
         return {identity_, entry.generation, static_cast<u32>(slot)};
+    }
+
+    void apply_output(const auto& entry, bool flush = false)
+    {
+        if (entry.endpoint && entry.endpoint->kind != tcp::HandleKind::listener)
+        {
+            auto keep = entry.options.keep;
+            keep.enabled = entry.options.keep_alive;
+            table_.configure_output(
+                *entry.endpoint,
+                entry.options.cork,
+                entry.options.quick_ack,
+                entry.options.user_timeout_ms,
+                keep,
+                flush
+            );
+        }
     }
 
     Table table_;

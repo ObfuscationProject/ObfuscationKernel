@@ -907,9 +907,10 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
             return JobSignalOutcome::accepted;
         }
         const bool acted = !request.replay && (signal == numbering.cont || job::stop_family(numbering, signal));
-        if (!acted && !request.broadcast && !(init && default_action))
+        // User signals stay pending until the uninterruptible operation completes.
+        if (request.kernel && !acted && !request.broadcast && !(init && default_action))
         {
-            return request.kernel ? JobSignalOutcome::retry : JobSignalOutcome::refused;
+            return JobSignalOutcome::retry;
         }
     }
     return jobctl_enqueue(kernel, *state, recipient, request.directed ? named : nullptr, request.info);
@@ -1032,18 +1033,44 @@ void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, c
 }
 
 bool private_jobctl_admit_blocked(
-    Kernel& kernel,
+    Kernel&,
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target,
-    i32 signal,
-    const sched::SchedulerState::WaitSnapshot& wait
+    i32,
+    const sched::SchedulerState::WaitSnapshot&
 )
 {
-    const SignalHold signal_hold; // Signal state (WP7b).
-    const auto& numbering = jobctl_numbering(recipient);
-    const auto value = static_cast<u32>(signal);
-    return recipient.job_control().stopped || value == numbering.kill || value == numbering.cont
-           || job::stop_family(numbering, value) || private_wait_interruptible(kernel, recipient, target, wait);
+    return target.owner == recipient.pid() && target.native_active;
+}
+
+void notify_parent_death(Kernel& kernel, const sched::ProcessControlBlock& parent, sched::ThreadId tid)
+{
+    const SignalHold signals;
+    const TaskTableLookup table{kernel.scheduler().task_table_lock()};
+    for (const auto pid : parent.children())
+    {
+        auto* child = kernel.scheduler().find(pid);
+        if (!child || child->departed() || !child->parent_thread() || (tid && child->parent_thread() != tid))
+        {
+            continue;
+        }
+        child->set_parent(parent.pid());
+        if (child->resources().personality != Personality::linux)
+        {
+            continue;
+        }
+        for (auto& thread : child->thread_records())
+        {
+            if (const auto signal = thread.parent_death_signal)
+            {
+                static_cast<void>(private_generate_signal(
+                    kernel,
+                    *child,
+                    {{signal, 0, static_cast<u32>(parent.pid()), parent.credentials().uid}}
+                ));
+            }
+        }
+    }
 }
 
 KernelSignalSend send_kernel_process_signal(

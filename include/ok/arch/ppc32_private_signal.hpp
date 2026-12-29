@@ -260,6 +260,17 @@ struct Diagnostics
             d.dsisr = 0;
             d.validity = dar_valid | dsisr_valid;
             break;
+        case 5:
+            if (t.kind != TrapKind::exception)
+            {
+                return {};
+            }
+            d.event = Event::data_fault;
+            d.trap = 0x600;
+            d.dar = d.raw_dear;
+            d.dsisr = d.raw_esr;
+            d.validity = dar_valid | dsisr_valid;
+            break;
         case 6:
             if (t.kind != TrapKind::exception)
             {

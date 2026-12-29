@@ -1867,7 +1867,8 @@ public:
         usize offset,
         fs::Node* source,
         usize file_size,
-        bool named = false
+        bool named = false,
+        bool sealed_readonly = false
     )
     {
 #ifndef OK_KERNEL_FREESTANDING
@@ -1902,6 +1903,10 @@ public:
                 else
                 {
                     status = pages_.push_back({mapping_offset, frame.value().address, flags}, frame.value());
+                    if (status)
+                    {
+                        pages_[pages_.size() - 1].sealed_readonly = sealed_readonly;
+                    }
                     if (!status)
                     {
                         static_cast<void>(shared_files.release_alias(frame.value()));
@@ -2919,6 +2924,7 @@ Result<uptr> native_mmap(
     auto& resources = caller.vm();
     const MappedRetirement retired_files{resources};
     std::optional<ShmGate::Guard> mappings;
+    bool sealed_readonly = false;
     if (shared_file)
     {
         auto info = shared_files.info(shared_file);
@@ -2926,6 +2932,7 @@ Result<uptr> native_mmap(
         {
             return info.status();
         }
+        sealed_readonly = info.value().seals & SharedMemoryFiles::seal_future_write;
         if (info.value().named)
         {
             mappings.emplace(shm_gate);
@@ -3209,7 +3216,8 @@ Result<uptr> native_mmap(
                                            offset,
                                            source,
                                            file_size,
-                                           mappings.has_value()
+                                           mappings.has_value(),
+                                           sealed_readonly
                                        );
         !status)
     {
@@ -3574,7 +3582,7 @@ Status native_mprotect(sched::ProcessResources& caller, uptr address, usize leng
         {
             return Status::fault("native protection lost exact frame authority");
         }
-        if ((page.shm & shm_readonly) && (protection & posix::prot_WRITE))
+        if (((page.shm & shm_readonly) || page.sealed_readonly) && (protection & posix::prot_WRITE))
         {
             return Status::denied("read-only shared mapping cannot gain write access");
         }
@@ -3876,7 +3884,7 @@ Result<uptr> native_mremap(
     // What the old range is, from the records now (mm held for the read).
     struct Kind
     {
-        bool shared_anonymous{};
+        bool shared_anonymous{}, sealed_readonly{};
         SharedFileHandle file{};
         usize next_page{}, file_size{};
         u8 flags{};
@@ -3911,6 +3919,7 @@ Result<uptr> native_mremap(
             {
                 return Status::unsupported("mremap cannot extend a named or ordinary file mapping");
             }
+            kind.sealed_readonly |= page->sealed_readonly;
             auto located = shared_files.file_page(*frame);
             if (first)
             {
@@ -4005,7 +4014,9 @@ Result<uptr> native_mremap(
                                       kind.file,
                                       kind.next_page * hw::page_size,
                                       nullptr,
-                                      kind.file_size
+                                      kind.file_size,
+                                      false,
+                                      kind.sealed_readonly
                                   )
                                 : staged.defer(added, kind.flags, kind.shared_anonymous);
         !status)
@@ -4209,6 +4220,7 @@ i64 fork_process(
 {
     // A vfork-style clone's child stack (linux_vfork), taken before any
     // failure path so that it never outlives this call.
+    const auto attributes = linux_bootstrap::take_fork_attributes();
     const uptr vfork_stack = linux_bootstrap::take_vfork_stack();
     const bool vfork = linux_bootstrap::take_vfork_request();
     constexpr bool share = copy_on_write_fork;
@@ -4322,6 +4334,7 @@ i64 fork_process(
                 return status;
             }
         }
+        child->resources().vectors = parent.vectors;
         child->resources().stack_begin = parent.stack_begin;
         child->resources().stack_end = parent.stack_end;
         auto& pages = child->resources().native_pages;
@@ -4462,6 +4475,7 @@ i64 fork_process(
                 writes.add(first);
             }
             pages[pages.size() - 1].private_anonymous = page.private_anonymous;
+            pages[pages.size() - 1].sealed_readonly = page.sealed_readonly;
             if (page.shm)
             {
                 auto& copy = pages[pages.size() - 1];
@@ -4549,6 +4563,26 @@ i64 fork_process(
         rollback();
         return error(areas_copied);
     }
+    // Reserve after copying the file table so the child cannot inherit its pidfd.
+    std::optional<sched::DescriptorReservation> pidfd;
+    if (attributes.pidfd)
+    {
+        auto reserved = kernel.scheduler().prepare_descriptor(pid);
+        if (!reserved)
+        {
+            rollback();
+            return error(reserved.status());
+        }
+        pidfd.emplace(std::move(reserved.value()));
+        const i32 fd = pidfd->descriptor();
+        if (!uaccess::copy_to_user(process->resources().vm().native_space, attributes.pidfd_address, &fd, sizeof(fd)))
+        {
+            rollback();
+            return -14;
+        }
+    }
+    child->leader().tls.set_tid_address = attributes.set_tid ? attributes.child_tid : 0;
+    child->leader().tls.clear_tid_address = attributes.clear_tid ? attributes.child_tid : 0;
     if (vfork_stack)
     {
         lu::NativeBridge<lu::configured_native_profile()>::set_stack_pointer(child->leader().native_frame, vfork_stack);
@@ -4563,7 +4597,7 @@ i64 fork_process(
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     // Keep the hidden signal owner reserved through publication or rollback.
     const SignalHold signal_hold;
-    if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid); !status)
+    if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid, attributes.clear_handlers); !status)
     {
         rollback();
         return error(status);
@@ -4593,6 +4627,10 @@ i64 fork_process(
         }
         complete = false;
         return 0;
+    }
+    if (pidfd)
+    {
+        pidfd->publish_pidfd(static_cast<u32>(child_pid));
     }
     return static_cast<i64>(child_pid);
 }

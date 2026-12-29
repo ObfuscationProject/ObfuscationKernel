@@ -92,6 +92,30 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     const auto start = static_cast<u64>(arena);
     CHECK(call(map, {start, size, 0, map_flags | 0x100000, 0, 0}) == -17);
     CHECK(call(O::mprotect, {start, 0, 1}) == 0 && call(O::mprotect, {start + 1, 0, 1}) == -22);
+    {
+        auto source = kernel_proc_source(kernel);
+        static fs::FileBuffer buffer;
+        auto read = [&](fs::ProcDetail item)
+        {
+            buffer.size = 0;
+            fs::ProcText text(buffer, 0, 4096);
+            CHECK(source.detail(source.context, pid, item, text));
+            return std::string_view(reinterpret_cast<const char*>(buffer.data.data()), buffer.size);
+        };
+        CHECK(read(fs::ProcDetail::limits).find("Max open files") != std::string_view::npos);
+        CHECK(read(fs::ProcDetail::maps).find("---p") != std::string_view::npos);
+        CHECK(read(fs::ProcDetail::mountinfo).starts_with("0 0 0:0 / / rw - ramfs "));
+        auto& v = process.resources().vectors;
+        const auto saved = v;
+        v.environment = input;
+        v.environment_bytes = 4;
+        std::memcpy(bytes(input, 4).data(), "A=B", 4);
+        CHECK(read(fs::ProcDetail::environ) == std::string_view("A=B", 4));
+        v.auxiliary_bytes = 1;
+        v.auxiliary[0] = 42;
+        CHECK(read(fs::ProcDetail::auxv) == "*");
+        v = saved;
+    }
     CHECK(call(O::munmap, {start, size}) == 0);
     CHECK(call(O::clone, {0x50f00 | 0x20000}) == -22);
     CHECK(call(O::clone, {0x50f00 | 0x20000000}) == -22);
@@ -124,6 +148,23 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     CHECK(call(O::clone, {mips ? 18u : 17u}) == -11);
     CHECK(call(O::clone, {user::linux_bootstrap::clone_flags::shared_group}) == -11);
     CHECK(call(O::clone, {0x50f00}) == -11); // Go's raw clone reaches task admission.
+    {
+        auto clone3 = [&](u64 count) { return model.locked(raw(lu::LinuxNumbers<P>::clone3, {input, count})); };
+        std::memset(bytes(input, 96).data(), 0, 96);
+        CHECK(clone3(63) == -22 && clone3(4097) == -7);
+        put(input + 88, 1, 8);
+        CHECK(clone3(96) == -7);
+        put(input, 0x50f00, 8);
+        put(input + 40, stack, 8);
+        CHECK(clone3(88) == -22);
+        put(input + 48, 128, 8);
+        CHECK(clone3(88) == -11);
+        put(input, 0x411100, 8);
+        CHECK(clone3(88) == -22);
+        put(input, 0x4100, 8);
+        put(input + 32, mips ? 18 : 17, 8);
+        CHECK(clone3(64) == -11);
+    }
     CHECK(call(O::execve, {0, 0, 0}) == -11);
     CHECK(call(O::execveat, {0, 0, 0, 0, 0}) == -11);
     put(record, 1, 8);
@@ -143,6 +184,9 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     CHECK(!proc.task(proc.context, pid, pid, current));
     CHECK(!scheduler.exceeds_nproc(process, true));
 
+    CHECK(call(O::prctl, {1, ~0u}) == -22);
+    CHECK(!call(O::prctl, {1, 10}) && !call(O::prctl, {2, output}) && get(output, 4) == 10);
+    CHECK(call(O::prctl, {2, 1}) == -14 && !call(O::prctl, {1, 0}));
     const auto flags = t.no_new_privs;
     CHECK(!call(O::prctl, {39}));
     CHECK(call(O::prctl, {38, 1, 0, 0, 1}) == -22);
@@ -207,6 +251,47 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     CHECK(call(O::faccessat2, {fd, record, 0, 0x8000}) == -22);
     CHECK(call(O::renameat2, {0, record, 0, record, 2}) == -22);
     CHECK(call(O::renameat2, {0, record, 0, record, 4}) == -22);
+    {
+        constexpr auto control = C::syscall_number(O::fcntl64) ? O::fcntl64 : O::fcntl;
+        constexpr usize owner = P == lu::Profile::i386 ? 20 : 24;
+        std::memset(bytes(record, 32).data(), 0, 32);
+        put(record, 1, 2);
+        put(record + owner, 1, 4);
+        CHECK(call(control, {fd, 37, record}) == -22);
+        put(record + owner, 0, 4);
+        auto held = service.open("/program-call", posix::o_RDWR, 0);
+        CHECK(held && !call(control, {static_cast<u64>(held.value()), 38, record}));
+        auto dup = service.duplicate(held.value());
+        CHECK(dup && service.close(held.value()));
+        CHECK(call(control, {fd, 37, record}) == -11);
+        CHECK(!call(control, {fd, 36, record}) && get(record + owner, 4) == 0xffffffff);
+        CHECK(service.close(dup.value()));
+        put(record + owner, 0, 4);
+        CHECK(!call(control, {fd, 36, record}) && get(record, 2) == 2);
+    }
+    {
+        auto pipe = service.pipe();
+        CHECK(pipe);
+        const u64 reader = pipe.value()[0], writer = pipe.value()[1];
+        auto splice = [&](u64 from, u64 off, u64 to, u64 at, u64 flags = 2)
+        { return model.locked(raw(lu::LinuxNumbers<P>::splice, {from, off, to, at, 4, flags})); };
+        CHECK(splice(reader, record, fd, 0) == -29 && splice(fd, 0, writer, record) == -29);
+        CHECK(splice(fd, 0, fd, 0) == -22 && splice(reader, 0, fd, 0, 16) == -22);
+        CHECK(splice(reader, 0, fd, 0) == -11);
+        put(input, 0x41424344, 4);
+        CHECK(service.pwrite(fd, std::as_bytes(bytes(input, 4)), 0).value() == 4);
+        put(record, 0, 8);
+        CHECK(splice(fd, record, writer, 0, 15) == 4 && get(record, 8) == 4);
+        CHECK(splice(reader, 0, fd, record) == 4 && get(record, 8) == 8);
+        CHECK(
+            service.pread(fd, std::as_writable_bytes(bytes(output, 4)), 4).value() == 4 && get(output, 4) == 0x41424344
+        );
+        CHECK(service.close(reader) && service.close(writer));
+        CHECK(service.fallocate(fd, 17, 1, 2));
+        CHECK(
+            service.pread(fd, std::as_writable_bytes(bytes(output, 4)), 0).value() == 4 && get(output, 4) == 0x41000044
+        );
+    }
     CHECK(model.locked(raw(close_range, {fd + 1, fd, 0})) == -22);
     CHECK(model.locked(raw(close_range, {fd, ~0u, 8})) == -22);
     CHECK(model.locked(raw(close_range, {fd, ~0u, 4})) == 0 && process.fd_table().entry(fd)->close_on_exec);
@@ -231,6 +316,10 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     CHECK(call(O::copy_file_range, {shared_fd, record, shared_fd, record + 8, 4, 0}) == -22);
     put(record + 8, 4, 8);
     CHECK(call(O::copy_file_range, {shared_fd, record, shared_fd, record + 8, 8, 0}) == 4);
+    CHECK(service.fallocate(memfd, 3, 1, 2));
+    CHECK(
+        service.pread(memfd, std::as_writable_bytes(bytes(output, 4)), 0).value() == 4 && get(output, 4) == 0x78000078
+    );
     CHECK(get(record, 8) == 4 && get(record + 8, 8) == 8 && service.close(memfd));
     CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, 4})) == -95);
     CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, 0x18})) == -22);
@@ -283,9 +372,9 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
 
     constexpr usize profile = static_cast<usize>(P);
     const auto supports = native::TcpImmediateRuntime::supports<P>;
-    for (auto option : {4u, 5u, 6u, 12u, 18u})
+    for (auto option : {3u, 4u, 5u, 6u, 11u, 12u, 18u})
     {
-        CHECK(!supports(6, 6, option));
+        CHECK(supports(6, 6, option));
     }
     for (auto protocol : {6u, 17u})
     {

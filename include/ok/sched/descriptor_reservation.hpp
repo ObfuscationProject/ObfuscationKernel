@@ -40,6 +40,12 @@ public:
     [[nodiscard]] Status validate() const;
     [[nodiscard]] Status cancel();
 
+    // The embryo has been published and the parent already has the number.
+    void publish_pidfd(u32 target)
+    {
+        publish_checked({.pid_target = target}, true);
+    }
+
 private:
     friend class SchedulerState;
     friend class PreparedPtyPair;

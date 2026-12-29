@@ -69,7 +69,7 @@ class SharedMemoryFiles final : private NonCopyable
 public:
     static constexpr usize max_files = usize{1} << 16;
     static constexpr usize page_size = NativePagePool::page_size;
-    static constexpr u32 seal_seal = 1, seal_shrink = 2, seal_grow = 4, seal_write = 8;
+    static constexpr u32 seal_seal = 1, seal_shrink = 2, seal_grow = 4, seal_write = 8, seal_future_write = 16;
     static constexpr u32 supported_seals = seal_seal | seal_shrink | seal_grow | seal_write;
 
     class Reservation final
@@ -365,6 +365,15 @@ public:
 
     Status add_seals(SharedFileHandle handle, u32 seals)
     {
+        if (seals & ~supported_seals)
+        {
+            return Status::unsupported("native seal is not admitted");
+        }
+        return add_linux_seals(handle, seals);
+    }
+
+    Status add_linux_seals(SharedFileHandle handle, u32 seals)
+    {
         return settled(
             *this,
             handle,
@@ -374,7 +383,7 @@ public:
                 {
                     return Status::bad_descriptor("shared file handle is foreign or stale");
                 }
-                if (seals & ~supported_seals)
+                if (seals & ~(supported_seals | seal_future_write))
                 {
                     return Status::unsupported("shared file seal is not admitted");
                 }
@@ -439,13 +448,51 @@ public:
         return resize(handle, size);
     }
 
+    Status punch(SharedFileHandle handle, usize start, usize end)
+    {
+        return settled(
+            *this,
+            handle,
+            [&](File* file) -> Status
+            {
+                if (auto allowed = check_write_locked(handle, end - start); !allowed)
+                {
+                    return allowed;
+                }
+                // Pages may be mapped. Keep their identity and zero the visible range.
+                if (end > file->size)
+                {
+                    end = file->size;
+                }
+                if (start >= end)
+                {
+                    return {};
+                }
+                if (auto valid = check_frames(file->frames, start, end - start); !valid)
+                {
+                    return valid;
+                }
+                while (start < end)
+                {
+                    const usize offset = start % page_size;
+                    const usize n = end - start < page_size - offset ? end - start : page_size - offset;
+                    auto* bytes = reinterpret_cast<std::byte*>(file->frames[start / page_size].address);
+                    bulk::zero_shared(bytes + offset, n);
+                    start += n;
+                }
+                return {};
+            }
+        );
+    }
+
     Status allocate_to(SharedFileHandle handle, usize end, bool keep)
     {
         return change_size(
             handle,
             [=](const File& file) -> Result<usize>
             {
-                if ((file.seals & seal_write) || (!keep && end > file.size && (file.seals & seal_grow)))
+                if ((file.seals & (seal_write | seal_future_write))
+                    || (!keep && end > file.size && (file.seals & seal_grow)))
                 {
                     return Status::permission("shared file is sealed");
                 }
@@ -1087,7 +1134,7 @@ private:
         }
         // Linux zero-length writes are no-ops even with WRITE sealing; preserve
         // the canonical open-description offset as well as every file byte.
-        if (count && (file->seals & seal_write))
+        if (count && (file->seals & (seal_write | seal_future_write)))
         {
             return Status::permission("shared file contents are write sealed");
         }

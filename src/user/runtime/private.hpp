@@ -2172,7 +2172,13 @@ void private_signal_retire(sched::ProcessId pid);
 PrivateSignalQueue* private_signal_queue(const sched::ThreadControlBlock& thread);
 void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, memory::KernelEntryStackHandle lease);
 sched::SignalAltstack* private_signal_altstack(const sched::ThreadControlBlock& thread);
-Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::ThreadId caller, sched::ProcessId child);
+Status private_signal_fork(
+    Kernel& kernel,
+    sched::ProcessId parent,
+    sched::ThreadId caller,
+    sched::ProcessId child,
+    bool clear_handlers = false
+);
 void private_signal_exec_pending(sched::ProcessControlBlock&, PrivateSignalQueue*, sched::SignalAltstack);
 void private_signal_exec_commit(Kernel&, sched::ProcessControlBlock&);
 
@@ -2194,7 +2200,8 @@ bool private_signal_deliver(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    bool defer_exit = false
+    bool defer_exit = false,
+    const sched::PendingSignalInfo* fault = nullptr
 );
 bool private_sleep_signal_ready(
     Kernel& kernel,
@@ -2608,8 +2615,8 @@ bool private_fork_stop(
     sched::ThreadControlBlock& thread,
     bool& complete
 );
-// tkill/tgkill admission of a blocked target: job-control signals and stopped
-// targets reach the generation core without interrupting the wait.
+void notify_parent_death(Kernel& kernel, const sched::ProcessControlBlock& parent, sched::ThreadId tid = 0);
+// Generation can queue a signal without completing the receiving wait.
 bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,
@@ -3585,6 +3592,13 @@ private:
         protocol,
         domain,
         no_delay,
+        cork,
+        keep_idle,
+        keep_interval,
+        keep_count,
+        quick_ack,
+        user_timeout,
+        tcp_info,
         broadcast,
         bind_device
     };
@@ -3653,6 +3667,26 @@ private:
         }
         if (level == protocol)
         {
+            if (request.linux && protocol == OK_IPPROTO_TCP)
+            {
+                switch (option)
+                {
+                    case 3:
+                        return {OptionLevel::known, SocketOption::cork};
+                    case 4:
+                        return {OptionLevel::known, SocketOption::keep_idle};
+                    case 5:
+                        return {OptionLevel::known, SocketOption::keep_interval};
+                    case 6:
+                        return {OptionLevel::known, SocketOption::keep_count};
+                    case 11:
+                        return {OptionLevel::known, SocketOption::tcp_info};
+                    case 12:
+                        return {OptionLevel::known, SocketOption::quick_ack};
+                    case 18:
+                        return {OptionLevel::known, SocketOption::user_timeout};
+                }
+            }
             return {
                 OptionLevel::known,
                 protocol == OK_IPPROTO_TCP && option == (request.linux ? lu::tcp_nodelay : OK_TCP_NODELAY)
@@ -3728,14 +3762,25 @@ private:
         u32& semantic_error
     )
     {
+        std::array<std::byte, 16> bytes{};
+        Timeout::encode(std::span{bytes}.first(size), micros);
+        return option_bytes(access, request, std::span{bytes}.first(size), semantic_error);
+    }
+
+    static Result<usize> option_bytes(
+        Access& access,
+        const Request& request,
+        std::span<const std::byte> bytes,
+        u32& semantic_error
+    )
+    {
         const auto& a = request.arguments;
+        const usize size = bytes.size();
         auto length = socket_option_length(access, request, semantic_error);
         if (!length)
         {
             return length.status();
         }
-        std::array<std::byte, 16> bytes{};
-        Timeout::encode(std::span{bytes}.first(size), micros);
         const auto copied = static_cast<usize>(length.value()) < size ? static_cast<usize>(length.value()) : size;
         if (copied)
         {
@@ -4975,6 +5020,51 @@ private:
                     return stream.status();
                 }
                 const auto& current = stream.value();
+                if (option_name(request, OK_IPPROTO_TCP, current.family).option == SocketOption::tcp_info)
+                {
+                    // Return the common prefix ending at tcpi_total_retrans.
+                    std::array<u8, 104> bytes{};
+                    bytes[0] = 7;
+                    if (current.endpoint && current.endpoint->kind == net::tcp::HandleKind::listener)
+                    {
+                        bytes[0] = 10;
+                    }
+                    else if (current.endpoint)
+                    {
+                        const auto protocol = service.endpoints().state(*current.endpoint);
+                        if (!protocol)
+                        {
+                            return protocol.status();
+                        }
+                        const auto& s = protocol.value().transport;
+                        constexpr u8 states[] = {7, 10, 2, 3, 1, 4, 5, 8, 11, 9, 6};
+                        bytes[0] = states[static_cast<usize>(s.state)];
+                        bytes[2] = s.retransmissions;
+                        bytes[3] = s.probes;
+                        auto store = [&](usize index, u32 value)
+                        {
+                            lu::UnixPathCodec<lu::configured_native_profile()>::store(
+                                std::span{bytes}.subspan(index, 4),
+                                value
+                            );
+                        };
+                        store(8, s.rto_ms * 1000);
+                        store(16, s.send_mss);
+                        store(20, s.local_mss);
+                        if (s.send_mss)
+                        {
+                            store(24, (s.in_flight + s.send_mss - 1) / s.send_mss);
+                            store(76, s.slow_start_threshold / s.send_mss);
+                            store(80, s.congestion_window / s.send_mss);
+                        }
+                        store(68, s.rtt_us);
+                        store(72, s.variance_us);
+                        store(84, s.local_mss);
+                        store(96, s.receive_window);
+                        store(100, s.total_retransmissions);
+                    }
+                    return option_bytes(access, request, std::as_bytes(std::span{bytes}), semantic_error);
+                }
                 if (const auto size = request.linux ? Timeout::size(a[1], a[2]) : 0)
                 {
                     return get_timeout(
@@ -5014,6 +5104,20 @@ private:
                                 return u32{current.options.keep_alive};
                             case SocketOption::no_delay:
                                 return u32{current.options.no_delay};
+                            case SocketOption::cork:
+                                return u32{current.options.cork};
+                            case SocketOption::keep_idle:
+                                return u32{current.options.keep.idle};
+                            case SocketOption::keep_interval:
+                                return u32{current.options.keep.interval};
+                            case SocketOption::keep_count:
+                                return u32{current.options.keep.count};
+                            case SocketOption::quick_ack:
+                                return u32{current.options.quick_ack};
+                            case SocketOption::user_timeout:
+                                return current.options.user_timeout_ms;
+                            case SocketOption::tcp_info:
+                                break;
                             case SocketOption::send_buffer:
                                 return service.buffer_size(handle, true);
                             case SocketOption::receive_buffer:
@@ -5111,6 +5215,41 @@ private:
                         break;
                     case SocketOption::no_delay:
                         options.no_delay = value != 0;
+                        break;
+                    case SocketOption::cork:
+                        options.cork = value != 0;
+                        break;
+                    case SocketOption::keep_idle:
+                    case SocketOption::keep_interval:
+                    case SocketOption::keep_count:
+                        if (value <= 0 || value > (name.option == SocketOption::keep_count ? 127 : 32767))
+                        {
+                            semantic_error = 22;
+                            return Status::fault();
+                        }
+                        if (name.option == SocketOption::keep_idle)
+                        {
+                            options.keep.idle = value;
+                        }
+                        else if (name.option == SocketOption::keep_interval)
+                        {
+                            options.keep.interval = value;
+                        }
+                        else
+                        {
+                            options.keep.count = value;
+                        }
+                        break;
+                    case SocketOption::quick_ack:
+                        options.quick_ack = value != 0;
+                        break;
+                    case SocketOption::user_timeout:
+                        if (value < 0)
+                        {
+                            semantic_error = 22;
+                            return Status::fault();
+                        }
+                        options.user_timeout_ms = static_cast<u32>(value);
                         break;
                     case SocketOption::send_buffer:
                     case SocketOption::receive_buffer:

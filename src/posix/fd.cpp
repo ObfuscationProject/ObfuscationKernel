@@ -2054,7 +2054,12 @@ Status PosixService::fallocate(Fd fd, u32 mode, i64 offset, i64 length)
     {
         return Status::invalid_argument("invalid allocation range");
     }
-    if (mode & ~1u)
+    constexpr u32 keep = 1, punch = 2, zero = 16;
+    if ((mode & punch) && (mode & zero))
+    {
+        return Status::invalid_argument("conflicting allocation modes");
+    }
+    if ((mode & ~(keep | punch | zero)) || ((mode & punch) && !(mode & keep)))
     {
         return Status::unsupported("unsupported allocation mode");
     }
@@ -2071,13 +2076,22 @@ Status PosixService::fallocate(Fd fd, u32 mode, i64 offset, i64 length)
     if (handle)
     {
         auto* service = scheduler_->shared_memory_files();
+        if (mode & zero)
+        {
+            return Status::unsupported("no unwritten shared extents");
+        }
+        if (service && (mode & punch))
+        {
+            return service->punch(handle, offset, end);
+        }
         return service ? service->allocate_to(handle, end, mode) : Status::unsupported("missing shared file service");
     }
     if (!file->node)
     {
         return Status::unsupported("no file storage");
     }
-    return vfs_->allocate_ram(file->node, end, mode);
+    return vfs_
+        ->allocate_ram(file->node, end, mode & keep, mode & (punch | zero) ? static_cast<usize>(offset) : ~usize{0});
 }
 
 Result<usize> PosixService::seek(Fd fd, i64 offset, SeekWhence whence)

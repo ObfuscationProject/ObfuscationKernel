@@ -3269,7 +3269,7 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     child_thread.tls.robust_list = 0;
     child_thread.tls.robust_list_length = 0;
     child_thread.wait_reason = ThreadWaitReason::none;
-    child->set_parent(parent);
+    child->set_parent(parent, calling_thread->tid);
     staged_forks_.set(child->process_slot(), true);
     const auto id = child->pid();
     if (publish)
@@ -3690,6 +3690,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         auto& caller = *current.thread;
         // Move the running slice with its owner before freeing the worker.
         thread.no_new_privs = caller.no_new_privs;
+        thread.parent_death_signal = caller.parent_death_signal;
         thread.cpu_ns = caller.cpu_ns;
         thread.user_ns = caller.user_ns;
         thread.user_since_ns = caller.user_since_ns;

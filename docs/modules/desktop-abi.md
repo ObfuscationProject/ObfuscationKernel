@@ -324,6 +324,16 @@ changes the embedded tickets in `EpollSnapshot` and adds the generation
 to `EpollCursor`. `PollSource` is a new value type. The scheduler and POSIX
 service gain operations without additional stored state.
 
+## Linux shared-file seals
+
+Linux memfd sealing accepts FUTURE_WRITE in addition to the native
+SEAL, SHRINK, GROW and WRITE mask. FUTURE_WRITE blocks descriptor
+writes and new writable shared mappings. A shared mapping admitted
+after the seal cannot gain write permission via mprotect. Aliases
+admitted before it can still write. WRITE retains the existing
+alias and pin checks. Unknown Linux seal bits return EINVAL.
+The native SDK seal mask is unchanged.
+
 ## Advisory file locks
 
 The description table lock protects the live flock count. Last close skips
@@ -334,7 +344,7 @@ A flock conversion drops the old lock before competing for the new one.
 A failed nonblocking upgrade therefore releases its shared lock. Duplicates
 and forked descriptors share the same flock owner.
 
-Linux fcntl record locks use process ownership and a separate table of
+Classic Linux fcntl record locks use process ownership and a separate table of
 128 byte ranges and 128 wait registrations. F_GETLK returns the first
 conflict with its PID or F_UNLCK. A zero length covers the rest of the file.
 A negative length covers the preceding bytes. F_SETLK reports EAGAIN on
@@ -344,7 +354,12 @@ Splits and replacements commit together under `ofd_table`. Closing any
 descriptor for that file releases the process's record locks, including on
 dup replacement, exec close and exit. Fork does not copy record locks.
 
-Both blocking calls retain the original open description in one per-thread
+F_OFD_GETLK, F_OFD_SETLK and F_OFD_SETLKW use the wide record and require
+zero in l_pid. They share the conflict table with classic locks. A conflict
+owned by a description reports PID -1. Duplicate and inherited descriptors
+share the owner until final release. An OFD wait skips deadlock detection.
+
+Blocking calls retain the original open description in one per-thread
 continuation. A wake retries the saved operation. F_SETLKW uses the original
 absolute range even if the guest changes its request, file position or size.
 The descriptor must still name the pinned description at grant or the call

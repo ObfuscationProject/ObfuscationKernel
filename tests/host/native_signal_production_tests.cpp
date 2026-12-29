@@ -71,6 +71,30 @@ void admin_policy(Kernel& kernel)
     }
 }
 
+void fork_pidfd(Kernel& kernel)
+{
+    auto parent = create(kernel);
+    activate(kernel, parent, parent);
+    mock::spaces_enabled = true;
+    auto& attrs = user::linux_bootstrap::fork_attributes[smp::current_cpu()];
+    attrs = {.pidfd_address = 1, .pidfd = true};
+    bool done = true;
+    expect(native::dispatch(kernel, parent, {OK_SYS_FORK, {}}, done) == -14 && done);
+    expect(kernel.scheduler().find(parent)->children().empty());
+    attrs = {.pidfd_address = info_address, .pidfd = true};
+    const auto child = fork(kernel, parent);
+    i32 fd{};
+    std::memcpy(&fd, mock::memory.data() + 512, 4);
+    auto* slot = kernel.scheduler().find(parent)->fd_table().entry(fd);
+    expect(fd >= 3 && slot && slot->used && slot->close_on_exec && slot->open->pid_target == child);
+    auto* omitted = kernel.scheduler().find(child)->fd_table().entry(fd);
+    expect(!omitted || !omitted->used);
+    CHECK(kernel.posix().close(fd));
+    raw_exit(kernel, child, child, 0);
+    CHECK(kernel.scheduler().wait_process(parent, child));
+    release(kernel, parent);
+}
+
 void admin_lineage(Kernel& kernel)
 {
     const auto parent = create(kernel);
@@ -84,11 +108,15 @@ void admin_lineage(Kernel& kernel)
     CHECK(kernel.scheduler().wait_process(parent, child));
     release(kernel, parent);
     const auto orphan_parent = create(kernel), orphan = fork(kernel, orphan_parent);
+    auto& child_thread = kernel.scheduler().find(orphan)->leader();
+    child_thread.parent_death_signal = 10;
+    child_thread.native_signal_mask.set(10, true);
     expect(kernel.kill_process(orphan_parent).ok());
     expect(kernel.scheduler().exit_pending(orphan_parent));
     expect(native::deliver_pending_exits(kernel) == 1);
     expect(native::private_child_reap(kernel));
     expect(!kernel.scheduler().find(orphan_parent) && kernel.scheduler().find(orphan)->parent_pid() == 0);
+    expect(pending(orphan).info.signal == 10 && pending(orphan).info.sender_pid == orphan_parent);
     expect(kernel.kill_process(orphan).ok());
     expect(native::private_child_reap(kernel));
     expect(!kernel.scheduler().find(orphan));
@@ -122,6 +150,74 @@ void admin_failure(Kernel& kernel)
     native::runtime_failure = Status::success();
     release(kernel, child);
     release(kernel, parent);
+}
+
+template <lu::Profile P>
+void fault_record(u32 vector, uptr syndrome, u32 expected, i32 code, u64 address)
+{
+    using C = native::SignalInfoCodec<P>;
+    hw::UserFrame f{};
+    f.pc = site;
+    const auto info = native::linux_fault<P>({hw::TrapKind::exception, vector, syndrome, site + 1}, f);
+    expect(info.signal == expected && info.code == code && info.value == address);
+    std::array<std::byte, 128> bytes{};
+    expect(C::frame_valid(info) && C::encode(info, bytes));
+    auto read = [&](usize pos, usize count)
+    {
+        u64 result = 0;
+        for (usize i = 0; i < count; ++i)
+        {
+            result |= static_cast<u64>(bytes[pos + i]) << (8 * (C::Abi::profile.big_endian ? count - i - 1 : i));
+        }
+        return result;
+    };
+    expect(read(0, 4) == expected && read(C::Mask::mips ? 4 : 8, 4) == static_cast<u32>(code));
+    expect(read(C::Abi::profile.word_bytes == 8 ? 16 : 12, C::Abi::profile.word_bytes) == address);
+}
+
+void synchronous_faults(Kernel& kernel)
+{
+    using P = lu::Profile;
+    fault_record<P::i386>(0, 0, 8, 1, site);
+    fault_record<P::x86_64>(3, 0, 5, 128, 0);
+    fault_record<P::arm32>(4, 1, 7, 1, site + 1);
+    fault_record<P::aarch64>(0x24, 0x21, 7, 1, site + 1);
+    fault_record<P::aarch64>(0x2c, 2, 8, 3, site);
+    fault_record<P::rv64>(6, 0, 7, 1, site + 1);
+    fault_record<P::rv32>(4, 0, 7, 1, site + 1);
+    fault_record<P::rv32>(3, 0, 5, 1, site);
+    fault_record<P::loongarch64>(13, 0, 4, 1, site);
+    fault_record<P::mips>(4, 0, 10, 1, site + 1);
+    fault_record<P::mips64>(5, 0, 10, 1, site + 1);
+    fault_record<P::mips64>(12, 0, 8, 2, site);
+    fault_record<P::ppc>(5, 0, 7, 1, site + 1);
+    fault_record<P::ppc>(6, 0x02000000, 5, 1, site);
+    for (auto vector : {0u, 3u, 6u, 14u})
+    {
+        const auto pid = create(kernel);
+        auto& process = *kernel.scheduler().find(pid);
+        auto& t = process.leader();
+        const u32 signal = vector == 0 ? 8 : vector == 3 ? 5 : vector == 6 ? 4 : 11;
+        auto* action = native::private_signal_table(kernel, pid)->find(signal);
+        action->handler = handler;
+        action->flags = 0x04000004;
+        action->restorer = handler + 4;
+        activate(kernel, pid, pid);
+        mock::entry_trap = {vector == 14 ? hw::TrapKind::page_fault : hw::TrapKind::exception, vector, 0, 1};
+        expect(native::step(kernel));
+        expect(t.native_frame.pc == handler && t.native_signal_mask.contains(signal));
+        const auto* bytes =
+            mock::memory.data() + (t.native_frame.sp - hw::user_begin) + native::X86SignalFrame::info_offset;
+        u32 signo{}, code{};
+        u64 address{};
+        std::memcpy(&signo, bytes, 4);
+        std::memcpy(&code, bytes + 8, 4);
+        std::memcpy(&address, bytes + 16, 8);
+        expect(signo == signal && code == (vector == 3 ? 128u : vector == 6 ? 2u : 1u));
+        expect(address == (vector == 3 ? 0 : vector == 14 ? 1 : site));
+        release(kernel, pid);
+    }
+    mock::entry_trap = {hw::TrapKind::timer};
 }
 
 void ordinary_signal(Kernel& kernel)
@@ -423,6 +519,8 @@ int main()
     admin_policy(kernel);
     admin_lineage(kernel);
     admin_failure(kernel);
+    synchronous_faults(kernel);
+    fork_pidfd(kernel);
     ordinary_signal(kernel);
     native_kill_contract(kernel);
     native_kill_lifecycle(kernel);

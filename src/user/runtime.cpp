@@ -303,6 +303,7 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
         started = false;
         return;
     }
+    notify_parent_death(kernel, *initial);
     if (auto status = PrivateChildExit::prepare_adoption(kernel.scheduler(), pid, private_signal_find, adoption);
         !status)
     {
