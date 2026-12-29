@@ -71,6 +71,11 @@ public:
         return elapsed_;
     }
 
+    [[nodiscard]] u64 remainder() const
+    {
+        return remainder_;
+    }
+
     [[nodiscard]] bool initialized() const
     {
         return frequency_ != 0;

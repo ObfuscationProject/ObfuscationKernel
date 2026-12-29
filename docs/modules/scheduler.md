@@ -241,8 +241,9 @@ These are checks between calls. One call
 or user interval can run longer, as can a single file chunk. A timer trap
 always returns to the outer loop. Thus even an uninterrupted stream of
 short calls gives CPU 0 regular passes for shutdown, hotplug, network
-polling, storage, tasks, RCU, housekeeping and input within the usual
-10 ms tick. Pass-count diagnostics still count passes.
+polling, storage, tasks, RCU, housekeeping and input. PC user entry
+arms a [one-shot](interrupts.md#i386-and-x86_64) for a competitor or
+service obligation. Pass-count diagnostics still count passes.
 
 ### Publication and return ordering
 
@@ -282,8 +283,11 @@ Consumers still inspect each source under its own synchronization.
   later post ordered before the final sequentially consistent load leaves
   the word set, since no reset intervenes. This excludes the store-buffering
   outcome in which both the source and notification are missed. That load
-  commits the return. A post ordered after it belongs to the next trap,
-  with the existing kicks for running CPUs. No producer waits on this word.
+  commits the return. PC entry publishes a running owner with a final
+  compare-exchange. Earlier posts keep the interval bounded. A later
+  remote post kicks the owner, including when a deadline moves forward.
+  The owner clears only its own running state on return. No producer waits
+  on this word.
 - i386, arm32, rv32, loongarch64, mips, mips64 and ppc run one CPU.
   The check runs with interrupts masked. Local ordered 32-bit stores,
   a compiler barrier and an acquire load suffice without an atomic RMW.
@@ -450,6 +454,11 @@ the previous action back to the caller fails.
   `steal_hint` when only other queues do, so the caller may try one more steal
   and then halts with the flag published. A push to its own queue after the
   fence sees the flag and wakes it.
+- A remote push that sees a user entry or a running advertisement requests
+  rescheduling too. A queued competitor ends the current turn. The owner
+  uses normal pick policy at the trap. PC CPUs retry unacknowledged wake
+  reasons before waiting or entering user mode. A retry sends the hardware
+  interrupt without setting the reason again.
 - `set_online_cpus`, `configure_cpus`, `offline_cpu(cpu)` and `online_cpu(cpu)`
   keep each queue's closed flag equal to "the CPU is offline". A CPU that
   leaves the online set has its queue closed and popped, and every live entry
@@ -457,7 +466,7 @@ the previous action back to the caller fails.
   lost or queued twice. `online_cpu` reopens the queue.
 - Placement (`select_cpu`/`select_from`) prefers the last CPU while it is
   online and allowed, then the allowed online CPU with the shortest queue
-  (lowest id on a tie), and otherwise CPU 0, never an offline CPU. CPU 0 runs
+  (idle first, then lowest id on a tie), and otherwise CPU 0, never an offline CPU. CPU 0 runs
   such an entry only when the affinity names no configured CPU. A push a
   closed queue refuses tries the next allowed CPU.
 - `audit_queues()`, run by CPU 0 every 256th step in debug and release

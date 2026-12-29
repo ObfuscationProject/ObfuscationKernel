@@ -1,30 +1,137 @@
 #pragma once
 
-#include "ok/interrupt/platform.hpp"
+#include "frequency.hpp"
+#include "ok/time/clocksource.hpp"
+
+#include <atomic>
 
 namespace ok::arch::x86
 {
-// Channel 0 stays periodic across idle and user entry.
 struct Pit
 {
-    static constexpr u16 divisor = 11932;
-    static constexpr u64 frequency = 1193182;
+    static constexpr u32 maximum = 65535;
+    static constexpr u64 frequency = pit_hz;
 
-    static void periodic(auto write)
+    static void stop(auto write)
     {
-        write(0x43, 0x34);
-        write(0x40, static_cast<u8>(divisor));
-        write(0x40, static_cast<u8>(divisor >> 8));
+        write(0x43, 0x30); // Mode 0 holds OUT low until a count is loaded.
     }
 
-    static void tick(auto read, auto write, interrupt::TimerWake wake)
+    static void once(auto write, u32 count)
     {
-        write(0x43, 0x00);
-        const u16 low = read(0x40);
-        const auto remaining = static_cast<u16>(low | (u16{read(0x40)} << 8));
-        const auto late = remaining && remaining <= divisor ? divisor - remaining : 0;
-        interrupt::record_timer_latency(wake, late, frequency);
-        ok_interrupt_tick();
+        stop(write);
+        write(0x40, static_cast<u8>(count));
+        write(0x40, static_cast<u8>(count >> 8));
     }
 };
+
+struct Shot
+{
+    static constexpr u64 never = ~u64{0};
+    static constexpr u64 slice = 10'000'000;
+    u64 target{never};
+    u64 limit{never};
+
+    void earlier(u64 next)
+    {
+        if (next < target)
+        {
+            target = next;
+        }
+    }
+
+    // Only real deadlines and outstanding work need a timer.
+    u64 delay(u64 now) const
+    {
+        if (target == never)
+        {
+            return limit;
+        }
+        return target <= now ? 0 : target - now < limit ? target - now : limit;
+    }
+
+    static u32 count(u64 ns, u64 hz, u32 maximum)
+    {
+        if (ns == never)
+        {
+            return 0;
+        }
+        const auto ticks = time::duration_ticks(ns, hz);
+        return !ticks || ticks.value() >= maximum ? maximum : ticks.value() ? static_cast<u32>(ticks.value()) : 1;
+    }
+
+    struct Counts
+    {
+        u32 local{}, pit{};
+    };
+
+    static Counts program(u64 ns, u64 local_hz, bool boot)
+    {
+        // A later independent edge covers a lost local one. A long wait
+        // can need another arm when either timer reaches its count limit.
+        const auto backup = local_hz && ns < never - slice ? ns + slice : ns;
+        return {local_hz ? count(ns, local_hz, ~u32{0}) : 0, boot ? count(backup, pit_hz, Pit::maximum) : 0};
+    }
+
+    // A delayed or duplicated edge can end a halt but cannot expire a wait.
+    static u64 late(u64 counter, u64 origin, u64 ticks)
+    {
+        const auto elapsed = counter - origin;
+        return elapsed >= ticks && elapsed <= never / 2 ? elapsed - ticks : 0;
+    }
+};
+
+// CPU 0 looks in only while a secondary needs a timeout. Coalesce short
+// user entries under one check and retire it when the owner goes quiet.
+class TimerWatch
+{
+public:
+    bool start(u64 now)
+    {
+        active_.store(true, std::memory_order_seq_cst);
+        u64 empty = 0;
+        const auto later = now < Shot::never - 2 * Shot::slice ? now + 2 * Shot::slice : Shot::never - 1;
+        return check_.compare_exchange_strong(empty, later, std::memory_order_seq_cst);
+    }
+
+    void stop()
+    {
+        active_.store(false, std::memory_order_release);
+    }
+
+    u64 review(u64 now, auto kick)
+    {
+        auto next = check_.load(std::memory_order_acquire);
+        if (!next || now < next)
+        {
+            return next ? next : Shot::never;
+        }
+        // A concurrent start either sees the clear or is covered by this kick.
+        check_.store(0, std::memory_order_seq_cst);
+        if (active_.load(std::memory_order_seq_cst))
+        {
+            kick();
+        }
+        return Shot::never;
+    }
+
+private:
+    std::atomic<u64> check_{};
+    std::atomic<bool> active_{};
+};
+
+inline Rate local_rate(u64 tsc, u64 cycles, u32 ticks, u64 uncertainty)
+{
+    if (!tsc || !cycles || cycles < tsc / 500 || cycles > tsc / 100 || ticks < 16 || ticks == ~u32{0}
+        || tsc > ~u64{0} / ticks || uncertainty > cycles / 100)
+    {
+        return {};
+    }
+    const u64 hz = ticks * tsc / cycles;
+    if (hz < 1000 || hz > 4'000'000'000)
+    {
+        return {};
+    }
+    return {hz, "lapic.16", false, 1 + 1'000'000 / ticks + uncertainty * 1'000'000 / cycles};
+}
 } // namespace ok::arch::x86

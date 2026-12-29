@@ -229,6 +229,8 @@ function add_ok_arch_files()
     add_files(path.join(os.projectdir(), "src/arch/kernel_mappings.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/task_switch.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/clock.cpp"))
+    add_files(path.join(os.projectdir(), "src/arch/user_clock_code.cpp"),
+              {cxxflags = {"-fno-pic", "-fno-pie", "-fno-stack-protector", "-fno-tree-vectorize"}})
     add_files(path.join(os.projectdir(), "src/arch/pci_config.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/realtime.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/terminal_power.cpp"))

@@ -2469,8 +2469,8 @@ public:
         return idle_[cpu].load(std::memory_order_relaxed);
     }
 
-    // A waker found `cpu` idle after its push (the IPI it sent, kept for
-    // hosted models that have no interrupt controller). Taking clears it.
+    // A push asked an idle or busy CPU to reschedule. Hosted models can
+    // consume the request without an interrupt controller.
     bool take_wake_request(smp::CpuId cpu)
     {
         return wake_requests_[cpu].exchange(0, std::memory_order_acquire) != 0;

@@ -1,5 +1,13 @@
 # Performance against Linux 6.12
 
+The rankings and code references below describe the baseline. The
+[timer and clock changes](qualification/PC_DEADLINES_USER_CLOCK.md)
+supersede the idle-only queue notification, periodic PC timers, 200 ms
+calibration and syscall-only clock paths in §§3 and 11. The supplied
+one-CPU release icount medians were 9,989,581 virtual ns for `sleep_100us`
+and 33,903 for `clock`. Rerun those cases and `clock_sys` together to
+distinguish timer, libc and syscall costs.
+
 ## Summary and order of work
 
 **Estimated.** Start with the cost paid even by an empty system call. On this branch, one successful trip through user mode reads **16 KiB of stack canaries under a shared lock**, even if the same thread runs again. Next investigate work that grows with the size of a process or holds up unrelated CPUs. For a large build, synchronous storage could move to first place. For a saturated server, socket serialization could do the same. These are hypotheses for the release build, with no guest ratios yet.

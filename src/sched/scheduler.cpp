@@ -833,7 +833,9 @@ smp::CpuId SchedulerState::select_from(const ThreadControlBlock& thread, u32 all
     {
         if ((allowed & (1u << cpu)) != 0)
         {
-            if (const auto length = run_queues_.get(cpu).size(); best == no_cpu || length < shortest)
+            // An idle peer may have no future tick on which to steal.
+            if (const auto length = run_queues_.get(cpu).size();
+                best == no_cpu || length < shortest || (length == shortest && cpu_idle(cpu) && !cpu_idle(best)))
             {
                 best = cpu;
                 shortest = length;
@@ -903,7 +905,7 @@ void SchedulerState::notify_cpu(smp::CpuId cpu)
     {
         return;
     }
-    smp::return_work[cpu].post_before_wake();
+    const bool advertised = smp::return_work[cpu].post_queue();
     const auto self = smp::current_cpu();
     if (cpu != self && self < smp::max_cpus)
     {
@@ -915,7 +917,11 @@ void SchedulerState::notify_cpu(smp::CpuId cpu)
         // idle flag is read; the idle side fences between its store and its
         // queue loads.
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (cpu == self || !idle_[cpu].load(std::memory_order_relaxed))
+        // Any queued competitor ends a user turn. Never inspect a remote
+        // CPU slot: only the owner may dereference its running thread.
+        if (cpu == self
+            || (!advertised && !idle_[cpu].load(std::memory_order_relaxed)
+                && !(smp::cpu_record(cpu).user_generation.load(std::memory_order_acquire) & 1)))
         {
             return;
         }

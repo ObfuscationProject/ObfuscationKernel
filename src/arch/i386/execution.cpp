@@ -1,6 +1,6 @@
 #include "../installed_leaves.hpp"
 #include "../x86_common/entry_pic.hpp"
-#include "../x86_common/pit.hpp"
+#include "../x86_common/timer.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/arch/pci_window.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -41,7 +41,7 @@ struct Space
 
 constinit SpaceTable<Space> spaces;
 Table kernel_directory{};
-// Device memory every address space reaches: the PCI driver window alone.
+// Device memory every address space reaches: the PCI driver windows and local APIC.
 Table device_directory{};
 constexpr auto pci_window = pci_driver_window<Architecture::i386>();
 constexpr auto pci_spare_window = pci_driver_spare_window<Architecture::i386>();
@@ -104,6 +104,7 @@ alignas(16) u8 interrupt_stack[64 * 1024]{};
 
 extern "C" void ok_i386_execution_enter(UserFrame*);
 extern "C" void ok_i386_syscall_entry();
+extern "C" void ok_i386_trap_239();
 extern "C" void ok_i386_trap_255();
 extern "C" const uptr ok_i386_execution_vectors[48];
 extern "C" void ok_platform_console_write_char(char);
@@ -178,20 +179,27 @@ void acknowledge_irq(uptr vector)
     }
 }
 
-using arch::x86::Pit;
+namespace lapic = arch::x86::lapic;
+using arch::x86::pc_timer;
 
 // Vector 32 is the PIT tick; 33..47 are platform lines whose top half the
 // interrupt service runs once it has started. Before that, only acknowledge.
 // The kernel takes interrupts only in the idle wait.
 void complete_irq(uptr vector, interrupt::TimerWake wake = interrupt::TimerWake::idle)
 {
+    if (vector == lapic::timer_vector)
+    {
+        lapic::end_of_interrupt();
+        pc_timer().fired(wake);
+        return;
+    }
     if (vector < 32 || vector >= 48)
     {
         return;
     }
     if (vector == 32)
     {
-        Pit::tick(inb, outb, wake);
+        pc_timer().fired(wake);
     }
     if (vector == 32 || !interrupt::platform_irqs_started())
     {
@@ -410,6 +418,9 @@ Status initialize()
             device_directory.entries[(at >> 21) & 511] = at | present | writable | uncached | 0x80 | no_execute;
         }
     }
+    static_assert(lapic::base >> 30 == pci_window.base >> 30);
+    device_directory.entries[(lapic::base >> 21) & 511] =
+        lapic::base | present | writable | uncached | 0x80 | no_execute;
     kernel_pdpt[pci_window.base >> 30] = reinterpret_cast<uptr>(&device_directory) | present;
     cr4 |= (1u << 5) | (1u << 9) | (1u << 10);
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
@@ -440,6 +451,7 @@ Status initialize()
     {
         install_gate(i, ok_i386_execution_vectors[i]);
     }
+    install_gate(lapic::timer_vector, reinterpret_cast<uptr>(ok_i386_trap_239));
     install_gate(128, reinterpret_cast<uptr>(ok_i386_syscall_entry), 0xee);
     const DescriptorPointer idtr{sizeof(idt) - 1, reinterpret_cast<uptr>(idt)};
     asm volatile("lidt %0" : : "m"(idtr) : "memory");
@@ -464,7 +476,7 @@ Status initialize()
     io_wait();
     outb(0x21, master_mask);
     outb(0xa1, slave_mask);
-    Pit::periodic(outb);
+    arch::x86::PcTimer::initialize();
     initialized = true;
     asm volatile("push %0; popfl" : : "r"(saved_flags) : "memory", "cc");
     return Status::success();
@@ -907,11 +919,13 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     executing = true;
     const bool routed = interrupt::platform_irqs_started();
     const arch::x86::EntryPicMasks masks{routed, inb, outb};
+    pc_timer().arm(pc_timer().user, false, !stack_top);
     gdt[6] = data_descriptor(frame.fs_base);
     gdt[7] = data_descriptor(frame.gs_base);
     write_cr3(space.root);
     ok_i386_execution_enter(&frame);
     write_cr3(old_root);
+    pc_timer().cancel();
     masks.restore(outb);
     executing = false;
     ok_i386_execution_active_frame = nullptr;
@@ -959,11 +973,11 @@ extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
         asm volatile("mov %%cr2, %0" : "=r"(fault_address));
     }
     last_trap = {
-        saved->vector == 128                       ? TrapKind::syscall
-        : saved->vector == 32                      ? TrapKind::timer
-        : saved->vector == 14                      ? TrapKind::page_fault
-        : saved->vector > 32 && saved->vector < 48 ? TrapKind::interrupt
-                                                   : TrapKind::exception,
+        saved->vector == 128                                                                    ? TrapKind::syscall
+        : saved->vector == 32 || saved->vector == lapic::timer_vector                           ? TrapKind::timer
+        : saved->vector == 14                                                                   ? TrapKind::page_fault
+        : (saved->vector > 32 && saved->vector < 48) || saved->vector == lapic::spurious_vector ? TrapKind::interrupt
+                                                                                                : TrapKind::exception,
         static_cast<u32>(saved->vector),
         saved->error,
         fault_address,
@@ -974,7 +988,11 @@ extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
 
 extern "C" void ok_i386_execution_kernel_trap(const SavedTrap* saved)
 {
-    if (saved->vector >= 32 && saved->vector < 48)
+    if (saved->vector == lapic::spurious_vector && arch::x86::local_hz)
+    {
+        return;
+    }
+    if ((saved->vector >= 32 && saved->vector < 48) || saved->vector == lapic::timer_vector)
     {
         ok_interrupt_wake();
         complete_irq(saved->vector);

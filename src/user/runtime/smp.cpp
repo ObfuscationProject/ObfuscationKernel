@@ -4,6 +4,13 @@
 // process and waits, with the kernel lock released, until each left its CPU
 // through its own put_prev (spec 4.8).
 #include "dispatch_policy.hpp"
+#if defined(OK_KERNEL_FREESTANDING) && (defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64))
+#include "../../arch/x86_common/timer.hpp"
+#include "ok/sched/kernel_task_loop.hpp"
+#include "ok/smp/hotplug.hpp"
+#include "pc_service.hpp"
+#define OK_PC_USER_TIMER 1
+#endif
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/group_quiesce.hpp"
@@ -135,6 +142,34 @@ bool any_step_active()
     return false;
 }
 
+#if defined(OK_PC_USER_TIMER)
+static void prepare_user_timer(Kernel& kernel)
+{
+    using arch::x86::Shot;
+    auto& scheduler = kernel.scheduler();
+    const auto cpu = smp::current_cpu();
+    Shot shot{};
+    bool service = !scheduler.run_queue(cpu).empty() || interrupt::platform_irq_pending();
+#if defined(OK_NATIVE_SIGNAL_RUNTIME)
+    service |= private_timer_review_pending();
+#endif
+    if (!cpu)
+    {
+        shot.earlier(scheduler.earliest_deadline());
+        shot.earlier(sched::kernel_timer_deadline());
+        shot.earlier(kernel.network_deadline());
+        service |= sched::kernel_tasks_pending() || interrupt::events_posted() || pc_poll_due()
+                   || smp::hotplug::pending() || audio::drain_pending();
+    }
+    // Last, after any serving waits. A prior post vetoes an unbounded run.
+    if (!smp::return_work[cpu].try_user() || service)
+    {
+        shot.limit = Shot::slice;
+    }
+    arch::x86::pc_timer().user = shot;
+}
+#endif
+
 Result<hw::Trap> enter_unlocked(
     hw::AddressSpace& space,
     hw::UserFrame& frame,
@@ -165,6 +200,9 @@ Result<hw::Trap> enter_unlocked(
 #ifdef OK_RETURN_POINT
     OK_RETURN_POINT(account);
 #endif
+#if defined(OK_PC_USER_TIMER)
+    prepare_user_timer(*runtime_kernel);
+#endif
     runtime_kernel->scheduler().account_user_mode(Entry::begin);
 #ifdef OK_RETURN_POINT
     OK_RETURN_POINT(space);
@@ -184,6 +222,9 @@ Result<hw::Trap> enter_unlocked(
         smp::rcu_resume();
     }
     smp::end_user();
+#if defined(OK_PC_USER_TIMER)
+    smp::return_work[smp::current_cpu()].leave_user();
+#endif
     runtime_kernel->scheduler().account_user_mode(trap ? Entry::trapped : Entry::refused);
     if (held)
     {

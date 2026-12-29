@@ -2146,6 +2146,12 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     // A missing RTC does not prevent boot. The first anchor attempt is terminal
     // for this boot, and fork/exec never repeat it or substitute monotonic time.
     const auto realtime_status = arch::initialize_realtime();
+#ifdef OK_KERNEL_FREESTANDING
+    if (auto status = start_clock_pages(); !status)
+    {
+        return status;
+    }
+#endif
     kernel.vfs().set_ram_clock(
         [](fs::EpochTimestamp& now)
         {
@@ -2219,6 +2225,11 @@ Status start(Kernel& kernel, fs::BootArchive archive)
         return slot.occupied() && slot.pid == owner && slot.tid == tid;
     };
     secondary_admission.store(true, std::memory_order_release);
+    // A secondary may already be halted without a local tick.
+    for (smp::CpuId cpu = 1; cpu < smp::max_cpus; ++cpu)
+    {
+        smp::return_work[cpu].post();
+    }
     return Status::success();
 }
 

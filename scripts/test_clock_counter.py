@@ -26,6 +26,22 @@ def main():
             ], check=True)
             subprocess.run([str(output)], check=True)
 
+        # Sanitizer shadow memory may occupy the guest's fixed clock range.
+        model = [*flags, "-DOK_CLOCK_SANITIZER"] if args.sanitize else []
+        text = Path(directory) / "clock.o"
+        common = [*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra",
+                  "-Wpedantic", "-Werror", "-fno-exceptions", f"-I{root / 'include'}"]
+        subprocess.run([*common, "-fno-tree-vectorize", "-fno-stack-protector",
+                        "-c", root / "src/arch/user_clock_code.cpp", "-o", text], check=True)
+        for name, sources in (("user_clock", []), ("clock_pages", ["src/sched/process.cpp", "src/memory/memory.cpp"])):
+            output = Path(directory) / name
+            subprocess.run([
+                *common, *model, "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+                str(root / f"tests/host/{name}_tests.cpp"), *(str(root / path) for path in sources),
+                text, "-o", str(output),
+            ], check=True)
+            subprocess.run([str(output)], check=True)
+
 
 if __name__ == "__main__":
     main()

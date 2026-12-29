@@ -722,6 +722,72 @@ void idle_notifications()
     smp::detail::online.store(online);
 }
 
+void idle_placement()
+{
+    Fixture f;
+    {
+        const smp::ScopedHostedCpu peer{1};
+        CHECK(f.scheduler.enter_idle(1) == SchedulerState::IdleCheck::halt);
+    }
+    const smp::ScopedHostedCpu owner{0};
+    const auto pid = f.process();
+    CHECK(f.thread(pid).queued_cpu == 1 && f.scheduler.take_wake_request(1));
+}
+
+void busy_notifications()
+{
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    const auto sleeper = f.process();
+    const auto online = smp::detail::online.exchange(3);
+    const smp::ScopedHostedCpu owner{1};
+    CHECK(scheduler.pick(1)->ref.pid == sleeper);
+    const auto ticket = scheduler.register_current_wait(ThreadWaitReason::pipe_read, 7);
+    CHECK(ticket);
+    scheduler.put_prev(1);
+    const auto other = f.process();
+    CHECK(scheduler.pick(1)->ref.pid == other);
+    auto& work = smp::return_work[1];
+    work.begin();
+    CHECK(work.try_user() && !scheduler.cpu_idle(1));
+    static unsigned sent{};
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        CHECK(cpu == 1 && smp::return_work[cpu].pending());
+        ++sent;
+    };
+    {
+        const smp::ScopedHostedCpu waker{0};
+        CHECK(scheduler.complete_wait(ticket.value(), WaitCompletion::ready));
+        CHECK(sent == 1 && scheduler.take_wake_request(1));
+        CHECK(!scheduler.complete_wait(ticket.value(), WaitCompletion::ready));
+        CHECK(sent == 1 && f.entries(sleeper, sleeper) == 1);
+        // Drop the first delivery. A retry does not enqueue another thread.
+        CHECK(smp::retry_wakes() && sent == 2);
+    }
+    CHECK(smp::receive_ipi() == smp::ipi_reschedule);
+    CHECK(!smp::receive_ipi() && f.entries(sleeper, sleeper) == 1);
+    work.leave_user();
+    CHECK(!work.try_user());
+    scheduler.put_prev(1);
+    CHECK(scheduler.pick(1)->ref.pid == sleeper);
+    work.begin();
+    CHECK(work.try_user());
+    {
+        const smp::ScopedHostedCpu waker{0};
+        CHECK(!smp::retry_wakes());
+        work.post_before_wake();
+        work.post();
+        CHECK(sent == 3);
+    }
+    CHECK(smp::receive_ipi() == smp::ipi_kick);
+    work.leave_user();
+    work.begin();
+    smp::detail::ipi_sender = nullptr;
+    smp::detail::online.store(online);
+    scheduler.put_prev(1);
+}
+
 // A reset racing a post must carry the source or leave the word set.
 void return_versus_post()
 {
@@ -757,6 +823,8 @@ void return_versus_post()
 int main()
 {
     idle_notifications();
+    idle_placement();
+    busy_notifications();
     return_notifications();
     return_versus_post();
     dequeue_from_other_queue();

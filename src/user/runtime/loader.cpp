@@ -1,5 +1,8 @@
 // ELF admission, the initial stack (argv/envp/auxv), image installation and exec.
 #include "private.hpp"
+#ifdef OK_KERNEL_FREESTANDING
+#include "../../arch/user_clock_elf.hpp"
+#endif
 
 namespace ok::user::native
 {
@@ -1235,7 +1238,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     }
     // argc, the argv and envp pointer vectors (each NULL-terminated) and the
     // auxiliary vector form one record that starts 16-byte aligned.
-    std::array<u8, LinuxExec::max_auxv_bytes> auxv{};
+    std::array<u8, LinuxExec::max_auxv_bytes + 2 * sizeof(uptr)> auxv{};
     usize auxv_bytes = 0;
     if (image.personality == Personality::linux)
     {
@@ -1282,6 +1285,20 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             return fail(encoded.status());
         }
         auxv_bytes = encoded.value();
+#ifdef OK_KERNEL_FREESTANDING
+        if (clock_pages_ready())
+        {
+            if (auto status = map_clock_pages(image.pages, image.memory); !status)
+            {
+                return fail(status);
+            }
+            auxv_bytes = arch::vclock::append_aux(auxv, auxv_bytes);
+            if (!auxv_bytes)
+            {
+                return fail(Status::overflow("clock auxiliary vector exceeds capacity"));
+            }
+        }
+#endif
     }
     else
     {
@@ -1357,7 +1374,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         // before this new page executes on the serialized boot CPU.
     }
 #endif
-    // All image pages are private. The admitted ranges already describe their final access.
+    // Both shared and private pages already have their final access.
     image.memory.merge_neighbours();
     auto space = create_page_space(image.pages, image.personality == Personality::linux ? &image.frames : nullptr);
     if (!space)
