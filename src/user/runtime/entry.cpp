@@ -2437,9 +2437,12 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         runtime_failure = retired;
     }
     drain_mapped_files();
-    if (auto retired = shared_files.retry_retirement(); !retired)
+    if (shared_files.retirement_pending())
     {
-        runtime_failure = retired;
+        if (auto retired = shared_files.retry_retirement(); !retired)
+        {
+            runtime_failure = retired;
+        }
     }
     if (!runtime_failure)
     {

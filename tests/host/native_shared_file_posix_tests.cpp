@@ -167,6 +167,9 @@ void named_files(Fixture& f)
     reinterpret_cast<std::byte*>(frame.value().address)[1904] = std::byte{22};
     CHECK(service.pread(reopened.value(), data, 6000).value() == 6 && data[0] == std::byte{22});
     CHECK(service.unlink(path) && !service.open(path, o_RDWR));
+    CHECK(service.pwrite(reopened.value(), bytes("end"), 8 * 4096).value() == 3);
+    CHECK(f.store.file_page(frame.value()).value().handle == handle && f.store.info(handle).value().aliases == 1);
+    CHECK(service.ftruncate(reopened.value(), 8192) && f.store.owns(frame.value()));
     CHECK(!service.fstat(reopened.value()).value().link_count && service.close(reopened.value()));
     CHECK(f.store.valid(handle) && f.store.mount_usage().used == 2);
     auto fresh = service.open(path, create, 0600);

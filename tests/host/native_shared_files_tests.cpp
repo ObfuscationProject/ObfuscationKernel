@@ -1,3 +1,55 @@
+#include "ok/smp/lock.hpp"
+
+#include <functional>
+
+namespace ok::user::native
+{
+// Per thread so the concurrent append model can use the same lock wrapper.
+struct SharedFileWork
+{
+    using Lock = smp::FineLock<smp::LockRank::shared_files>;
+    static inline thread_local usize holds{}, entries{}, old_entries{}, published{}, locked{}, longest{}, scans{};
+    static inline thread_local bool held{};
+    static inline thread_local std::function<void()> staged{};
+
+    struct Guard
+    {
+        Lock::Guard guard;
+
+        explicit Guard(Lock& lock)
+            : guard(lock)
+        {
+            ++holds;
+            held = true;
+            locked = 0;
+        }
+
+        ~Guard()
+        {
+            held = false;
+            if (locked > longest)
+            {
+                longest = locked;
+            }
+        }
+    };
+
+    static void visit(usize page)
+    {
+        ++entries;
+        // Count even a read of a previous entry against the copy budget.
+        old_entries += page < published;
+        locked += held;
+    }
+
+    static void reset()
+    {
+        holds = entries = old_entries = published = locked = longest = scans = 0;
+    }
+};
+} // namespace ok::user::native
+
+#define OK_HOSTED_SHARED_FILE_TEST
 #include "ok/user/native_shared_files.hpp"
 
 #include <atomic>
@@ -28,6 +80,15 @@ static_assert(std::is_nothrow_move_constructible_v<SharedMemoryFiles::Reservatio
 
 namespace ok::user::native
 {
+struct NativePagePoolFaultProbe
+{
+    static void refuse(NativePagePool& pool, memory::PhysicalFrame frame)
+    {
+        pool.refused_reference_ = frame;
+        pool.refuse_reference_releases_ = 1;
+    }
+};
+
 struct SharedMemoryFilesFaultProbe
 {
     static void allocation(SharedMemoryFiles& store, usize after)
@@ -47,13 +108,13 @@ struct SharedMemoryFilesFaultProbe
 };
 } // namespace ok::user::native
 
-// Tables, page indexes and the ledger are object runs: the reserve covers them.
+// The file table and index pages count against the object reserve.
 template <usize Pages = 16, usize Reserve = 6>
 struct Store
 {
     alignas(4096) std::array<std::byte, Pages * 4096> backing{};
     memory::FrameAllocator frames;
-    memory::FrameMetadataStorage<2048> frames_metadata;
+    memory::FrameMetadataStorage<Pages> frames_metadata;
     NativePagePool pool;
     SharedMemoryFiles store;
 
@@ -103,8 +164,242 @@ std::span<const std::byte> bytes(std::string_view text)
     return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
 }
 
+using Work = SharedFileWork;
+constexpr usize page_size = NativePagePool::page_size;
+constexpr usize per_leaf = page_size / (sizeof(memory::PhysicalFrame) + sizeof(u16));
+
+void large_file_work(Store<69632, 1024>& f)
+{
+    const auto file = f.file();
+    constexpr usize small = 64 * 1024 * 1024 / page_size;
+    constexpr usize large = 256 * 1024 * 1024 / page_size;
+    std::array<std::byte, page_size> data{};
+    const auto before = f.pool.allocations();
+    Work::reset();
+    for (usize page = 0; page < small; ++page)
+    {
+        Work::published = page;
+        data.front() = std::byte(page);
+        const auto done = f.store.append(file, data);
+        CHECK(done && done.value().offset == page * page_size && done.value().count == page_size);
+    }
+    CHECK(!Work::old_entries && Work::entries <= 3 * small);
+    CHECK(Work::holds == 2 * small && Work::longest <= 2);
+    CHECK(f.pool.allocations() - before <= small + (small + per_leaf - 1) / per_leaf + 1);
+    const auto holds = Work::holds, copies = Work::old_entries, longest = Work::longest;
+
+    Work::reset();
+    CHECK(f.store.resize(file, large * page_size));
+    CHECK(Work::holds == 2 && !Work::longest);
+    for (usize page : {usize{0}, per_leaf, small - 1, large - 1})
+    {
+        const auto frame = f.store.page(file, page).value();
+        CHECK(*reinterpret_cast<std::byte*>(frame.address) == (page < small ? std::byte(page) : std::byte{}));
+        Work::reset();
+        CHECK(f.store.retain_alias(frame));
+        const auto location = f.store.file_page(frame);
+        CHECK(location && location.value().handle == file && location.value().page == page);
+        CHECK(f.store.release_alias(frame) && Work::entries <= 8);
+    }
+    std::array<memory::PhysicalFrame, 2000> process{};
+    for (auto& frame : process)
+    {
+        frame = f.pool.allocate_frame().value();
+    }
+    Work::reset();
+    for (auto frame : process)
+    {
+        CHECK(!f.store.owns(frame) && f.pool.release_reference(frame));
+    }
+    CHECK(!Work::entries && !Work::scans);
+    const auto visited = Work::entries;
+    Work::reset();
+    for (usize pass = 0; pass < 100; ++pass)
+    {
+        CHECK(!f.store.retirement_pending());
+        CHECK(f.store.retry_retirement());
+    }
+    CHECK(!Work::scans);
+    // Promote a full directory. Refuse the new root, branch, leaf and frame in turn.
+    constexpr usize boundary = per_leaf * (page_size / sizeof(void*));
+    if constexpr (boundary < large)
+    {
+        CHECK(f.store.resize(file, boundary * page_size));
+        const auto last = f.store.page(file, boundary - 1).value();
+        std::vector<memory::PhysicalFrame> held;
+        while (auto frame = f.frames.allocate())
+        {
+            held.push_back(frame.value());
+        }
+        for (usize available = 0; available < 4; ++available)
+        {
+            CHECK(f.store.append(file, data).status().code() == StatusCode::no_memory);
+            CHECK(f.frames.free_frames() == available && f.store.info(file).value().pages == boundary);
+            CHECK(f.store.file_page(last).value().page == boundary - 1);
+            CHECK(f.frames.release(held.back()));
+            held.pop_back();
+        }
+        CHECK(f.store.append(file, data).value().offset == boundary * page_size);
+        for (auto frame : held)
+        {
+            CHECK(f.frames.release(frame));
+        }
+    }
+    CHECK(f.store.resize(file, per_leaf * page_size - 1));
+    CHECK(f.pool.object_count() == 2 && f.pool.user_count() == per_leaf);
+    CHECK(f.store.resize(file, 0) && f.pool.object_count() == 1);
+    CHECK(f.store.release_description(file));
+    std::printf(
+        "growth_holds=%zu growth_max_locked_entries=%zu copied_entries_bound=%zu private_tables=%zu ",
+        holds,
+        longest,
+        copies,
+        visited
+    );
+}
+
+void fragmented_growth(Store<1024, 32>& f)
+{
+    const auto file = f.file();
+    std::vector<memory::PhysicalFrame> occupied;
+    while (auto frame = f.frames.allocate())
+    {
+        occupied.push_back(frame.value());
+    }
+    for (usize i = 0; i < occupied.size(); i += 2)
+    {
+        CHECK(f.frames.release(occupied[i]));
+    }
+    CHECK(!f.pool.allocate_object_run(2));
+    std::vector<std::byte> input(300 * page_size, std::byte{43});
+    Work::reset();
+    CHECK(f.store.write(file, 0, input).value() == input.size());
+    CHECK(Work::holds == 2 && !Work::longest);
+    input.resize(400 * page_size, std::byte{75});
+    Work::reset();
+    CHECK(f.store.write(file, 0, input).value() == input.size());
+    CHECK(Work::holds <= 3 && !Work::longest);
+    std::vector<std::byte> output(input.size());
+    CHECK(f.store.read(file, 0, output).value() == input.size() && input == output);
+    CHECK(f.store.release_description(file));
+    for (usize i = 1; i < occupied.size(); i += 2)
+    {
+        CHECK(f.frames.release(occupied[i]));
+    }
+}
+
+// Leave exactly n single frames for a write crossing the first directory
+// boundary. Fail the data and metadata allocations in their actual order.
+void allocation_boundaries(Store<512, 16>& f)
+{
+    const auto file = f.store.storage().create(f.store, "boundaries", 0, 0).value();
+    const usize base = per_leaf - 1;
+    const usize size = base * page_size - 10;
+    CHECK(f.store.resize(file, size));
+    const auto old = f.store.page(file, base - 1).value();
+    CHECK(f.store.retain_alias(old));
+    auto* tail = reinterpret_cast<std::byte*>(old.address);
+    tail[page_size - 11] = tail[page_size - 1] = std::byte{42};
+    std::vector<memory::PhysicalFrame> held;
+    while (auto frame = f.frames.allocate())
+    {
+        held.push_back(frame.value());
+    }
+    std::array<std::byte, 3 * page_size> input{};
+    input.fill(std::byte{19});
+    for (usize available = 0; available < 5; ++available)
+    {
+        const auto before = f.pool.allocations();
+        CHECK(f.store.write(file, size - 1, input).status().code() == StatusCode::no_memory);
+        CHECK(f.pool.allocations() - before == available && f.frames.free_frames() == available);
+        const auto info = f.store.info(file).value();
+        CHECK(info.size == size && info.pages == base && info.aliases == 1);
+        CHECK(tail[page_size - 11] == std::byte{42} && tail[page_size - 1] == std::byte{42});
+        CHECK(f.store.owns(old) && f.store.file_page(old).value().page == base - 1);
+        CHECK(f.store.mount_usage().used == base && !f.store.ledger_capacity() && !f.store.retirement_pending());
+        CHECK(f.frames.release(held.back()));
+        held.pop_back();
+    }
+    CHECK(f.store.write(file, size - 1, input).value() == input.size());
+    CHECK(tail[page_size - 11] == std::byte{19} && tail[page_size - 1] == std::byte{19});
+    CHECK(f.store.resize(file, 0).code() == StatusCode::busy && f.store.release_alias(old));
+    CHECK(f.store.resize(file, 0) && !f.store.mount_usage().used && !f.store.owns(old));
+    CHECK(f.store.release_description(file));
+    for (auto frame : held)
+    {
+        CHECK(f.frames.release(frame));
+    }
+}
+
+void mappings_during_growth(Store<1024, 64>& f)
+{
+    const auto file = f.store.storage().create(f.store, "mapped", 0, 0).value();
+    CHECK(f.store.write(file, 0, bytes("old")));
+    const auto first = f.store.page(file, 0).value();
+    CHECK(f.store.retain_mapping(file, 1));
+    Work::staged = [&]
+    {
+        auto& store = f.store;
+        CHECK(store.info(file).value().size == 3 && !store.page(file, 1));
+        std::array<std::byte, 3> data{};
+        CHECK(store.read(file, 0, data).value() == 3 && !std::memcmp(data.data(), "old", 3));
+        CHECK(store.retain_alias(first));
+        // Move the file table while the growth still owns its unpublished tail.
+        std::array<SharedFileHandle, 30> other{};
+        for (auto& handle : other)
+        {
+            handle = f.file();
+        }
+        for (auto handle : other)
+        {
+            CHECK(store.release_description(handle));
+        }
+        CHECK(store.release_description(file));
+    };
+    CHECK(f.store.resize(file, 300 * page_size));
+    CHECK(f.store.info(file).value().aliases == 1 && f.store.owns(first));
+    CHECK(f.store.resize(file, 0).code() == StatusCode::busy);
+    CHECK(f.store.release_alias(first) && f.store.mapped_file(file.slot) == file);
+    Work::staged = [&] { CHECK(f.store.release_mapping(file.slot)); };
+    CHECK(f.store.resize(file, 400 * page_size).code() == StatusCode::bad_descriptor);
+    CHECK(!f.store.valid(file) && !f.store.mount_usage().used && !f.pool.used_count());
+}
+
+void ownership_and_retry(Fixture& f)
+{
+    const auto file = f.file();
+    CHECK(f.store.resize(file, 2 * page_size));
+    const auto first = f.store.page(file, 0).value();
+    const auto tail = f.store.page(file, 1).value();
+    CHECK(f.pool.is_shared(first.address) && !f.pool.retain_copy(first));
+    CHECK(f.pool.file_location(first)->slot == file.slot && f.pool.file_location(first)->page == 0);
+    for (bool placeholder : {true, false})
+    {
+        const auto other = f.pool.allocate_frame().value();
+        CHECK(f.pool.mark_shared(other, placeholder) && f.pool.is_shared(other.address));
+        CHECK(!f.store.owns(other) && !f.pool.file_location(other));
+        CHECK(!f.pool.retain_copy(other) && f.pool.retain_shared(other));
+        CHECK(f.pool.release_reference(other) && f.pool.release_reference(other));
+    }
+    NativePagePoolFaultProbe::refuse(f.pool, tail);
+    CHECK(f.store.resize(file, page_size) && f.store.retirement_pending());
+    CHECK(f.pool.valid(tail) && !f.pool.file_location(tail) && !f.store.owns(tail));
+    Work::reset();
+    CHECK(f.store.retry_retirement() && Work::scans && !f.store.retirement_pending());
+    const auto reused = f.pool.allocate_frame().value();
+    CHECK(reused.address == tail.address && !f.pool.file_location(reused) && !f.pool.is_shared(reused.address));
+    CHECK(f.pool.release_reference(reused));
+    CHECK(f.pool.pin(first) && f.store.release_description(file));
+    CHECK(f.pool.valid(first) && !f.pool.file_location(first) && !f.store.retirement_pending());
+    CHECK(f.pool.unpin(first));
+}
+
 int main()
 {
+    test(ownership_and_retry);
+    test<Store<1024, 32>>(fragmented_growth);
+    test<Store<512, 16>>(allocation_boundaries);
+    test<Store<1024, 64>>(mappings_during_growth);
     test(
         [](Fixture& f)
         {
@@ -136,6 +431,7 @@ int main()
             SharedMemoryFilesFaultProbe::staged_release(f.store, true);
             CHECK(f.store.resize(file, 4 * 4096).code() == StatusCode::no_memory);
             CHECK(f.store.mount_usage().used == 2 && !f.store.info(file).value().size);
+            CHECK(f.store.retirement_pending() && !f.pool.file_location(*f.store.retained_frame(0)));
             SharedMemoryFilesFaultProbe::staged_release(f.store, false);
             CHECK(f.store.retry_retirement() && !f.store.mount_usage().used);
             SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
@@ -148,7 +444,7 @@ int main()
             CHECK(f.store.mount_usage().used == 8);
             SharedMemoryFilesFaultProbe::final_release(f.store, true);
             CHECK(!f.store.release_description(file));
-            CHECK(f.store.mount_usage().used == 8);
+            CHECK(f.store.mount_usage().used == 8 && f.store.retirement_pending());
             SharedMemoryFilesFaultProbe::final_release(f.store, false);
             CHECK(f.store.retry_retirement() && !f.store.mount_usage().used);
         }
@@ -353,7 +649,7 @@ int main()
         [](Fixture& f)
         {
             const auto handle = f.file();
-            // Ledger and page-index growth draw on the object reserve first.
+            // Page-index growth draws on the object reserve first.
             std::array<NativePagePool::Lease, 8> held{};
             usize count{};
             for (auto lease = f.pool.allocate_kernel_page(); lease; lease = f.pool.allocate_kernel_page())
@@ -378,7 +674,7 @@ int main()
             const auto next = f.file();
             CHECK(next.slot != handle.slot);
             CHECK(f.store.release_description(next));
-            CHECK(!f.store.retry_retirement());
+            CHECK(!f.store.retry_retirement() && f.store.retirement_pending());
             CHECK(f.store.ledger().retiring_files == 1);
             SharedMemoryFilesFaultProbe::final_release(f.store, false);
             CHECK(f.store.retry_retirement());
@@ -633,5 +929,7 @@ int main()
             CHECK(f.pool.user_count() == 0 && f.store.release_description(oversized));
         }
     );
-    std::printf("PASS shared file owner ledger: checks=%zu hosted=1 actual_native_alias=0 guest=0\n", checks.load());
+    std::printf("PASS shared file owner ledger: ");
+    test<Store<69632, 1024>>(large_file_work);
+    std::printf("checks=%zu hosted=1 actual_native_alias=0 guest=0\n", checks.load());
 }

@@ -646,7 +646,7 @@ namespace
 Status release_page_reference(const memory::PhysicalFrame& frame, bool& consumed)
 {
     consumed = false;
-    if (shared_files.owns(frame))
+    if (page_pool.file_location(frame))
     {
         return shared_files.release_alias(frame, consumed);
     }
@@ -663,7 +663,7 @@ Status release_page_reference(const memory::PhysicalFrame& frame)
 
 Status retain_page_reference(const memory::PhysicalFrame& frame)
 {
-    return shared_files.owns(frame) ? shared_files.retain_alias(frame) : page_pool.retain_shared(frame);
+    return page_pool.file_location(frame) ? shared_files.retain_alias(frame) : page_pool.retain_shared(frame);
 }
 
 const memory::PhysicalFrame* saved_frame(const Pages& pages, const hw::PageMapping& page)
@@ -2699,7 +2699,7 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
         {
             return Status::denied("read-only shared mapping cannot gain write access");
         }
-        const bool shared_file = shared_files.owns(*frame);
+        const bool shared_file = page_pool.file_location(*frame).has_value();
         if (protection == posix::prot_WRITE && !shared_file && !(page.shm & shm_shared))
         {
             return Status::unsupported("write-only requests require the sealed shared-file adapter");

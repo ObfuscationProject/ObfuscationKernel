@@ -17,7 +17,7 @@ alignment, duplicate regions do not duplicate frames, and holes consume no
 frame metadata.
 
 Metadata is runtime-sized and caller-owned: a range table, a free bitmap and one
-16-byte `PageDescriptor` per eligible frame. `metadata_bytes(regions, page_size)`
+24-byte `PageDescriptor` per eligible frame. `metadata_bytes(regions, page_size)`
 returns the exact requirement and `metadata_bytes_for(frames, ranges)` the bound
 for a known shape; `FrameMetadataStorage<Frames, Ranges>` is a correctly aligned
 static buffer for models and fixed arenas. Storage smaller than the requirement
@@ -32,7 +32,7 @@ foreign handle, changed address/index, double release or stale handle after slot
 reuse is rejected without changing accounting. The generation sequence survives
 reinitialization and exhaustion fails instead of wrapping to a reusable value.
 `descriptor(frame)` returns the descriptor of a live exact handle; the allocator
-clears its reference, pin, kind and flag fields on every allocation and never
+clears its reference, pin, kind, flag and file location fields on every allocation and never
 interprets them. `index_of(address)` and `handle_at(index)` map between frame
 addresses and live handles. `allocate(account)` and `release(frame, account)`
 charge a `ChargeAccount` (owner, limit, peak) before a frame is handed out; a
@@ -158,9 +158,9 @@ the memory layer is safe for callers that do not hold the big kernel lock
 | 60 | `entry_stack` | `KernelEntryStackPool` records and per-CPU active slots; a slot is reserved under it, its canaries written and its backing cleared outside it |
 | 62 | `mm_retire` | the retirement quarantine's slot state words; a slot is popped (reserved or claimed busy) under it and its tables and frames are retired after unlocking |
 | 64 | `arch_spaces` | a backend's address-space slots, space ids and TLB generation bumps |
-| 66 | `shared_files` | the memfd and named file table, mount charges, page indexes and retirement ledger; sizing stages its frames outside it |
+| 66 | `shared_files` | the memfd and named file table, mount charges, published page indexes and retirement state |
 | 68 | `object_pool` | one `ObjectPool`'s pages, slot generations and counters |
-| 70 | `page_pool` | `NativePagePool` quotas, counters and the reference, pin and flag fields of native descriptors; object runs are reserved under it and zeroed after |
+| 70 | `page_pool` | `NativePagePool` quotas, counters and the reference, pin, file location and flag fields of native descriptors. Object runs are reserved under it and zeroed after |
 | 72 | `slab` | the slab allocator |
 | 74 | `frame` | the frame allocator |
 
@@ -236,6 +236,22 @@ The native user page quota still applies, preserving the kernel reserve.
 The charge belongs to the mount across changes of owner. Aliases share a
 canonical frame. Private copies and inaccessible mapping records use the
 process's user frames and count towards its address-space limits.
+
+The pool marks a canonical frame shared and records its file slot and page
+number in the descriptor. A separate flag distinguishes these frames from
+anonymous shared memory and revocation placeholders. The location uses 16 bits
+for the slot and 48 for the page number. The pool checks the allocator token
+before returning it. The store checks the published extent and exact token at
+that location, so a staged page, stale handle or foreign store cannot acquire
+an alias. Detaching a page clears its location even if a pin or refused
+release keeps the frame alive. Private page retirement skips the file table.
+
+The index holds frame tokens and alias counts in single-page leaves. The
+first leaf is its own root. Larger files add single pages of pointers as
+needed. Existing entries stay in place through growth and the tree loses
+empty branches on shrink. Unpublished entries also hold any frames whose
+rollback release failed. Housekeeping checks a count of files with pending
+tails or failed final releases before walking the table for retries.
 
 MAP_SHARED on a named file uses the same frames as descriptor I/O. A
 read-only description cannot grant shared writes, including by mprotect.
