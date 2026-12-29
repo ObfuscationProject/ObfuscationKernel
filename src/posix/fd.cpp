@@ -1,3 +1,4 @@
+#include "../fs/inotify.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/net/native_tcp_stream.hpp"
@@ -226,6 +227,11 @@ Result<Fd> PosixService::openat_limited(
     const bool exclusive = (flags & (o_CREAT | o_EXCL)) == (o_CREAT | o_EXCL);
     const auto policy = (flags & o_NOFOLLOW) || exclusive ? fs::FinalComponent::no_follow : fs::FinalComponent::follow;
     context.value().for_change = (flags & o_CREAT) != 0;
+    fs::notify::Alias alias;
+    if (!path_only)
+    {
+        context.value().alias = &alias;
+    }
     fs::ModuleDevice walked{};
     auto open_node = [&]() -> Result<fs::PathReference>
     {
@@ -462,6 +468,13 @@ Result<Fd> PosixService::openat_limited(
     entry.large_file = !path_only && max_regular_size > 0x7fff'ffffu;
     entry.flags = flags & ~(o_CLOEXEC | o_NOCTTY);
     entry.node = node;
+    if (!path_only)
+    {
+        alias.self = fs::notify::identify(*node, metadata);
+        alias.directory = metadata.type == fs::NodeType::directory;
+        alias.truncated = truncating;
+        entry.alias = &alias;
+    }
     entry.mount_id = mount_id;
     entry.control = control; // A cpu_online write goes to the hotplug service.
     // Diagnostic only: identity is carried by the retained node and mount.
@@ -805,8 +818,8 @@ Result<Fd> PosixService::install_desktop(sched::DesktopHandle handle, bool close
         sched::OpenFileDescription{
             .used = true,
             .readable = true,
-            .writable = true,
-            .flags = o_RDWR | (nonblocking ? o_NONBLOCK : 0U),
+            .writable = handle.kind != sched::DesktopKind::inotify,
+            .flags = (handle.kind == sched::DesktopKind::inotify ? o_RDONLY : o_RDWR) | (nonblocking ? o_NONBLOCK : 0U),
             .desktop = handle
         }
     );
@@ -1365,7 +1378,7 @@ Result<usize> PosixService::read_node(const FileDescriptor& entry, std::span<std
             break;
         }
     }
-    return count;
+    return fs::notify::transferred(entry, fs::notify::access, count);
 }
 
 Result<usize> PosixService::copy_to_stream(const sched::OpenFileDescription& target, std::span<const std::byte> data)
@@ -1451,7 +1464,7 @@ Result<usize> PosixService::write_node(FileDescriptor& entry, std::span<const st
     {
         entry.offset = offset + count.value();
     }
-    return count;
+    return fs::notify::transferred(entry, fs::notify::modify, count);
 }
 
 Status PosixService::fsync(Fd fd)
@@ -1509,7 +1522,12 @@ Status PosixService::ftruncate(Fd fd, usize size)
     {
         return Status::invalid_argument("file descriptor cannot be truncated");
     }
-    return entry->node->truncate(size);
+    auto status = entry->node->truncate(size);
+    if (status)
+    {
+        fs::notify::io(*entry, fs::notify::modify);
+    }
+    return status;
 }
 
 Status PosixService::truncate(std::string_view path, usize size, Truncation* pending)
@@ -1524,6 +1542,8 @@ Status PosixService::truncate(std::string_view path, usize size, Truncation* pen
     {
         return context.status();
     }
+    fs::notify::Alias alias;
+    context.value().alias = &alias;
     auto resolved = vfs_->resolve(context.value(), path, fs::FinalComponent::follow);
     if (!resolved)
     {
@@ -1551,8 +1571,10 @@ Status PosixService::truncate(std::string_view path, usize size, Truncation* pen
     {
         return Status::denied("kernel attribute is read-only");
     }
+    alias.self = fs::notify::identify(*node, metadata.value());
     if (pending)
     {
+        pending->alias = alias;
         if (auto status = node->retain(); !status)
         {
             return status;
@@ -1566,6 +1588,10 @@ Status PosixService::truncate(std::string_view path, usize size, Truncation* pen
         return Status::would_block("path awaits truncation");
     }
     const auto status = node->truncate(size);
+    if (status)
+    {
+        fs::notify::report(alias, fs::notify::modify);
+    }
     const auto released = resolved.value().release();
     return status ? released : status;
 }
@@ -1612,6 +1638,7 @@ Result<Fd> PosixService::publish_truncate(Truncation& pending)
         {
             return Status::bad_descriptor("lost truncation target");
         }
+        fs::notify::report(pending.alias, fs::notify::modify);
         auto status = std::exchange(pending.node, nullptr)->release();
         return status ? Result<Fd>{0} : Result<Fd>{status};
     }
@@ -1644,7 +1671,7 @@ Result<usize> PosixService::pread(const FileDescriptor& entry, std::span<std::by
             return Status::bad_descriptor("shared file descriptor is not readable");
         }
         auto* service = scheduler_->shared_memory_files();
-        return service ? service->read(handle, offset, out)
+        return service ? fs::notify::transferred(entry, fs::notify::access, service->read(handle, offset, out))
                        : Result<usize>{Status::not_initialized("shared file owner is unavailable")};
     }
     if (entry.pty_endpoint || !entry.node || entry.pipe != sched::invalid_description || entry.input_console
@@ -1669,7 +1696,8 @@ Result<usize> PosixService::pread(const FileDescriptor& entry, std::span<std::by
     {
         return usize{0};
     }
-    return entry.node->read_chunk(offset, out);
+    auto count = entry.node->read_chunk(offset, out);
+    return count ? fs::notify::transferred(entry, fs::notify::access, count.value()) : count;
 }
 
 Result<usize> PosixService::pwrite(Fd fd, std::span<const std::byte> in, usize offset)
@@ -1776,7 +1804,7 @@ Result<usize> PosixService::pwrite_held(
             {
                 return Status::overflow("positioned write exceeds native offset capacity");
             }
-            return entry.node->write_some(offset, in, true);
+            return fs::notify::transferred(entry, fs::notify::modify, entry.node->write_some(offset, in, true));
         }
         if (offset > maximum_offset || in.size() > maximum_offset - offset)
         {
@@ -1787,7 +1815,7 @@ Result<usize> PosixService::pwrite_held(
     {
         return Status::overflow("positioned write offset overflow");
     }
-    return entry.node->write_some(offset, in, false);
+    return fs::notify::transferred(entry, fs::notify::modify, entry.node->write_some(offset, in, false));
 }
 
 template Result<usize> PosixService::pwrite_held<

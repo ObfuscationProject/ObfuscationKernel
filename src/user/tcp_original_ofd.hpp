@@ -42,8 +42,7 @@ public:
         }
         attempted_ = true;
         auto* current = scheduler_.find(process.pid());
-        if (scheduler_.native_tcp_service() != &service_ || current != &process
-            || process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited)
+        if (scheduler_.native_tcp_service() != &service_ || current != &process || process.departed())
         {
             return Status::denied("TCP original process/service is not canonical");
         }
@@ -98,6 +97,11 @@ public:
         return TcpDescriptionKind::retained_tcp;
     }
 
+    [[nodiscard]] bool pinned() const
+    {
+        return observed_ && !cancelled_ && service_.valid(handle_);
+    }
+
     [[nodiscard]] bool live() const
     {
         if (cancelled_ || description_ == sched::invalid_description || scheduler_.native_tcp_service() != &service_)
@@ -105,8 +109,7 @@ public:
             return false;
         }
         const auto* process = scheduler_.find(pid_);
-        if (!process || process->state() == sched::ProcessState::zombie
-            || process->state() == sched::ProcessState::exited)
+        if (!process || process->departed())
         {
             return false;
         }

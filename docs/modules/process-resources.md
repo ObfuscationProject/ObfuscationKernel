@@ -23,12 +23,18 @@ fork. Each batch of up to 64 resident private frames uses one pool hold
 and one allocator hold to validate exact tokens and take references.
 
 Linux vfork and the shared-VM spawn clone borrow the live root and VM
-directory. The scheduler freezes the lender group through the reversible
-exec claim and may return EAGAIN if a sibling still runs on another CPU.
-Descriptors and signal state belong to the child. Failed exec keeps the
-loan. Committed exec, exit and publication rollback clear the child handle
-before thawing the parent. No borrowed frame, alias or table is retired
-by the child.
+directory when the reversible exec claim can freeze the lender immediately.
+If a sibling runs on another CPU, the same call builds an ordinary fork
+snapshot under the parent's mm gate. It preserves the requested child
+stack and parks only the calling thread before publishing the child.
+Descriptors and signal state belong to the child in either case. Failed
+exec keeps the wait. Committed exec, exit and publication rollback release
+it. A borrower clears its handle before thawing the group and never retires
+the lender's frames, aliases or tables.
+
+Procfs snapshots the child before taking the lender's mm gate separately.
+If the loan ends or the generation changes between holds, the child
+remains visible in that snapshot with both page counts zero.
 
 The scheduler allocates one process block before publishing the PID.
 The kernel binds native signal actions, owed signals, timers, file requests
@@ -59,8 +65,9 @@ only. The ceiling is 1024. A hosted build may set
 `OK_HOSTED_MAX_PROCESS_FDS` to a value from 64 through 1024 in all units.
 
 Descriptor slots hold a stable pointer and ID in the scheduler's open-file-description pool.
-A bootstrap page holds stdio. Further groups of eight descriptions and their
-position locks use native object frames, returned when the last slot retires.
+A bootstrap page holds stdio. Each additional native object frame holds
+four descriptions, their position locks and their [inotify](inotify.md)
+parent and basename records. The last slot to retire returns the frame.
 Of 4096 slots, 64 are reserved for system callers. Their pages are always resident:
 a system caller that finds no frame for an ordinary page takes a reserved slot, so
 ordinary users who hold every object frame cannot refuse it one. Each class has a

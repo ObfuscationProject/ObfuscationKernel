@@ -288,6 +288,26 @@ void batch_signal(Kernel& kernel, bool timed)
     release(kernel, pid);
 }
 
+void inotify_signal(Kernel& kernel, bool restart)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    const auto fd = native::inotify_init(kernel, 0, false, false, false);
+    CHECK(fd >= 3);
+    caught(kernel, pid, 10, restart);
+    enter(kernel, pid, pid, linux_read, fd, read_at, 16);
+    auto& thread = thread_of(kernel, pid, pid);
+    auto& process = *kernel.scheduler().find(pid);
+    expect(thread.syscall_pending && bound(kernel, pid));
+    expect(thread.wait_key != sched::record_wait_key(thread.wait_key));
+    expect(native::private_signal_admit_blocked(kernel, process, thread));
+    enqueue(kernel, pid, pid, 10);
+    expect(native::private_terminal_signal_complete(kernel, process, thread));
+    expect(!thread.syscall_pending && thread.native_frame.pc == (restart ? site : site + 2));
+    expect(result_of(kernel, pid, pid) == (restart ? 0 : -4));
+    release(kernel, pid);
+}
+
 void unix_ready_before_binding(Kernel& kernel, bool peek)
 {
     const auto pid = create(kernel);
@@ -849,6 +869,8 @@ int main()
     retire_parked_lock(kernel, false);
     batch_signal(kernel, false);
     batch_signal(kernel, true);
+    inotify_signal(kernel, false);
+    inotify_signal(kernel, true);
     unix_ready_before_binding(kernel, true);
     unix_ready_before_binding(kernel, false);
     resume_parked_connect(kernel, false);

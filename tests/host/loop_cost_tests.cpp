@@ -1,4 +1,6 @@
 // Real step, scheduler and Linux dispatch with synthetic entries and a stepped clock.
+#include "net_cost.hpp"
+
 #include <functional>
 #include <memory>
 
@@ -27,6 +29,7 @@ enum class Point : unsigned
     count
 };
 void return_point(Point);
+bool copy_callback();
 
 struct
 {
@@ -34,6 +37,7 @@ struct
 } services;
 } // namespace
 
+#define OK_NET_COPY_CALLBACK() ::copy_callback()
 #define OK_GPR_ENTRY 1
 #define OK_SERVICE_POINT(name) ++::services.name
 #define OK_RETURN_POINT(point) ::return_point(::Point::point)
@@ -47,6 +51,7 @@ struct
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
+#include "tcp_test_storage.hpp"
 #undef OK_RETURN_POINT
 #undef OK_SERVICE_POINT
 
@@ -91,6 +96,12 @@ u64 number{228}; // x86_64 clock_gettime
 void (*post)(){};
 i32 pipe_fd{};
 bool mismatch{};
+std::array<i32, 2> sockets{};
+
+bool copy_callback()
+{
+    return mock::input_hook != nullptr;
+}
 
 void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
 {
@@ -104,9 +115,21 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
     {
         CHECK(++calls <= 128);
         f.pc = site + 2;
+        if (number == 44 && calls > 1)
+        {
+            CHECK(f.registers[14] == 64);
+        }
         f.registers[14] = number;
         f.registers[9] = number == 35 || number == 99 ? info_address : 1;
         f.registers[10] = number == 35 ? 0 : info_address;
+        if (number == 44)
+        {
+            f.registers[14] = calls % 2 ? 44 : 45;
+            f.registers[9] = sockets[calls % 4 == 2 || calls % 4 == 3];
+            f.registers[10] = info_address + (calls % 2 ? 0 : 64);
+            f.registers[11] = 64;
+            f.registers[5] = f.registers[7] = f.registers[6] = 0;
+        }
         if (number == 232 || number == 7)
         {
             f.registers[9] = number == 232 ? pipe_fd : info_address;
@@ -355,6 +378,161 @@ void ordinary()
     CHECK(kernel.posix().activate(0));
     release(kernel, pid);
     number = 228;
+}
+
+void network_turns(bool direct)
+{
+    auto& tcp = kernel.native_tcp();
+    auto& udp = kernel.native_udp();
+    HostedTcpStorage storage{tcp};
+    auto& table = tcp.endpoints();
+    auto& ops = kernel.native_tcp_operations();
+    auto iss = [](net::tcp::Endpoint, net::tcp::Endpoint) { return Result<u32>{77}; };
+    const auto pump = [&]
+    {
+        CHECK(table.loopback(tcp.now(), iss));
+        CHECK(kernel.native_tcp_waits().notify_changed());
+    };
+    constexpr net::IpAddress address{127, 0, 0, 1};
+    for (bool stream : {false, true})
+    {
+        for (usize count : {2u, 128u})
+        {
+            const auto pid = create(kernel);
+            auto& process = *kernel.scheduler().find(pid);
+            CHECK(kernel.posix().activate(pid));
+            std::array<net::TcpStreamHandle, 126> peers{};
+            std::array<u32, 14> extra{};
+            const usize datagrams = stream ? 0 : count == 2 ? 2 : udp.socket_capacity;
+            usize used{};
+            {
+                const net::ServiceScope service;
+                // Put the measured pair last. UDP has 16 slots in this SDK.
+                for (usize i = 2; i < datagrams; ++i)
+                {
+                    auto handle = udp.open();
+                    CHECK(handle && udp.bind(handle.value(), address, static_cast<u16>(8000 + i)));
+                    extra[i - 2] = handle.value();
+                }
+                if (count > 2)
+                {
+                    auto listener = tcp.open(net::Family::ipv4, 42);
+                    CHECK(listener && tcp.bind(listener.value(), {address, 8300}) && tcp.listen(listener.value(), 1));
+                    while (used < count - (stream ? 2 : datagrams))
+                    {
+                        auto client = tcp.open(net::Family::ipv4, 43);
+                        CHECK(client && tcp.bind(client.value(), {address, static_cast<u16>(8500 + used)}));
+                        CHECK(tcp.connect(client.value(), {address, 8300}, 42, tcp.now()));
+                        pump();
+                        auto server = tcp.accept(listener.value());
+                        CHECK(server);
+                        peers[used++] = client.value();
+                        peers[used++] = server.value();
+                    }
+                    CHECK(tcp.close(listener.value()));
+                }
+                if (stream)
+                {
+                    const auto listener = ops.open(pid);
+                    const auto sender = ops.open(pid);
+                    CHECK(listener && sender);
+                    CHECK(ops.bind(pid, listener.value(), {address, 8000}) && ops.listen(pid, listener.value(), 1));
+                    CHECK(ops.bind(pid, sender.value(), {address, 8001}));
+                    CHECK(ops.connect(pid, sender.value(), {address, 8000}, 11, tcp.now()));
+                    pump();
+                    auto accepted = ops.accept(pid, listener.value());
+                    CHECK(accepted && kernel.posix().close(listener.value()));
+                    sockets = {sender.value(), accepted.value()};
+                }
+                else
+                {
+                    for (usize i = 0; i < 2; ++i)
+                    {
+                        const auto socket = udp.open();
+                        CHECK(socket && udp.bind(socket.value(), address, 8000 + i));
+                        CHECK(udp.connect(socket.value(), address, 8001 - i));
+                        auto fd = kernel.posix().install_native_udp(socket.value(), false, false);
+                        CHECK(fd);
+                        sockets[i] = fd.value();
+                    }
+                }
+                CHECK(tcp.active_streams() + udp.active_sockets() == count);
+                CHECK(native::notify_udp_receives(kernel));
+                pump();
+            }
+            CHECK(kernel.posix().activate(0));
+            CHECK(kernel.network_deadline() == ~u64{0});
+            std::memset(mock::memory.data() + 512, 0x5b, 64);
+            std::memset(mock::memory.data() + 576, 0, 64);
+            mock::entry_trap = {hw::TrapKind::syscall, 256};
+            number = 44;
+            calls = captures = 0;
+            cost = 2 * quantum;
+            const auto locks = []
+            {
+                u64 total{};
+                for (usize i = 0; i < smp::lock_stat_count; ++i)
+                {
+                    total += smp::lock_stat_total(static_cast<smp::LockStat>(i), false);
+                }
+                return total;
+            };
+            const auto acquired = locks();
+            const auto gate = smp::lock_stat_total(smp::LockStat::net_stack, false);
+            const auto before = native::entry_stacks.accounting().activations;
+            net_cost::counts = {};
+            measure(stream ? "tcp64" : "udp64", 4, direct);
+            const auto stats = net_cost::counts;
+            const auto total = locks() - acquired;
+            const auto network = smp::lock_stat_total(smp::LockStat::net_stack, false) - gate;
+            std::printf(
+                "%s sockets=%zu units=2 validations=%lu frames=%lu scans=%lu locks=%llu network=%llu cleared=%lu "
+                "arms=%lu pairs=%lu\n",
+                stream ? "segments" : "datagrams",
+                count,
+                stats.validations,
+                stats.comparisons,
+                stats.scans,
+                static_cast<unsigned long long>(total),
+                static_cast<unsigned long long>(network),
+                stats.cleared,
+                stats.arms,
+                stats.pairs
+            );
+            std::fflush(stdout);
+            CHECK(calls == 4 && captures == 4 && process.leader().native_frame.registers[14] == 64);
+            CHECK(!std::memcmp(mock::memory.data() + 512, mock::memory.data() + 576, 64));
+            CHECK(native::entry_stacks.accounting().activations - before == (direct ? 1 : 4));
+            CHECK(stats.validations == 4 && stats.comparisons == 4 && stats.scans == (stream ? 0u : 2u));
+            CHECK(!stats.cleared && !stats.arms && stats.pairs == (stream ? 2u : 0u));
+            CHECK(network <= (direct ? 14u : 21u) && total <= (direct ? 88u : 119u));
+            CHECK(kernel.network_deadline() == ~u64{0});
+            release(kernel, pid);
+            {
+                const net::ServiceScope service;
+                for (usize i = 0; i < used; ++i)
+                {
+                    CHECK(tcp.close(peers[i]));
+                }
+                for (auto socket : extra)
+                {
+                    if (socket)
+                    {
+                        CHECK(udp.close(socket));
+                    }
+                }
+                for (usize i = 0; table.pools().connections && i < 16; ++i)
+                {
+                    pump();
+                }
+                CHECK(!table.pools().connections && !tcp.active_streams() && !udp.active_sockets());
+                CHECK(native::notify_udp_receives(kernel));
+            }
+            number = 228;
+            cost = quantum;
+            calls = 0;
+        }
+    }
 }
 
 void polling_costs()
@@ -1283,6 +1461,7 @@ int main(int argc, char** argv)
     signals();
     costs(direct);
     identities(direct);
+    network_turns(direct);
     if (direct)
     {
         ordinary();

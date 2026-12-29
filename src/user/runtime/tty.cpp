@@ -651,12 +651,9 @@ i64 tty_console_read(
     {
         if (attempt + 1 == sched::SchedulerState::pty_read_attempts)
         {
-            for (const auto& vector : vectors)
+            if (!tty_user_ranges(space, vectors, total.value(), true))
             {
-                if (vector.length && !uaccess::user_range(space, vector.base, vector.length, true))
-                {
-                    return -14;
-                }
+                return -14;
             }
             std::array<std::byte, tty_console_read_limit> staged{};
             const auto size = scheduler.stage_console_read(process.pid(), epoch, total.value(), nonblocking, staged);

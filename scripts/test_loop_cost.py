@@ -26,7 +26,7 @@ def main():
         subprocess.run([*shlex.split(args.cxx), '-std=c++23', '-O1', '-Wall', '-Wextra',
                         '-Wpedantic', '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections',
                         '-Wl,--gc-sections', '-DOK_ARCH_TARGET_X86_64', '-DOK_LOCK_DEBUG',
-                        '-I', root / 'include', *sources, '-o', binary], check=True)
+                        '-I', root / 'include', '-include', root / 'tests/host/net_cost.hpp', *sources, '-o', binary], check=True)
         subprocess.run([binary, 'single'], check=True)
         subprocess.run([binary], check=True)
 

@@ -327,7 +327,13 @@ Result<usize> populate_batch(sched::ProcessResources& resources, usize first, us
     return result;
 }
 
-Result<usize> populate_access(sched::ProcessResources& resources, uptr address, usize size, bool write)
+Result<usize> populate_access(
+    sched::ProcessResources& resources,
+    uptr address,
+    usize size,
+    bool write,
+    bool fault = false
+)
 {
     usize resolved = 0;
     if (!size || address < hw::user_begin || address >= hw::user_end || size > hw::user_end - address
@@ -358,7 +364,12 @@ Result<usize> populate_access(sched::ProcessResources& resources, uptr address, 
         usize step = 1;
         if (page.deferred)
         {
-            auto populated = populate_batch(resources, i, pages.size());
+            // Only hardware faults may read ahead. A kernel copy may have
+            // stopped at EOF or just before an inaccessible buffer.
+            const auto remaining = 1 + (limit - next - 1) / hw::page_size;
+            const auto end = !fault && remaining < pages.size() - i ? i + remaining : pages.size();
+            auto populated = !fault && page.image ? try_populate_batch<true>(resources, i, end, true)
+                                                  : populate_batch(resources, i, end);
             if (!populated)
             {
                 return populated.status();

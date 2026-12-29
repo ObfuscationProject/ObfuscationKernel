@@ -65,7 +65,7 @@ Status Ext4FileSystem::cache_bind(memory::MemoryManager* memory, u32 pages)
         auto& node = nodes_[i];
         if (!node.cache_.bound())
         {
-            if (auto status = node.cache_.bind(*memory, cache_account_); !status)
+            if (auto status = node.cache_.bind(*memory, cache_account_, &cache_busy_); !status)
             {
                 return status;
             }

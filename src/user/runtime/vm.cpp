@@ -650,7 +650,7 @@ bool resolve_user_fault(sched::ProcessResources& caller, const hw::Trap& trap, u
         }
         return grown.ok();
     }
-    auto populated = populate_access(resources, trap.fault_address, 1, false);
+    auto populated = populate_access(resources, trap.fault_address, 1, false, true);
     if (!populated || populated.value())
     {
         return populated.ok();
@@ -1356,6 +1356,10 @@ void release_vfork(sched::ProcessControlBlock& process)
     auto& resources = process.resources();
     if (!resources.vfork_memory)
     {
+        if (const auto caller = std::exchange(resources.vfork_claimer, 0))
+        {
+            runtime_kernel->scheduler().resume_vfork(process.parent_pid(), caller, process.pid());
+        }
         return;
     }
     const auto claimer = resources.vfork_claimer;
@@ -4125,17 +4129,27 @@ i64 fork_process(
         if (vfork)
         {
             // Never wait for a sibling while holding the signal gate.
-            if (!runtime_kernel || !process->resources().native_space.root
-                || kernel.scheduler().claim_transition(pid, calling_tid, sched::GroupTransition::exec, {}, true).outcome
-                       != sched::SchedulerState::ClaimOutcome::claimed)
+            if (!runtime_kernel || !process->resources().native_space.root)
             {
                 return Status::would_block("vfork parent is busy");
             }
-            auto& borrower = child->resources();
-            borrower.vfork_memory = &process->resources().vm();
-            borrower.vfork_claimer = calling_tid;
-            borrower.native_space = borrower.vm().native_space;
-            return {};
+            using Outcome = sched::SchedulerState::ClaimOutcome;
+            const auto claim =
+                kernel.scheduler().claim_transition(pid, calling_tid, sched::GroupTransition::exec, {}, true);
+            if (claim.outcome == Outcome::claimed)
+            {
+                auto& borrower = child->resources();
+                borrower.vfork_memory = &process->resources().vm();
+                borrower.vfork_claimer = calling_tid;
+                borrower.native_space = borrower.vm().native_space;
+                return {};
+            }
+            if (claim.outcome != Outcome::busy)
+            {
+                return Status::would_block("vfork parent is in transition");
+            }
+            // A running sibling keeps its CPU. Copy the VM and park only the caller.
+            child->resources().vfork_claimer = calling_tid;
         }
         const ShmGate::Guard mappings(shm_gate);
         if (!mappings.status())
@@ -4144,8 +4158,8 @@ i64 fork_process(
         }
         auto& parent = process->resources().vm();
         const sched::AddressSpaceGate::Hold hold(parent.mm);
-        // Fork already cloned intended access. Refresh it if a sibling changed the map meanwhile.
-        if (sequence != parent.mm.translation_sequence.load(std::memory_order_relaxed))
+        // stage_vfork skipped the map. Ordinary fork needs a refresh only after a change.
+        if (vfork || sequence != parent.mm.translation_sequence.load(std::memory_order_relaxed))
         {
             if (auto status = child->resources().memory.clone_from(parent.memory); !status)
             {
@@ -4363,7 +4377,7 @@ i64 fork_process(
     // of them yet. A failure leaves the copies made to the child's teardown.
     const auto areas_copied = [&]() -> Status
     {
-        if (vfork)
+        if (child->resources().vfork_memory)
         {
             return {};
         }

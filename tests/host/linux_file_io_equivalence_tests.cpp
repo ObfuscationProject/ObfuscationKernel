@@ -637,6 +637,18 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
         );
         CHECK(call(O::preadv, {out, record, 17, 0, 0}) == -22);
         CHECK(call(O::preadv, {out, 8, 1, 0, 0}) == -14);
+        // Only the returned bytes exist in the hosted user mapping.
+        constexpr auto hole = hw::user_begin + mock::memory.size();
+        put(record, width, hole - 4096);
+        put(record + width, width, 512u << 20);
+        CHECK(call(O::preadv, {out, record, 1, 4104, 0}) == 4096);
+        CHECK(call(O::preadv, {out, record, 1, 8200, 0}) == 0);
+        put(record, width, hole - 13);
+        CHECK(call(O::preadv, {out, record, 1, 0, 0}) == 13);
+        CHECK(call(O::pwritev, {out, record, 1, 0, 0}) == 13);
+        CHECK(description(to.value())->offset == 8200);
+        put(record, width, hw::user_end - 4);
+        CHECK(call(O::preadv, {out, record, 1, 8200, 0}) == -14);
     }
     // One descriptor at both ends, with ranges that do not meet; the count is cut to the file.
     put(place, 8, size - 10);
@@ -855,6 +867,17 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
         CHECK(!std::memcmp(mock::memory.data() + (output + 9000 - hw::user_begin), na.bytes.data() + 1, 5000));
         CHECK(!std::memcmp(mock::memory.data() + (output - hw::user_begin), na.bytes.data() + 5001, 5096));
         CHECK(mock::memory[output - hw::user_begin + 5096] == std::byte{0});
+        vectors({{output, 512u << 20}});
+        CHECK(kernel.posix().seek(a.value(), 6001, posix::SeekWhence::set));
+        CHECK(native_call(syscall::Number::readv, 1) == 4096);
+        CHECK(kernel.posix().seek(a.value(), 0, posix::SeekWhence::set));
+        vectors({{output, 11}, {memory_end, 7}});
+        CHECK(native_call(syscall::Number::readv, 2) == 11 && offset_of(kernel, pid, a.value()) == 11);
+        CHECK(native_call(syscall::Number::writev, 2) == 11 && offset_of(kernel, pid, a.value()) == 22);
+        vectors({{memory_end, 7}});
+        CHECK(native_call(syscall::Number::readv, 1) == -14 && offset_of(kernel, pid, a.value()) == 22);
+        vectors({{output, 8}, {hw::user_end - 1, 2}});
+        CHECK(native_call(syscall::Number::readv, 2) == -14 && offset_of(kernel, pid, a.value()) == 22);
     }
     // A provider that does not serialize itself keeps its calls under the
     // kernel lock.

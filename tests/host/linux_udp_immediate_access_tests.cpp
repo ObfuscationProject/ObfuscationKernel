@@ -378,6 +378,10 @@ void exercise()
         const hw::UserFrame& frame,
         const typename Origins::LinuxUdpReceiveBinding& binding
     ) { origins.bind(identity, frame, binding); }); // Only the sealed receive coordinator binds this kind.
+    using Proof = typename Origins::ImmediateScope;
+    static_assert(!std::is_default_constructible_v<Proof> && !std::is_copy_constructible_v<Proof>);
+    static_assert(!std::is_move_constructible_v<Proof> && !std::is_constructible_v<Proof, Capture&, bool>);
+    static_assert(!std::is_constructible_v<Proof, typename Origins::TcpImmediateCapture&, bool>);
     static_assert(!std::is_default_constructible_v<Capture> && !std::is_copy_constructible_v<Capture>);
     static_assert(!std::is_constructible_v<Capture, Origins*, typename Origins::Identity>);
     static_assert(!std::is_convertible_v<Capture, typename Origins::Identity>);

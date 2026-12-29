@@ -546,6 +546,10 @@ void description_channels(
         {
             scan.add(Reason::device_read, sched::eventfd_wait_key(handle));
         }
+        else if (handle.kind == sched::DesktopKind::inotify)
+        {
+            scan.add(Reason::device_read, sched::inotify_wait_key(handle));
+        }
         else if (handle.kind == sched::DesktopKind::timerfd)
         {
             scan.add(Reason::device_read, sched::timerfd_wait_key(handle));

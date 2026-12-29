@@ -65,6 +65,21 @@ struct Fixture
     }
 };
 
+void colliding_ports()
+{
+    Fixture f;
+    auto& udp = f.udp;
+    const auto first = udp.open().value(), second = udp.open().value();
+    CHECK(udp.bind(first, self4, 7000) && udp.bind(second, self4, 7016));
+    const auto arrive = [&](u16 port) { return udp.deliver(udp4(router4, self4, port)).value(); };
+    CHECK(arrive(7000).queued_handle == first && arrive(7016).queued_handle == second);
+    CHECK(udp.close(first));
+    const auto replacement = udp.open().value();
+    CHECK(first != replacement && udp.bind(replacement, self4, 7001));
+    CHECK(arrive(7000).kind == net::NativeUdpFrameKind::unbound);
+    CHECK(arrive(7016).queued_handle == second && arrive(7001).queued_handle == replacement);
+}
+
 void reuse_port()
 {
     Fixture f;
@@ -344,6 +359,7 @@ void icmp_refusal()
 
 int main()
 {
+    colliding_ports();
     reuse_port();
     bursts();
     ipv6_sockets();

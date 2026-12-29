@@ -216,6 +216,9 @@ inline Result<usize> build_tcp(
     {
         return Status::invalid_argument("IPv4 TCP input aliases output");
     }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(cleared, 20 + header);
+#endif
     bulk::fill(output.data(), 0, 20 + header);
     output[0] = std::byte{0x45};
     output[8] = std::byte{ttl};

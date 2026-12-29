@@ -232,7 +232,10 @@ activation issues a new view epoch, invalidating old observations. A shared
 capture checks the canonical CPU slot, lease and epoch for both observers.
 The final frame is borrowed while both observers have exclusive access.
 Independent observations keep a private image and compare it on claim.
-A wait arm posts work even when the wait completes during dispatch.
+An unlocked loopback data call can use the result already published
+under its socket pin after local delivery settles the network work.
+The ordinary admission checks still apply. A wait arm posts work even
+when the wait completes during dispatch.
 Interrupts, ticks, faults, yield, exec, exit, signal return and file slices
 end the turn. Signal delivery, stops and frozen traps keep the full boundary.
 
@@ -570,8 +573,10 @@ the call pending without building a child, even while a file writer is
 settling its last slice before the stop report. SIGCONT makes the caller
 eligible to retry from its saved frame. Linux vfork and process-form clone
 use this same path, including the child stack supplied to CLONE_VFORK.
-A vfork borrower suspends the lender until exec commits or the child exits
-(see [process resources](process-resources.md)).
+A vfork borrower suspends the lender until exec commits or the child exits.
+If a sibling is on another CPU, the [copied child](process-resources.md)
+blocks only the caller. Dispatch checks the matching child PID even on
+explicit activation. Release queues an off-CPU caller when otherwise eligible.
 For Linux callers, an unblocked queued default stop also prevents child
 creation. The caller returns to normal signal delivery in queue order with
 a restart at the captured syscall instruction, or EINTR without a qualified

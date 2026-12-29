@@ -154,9 +154,17 @@ public:
     Status reserve_user(usize count)
     {
         const Guard guard(lock_);
+        if (!frames_)
+        {
+            return Status::not_initialized("native page pool inactive");
+        }
         if (count > user_limit_ - user_count_ - reserved_)
         {
             return Status::no_memory("native user reservation exceeds quota");
+        }
+        if (auto status = frames_->promise(count); !status)
+        {
+            return status;
         }
         reserved_ += count;
         return {};
@@ -169,7 +177,14 @@ public:
         {
             return Status::fault("native user reservation underflow");
         }
-        reserved_ -= count;
+        if (count)
+        {
+            if (auto status = frames_->cancel(count); !status)
+            {
+                return status;
+            }
+            reserved_ -= count;
+        }
         return {};
     }
 
@@ -192,7 +207,7 @@ public:
             return Status::fault("missing native user reservation");
         }
         --reserved_;
-        auto result = acquire(memory::PageKind::native_user);
+        auto result = acquire(memory::PageKind::native_user, true);
         if (!result)
         {
             ++reserved_;
@@ -203,7 +218,13 @@ public:
     Status undo_commit(const memory::PhysicalFrame& frame)
     {
         const Guard guard(lock_);
-        if (auto status = release_reference_locked(frame); !status)
+        // Only unpublished commits can be rolled back into promises.
+        auto* page = state(frame, memory::PageKind::native_user);
+        if (!page || page->references != 1 || page->pins)
+        {
+            return Status::fault("cannot restore a shared or pinned commit");
+        }
+        if (auto status = release_frame(frame, *page, true); !status)
         {
             return status;
         }
@@ -794,7 +815,7 @@ private:
     }
 
     // The caller holds lock_ for every helper below.
-    Result<memory::PhysicalFrame> acquire(memory::PageKind kind)
+    Result<memory::PhysicalFrame> acquire(memory::PageKind kind, bool promised = false)
     {
         if (!frames_)
         {
@@ -805,7 +826,7 @@ private:
         {
             return Status::no_memory("native page purpose quota exhausted");
         }
-        auto frame = frames_->allocate();
+        auto frame = promised ? frames_->commit() : frames_->allocate();
         if (!frame)
         {
             return frame.status();
@@ -813,7 +834,7 @@ private:
         auto* descriptor = frames_->descriptor(frame.value());
         if (!descriptor || descriptor->kind != static_cast<u8>(memory::PageKind::unowned))
         {
-            static_cast<void>(frames_->release(frame.value()));
+            static_cast<void>(promised ? frames_->restore(frame.value()) : frames_->release(frame.value()));
             return Status::fault("native frame registry collision");
         }
         descriptor->kind = static_cast<u8>(kind);
@@ -985,10 +1006,10 @@ private:
         return release_frame(frame, *frames_->descriptor(frame));
     }
 
-    Status release_frame(const memory::PhysicalFrame& frame, memory::PageDescriptor descriptor)
+    Status release_frame(const memory::PhysicalFrame& frame, memory::PageDescriptor descriptor, bool restore = false)
     {
         smp::check_held(lock_, "NativePagePool::release_frame");
-        if (auto status = frames_->release(frame); !status)
+        if (auto status = restore ? frames_->restore(frame) : frames_->release(frame); !status)
         {
             return status;
         }

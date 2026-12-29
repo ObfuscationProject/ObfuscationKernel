@@ -2771,7 +2771,12 @@ i64 dispatch_batch(
     sched::ThreadControlBlock& thread,
     bool& complete
 );
-Status dispatch_linux_udp(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
+Status dispatch_linux_udp(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool* local = nullptr
+);
 
 class TcpImmediateRuntime final
 {
@@ -2785,10 +2790,15 @@ class TcpImmediateRuntime final
     using Request = TcpRequest;
 
 public:
-    Status dispatch(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+    Status dispatch(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        bool* local = nullptr
+    )
     {
         // One instance for every CPU: the network service gate serializes it.
-        const net::ServiceScope net_service{net::ServiceScope::Access::update};
+        net::ServiceScope net_service{net::ServiceScope::Access::update};
         if (busy_)
         {
             return Status::busy("TCP immediate runtime is not reentrant");
@@ -2816,6 +2826,11 @@ public:
             return admitted.status();
         }
         auto& access = admitted.value();
+        const auto call = access.operation();
+        const bool data = tcp_can_wait(call) && call != Call::connect && call != Call::accept && call != Call::accept4;
+        const SyscallOrigins::ImmediateScope proof{access.capture_, data};
+        const auto previous_deadline = kernel.native_tcp().endpoints().next_deadline();
+        local_transfer_ = false;
         // Only owned frame values and captured IDs survive copied callbacks.
         const auto saved_frame = thread.native_frame;
         const u64 pid = access.pid();
@@ -3000,6 +3015,18 @@ public:
         {
             started = false;
             return released;
+        }
+        if (operation && local_transfer_ && !thread.syscall_pending && !kernel.native_tcp().pending_closes())
+        {
+            const auto next = kernel.native_tcp().endpoints().next_deadline();
+            if (next == ~u64{0} || (previous_deadline && next >= previous_deadline && next > kernel.native_tcp().now()))
+            {
+                net_service.settled();
+                if (local)
+                {
+                    *local = true;
+                }
+            }
         }
         return operation;
     }
@@ -4195,7 +4222,7 @@ public:
     static Result<bool> transfer_ready(
         net::NativeTcpStreamService& service,
         net::TcpStreamHandle handle,
-        const net::tcp::Snapshot& t,
+        const auto& t,
         const Request& request,
         TransferProgress io,
         u32& semantic
@@ -4259,19 +4286,19 @@ private:
         }
         auto& service = kernel.native_tcp();
         const auto handle = original.handle();
-        auto stream = service.snapshot(handle);
+        auto stream = service.transfer_endpoint(handle);
         if (!stream)
         {
             return translated(access, stream.status());
         }
-        if (!stream.value().endpoint || stream.value().endpoint->kind != net::tcp::HandleKind::connection)
+        if (!stream.value() || stream.value()->kind != net::tcp::HandleKind::connection)
         {
             return lu::Return{
                 0,
                 io.send ? tcp_error(request, lu::tcp_errno_epipe, 32) : tcp_error(request, lu::tcp_errno_enotconn, 107)
             };
         }
-        const auto endpoint = *stream.value().endpoint;
+        const auto endpoint = *stream.value();
         auto pump = [&]() -> Status
         {
             auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer)
@@ -4294,7 +4321,7 @@ private:
                     io.offset = 0;
                     continue;
                 }
-                const auto protocol = service.endpoints().state(endpoint);
+                const auto protocol = service.endpoints().transfer_state(endpoint);
                 if (!protocol)
                 {
                     return protocol.status();
@@ -4303,7 +4330,7 @@ private:
                 {
                     return Status::io_error("TCP endpoint retired");
                 }
-                const auto& t = protocol.value().transport;
+                const auto& t = protocol.value();
                 if (io.peek_displaced(t.receive_consumed))
                 {
                     break; // The copied prefix belongs to the old head.
@@ -4394,7 +4421,8 @@ private:
                 }
                 io.offset += moved;
                 io.done += moved;
-                if (protocol.value().local.address.loopback() && !io.peek)
+                local_transfer_ = t.local;
+                if (t.local && !io.peek)
                 {
                     if (auto status = pump(); !status)
                     {
@@ -4464,8 +4492,10 @@ private:
     )
     {
         auto& io = transfer_;
-        io = {};
+        // Only the imported prefix of the vector array belongs to this call.
         io.request = request;
+        io.count = io.total = io.index = io.offset = io.done = io.peek_head = 0;
+        io.send = io.peek = io.wait_all = io.dont_wait = io.no_signal = false;
         if (auto status = import_tcp_transfer<lu::configured_native_profile()>(access, io); !status)
         {
             return publish(kernel, access, {0, mapped_error(access, status)});
@@ -4491,6 +4521,10 @@ private:
             if (request.linux && !io.dont_wait && !(original.flags() & net::TcpStreamOperations::nonblock)
                 && timeout != Timeout::immediate)
             {
+                if (!access.revalidate())
+                {
+                    return Status::denied("TCP wait lost its captured transfer");
+                }
                 syscall_origins.defer_tcp(thread);
                 access.reset();
                 return begin_tcp_wait(
@@ -5161,7 +5195,7 @@ private:
 
     static Status publish(Kernel& kernel, Access& access, lu::Return value)
     {
-        if (!access.live())
+        if (!access.live() || (access.original_ && !access.original_->live()))
         {
             return Status::denied("TCP result lost captured image authority");
         }
@@ -5183,7 +5217,7 @@ private:
 
     std::optional<net::PreparedTcpAccept> prepared_accept_{};
     TcpTransfer transfer_{};
-    bool busy_{};
+    bool busy_{}, local_transfer_{};
 };
 
 extern TcpImmediateRuntime tcp_immediate_runtime;

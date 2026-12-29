@@ -20,6 +20,12 @@
 
 namespace ok::user::native
 {
+inline namespace runtime_detail
+{
+class LinuxUdpOperationRuntimeAuthority;
+class TcpImmediateRuntime;
+} // namespace runtime_detail
+
 template <abi::linux_user::Profile Selected>
 class SharedNativeCapture;
 
@@ -67,6 +73,36 @@ public:
         }
     };
 
+    // Only a concrete dispatcher can borrow the check it just made. Moving
+    // the capture never transfers this privilege.
+    class ImmediateScope final
+    {
+        friend class runtime_detail::LinuxUdpOperationRuntimeAuthority;
+        friend class runtime_detail::TcpImmediateRuntime;
+
+        template <class Capture>
+        explicit ImmediateScope(Capture& capture, bool data)
+            : active_(capture.scoped_)
+        {
+#ifndef OK_ENABLE_TEST_POINTS
+            active_ = data;
+#else
+            static_cast<void>(data);
+#endif
+        }
+
+        bool& active_;
+
+    public:
+        ImmediateScope(const ImmediateScope&) = delete;
+        ImmediateScope& operator=(const ImmediateScope&) = delete;
+
+        ~ImmediateScope()
+        {
+            active_ = false;
+        }
+    };
+
     class TcpImmediateCapture final
     {
     public:
@@ -90,6 +126,15 @@ public:
 
         [[nodiscard]] bool live() const
         {
+            if (scoped_)
+            {
+                return owner_ && owner_->current_immediate(identity_, Kind::tcp_immediate);
+            }
+            return revalidate();
+        }
+
+        [[nodiscard]] bool revalidate() const
+        {
             if (!owner_)
             {
                 return false;
@@ -101,6 +146,11 @@ public:
             owner_->retire_tcp_immediate(*this);
             owner_ = nullptr;
             return false;
+        }
+
+        [[nodiscard]] bool scoped() const
+        {
+            return scoped_;
         }
 
         [[nodiscard]] u32 raw_syscall() const
@@ -148,6 +198,8 @@ public:
 
     private:
         friend class SyscallOriginTable;
+        friend class ImmediateScope;
+        bool scoped_{};
 
         TcpImmediateCapture(
             SyscallOriginTable& owner,
@@ -193,6 +245,15 @@ public:
 
         [[nodiscard]] bool live() const
         {
+            if (scoped_)
+            {
+                return owner_ && owner_->current_immediate(identity_, Kind::linux_udp_immediate);
+            }
+            return revalidate();
+        }
+
+        [[nodiscard]] bool revalidate() const
+        {
             if (!owner_)
             {
                 return false;
@@ -204,6 +265,11 @@ public:
             owner_->retire_linux_udp_immediate(*this);
             owner_ = nullptr;
             return false;
+        }
+
+        [[nodiscard]] bool scoped() const
+        {
+            return scoped_;
         }
 
         [[nodiscard]] u64 raw_syscall() const
@@ -236,6 +302,8 @@ public:
 
     private:
         friend class SyscallOriginTable;
+        friend class ImmediateScope;
+        bool scoped_{};
         friend class LinuxUdpReceiveCoordinator<Selected>;
 
         LinuxUdpImmediateCapture(
@@ -2094,10 +2162,25 @@ public:
         }
     }
 
-    [[nodiscard]] static bool same_frame(const Frame& a, const Frame& b)
+    [[nodiscard, gnu::noinline]] static bool same_frame(const Frame& a, const Frame& b)
     {
-        return a.registers == b.registers && a.pc == b.pc && a.sp == b.sp && a.flags == b.flags
-               && a.fs_base == b.fs_base && a.gs_base == b.gs_base && a.fp_state == b.fp_state;
+#ifdef OK_NET_POINT
+        OK_NET_POINT(comparisons, 1);
+#endif
+        // Compare the defined words in one reduction, skipping FP alignment padding.
+        constexpr usize prefix = offsetof(Frame, gs_base) + sizeof(uptr);
+        constexpr usize words = (prefix + sizeof(Frame::fp_state)) / sizeof(uptr);
+        static_assert(prefix == 37 * sizeof(uptr) && sizeof(Frame::fp_state) % sizeof(uptr) == 0);
+        const auto word = [](const Frame& frame, usize index)
+        {
+            const usize at = index * sizeof(uptr);
+            const usize offset = at < prefix ? at : at - prefix + offsetof(Frame, fp_state);
+            uptr value;
+            __builtin_memcpy(&value, reinterpret_cast<const std::byte*>(&frame) + offset, sizeof(value));
+            return value;
+        };
+        return [&]<usize... I>(std::index_sequence<I...>)
+        { return ((word(a, I) ^ word(b, I)) | ...) == 0; }(std::make_index_sequence<words>{});
     }
 
     [[nodiscard]] static bool same_space(Space a, Space b)
@@ -2505,8 +2588,18 @@ private:
                && current.epoch == captured.epoch && current.lower == captured.lower && current.top == captured.top;
     }
 
+    [[nodiscard]] bool current_immediate(const Identity& id, Kind kind) const
+    {
+        const auto& record = records_[id.lease.slot];
+        return record.live && record.bound && record.kind == kind && record.identity.capture == id.capture
+               && record.identity.epoch == id.epoch && record.identity.lease.generation == id.lease.generation;
+    }
+
     [[nodiscard]] const Record* resolve_linux_udp_immediate(const LinuxUdpImmediateCapture& capture) const
     {
+#ifdef OK_NET_POINT
+        OK_NET_POINT(validations, 1);
+#endif
         net::check_service_gate("SyscallOriginTable::resolve_linux_udp_immediate");
         const auto& identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity || !identity.pid
@@ -2541,6 +2634,9 @@ private:
 
     [[nodiscard]] const Record* resolve_tcp_immediate(const TcpImmediateCapture& capture) const
     {
+#ifdef OK_NET_POINT
+        OK_NET_POINT(validations, 1);
+#endif
         net::check_service_gate("SyscallOriginTable::resolve_tcp_immediate");
         const auto& identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity || !identity.pid

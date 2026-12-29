@@ -3,6 +3,7 @@
 #include "ext4/dirent.hpp"
 #include "ext4/latch.hpp"
 #include "ext4/metadata_cache.hpp"
+#include "inotify.hpp"
 #include "lookup_caller.hpp"
 #include "mapped_file.hpp"
 #include "ok/arch/bytes.hpp"
@@ -121,6 +122,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
     {
         return Status::busy("ext4 backend operation is active");
     }
+    set_cache_busy(true);
     if (checkpoint_.phase != Phase::idle)
     {
         // Captured calls have not touched the mount yet. Retry admission
@@ -164,6 +166,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
         if (!refused && !mounted_)
         {
             // Nothing to drain on an unmounted filesystem.
+            set_cache_busy(false);
             gate_.leave();
             return refused;
         }
@@ -191,6 +194,7 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
     {
         return status;
     }
+    set_cache_busy(true);
     if (checkpoint_.serial != serial || checkpoint_.phase == Phase::idle)
     {
         // A helper finished this generation. Even this short gate hold
@@ -274,21 +278,41 @@ Status Ext4FileSystem::drain_detached()
     }
 }
 
-Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool keep_gate)
+Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool keep_gate, notify::Change* change)
 {
-    // Publish under both locks so diagnostics never wait for the provider.
-    const auto open_gate = [this]
+    // Take the queue lock before the identity leaf, only at the gate handoff.
+    std::optional<notify::Lock::Guard> notices;
+    const auto prepare = [&]
     {
+        if (succeeded && change && change->needed())
+        {
+            notices.emplace(notify::lock);
+        }
+    };
+    const auto open_gate = [this, change, &notices](bool accepted = true)
+    {
+        if (change)
+        {
+            pending_removal_ = nullptr;
+            if (accepted && notices)
+            {
+                change->commit_locked();
+            }
+        }
+        notices.reset();
         published_report_ = report_;
         published_report_.next_sequence = journal_.sequence;
         published_report_.write_back = cache_memory_ != nullptr;
         published_report_.staged_blocks = static_cast<u32>(transaction_count_);
         published_report_.cached_pages = static_cast<u32>(cache_account_.used());
+        // A suspended checkpoint still owns the batch between gate holds.
+        set_cache_busy(checkpoint_.phase != Phase::idle);
         gate_.leave();
     };
     if (checkpoint_.phase != Phase::idle)
     {
         // Undo state and detached nodes still belong to this checkpoint.
+        prepare();
         smp::ScopedSpinLock guard(identity_lock_);
         open_gate();
         return {};
@@ -309,6 +333,7 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
     // Without batch work an empty ready set is the last word on cleanup.
     if (!failed_ && !transaction_count_ && !report_.dirty_pages && !undo_changed())
     {
+        prepare();
         smp::ScopedSpinLock guard(identity_lock_);
         if (!ready_detached_)
         {
@@ -320,6 +345,7 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
             return {};
         }
     }
+    notices.reset();
     for (;;)
     {
         // A suspended batch already counted its writer. Last-close cleanup starts fresh.
@@ -342,14 +368,16 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
         {
             static_cast<void>(nodes_[0].cache_.clear());
         }
+        prepare();
         smp::ScopedSpinLock guard(identity_lock_);
         if (!status)
         {
-            open_gate();
+            open_gate(false);
             return status;
         }
         if (ready_detached_)
         {
+            notices.reset();
             continue;
         }
         // Release cannot add a ready orphan between this check and flag clear.
@@ -361,9 +389,11 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
     }
 }
 
-void Ext4FileSystem::detach(Ext4Node& node)
+void Ext4FileSystem::detach(Ext4Node& node, notify::Change& change)
 {
     smp::ScopedSpinLock guard(identity_lock_);
+    change.dead = !node.references_;
+    pending_removal_ = &change;
     node.phase_ = Ext4Node::Phase::detached;
     ++detached_;
     node.dequeue();
@@ -660,7 +690,7 @@ Result<Node*> Ext4Node::lookup_child_retained(std::string_view name)
 }
 
 template <typename Action>
-auto Ext4Node::name_operation(Action action, bool retained) -> decltype(action())
+auto Ext4Node::name_operation(notify::Change& change, Action action, bool retained) -> decltype(action())
 {
     if (!fs_)
     {
@@ -676,12 +706,13 @@ auto Ext4Node::name_operation(Action action, bool retained) -> decltype(action()
     {
         return commit.status;
     }
-    return fs_->operation(this, action, false, retained);
+    return fs_->operation(this, action, false, retained, &change);
 }
 
 Result<Node*> Ext4Node::create_child(std::string_view name, const InitialNodeAttributes& attributes)
 {
-    return name_operation([&] { return create_active(name, attributes, false, {}); });
+    notify::Change change{notify::created, {fs_, ino_}, name, attributes.type == NodeType::directory};
+    return name_operation(change, [&] { return create_active(name, attributes, false, {}); });
 }
 
 Result<Node*> Ext4Node::create_child_retained(std::string_view name, const InitialNodeAttributes& attributes)
@@ -695,7 +726,8 @@ Result<Node*> Ext4Node::create_child_checked(
     const ResolveContext& context
 )
 {
-    return name_operation([&] { return create_active(name, attributes, true, context); }, true);
+    notify::Change change{notify::created, {fs_, ino_}, name, attributes.type == NodeType::directory};
+    return name_operation(change, [&] { return create_active(name, attributes, true, context); }, true);
 }
 
 Status Ext4Node::create_symlink(std::string_view name, std::string_view target, u32 uid, u32 gid)
@@ -711,7 +743,8 @@ Status Ext4Node::create_symlink_checked(
     const ResolveContext& context
 )
 {
-    return name_operation([&] { return create_symlink_active(name, target, uid, gid, context); });
+    notify::Change change{notify::created, {fs_, ino_}, name};
+    return name_operation(change, [&] { return create_symlink_active(name, target, uid, gid, context); });
 }
 
 Status Ext4Node::link(std::string_view name, Node& target)
@@ -721,12 +754,25 @@ Status Ext4Node::link(std::string_view name, Node& target)
 
 Status Ext4Node::link_checked(std::string_view name, Node& target, const ResolveContext& context)
 {
-    return name_operation([&] { return link_active(name, target, context); });
+    notify::Change change{notify::created, {fs_, ino_}, name};
+    return name_operation(
+        change,
+        [&]
+        {
+            auto result = link_active(name, target, context);
+            if (result)
+            {
+                change.source = {fs_, static_cast<Ext4Node&>(target).ino_};
+            }
+            return result;
+        }
+    );
 }
 
 Status Ext4Node::rename(std::string_view old_name, Node& target, std::string_view new_name)
 {
-    return name_operation([&] { return rename_active(old_name, target, new_name); }).status();
+    notify::Change change;
+    return name_operation(change, [&] { return rename_active(old_name, target, new_name, change); }).status();
 }
 
 Result<bool> Ext4Node::rename_checked(
@@ -736,7 +782,8 @@ Result<bool> Ext4Node::rename_checked(
     const RenameCheck& check
 )
 {
-    return name_operation([&] { return rename_active(old_name, target, new_name, &check); });
+    notify::Change change;
+    return name_operation(change, [&] { return rename_active(old_name, target, new_name, change, &check); });
 }
 
 Result<PathString> Ext4Node::directory_path(const Node& root) const
@@ -760,7 +807,8 @@ Status Ext4Node::remove_checked(
     RemovalCheck* check
 )
 {
-    return name_operation([&] { return remove_active(name, directory, context, check); });
+    notify::Change change;
+    return name_operation(change, [&] { return remove_active(name, directory, context, check, change); });
 }
 
 Status Ext4Node::chmod(u32 mode)
@@ -3471,7 +3519,7 @@ bool Ext4FileSystem::grow_nodes()
     {
         for (auto& slot : *page)
         {
-            if (!slot.cache_.bind(*cache_memory_, cache_account_))
+            if (!slot.cache_.bind(*cache_memory_, cache_account_, &cache_busy_))
             {
                 page->~Page();
                 static_cast<void>(allocator.release(page, NodeTable::page_bytes, nodes_.bytes));
@@ -4292,6 +4340,7 @@ Result<u32> Ext4Node::mapped_data_lost(Node& node)
 
 Status Ext4Node::release()
 {
+    std::optional<notify::Batch> batch;
     if (!fs_)
     {
         return Status::not_found("ext4 node has no owner");
@@ -4314,6 +4363,24 @@ Status Ext4Node::release()
         {
             return {};
         }
+        if (fs_->pending_removal_ && fs_->pending_removal_->victim.inode == ino_)
+        {
+            fs_->pending_removal_->dead = true;
+        }
+        else if (notify::watches.load(std::memory_order_acquire))
+        {
+            batch.emplace();
+        }
+    }
+    // A detached node with no references cannot be retained or reused
+    // until this release puts it on the ready list.
+    if (batch)
+    {
+        const notify::Lock::Guard hold(notify::lock);
+        batch->emit({fs_, ino_}, notify::delete_self);
+    }
+    {
+        smp::ScopedSpinLock guard(fs_->identity_lock_);
         enqueue(fs_->ready_);
         ++fs_->ready_detached_;
         if (!fs_->gate_.try_enter())
@@ -4328,6 +4395,7 @@ Status Ext4Node::release()
         return {};
     }
     // The gate was free: this inline cleanup is an operation of its own.
+    fs_->set_cache_busy(true);
     fs_->undo_begin();
     return fs_->finish_operation();
 }
@@ -5365,6 +5433,7 @@ Result<bool> Ext4Node::rename_active(
     std::string_view old_name,
     Node& destination,
     std::string_view new_name,
+    notify::Change& change,
     const RenameCheck* check
 )
 {
@@ -5701,8 +5770,16 @@ Result<bool> Ext4Node::rename_active(
             return status;
         }
     }
+    change.kind = notify::moved_from;
+    change.parent = {fs_, ino_};
+    change.name = old_name;
+    change.directory = directory;
+    change.source = {fs_, source_number.value()};
+    change.destination = {fs_, new_parent.ino_};
+    change.replacement = new_name;
     if (victim)
     {
+        change.victim = {fs_, victim->ino_};
         w16(target.data() + 26, directory ? 0 : r16(target.data() + 26) - 1);
         if (fs_->durable() && !r16(target.data() + 26))
         {
@@ -5717,7 +5794,7 @@ Result<bool> Ext4Node::rename_active(
         }
         if (!r16(target.data() + 26))
         {
-            fs_->detach(*victim);
+            fs_->detach(*victim, change);
         }
     }
     mutation.committed = true;
@@ -5728,7 +5805,8 @@ Status Ext4Node::remove_active(
     std::string_view name,
     bool directory,
     const ResolveContext& context,
-    RemovalCheck* check
+    RemovalCheck* check,
+    notify::Change& change
 )
 {
     if (!fs_ || !ino_)
@@ -5863,9 +5941,14 @@ Status Ext4Node::remove_active(
             return status;
         }
     }
+    change.kind = notify::deleted;
+    change.name = name;
+    change.parent = {fs_, ino_};
+    change.victim = {fs_, victim->ino_};
+    change.directory = directory;
     if (!r16(data.value().data() + 26))
     {
-        fs_->detach(*victim);
+        fs_->detach(*victim, change);
     }
     mutation.committed = true;
     return Status::success();
