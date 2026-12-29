@@ -19,7 +19,7 @@ inline constexpr std::string_view linux_tcp_profile = "bootcpu-direct-static-pee
 inline constexpr std::string_view native_tcp_accept_profile = "bootcpu-explicit-ipv4-captured-nonblocking-reserved-accept-v1";
 inline constexpr std::string_view linux_tcp_accept_profile = "bootcpu-direct-explicit-ipv4-captured-nonblocking-reserved-accept-v1";
 // clang-format on
-inline constexpr u32 native_tcp_module_abi = 106;
+inline constexpr u32 native_tcp_module_abi = 107;
 inline constexpr usize native_tcp_stream_capacity = 192;
 inline constexpr usize native_tcp_connection_capacity = 160;
 inline constexpr usize native_tcp_listener_capacity = 32;
