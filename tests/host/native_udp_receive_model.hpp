@@ -1,5 +1,6 @@
 #pragma once
 // Derived native x86_64 runtime model; hosted flat mappings and synthetic backend stack only.
+#define OK_CLOCK_MODEL_SAMPLE 1
 #include "native_runtime_units.hpp"
 
 #include <cstdio>
