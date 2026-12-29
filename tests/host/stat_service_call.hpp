@@ -47,7 +47,7 @@ void call_service(
         const auto result = StatCallAdapter<P>::execute(
             kind,
             args,
-            [&](u64 address, FixedString<256>& value) -> Status
+            [&](u64 address, PathString& value) -> Status
             {
                 order += 'R';
                 VERIFY(address == 0x1000);

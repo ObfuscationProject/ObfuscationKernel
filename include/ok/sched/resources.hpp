@@ -208,7 +208,7 @@ struct OpenFileDescription
     ModuleFileHandle module_file{}; // A module's file (module-files.md): its last release drops the file's reference.
     fs::Node* node{nullptr};
     usize mount_id{0};
-    FixedString<96> path{};
+    FixedString<96> path{}; // For /proc/PID/fd only; empty when it was longer.
 
     [[nodiscard]] bool process_local() const
     {
@@ -730,7 +730,7 @@ private:
 };
 
 // One process's `files` lock (class A, rank files): the descriptor table
-// (slots, reservations), cwd_node/cwd_mount_id/cwd and file_mode_mask. Held
+// (slots, reservations), cwd_node/cwd_mount_id and file_mode_mask. Held
 // for memory work only: a slot is read or written under it, and a provider
 // call, a description release or a user copy happens after it is dropped. A
 // spin lock on every profile, like the task locks (task_table.hpp), because
@@ -779,7 +779,6 @@ struct ProcessResources
     FileDescriptorTable files{};
     MemoryMap memory{};
     std::array<MemoryMapping, 32> mappings{};
-    FixedString<96> cwd{"/"};
     fs::Node* cwd_node{nullptr};
     usize cwd_mount_id{0};
     uptr program_break_base{0x1000'0000};

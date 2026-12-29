@@ -1,7 +1,7 @@
 #pragma once
-
 #include "ok/abi/linux_user.hpp"
 #include "ok/core/fixed.hpp"
+#include "ok/core/path.hpp"
 #include "ok/syscall/linux.hpp"
 
 #include <bit>
@@ -81,7 +81,7 @@ struct AccessCallAdapter final
     }
 
     template <typename ReadPath, typename Check>
-    requires requires(ReadPath read, Check check, u64 address, FixedString<256>& path, AccessRequest request) {
+    requires requires(ReadPath read, Check check, u64 address, PathString& path, AccessRequest request) {
         { read(address, path) } -> std::same_as<Status>;
         { check(request, path.view()) } -> std::same_as<Status>;
     }
@@ -98,7 +98,7 @@ struct AccessCallAdapter final
         {
             return -14;
         }
-        FixedString<256> path;
+        PathString path;
         if (auto status = read(request.path, path); !status)
         {
             return -syscall::ErrnoMapper::errno_for(status);

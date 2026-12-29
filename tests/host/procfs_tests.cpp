@@ -395,11 +395,13 @@ usize opens()
             && has({reinterpret_cast<const char*>(bytes.data()), got.value()}, "\nPid:\t" + std::to_string(pid) + "\n")
         );
         std::array<std::byte, 8> link;
-        const auto size = f->posix.readlinkat(-100, "/proc/self", link);
+        const std::string prefix(4080, '/');
+        const auto size = f->posix.readlinkat(-100, prefix + "/proc/self", link);
         CHECK(size && std::string(reinterpret_cast<const char*>(link.data()), size.value()) == std::to_string(pid));
         CHECK(f->posix.readlinkat(-100, "/proc/self/fd/42", link).value() == 8);
         CHECK(std::string_view(reinterpret_cast<const char*>(link.data()), 8) == "/etc/tes");
-        const auto status = f->posix.stat("/proc/self/stat");
+        const auto status = f->posix.stat(prefix + "/proc/self/stat");
+        CHECK(f->posix.stat(prefix + "//proc/self/stat").status().code() == StatusCode::name_too_long);
         CHECK(status && status.value().uid == (pid == user.value() ? 1000u : 0u));
     }
     return refused;

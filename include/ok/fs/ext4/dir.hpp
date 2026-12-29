@@ -165,7 +165,7 @@ class Ext4NamespacePlanner final
 
     [[nodiscard]] static bool valid_name(std::string_view name)
     {
-        if (name.empty() || name.size() > 31 || name == "." || name == "..")
+        if (name.empty() || name.size() > max_name_length || name == "." || name == "..")
         {
             return false;
         }
@@ -963,7 +963,7 @@ class Ext4DirectoryRenamePlanner final
 
     [[nodiscard]] static bool valid_name(std::string_view name)
     {
-        if (name.empty() || name.size() > 31 || name == "." || name == "..")
+        if (name.empty() || name.size() > max_name_length || name == "." || name == "..")
         {
             return false;
         }
@@ -1500,7 +1500,7 @@ struct Ext4RegularMovePlan
     std::array<u32, capacity> targets{};
     std::array<Ext4RegularMoveBlock, capacity> before{}, after{};
     std::array<u32, 16> retained_data_blocks{};
-    std::array<char, 31> old_name{}, new_name{};
+    std::array<char, max_name_length> old_name{}, new_name{};
     usize count{}, retained_data_count{}, old_name_length{}, new_name_length{};
     u32 from_parent{}, to_parent{}, source{}, source_generation{};
     u16 source_entry_offset{}, destination_entry_offset{};
@@ -1548,7 +1548,7 @@ class Ext4RegularMovePlanner final
 
     [[nodiscard]] static bool valid_name(std::string_view name)
     {
-        if (name.empty() || name.size() > 31 || name == "." || name == "..")
+        if (name.empty() || name.size() > max_name_length || name == "." || name == "..")
         {
             return false;
         }
@@ -2413,7 +2413,7 @@ class Ext4RegularMoveWitnessCodec final
 
     [[nodiscard]] static bool name_valid(std::string_view name)
     {
-        if (name.empty() || name.size() > 31 || name == "." || name == "..")
+        if (name.empty() || name.size() > max_name_length || name == "." || name == "..")
         {
             return false;
         }
@@ -2520,7 +2520,8 @@ public:
         {
             proposed[begin + at] = magic[at];
         }
-        store16(proposed, 136, 1);
+        const ext4_checked::WitnessNames names{update.old_name.size(), update.new_name.size()};
+        store16(proposed, 136, names.version());
         proposed[140] = u8(plan.count);
         proposed[141] = u8(update.old_name.size());
         proposed[142] = u8(update.new_name.size());
@@ -2538,9 +2539,9 @@ public:
         }
         for (usize at = 0; at < update.new_name.size(); ++at)
         {
-            proposed[272 + at] = u8(update.new_name[at]);
+            proposed[272 + names.first + at] = u8(update.new_name[at]);
         }
-        usize cursor = patch_begin, runs = 0;
+        usize cursor = patch_begin + names.extra(), runs = 0;
         for (usize home = 0; home < plan.count; ++home)
         {
             store32(proposed, 176 + home * 4, jbd2::detail::crc32c(~u32{0}, plan.before[home]));
@@ -2557,24 +2558,25 @@ public:
                 {
                     ++at;
                 }
-                const usize length = at - first;
-                if (cursor > end || end - cursor < 5 || length > end - cursor - 5)
+                const auto patch =
+                    names.patch(std::span{plan.before[home]}.subspan(first, at - first), update.old_name);
+                if (cursor > end || end - cursor < 5 || patch.stored > end - cursor - 5)
                 {
                     return Status::unsupported("regular move complete preimage witness exceeds descriptor capacity");
                 }
                 proposed[cursor] = u8(home);
                 store16(proposed, cursor + 1, u16(first));
-                store16(proposed, cursor + 3, u16(length));
+                store16(proposed, cursor + 3, patch.encoded);
                 cursor += 5;
-                for (usize byte = 0; byte < length; ++byte)
+                for (usize i = 0; i < patch.stored; ++i)
                 {
-                    proposed[cursor++] = plan.before[home][first + byte];
+                    proposed[cursor++] = plan.before[home][first + i];
                 }
                 ++runs;
             }
         }
         store16(proposed, 138, u16(cursor));
-        store16(proposed, 304, u16(runs));
+        store16(proposed, 304 + names.extra(), u16(runs));
         descriptor = proposed;
         return {};
     }
@@ -2604,21 +2606,23 @@ public:
             return Status::invalid_argument("regular move witness decode outputs alias input");
         }
         output = {};
-        if (!present(descriptor) || le16(descriptor, 136) != 1)
+        const WitnessNames names{descriptor[141], descriptor[142]};
+        if (!present(descriptor) || le16(descriptor, 136) != names.version())
         {
             return Status::unsupported("regular move durable witness absent or unknown");
         }
         const usize count = descriptor[140], old_length = descriptor[141], new_length = descriptor[142];
-        const usize limit = le16(descriptor, 138), runs = le16(descriptor, 304);
+        const usize limit = le16(descriptor, 138), runs = le16(descriptor, 304 + names.extra());
         if (count < 3 || count > Ext4RegularMovePlan::capacity || after.size() != count || before.size() != count
-            || !old_length || old_length > 31 || !new_length || new_length > 31 || limit < patch_begin || limit > end)
+            || !old_length || !new_length || limit < patch_begin + names.extra() || limit > end)
         {
             return Status::invalid_argument("regular move witness header geometry");
         }
         if (!zero(descriptor, 44 + (count - 1) * 16, begin) || descriptor[143]
             || !zero(descriptor, 176 + count * 4, 200) || !zero(descriptor, 200 + count * 4, 240)
-            || !zero(descriptor, 240 + old_length, 272) || !zero(descriptor, 272 + new_length, 304)
-            || !zero(descriptor, 306, patch_begin) || !zero(descriptor, limit, end))
+            || !zero(descriptor, 240 + old_length, 272 + names.first)
+            || !zero(descriptor, 272 + names.first + new_length, 304 + names.extra())
+            || !zero(descriptor, 306 + names.extra(), patch_begin + names.extra()) || !zero(descriptor, limit, end))
         {
             return Status::io_error("regular move witness padding differs");
         }
@@ -2631,7 +2635,7 @@ public:
             le32(descriptor, 160),
             le32(descriptor, 164),
             {reinterpret_cast<const char*>(descriptor.data() + 240), old_length},
-            {reinterpret_cast<const char*>(descriptor.data() + 272), new_length},
+            {reinterpret_cast<const char*>(descriptor.data() + 272 + names.first), new_length},
             le32(descriptor, 168),
             le32(descriptor, 172)
         };
@@ -2658,30 +2662,32 @@ public:
         {
             before[home] = after[home];
         }
-        usize cursor = patch_begin, previous_home = 0, previous_end = 0;
+        usize cursor = patch_begin + names.extra(), previous_home = 0, previous_end = 0;
         for (usize run = 0; run < runs; ++run)
         {
             if (cursor > limit || limit - cursor < 5)
             {
                 return Status::io_error("regular move witness truncated patch");
             }
-            const usize home = descriptor[cursor], offset = le16(descriptor, cursor + 1),
-                        length = le16(descriptor, cursor + 3);
+            const usize home = descriptor[cursor], offset = le16(descriptor, cursor + 1);
+            const auto patch = names.decode_patch(le16(descriptor, cursor + 3), old_length);
+            const usize length = patch.length;
             cursor += 5;
-            if (home >= count || offset >= 1024 || !length || length > 1024 - offset || length > limit - cursor
+            if (home >= count || offset >= 1024 || !length || length > 1024 - offset || patch.stored > limit - cursor
                 || (run && (home < previous_home || (home == previous_home && offset <= previous_end))))
             {
                 return Status::io_error("regular move witness patch bounds or order");
             }
             for (usize byte = 0; byte < length; ++byte)
             {
-                if (descriptor[cursor + byte] == after[home][offset + byte])
+                const u8 value = patch.byte(descriptor, cursor, byte, 240);
+                if (value == after[home][offset + byte])
                 {
                     return Status::io_error("regular move witness patch includes unchanged byte");
                 }
-                before[home][offset + byte] = descriptor[cursor + byte];
+                before[home][offset + byte] = value;
             }
-            cursor += length;
+            cursor += patch.stored;
             previous_home = home;
             previous_end = offset + length;
         }
@@ -2987,7 +2993,7 @@ public:
     )
     {
         if (plan.no_op || plan.count < 2 || plan.count > 5 || update.source_name.empty()
-            || update.source_name.size() > 31 || update.destination_name.size() > 31
+            || update.source_name.size() > max_name_length || update.destination_name.size() > max_name_length
             || (update.operation != Ext4NamespaceOperation::replace
                 && update.operation != Ext4NamespaceOperation::unlink))
         {
@@ -3002,7 +3008,8 @@ public:
         {
             proposed[begin + i] = magic[i];
         }
-        store16(proposed, 136, 1);
+        const ext4_checked::WitnessNames names{update.source_name.size(), update.destination_name.size()};
+        store16(proposed, 136, names.version());
         proposed[140] = u8(plan.count);
         proposed[141] = u8(update.operation);
         store32(proposed, 144, update.parent);
@@ -3021,9 +3028,9 @@ public:
         }
         for (usize i = 0; i < update.destination_name.size(); ++i)
         {
-            proposed[232 + i] = u8(update.destination_name[i]);
+            proposed[232 + names.first + i] = u8(update.destination_name[i]);
         }
-        usize cursor = patch_begin, runs = 0;
+        usize cursor = patch_begin + names.extra(), runs = 0;
         for (usize home = 0; home < plan.count; ++home)
         {
             store32(proposed, 180 + home * 4, jbd2::detail::crc32c(~u32{0}, plan.before[home]));
@@ -3039,16 +3046,17 @@ public:
                 {
                     ++at;
                 }
-                const usize length = at - first;
-                if (cursor > end || end - cursor < 5 || length > end - cursor - 5)
+                const auto patch =
+                    names.patch(std::span{plan.before[home]}.subspan(first, at - first), update.source_name);
+                if (cursor > end || end - cursor < 5 || patch.stored > end - cursor - 5)
                 {
                     return Status::unsupported("namespace complete before witness exceeds descriptor capacity");
                 }
                 proposed[cursor] = u8(home);
                 store16(proposed, cursor + 1, u16(first));
-                store16(proposed, cursor + 3, u16(length));
+                store16(proposed, cursor + 3, patch.encoded);
                 cursor += 5;
-                for (usize i = 0; i < length; ++i)
+                for (usize i = 0; i < patch.stored; ++i)
                 {
                     proposed[cursor++] = plan.before[home][first + i];
                 }
@@ -3072,14 +3080,16 @@ public:
     {
         using namespace ext4_checked;
         output = {};
-        if (!present(descriptor) || le16(descriptor, 136) != 1)
+        const WitnessNames names{descriptor[176], descriptor[177]};
+        if (!present(descriptor) || le16(descriptor, 136) != names.version())
         {
             return Status::unsupported("namespace durable witness absent or version unknown");
         }
         const usize count = descriptor[140], limit = le16(descriptor, 138), runs = le16(descriptor, 142);
-        if (count < 2 || count > 5 || after.size() != count || before.size() != count || limit < patch_begin
-            || limit > end || descriptor[141] > u8(Ext4NamespaceOperation::unlink) || !descriptor[176]
-            || descriptor[176] > 31 || descriptor[177] > 31 || descriptor[178] || descriptor[179])
+        if (count < 2 || count > 5 || after.size() != count || before.size() != count
+            || limit < patch_begin + names.extra() || limit > end
+            || descriptor[141] > u8(Ext4NamespaceOperation::unlink) || !descriptor[176] || descriptor[178]
+            || descriptor[179])
         {
             return Status::invalid_argument("namespace witness header geometry");
         }
@@ -3097,14 +3107,14 @@ public:
                 return Status::io_error("namespace witness unused preimage CRC");
             }
         }
-        for (usize at = 200 + descriptor[176]; at < 232; ++at)
+        for (usize at = 200 + descriptor[176]; at < 232 + names.first; ++at)
         {
             if (descriptor[at])
             {
                 return Status::io_error("namespace witness source name padding");
             }
         }
-        for (usize at = 232 + descriptor[177]; at < patch_begin; ++at)
+        for (usize at = 232 + names.first + descriptor[177]; at < patch_begin + names.extra(); ++at)
         {
             if (descriptor[at])
             {
@@ -3115,7 +3125,7 @@ public:
         {
             before[home] = after[home];
         }
-        usize cursor = patch_begin, prior_home = 0, prior_end = 0;
+        usize cursor = patch_begin + names.extra(), prior_home = 0, prior_end = 0;
         for (usize run = 0; run < runs; ++run)
         {
             if (cursor > limit || limit - cursor < 5)
@@ -3123,22 +3133,24 @@ public:
                 return Status::io_error("namespace witness truncated patch");
             }
             const usize home = descriptor[cursor], offset = le16(descriptor, cursor + 1);
-            const usize length = le16(descriptor, cursor + 3);
+            const auto patch = names.decode_patch(le16(descriptor, cursor + 3), descriptor[176]);
+            const usize length = patch.length;
             cursor += 5;
-            if (home >= count || offset >= 1024 || !length || length > 1024 - offset || length > limit - cursor
+            if (home >= count || offset >= 1024 || !length || length > 1024 - offset || patch.stored > limit - cursor
                 || (run && (home < prior_home || (home == prior_home && offset <= prior_end))))
             {
                 return Status::io_error("namespace witness patch bounds or canonical order");
             }
             for (usize i = 0; i < length; ++i)
             {
-                if (descriptor[cursor + i] == after[home][offset + i])
+                const u8 value = patch.byte(descriptor, cursor, i, 200);
+                if (value == after[home][offset + i])
                 {
                     return Status::io_error("namespace witness patch includes unchanged byte");
                 }
-                before[home][offset + i] = descriptor[cursor + i];
+                before[home][offset + i] = value;
             }
-            cursor += length;
+            cursor += patch.stored;
             prior_home = home;
             prior_end = offset + length;
         }
@@ -3162,7 +3174,7 @@ public:
             le32(descriptor, 160),
             le32(descriptor, 164),
             {reinterpret_cast<const char*>(descriptor.data() + 200), descriptor[176]},
-            {reinterpret_cast<const char*>(descriptor.data() + 232), descriptor[177]},
+            {reinterpret_cast<const char*>(descriptor.data() + 232 + names.first), descriptor[177]},
             le32(descriptor, 168),
             le32(descriptor, 172)
         };

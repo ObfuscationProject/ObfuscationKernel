@@ -332,13 +332,14 @@ void directory_creation(Kernel& kernel, sched::ProcessId pid, usize number_slot,
         };
         auto invoke = [&](std::string_view path, u64 mode = 0777, u64 dirfd = static_cast<u32>(posix::at_FDCWD))
         {
-            CHECK(path.size() < 512);
+            CHECK(path.size() <= 4096);
             std::memcpy(mock::memory.data() + 128, path.data(), path.size());
             mock::memory[128 + path.size()] = std::byte{0};
             const auto copies = mock::copies;
             auto result = raw(pointer, mode, dirfd);
             // These calls use only registers, including MIPS O32; no stack reads.
-            CHECK(mock::copies - copies == 1);
+            const auto chunks = path.size() < 4096 - 128 ? path.size() / 256 + 1 : 17;
+            CHECK(mock::copies - copies == chunks);
             return result;
         };
         auto metadata = [&](std::string_view path, u32 mode, u32 uid, u32 gid)
@@ -460,13 +461,14 @@ void directory_creation(Kernel& kernel, sched::ProcessId pid, usize number_slot,
         {
             CHECK(raw((u64{1} << 48) | pointer, 0700) == -14);
         }
-        const std::string_view component31 = "1234567890123456789012345678901";
-        CHECK(invoke(component31) == 0 && kernel.posix().rmdir(component31));
-        CHECK(invoke("12345678901234567890123456789012") == -36);
-        std::array<char, 257> long_path{};
-        long_path.fill('/');
-        CHECK(invoke({long_path.data(), 255}) == -17);
+        std::array<char, 4096> long_path{};
+        long_path.fill('x');
+        const std::string_view component{long_path.data(), 255};
+        CHECK(invoke(component) == 0 && kernel.posix().rmdir(component));
         CHECK(invoke({long_path.data(), 256}) == -36);
+        long_path.fill('/');
+        CHECK(invoke({long_path.data(), 4095}) == -17);
+        CHECK(invoke({long_path.data(), 4096}) == -36);
 
         const auto creates = provider.creates;
         provider.fail_metadata = true;

@@ -331,7 +331,7 @@ void long_path_and_owned_copy()
     row(*vfs, 1, 3, MountSnapshotState::detached, 0, path);
     CHECK(copy.state == MountSnapshotState::owned_ram && copy.generation == 2);
     CHECK(std::string_view(copy.path.data(), copy.path_length) == path && copy.path[255] == '\0');
-    CHECK(vfs->mount_ram_owned(path + "x").status().code() == StatusCode::name_too_long);
+    CHECK(vfs->mount_ram_owned(path + "x").status().code() == StatusCode::not_found);
     row(*vfs, 0, 3, MountSnapshotState::underlying_ram, 0, "/");
 }
 

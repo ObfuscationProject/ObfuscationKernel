@@ -178,14 +178,14 @@ public:
         return pool_ && pool_->source() != NativePagePool::Source::inactive;
     }
 
-    [[nodiscard]] Result<Reservation> reserve(std::string_view name, u32 uid = 0, u32 gid = 0)
+    [[nodiscard]] Result<Reservation> reserve(std::string_view name, u32 uid = 0, u32 gid = 0, bool named = false)
     {
         const Guard guard(lock_);
         if (!pool_)
         {
             return Status::not_initialized("shared file page owner is unavailable");
         }
-        if (name.size() > 249)
+        if (name.size() > (named ? 255u : 249u))
         {
             return Status::name_too_long("shared file name exceeds bound");
         }
@@ -269,7 +269,7 @@ public:
             this,
             [](SharedMemoryFiles& files, std::string_view name, u32 uid, u32 gid) -> Result<SharedFileHandle>
             {
-                auto reserved = files.reserve(name, uid, gid);
+                auto reserved = files.reserve(name, uid, gid, true);
                 if (!reserved)
                 {
                     return reserved.status();
@@ -1264,7 +1264,7 @@ private:
         u32 seals{};
         u32 uid{}, gid{};
         u64 inode{}, generation{};
-        FixedString<250> name{};
+        FixedString<256> name{};
         Index frames{};
 
         bool owned() const

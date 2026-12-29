@@ -361,7 +361,7 @@ int main(int argc, char** argv)
     if (std::strcmp(argv[2], "write") == 0)
     {
         const auto before = disk.writes;
-        for (usize length : {32u, 255u, 256u})
+        for (usize length : {256u, 257u})
         {
             const std::string name(length, 'x');
             CHECK(root->lookup_child(name).status().code() == StatusCode::name_too_long);
@@ -419,7 +419,7 @@ int main(int argc, char** argv)
         static fs::VirtualFileSystem vfs;
         CHECK(vfs.create("/media", fs::NodeType::directory));
         CHECK(vfs.mount("/media", *root));
-        const std::string limit = "/media/" + std::string(31, 'x');
+        const std::string limit = "/media/" + std::string(255, 'x');
         CHECK(vfs.create(limit, fs::NodeType::regular) && vfs.stat(limit));
         CHECK(vfs.stat(limit + "x").status().code() == StatusCode::name_too_long);
         CHECK(vfs.create(limit + "x", fs::NodeType::regular).code() == StatusCode::name_too_long);

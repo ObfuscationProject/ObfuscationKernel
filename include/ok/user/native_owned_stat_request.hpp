@@ -155,7 +155,7 @@ public:
             finished
         };
 
-        Payload(StatCall call, StatRequest operation, FixedString<256> path)
+        Payload(StatCall call, StatRequest operation, PathString path)
             : operation_(operation)
             , path_(std::move(path))
             , call_(call)
@@ -163,7 +163,7 @@ public:
         }
 
         StatRequest operation_{};
-        FixedString<256> path_{};
+        PathString path_{};
         StatCall call_{};
         bool valid_{true};
         Completion completion_{Completion::ready};
@@ -183,7 +183,7 @@ public:
     OwnedStatRequest& operator=(OwnedStatRequest&&) = delete;
 
     template <abi::linux_user::StackArgumentCopy CopyStack, typename ReadPath>
-    requires requires(ReadPath path, u64 address, FixedString<256>& out) {
+    requires requires(ReadPath path, u64 address, PathString& out) {
         { path(address, out) } -> std::same_as<Status>;
     }
     [[nodiscard]] static Result<OwnedStatRequest> capture(
@@ -217,7 +217,7 @@ public:
             return decoded.status();
         }
         const StatRequest operation = decoded.value();
-        FixedString<256> path;
+        PathString path;
         if (!operation.direct_fd)
         {
             if (!operation.path)
@@ -261,7 +261,7 @@ private:
         moved
     };
 
-    OwnedStatRequest(StatCall call, StatRequest operation, FixedString<256> path)
+    OwnedStatRequest(StatCall call, StatRequest operation, PathString path)
         : operation_(operation)
         , path_(std::move(path))
         , call_(call)
@@ -305,7 +305,7 @@ private:
     }
 
     StatRequest operation_{};
-    FixedString<256> path_{};
+    PathString path_{};
     StatCall call_{};
     State state_{State::ready};
 };

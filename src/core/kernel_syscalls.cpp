@@ -17,7 +17,7 @@ std::string_view bounded_c_string(uptr address)
     }
     const auto* text = reinterpret_cast<const char*>(address);
     usize size = 0;
-    while (size < 255 && text[size] != '\0')
+    while (size < path_capacity && text[size] != '\0')
     {
         ++size;
     }
@@ -956,7 +956,7 @@ Status Kernel::register_builtin_syscalls(posix::PosixService& posix)
                     {
                         return syscall::Response{.value = -1, .status = current.status()};
                     }
-                    auto cwd = current.value();
+                    const auto cwd = current.value().view();
                     auto* out = reinterpret_cast<char*>(request.args[0]);
                     const auto capacity = static_cast<usize>(request.args[1]);
                     if (out == nullptr || capacity <= cwd.size())

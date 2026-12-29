@@ -56,6 +56,43 @@ void excluded(Ext4MountedMetadata<1>& mount, Operation operation)
 }
 } // namespace
 
+static void creation_witnesses(std::string_view leaf)
+{
+    Ext4CreateUpdate create{};
+    create.name = leaf;
+    Ext4CreatePlan images{};
+    images.after[0].fill(1);
+    Ext4CreateBlock record{};
+    decltype(images.before) before_images{};
+    images.count = 5;
+    create.attributes.type = NodeType::regular;
+    CHECK(Ext4CreateWitnessCodec::encode(create, images, record));
+    Ext4CreateWitness regular{};
+    CHECK(
+        Ext4CreateWitnessCodec::decode(
+            record,
+            std::span{images.after}.first(5),
+            std::span{before_images}.first(5),
+            regular
+        )
+    );
+    CHECK(regular.update.name == leaf && before_images == images.before);
+    images.count = 7;
+    images.targets[5] = 1234;
+    create.attributes.type = NodeType::directory;
+    CHECK(Ext4DirectoryCreateWitnessCodec::encode(create, images, record));
+    Ext4DirectoryCreateWitness directory{};
+    CHECK(
+        Ext4DirectoryCreateWitnessCodec::decode(
+            record,
+            std::span{images.after}.first(7),
+            std::span{before_images}.first(7),
+            directory
+        )
+    );
+    CHECK(directory.update.name == leaf && directory.physical == 1234 && before_images == images.before);
+}
+
 int main(int argc, char** argv)
 {
     CHECK(argc == 3);
@@ -82,8 +119,8 @@ int main(int argc, char** argv)
     testing::ext4_clock::reset();
     const usize original_writes = disk.writes, original_flushes = disk.flushes;
     const Bytes same_name_before = disk.live;
-    CHECK(root->lookup_child_retained(std::string(31, 'x')).status().code() == StatusCode::not_found);
-    for (usize length : {32, 255, 256})
+    CHECK(root->lookup_child_retained(std::string(255, 'x')).status().code() == StatusCode::not_found);
+    for (usize length : {256, 257})
     {
         const std::string name(length, 'x');
         CHECK(root->lookup_child(name).status().code() == StatusCode::name_too_long);
@@ -230,6 +267,24 @@ int main(int argc, char** argv)
     CHECK(!vfs->lookup("/next/direct") && !vfs->lookup("/next/text") && !vfs->lookup("/next/renamed"));
     CHECK(vfs->lookup("/next/sub/moved") == text && vfs->lookup("/next/sub/existing") == existing);
     CHECK(held_text.value().release() && held_sub.value().release() && held_existing.value().release());
+    const std::string parent = "/next/" + std::string(255, 'p');
+    const std::string leaf(255, 'f'), renamed(255, 'g');
+    creation_witnesses(leaf);
+    auto require_change = [](Status status)
+    {
+        if (!status)
+        {
+            std::fprintf(stderr, "%.*s\n", int(status.message().size()), status.message().data());
+        }
+        CHECK(status);
+    };
+    require_change(vfs->create(parent, NodeType::directory));
+    require_change(vfs->create(parent + "/" + leaf, NodeType::regular));
+    require_change(vfs->unlink(parent + "/" + leaf));
+    require_change(vfs->rename("/next/sub/moved", parent + "/" + leaf));
+    require_change(vfs->rename(parent + "/" + leaf, parent + "/" + renamed));
+    require_change(vfs->rename(parent + "/" + renamed, "/next/sub/" + leaf));
+    CHECK(vfs->lookup("/next/sub/" + leaf));
     save(argv[2], restarted.durable);
     std::puts("PASS mounted VFS rename: two journalled mutations, retained inode, namespace renewal and restart");
 }

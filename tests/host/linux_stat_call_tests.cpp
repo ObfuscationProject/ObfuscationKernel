@@ -63,7 +63,7 @@ struct Model
         return StatCallAdapter<P>::execute(
             call,
             args,
-            [&](u64 address, FixedString<256>& path) -> Status
+            [&](u64 address, PathString& path) -> Status
             {
                 order += 'R';
                 CHECK(address == 0x1000);

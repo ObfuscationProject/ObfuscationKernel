@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/abi/linux_exec.hpp"
+#include "ok/core/path.hpp"
 
 namespace ok::abi::linux_user
 {
@@ -37,7 +38,7 @@ public:
     static constexpr arch::Architecture architecture = ExecBootstrap<Selected>::architecture;
     static constexpr usize max_prefix_bytes = 64 * 1024;
     // PATH_MAX-bounded paths are legal; the musl loaders are 20-40 bytes.
-    static constexpr usize max_interpreter_bytes = 256;
+    static constexpr usize max_interpreter_bytes = path_capacity;
     static constexpr usize elf_header_bytes = profile.word_bytes == 8 ? 64 : 52;
     static constexpr usize program_header_bytes = profile.word_bytes == 8 ? 56 : 32;
     static constexpr u64 page_bytes = 4096;
@@ -136,6 +137,10 @@ public:
             const u64 files = read(prefix, at + (is64 ? 32 : 16), profile.word_bytes);
             const u64 memory = read(prefix, at + (is64 ? 40 : 20), profile.word_bytes);
             const u64 alignment = read(prefix, at + (is64 ? 48 : 28), profile.word_bytes);
+            if (kind == pt_interp && files > max_interpreter_bytes)
+            {
+                return Status::name_too_long("ELF interpreter path exceeds capacity");
+            }
             if (flags & ~u64{7})
             {
                 return Status::invalid_argument("dynamic ELF program flags are invalid");
@@ -221,10 +226,9 @@ public:
             }
             else if (kind == pt_interp)
             {
-                if (role != DynamicRole::main || saw_interp || files < 2 || files > max_interpreter_bytes
-                    || memory != files)
+                if (role != DynamicRole::main || saw_interp || files < 2 || memory != files)
                 {
-                    return Status::unsupported("dynamic ELF interpreter is absent, oversized or nested");
+                    return Status::unsupported("dynamic ELF interpreter is absent or nested");
                 }
                 if (offset > prefix.size() || files > prefix.size() - offset)
                 {

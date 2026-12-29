@@ -472,7 +472,7 @@ Result<Fd> PosixService::openat_limited(
             const auto base = vfs_->directory_path(*start.node, start.mount_id);
             if (base)
             {
-                entry.path = base.value();
+                static_cast<void>(entry.path.assign(base.value().view()));
             }
         }
         if (entry.path.empty() || entry.path.view().back() != '/')

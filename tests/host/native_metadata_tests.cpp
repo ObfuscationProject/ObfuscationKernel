@@ -23,8 +23,8 @@ usize checks{};
 template <typename Word>
 bool words()
 {
-    FixedString<256> copied;
-    std::array<char, 257> memory{};
+    PathString copied;
+    std::array<char, 4097> memory{};
     memory.fill('x');
     usize copied_bytes{};
     const auto base = Word{0x1000};
@@ -38,12 +38,12 @@ bool words()
         value = memory[static_cast<usize>(pointer - base)];
         return true;
     };
-    memory[255] = 0;
-    CHECK(copy_path(base, copied, copy).ok() && copied.size() == 255 && copied_bytes == 256);
-    memory[255] = 'x';
-    memory[256] = 0;
+    memory[4095] = 0;
+    CHECK(copy_path(base, copied, copy).ok() && copied.size() == 4095 && copied_bytes == 4096);
+    memory[4095] = 'x';
+    memory[4096] = 0;
     copied_bytes = 0;
-    CHECK(copy_path(base, copied, copy).code() == StatusCode::name_too_long && copied_bytes == 256);
+    CHECK(copy_path(base, copied, copy).code() == StatusCode::name_too_long && copied_bytes == 4096);
     copied_bytes = 0;
     CHECK(copy_path(static_cast<Word>(base - 1), copied, copy).code() == StatusCode::fault && copied_bytes == 1);
     usize wrapping_bytes{};
@@ -68,7 +68,7 @@ bool words()
     std::string_view text = "target";
     Status read_status;
     auto result = Result::applied();
-    auto read = [&](Word pointer, FixedString<256>& path)
+    auto read = [&](Word pointer, PathString& path)
     {
         ++reads;
         address = pointer;

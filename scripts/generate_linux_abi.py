@@ -722,6 +722,7 @@ def generate(archive_path: Path, linux: Path):
                 continue
             source_name = {'clock_gettime32': 'clock_gettime', 'nanosleep_time32': 'nanosleep',
                            'clock_nanosleep_time32': 'clock_nanosleep', 'clock_getres_time32': 'clock_getres', 'clock_settime32': 'clock_settime',
+                           'fadvise64_64': 'arm_fadvise64_64' if row['architecture'] == 'arm32' else 'fadvise64_64',
                            'timer_settime32': 'timer_settime', 'timer_gettime32': 'timer_gettime'}.get(operation, operation)
             if operation == 'futex' and row['word_bytes'] == 4 and value == row['syscall_numbers'].get('futex_time64'):
                 source_name = 'futex_time64'

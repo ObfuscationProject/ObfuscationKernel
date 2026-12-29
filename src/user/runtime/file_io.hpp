@@ -51,7 +51,7 @@ struct Call
 
 struct Creation
 {
-    FixedString<256> path;
+    SavedPath path;
     u32 flags, mode;
     u64 maximum;
 };
@@ -66,7 +66,7 @@ struct Request
     u16 description{sched::invalid_description};
     u16 source{sched::invalid_description}; // A copy reads this one.
     u64 writer{};
-    bool admitted{}, position{}, source_position{}, owns{}, contested{}, unlocked{};
+    bool creating{}, admitted{}, position{}, source_position{}, owns{}, contested{}, unlocked{};
     Request* next{};
     Request* polling_next{};
     sched::WaitTicket ticket{};
@@ -86,6 +86,11 @@ struct Request
 
     void target_truncation(sched::SchedulerState& scheduler, usize size)
     {
+        if (creating)
+        {
+            creation.path.clear();
+            creating = false;
+        }
         ::new (&call) Call{.kind = Kind::truncate, .size = size};
         description = truncation.description;
         if (truncation.slot && scheduler.open_description(description)->pipe != sched::invalid_description)
@@ -259,6 +264,10 @@ inline void drop_claims(sched::SchedulerState& scheduler, Request& request)
 inline void unpublish(Request& request)
 {
     auto index = request.index;
+    if (request.creating)
+    {
+        request.creation.path.clear();
+    }
     request = {};
     active[index].store(0, std::memory_order_release);
 }
@@ -1141,11 +1150,20 @@ struct FileCalls
             {
                 auto& pending = request.truncation;
                 pending.defer_create = exec_drain[process.process_slot()];
+                PathString saved;
+                if (pending.defer_create)
+                {
+                    if (auto status = saved.assign(path); !status)
+                    {
+                        return error(status);
+                    }
+                }
                 const auto result = kernel.posix().openat_limited(dirfd, path, flags, mode, maximum, &pending);
                 if (pending.create_from)
                 {
                     request.fd = dirfd;
-                    ::new (&request.creation) Creation{FixedString<256>{path}, flags, mode, maximum};
+                    ::new (&request.creation) Creation{saved.take(), flags, mode, maximum};
+                    request.creating = true;
                 }
                 return result ? static_cast<i64>(result.value()) : error(result.status());
             }

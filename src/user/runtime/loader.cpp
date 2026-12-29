@@ -937,7 +937,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     bool dynamic = false;
     uptr interpreter_entry = 0;
     uptr main_bias = 0;
-    FixedString<LinuxDynamicExec::max_interpreter_bytes> interpreter_path;
+    PathString interpreter_path;
     const auto osabi = std::to_integer<u8>(image_bytes[7]);
     if (osabi == 3)
     {
@@ -971,9 +971,9 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             if (auto status = interpreter_path.assign(
                     LinuxDynamicExec::interpreter_path({image_bytes, linux_prefix}, inspected.value())
                 );
-                !status.ok() || interpreter_path.view().empty())
+                !status)
             {
-                return Status::invalid_argument("dynamic ELF interpreter path is unusable");
+                return status;
             }
             dynamic = true;
             main_bias = inspected.value().position_independent ? dynamic_main_bias : 0;
@@ -1884,7 +1884,7 @@ Result<bool> script_interpreter(std::span<const std::byte> bytes, Script& out)
 // Rewrites `path` and `arguments` through at most four nested interpreters.
 Status resolve_scripts(
     Kernel& kernel,
-    FixedString<256>& path,
+    PathString& path,
     Arguments& arguments,
     Executable& input,
     i32 dirfd = posix::at_FDCWD,
@@ -1958,7 +1958,10 @@ Status resolve_scripts(
         {
             return status;
         }
-        path = script.interpreter;
+        if (auto status = path.assign(script.interpreter.view()); !status)
+        {
+            return status;
+        }
     }
 }
 } // namespace
@@ -2031,7 +2034,7 @@ i64 exec_image(
     {
         return status ? 0 : error(status);
     }
-    FixedString<256> path;
+    PathString path;
     Arguments arguments;
     if (auto status = pathname_from_user(space, a[0], path); !status.ok())
     {
@@ -2072,7 +2075,12 @@ i64 exec_image(
             static_cast<void>(path.append(digits[--n]));
         }
     }
-    const auto command = path; // A script keeps its own name (Linux comm).
+    // Preserve the script name for comm and AT_EXECFN.
+    PathString command;
+    if (auto status = command.assign(path.view()); !status)
+    {
+        return error(status);
+    }
     Executable input;
     if (auto status = resolve_scripts(kernel, path, arguments, input, dirfd, flags, by_fd); !status.ok())
     {
@@ -2087,7 +2095,7 @@ i64 exec_image(
     {
         return error(previous_image_retirement.status());
     }
-    auto image = load(kernel, path.view(), arguments, input);
+    auto image = load(kernel, command.view(), arguments, input);
     input.prefix.release();
     if (!image)
     {

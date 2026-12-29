@@ -143,7 +143,7 @@ int main(int argc, char** argv)
     const auto canonical = ChmodCallAdapter<Profile::x86_64>::execute(
         ChmodCall::fchmod,
         arguments,
-        [](u64, FixedString<256>&) { return Status::fault("unexpected pathname read"); },
+        [](u64, PathString&) { return Status::fault("unexpected pathname read"); },
         [&](ChmodRequest request, std::string_view) { return node->change_mode(request.permissions, owner()); }
     );
     CHECK(disk.bytes == before && disk.writes == 0 && clock_model::calls() == samples);

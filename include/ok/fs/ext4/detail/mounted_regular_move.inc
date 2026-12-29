@@ -220,9 +220,11 @@ struct RegularMoveParents final
         return rename_same_parent(parent, old_name, destination, new_name, check);
     }
     FixedString<max_path_segment> original_name, replacement;
-    if (old_name.empty() || new_name.empty() || old_name.size() > 31 || new_name.size() > 31 ||
-        old_name == "." || old_name == ".." || new_name == "." || new_name == "..")
+    if (old_name.empty() || new_name.empty() || old_name.size() > max_name_length || new_name.size() > max_name_length
+        || old_name == "." || old_name == ".." || new_name == "." || new_name == "..")
+    {
         return Status::invalid_argument("mounted regular move component names");
+    }
     for (auto name : {old_name, new_name})
         for (char byte : name) if (!byte || byte == '/')
             return Status::invalid_argument("mounted regular move component names");

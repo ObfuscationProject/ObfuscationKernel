@@ -147,7 +147,7 @@ void adapter(Service& fixture)
 {
     using namespace abi::linux_user;
     auto& service = fixture.service;
-    auto read = [](u64 address, FixedString<256>& path) -> Status
+    auto read = [](u64 address, PathString& path) -> Status
     {
         if (address == 0x1000)
         {

@@ -2,6 +2,7 @@
 
 #include "ok/arch/execution.hpp"
 #include "ok/core/fixed.hpp"
+#include "ok/core/path.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/smp/lock.hpp"
@@ -136,11 +137,12 @@ inline Status recover(
     return status ? status : detail::recover(space, source, size, false, Attempt{once}, status);
 }
 
-[[nodiscard]] inline Status copy_string(const hw::AddressSpace& space, uptr address, FixedString<256>& result)
+template <usize Limit, typename String>
+[[nodiscard]] inline Status copy_bounded_string(const hw::AddressSpace& space, uptr address, String& result)
 {
     result.clear();
     std::array<char, 256> chunk;
-    while (result.size() < chunk.size())
+    while (result.size() < Limit)
     {
         const auto at = address + result.size();
         if (at < address)
@@ -148,7 +150,8 @@ inline Status recover(
             return Status::fault("invalid user string");
         }
         const usize page = hw::page_size - at % hw::page_size;
-        const usize left = chunk.size() - result.size();
+        const usize remaining = Limit - result.size();
+        const usize left = remaining < chunk.size() ? remaining : chunk.size();
         usize count = page < left ? page : left;
         // Never fault in the next page speculatively. A short mapping can
         // still contain a terminator before the refused part of this chunk.
@@ -177,10 +180,14 @@ inline Status recover(
     return Status::overflow("user string exceeds limit");
 }
 
-[[nodiscard]] inline Status copy_pathname(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
+[[nodiscard]] inline Status copy_string(const hw::AddressSpace& space, uptr address, FixedString<256>& result)
 {
-    auto status = copy_string(space, address, path);
-    return status.code() == StatusCode::overflow ? Status::name_too_long("pathname exceeds capacity") : status;
+    return copy_bounded_string<256>(space, address, result);
+}
+
+[[nodiscard]] inline Status copy_pathname(const hw::AddressSpace& space, uptr address, PathString& path)
+{
+    return copy_bounded_string<path_capacity>(space, address, path);
 }
 
 [[nodiscard]] inline Status copy_to_user(

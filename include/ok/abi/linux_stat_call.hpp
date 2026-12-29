@@ -1,6 +1,6 @@
 #pragma once
-
 #include "ok/abi/linux_stat.hpp"
+#include "ok/core/path.hpp"
 #include "ok/syscall/linux.hpp"
 
 #include <bit>
@@ -108,7 +108,7 @@ struct StatCallAdapter final
         Admit admit,
         Copy copy,
         u64 address,
-        FixedString<256>& path,
+        PathString& path,
         StatRequest request,
         std::span<const u8> bytes
     ) {
@@ -132,7 +132,7 @@ struct StatCallAdapter final
             return -syscall::ErrnoMapper::errno_for(decoded.status());
         }
         const auto& request = decoded.value();
-        FixedString<256> path;
+        PathString path;
         if (!request.direct_fd)
         {
             if (!request.path)

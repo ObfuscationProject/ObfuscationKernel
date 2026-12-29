@@ -16,7 +16,7 @@ void exercise(
     static_cast<void>(adapter.prepare(thread));
     static_cast<void>(adapter.enter(scheduler, process, thread, view));
     bool complete = true;
-    const auto read = [](u64, FixedString<256>& path) { return path.assign("/tmp/file"); };
+    const auto read = [](u64, PathString& path) { return path.assign("/tmp/file"); };
     const auto stack = [](uptr, std::span<u8> bytes)
     {
         for (auto& b : bytes)

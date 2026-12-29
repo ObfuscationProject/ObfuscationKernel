@@ -229,6 +229,10 @@ Result<i32> descriptor(void* context, u64 pid, i32 start, FixedString<96>& targe
     {
         target = file->path;
     }
+    else if (file->node)
+    {
+        static_cast<void>(target.assign("(path too long)"));
+    }
     else if (file->pid_target)
     {
         static_cast<void>(target.assign("anon_inode:[pidfd]"));
