@@ -1209,7 +1209,8 @@ bool private_jobctl_service(Kernel& kernel)
         }
     }
     slot = first = 0;
-    // A completing wait already causes another step; owed work alone does not.
+    // Owed work alone causes no step. The CPU that resumes a completed wait
+    // posts CPU 0.
     return false;
 }
 

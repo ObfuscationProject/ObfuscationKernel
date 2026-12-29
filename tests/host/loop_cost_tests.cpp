@@ -1109,6 +1109,52 @@ void secondary()
     CHECK(!smp::lock_violation_count(1));
 }
 
+// CPU 0 alone retries an owed signal. The wait that held it off ends on CPU 1,
+// which has to wake CPU 0, but only for the end of a wait.
+void owed_signal()
+{
+    auto& s = kernel.scheduler();
+    const auto pid = create(kernel);
+    CHECK(s.set_cpu_affinity(pid, 2));
+    action(kernel, pid, handler);
+    auto& t = s.find(pid)->leader();
+    native::secondary_admission = true;
+    const smp::ScopedHostedCpu other{1};
+    CHECK(s.pick(1)->ref.pid == pid && s.resume_current(1));
+    const auto ticket = s.register_current_wait(sched::ThreadWaitReason::vfs_operation, 0);
+    CHECK(ticket);
+    t.syscall_pending = true;
+    s.settle_park(1, sched::WaitClass::none, false);
+    s.put_prev(1);
+    const auto owed = [&] { return native::jobctl_owed[*s.slot_of(pid)].bits != 0; };
+    const auto retry = [&]
+    {
+        const smp::ScopedHostedCpu self{0};
+        smp::bkl_lock();
+        smp::return_work[0].begin();
+        CHECK(!native::private_jobctl_service(kernel));
+        smp::bkl_unlock();
+    };
+    CHECK(native::send_kernel_process_signal(kernel, pid, OK_SIGCHLD) == native::KernelSignalSend::owed);
+    CHECK(smp::return_work[0].pending());
+    retry();
+    CHECK(owed() && !smp::return_work[0].pending());
+    CHECK(s.complete_wait(ticket.value(), sched::WaitCompletion::ready));
+    CHECK(!smp::return_work[0].pending());
+    number = 39;
+    calls = 0;
+    mock::entry_trap = {hw::TrapKind::timer};
+    CHECK(ok_smp_secondary_step(1));
+    std::printf("owed signal wakes_cpu0=%d\n", smp::return_work[0].pending());
+    std::fflush(stdout);
+    CHECK(smp::return_work[0].pending());
+    retry();
+    CHECK(!owed());
+    native::secondary_admission = false;
+    release(kernel, pid);
+    number = 228;
+}
+
 void bounds()
 {
     auto& s = kernel.scheduler();
@@ -1977,6 +2023,7 @@ int main(int argc, char** argv)
         number = 102;
         late_posts();
         secondary();
+        owed_signal();
     }
     CHECK(smp::lock_violation_count(0) == violations);
     std::puts("OK_LOOP_COST scope=model guest=0");

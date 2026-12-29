@@ -2255,6 +2255,7 @@ struct OwedKernelSignals
 
 extern ProcessTable<OwedKernelSignals> jobctl_owed;
 extern sched::TaskBits<sched::max_processes> settle_slots;
+extern sched::TaskBits<sched::max_processes> owed_slots;
 void bind_timer_fields(sched::SchedulerState::ProcessRows& rows);
 void construct_timer_fields(uptr address);
 extern ProcessTable<PrivateSignalActions> private_signal_actions;

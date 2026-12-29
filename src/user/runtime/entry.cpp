@@ -5335,6 +5335,14 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
         put_prev();
         return true;
     }
+#ifdef OK_PRIVATE_POLL_MASK
+    // A signal owed to this process may be taken now that a wait has ended,
+    // but only CPU 0 retries it and this step does not wake it.
+    if (cpu && running->syscall_pending && owed_slots.test(process->process_slot()))
+    {
+        smp::return_work[0].post();
+    }
+#endif
     // Finish a captured transfer before any decoder or descriptor lookup.
     auto& file = file_io::requests[process->thread_index(*running)];
     if (file.caller.tid)
