@@ -19,6 +19,10 @@ namespace ok::fs
 notify::Finish notify::order_mounted(const MountedChange& change)
 {
     using Kind = MountedChange::Kind;
+    if (change.opener)
+    {
+        track(*change.opener);
+    }
     if ((change.kind == Kind::create || change.kind == Kind::retire) && !watches.load(std::memory_order_acquire))
     {
         return nullptr;
@@ -598,6 +602,11 @@ Status RamNode::attach_child(RamNode& child, std::string_view name, const Resolv
     change.parent = notify::identify(*this, metadata_);
     change.name = name;
     change.directory = child.metadata_.type == NodeType::directory;
+    if (context.alias)
+    {
+        context.alias->self = notify::identify(child, child.metadata_);
+        change.opener = context.alias;
+    }
     return Status::success();
 }
 
@@ -4249,6 +4258,52 @@ Result<PathReference> VirtualFileSystem::parent_reference(PathHandle directory, 
     return PathReference({parent.value(), directory.mount_id});
 }
 
+void VirtualFileSystem::name_directory(PathHandle directory, notify::Alias& alias)
+{
+    if (OperationGuard operation(*this); operation && directory.node)
+    {
+        name_directory_unlocked(directory, alias);
+    }
+}
+
+// A walk that ends in "." or ".." has no final component. The directory's own
+// entry serves, looked up only while somebody could be watching the parent.
+void VirtualFileSystem::name_directory_unlocked(PathHandle directory, notify::Alias& alias)
+{
+    if (!notify::watches.load(std::memory_order_acquire) || !validate_mount_id(directory.mount_id)
+        || directory.node == (directory.mount_id ? mounts_[directory.mount_id - 1].root : root_))
+    {
+        return;
+    }
+    // Another move between the two questions makes them disagree.
+    for (usize attempt = 0; attempt < 4; ++attempt)
+    {
+        auto parent = directory.node->lookup_child_retained("..");
+        if (!parent)
+        {
+            return;
+        }
+        const PathReference held({parent.value(), directory.mount_id});
+        const auto metadata = parent.value()->query_metadata();
+        if (!metadata)
+        {
+            return;
+        }
+        const auto key = notify::identify(*parent.value(), metadata.value());
+        const auto changes = notify::change_count(key).load();
+        const auto path = directory.node->directory_path(*parent.value());
+        if (path && path.value().view().starts_with('/') && path.value().view().rfind('/') == 0)
+        {
+            if (alias.name.assign(path.value().view().substr(1)))
+            {
+                alias.parent = key;
+                alias.changes = changes;
+            }
+            return;
+        }
+    }
+}
+
 Result<Node*> VirtualFileSystem::lookup_for_change(Node* parent, std::string_view name, [[maybe_unused]] bool final)
 {
 #if defined(OK_RAM_DIRECTORY_INDEX)
@@ -4383,6 +4438,13 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             return Status::name_too_long("pathname component exceeds capacity");
         }
+        notify::Key parent_key{}, node_key{};
+        if (final && context.alias)
+        {
+            // Before the lookup: a later move or removal counts up.
+            parent_key = notify::identify(*current.node, parent_metadata.value());
+            context.alias->changes = notify::change_count(parent_key).load();
+        }
         const bool changing = context.for_change || policy == FinalComponent::parent
                               || policy == FinalComponent::create_directory || policy == FinalComponent::create_target;
         NodeType type{};
@@ -4426,7 +4488,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             size = metadata.value().size;
             if (final && context.alias)
             {
-                context.alias->self = notify::identify(*node, metadata.value());
+                node_key = notify::identify(*node, metadata.value());
             }
         }
         if (type == NodeType::symlink && policy == FinalComponent::no_symlinks)
@@ -4505,10 +4567,11 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             if (ram)
             {
                 const auto* child = static_cast<RamNode*>(node);
-                context.alias->self = notify::identify(*child, child->metadata_);
+                node_key = notify::identify(*child, child->metadata_);
             }
+            context.alias->self = node_key;
             context.alias->directory = type == NodeType::directory;
-            context.alias->parent = notify::identify(*current.node, parent_metadata.value());
+            context.alias->parent = parent_key;
             static_cast<void>(context.alias->name.assign(segment));
         }
         if (auto status = transfer_retained(current_hold, std::move(found_hold)); !status)
@@ -4535,7 +4598,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                 current = mounted;
                 if (final && context.alias)
                 {
-                    *context.alias = {};
+                    context.alias->reset();
                 }
                 break;
             }
@@ -4556,6 +4619,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             return Status::not_directory("trailing slash requires a directory");
         }
+    }
+    if (context.alias && context.alias->name.empty())
+    {
+        name_directory_unlocked(current, *context.alias);
     }
     return Resolution{.object = current, .retained = std::move(current_hold)};
 }

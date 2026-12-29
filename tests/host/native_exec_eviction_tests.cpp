@@ -15,6 +15,7 @@
 // lock released around a mock trap), the frozen check and put_prev, and the
 // dispatch of a kept syscall after the thaw.
 #include "native_clock_model.hpp"
+#include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/memory/physical_map.hpp"
 
@@ -1511,6 +1512,127 @@ void busy_vfork(Kernel& kernel, bool replace)
     retire(kernel, group.pid);
 }
 
+#ifdef OK_ARCH_TARGET_X86_64
+void vfork_pressure(Kernel& kernel, bool shared)
+{
+    const auto group = create(kernel);
+    auto& parent = process(kernel, group.pid).resources();
+    const auto flags = posix::map_ANONYMOUS | (shared ? posix::map_SHARED : posix::map_PRIVATE);
+    const usize size = (shared ? 8 : 32) * 1024 * 1024;
+    auto area = native::native_mmap(parent, 0, size, 3, flags, ~uptr{0}, 0);
+    EXPECT(area);
+    const auto reserved = native::page_pool.reserved_count();
+    const auto resident = native::page_pool.user_count();
+    run_elsewhere(kernel, group.pid, group.sibling);
+    bool complete{};
+    constexpr uptr stack = hw::user_end - 512;
+    const auto spawn = [&]
+    {
+        return user::linux_bootstrap::linux_vfork<lu::configured_native_profile()>(
+            kernel,
+            group.pid,
+            stack,
+            [&] { return call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete); }
+        );
+    };
+    if (shared)
+    {
+        // No return from the sibling. Expire the wait and verify the thaw.
+        native::process_cost.after_snapshot = [](sched::ProcessResources&) { mock::after_sample_ns = 100'000'000; };
+        EXPECT(spawn() < 0 && complete && !kernel.scheduler().frozen(group.pid));
+        native::process_cost = {};
+        EXPECT(native::page_pool.reserved_count() == reserved && native::page_pool.user_count() == resident);
+        kernel.scheduler().put_prev(0);
+    }
+    OtherCpu cpu{kernel, group.pid, group.sibling};
+    const auto child = spawn();
+    EXPECT(child > 0 && complete && kernel.scheduler().frozen(group.pid));
+    cpu.join();
+    EXPECT(cpu.frozen_seen() && &process(kernel, child).resources().vm() == &parent);
+    EXPECT(process(kernel, child).leader().native_frame.sp == stack);
+    EXPECT(native::page_pool.reserved_count() == reserved && native::page_pool.user_count() == resident);
+    EXPECT(parent.native_pages.view().find(area.value())->reservation());
+    kernel.scheduler().put_prev(0);
+    EXPECT(exec(kernel, child, child, complete) == 0 && !complete);
+    EXPECT(!kernel.scheduler().frozen(group.pid));
+    EXPECT(call(kernel, child, child, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
+    EXPECT(kernel.posix().wait(group.pid, child));
+    retire(kernel, group.pid);
+}
+
+// The provider cannot return its clean pages until the VM drops mm.
+void cache_pressure(Kernel& kernel, bool fault)
+{
+    const auto group = create(kernel);
+    auto& vm = process(kernel, group.pid).resources();
+    bool complete{};
+    const auto child = fault ? call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete) : 0;
+    EXPECT(!fault || (child > 0 && vm.native_pages[1].copy_on_write));
+    auto& frames = kernel.memory().frames();
+    memory::ChargeAccount pages;
+    bool busy = true;
+    fs::FilePageCache cache;
+    CHECK(cache.bind(kernel.memory(), pages, &busy));
+    for (usize i = 0; i < 8; ++i)
+    {
+        CHECK(cache.obtain(i));
+    }
+    static std::array<memory::PhysicalFrame, 16384> held;
+    usize count{};
+    while (frames.free_frames() > native::page_pool.reserved_count())
+    {
+        auto frame = frames.allocate();
+        CHECK(frame && count < held.size());
+        held[count++] = frame.value();
+    }
+
+    struct Pressure : memory::FrameAllocator::Cache
+    {
+        std::atomic<bool> seen{};
+    } pressure;
+
+    pressure.evict = [](memory::FrameAllocator::Cache& cache) -> usize
+    {
+        static_cast<Pressure&>(cache).seen.store(true, std::memory_order_release);
+        return 0;
+    };
+    frames.register_cache(pressure);
+    std::thread provider(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{other_cpu};
+            while (!pressure.seen.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+            const sched::AddressSpaceGate::Hold hold(vm.mm);
+            frames.set_cache_busy(busy, false);
+        }
+    );
+    hw::Trap trap{hw::TrapKind::page_fault};
+    trap.fault_address = vm.native_pages[1].virtual_address;
+    const auto old = vm.native_pages[1].physical_address;
+    const auto ok = fault ? native::resolve_user_fault(vm, trap, vm.mm.translation_sequence.load())
+                          : native::native_mmap(vm, 0, hw::page_size, 3, 0x22, ~uptr{0}, 0).ok();
+    const bool requested = pressure.seen.exchange(true);
+    provider.join();
+    frames.unregister_cache(pressure);
+    EXPECT(ok && requested && !pages.used());
+    while (count)
+    {
+        CHECK(frames.release(held[--count]));
+    }
+    CHECK(cache.clear());
+    if (fault)
+    {
+        EXPECT(!vm.native_pages[1].copy_on_write && vm.native_pages[1].physical_address != old);
+        EXPECT(call(kernel, child, child, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
+        EXPECT(kernel.posix().wait(group.pid, child));
+    }
+    retire(kernel, group.pid);
+}
+#endif
+
 void cached_text(Kernel& kernel)
 {
     constexpr usize text_pages = 24;
@@ -1722,6 +1844,13 @@ int main()
     borrowed_space(kernel, false);
     borrowed_space(kernel, true);
 #ifdef OK_ARCH_TARGET_X86_64
+    vfork_pressure(kernel, false);
+    vfork_pressure(kernel, true);
+    cache_pressure(kernel, false);
+    if (native::copy_on_write_fork)
+    {
+        cache_pressure(kernel, true);
+    }
     std::array<Group, 8> groups{};
     for (auto& group : groups)
     {

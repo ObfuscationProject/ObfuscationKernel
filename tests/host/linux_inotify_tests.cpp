@@ -2,11 +2,14 @@
 #include "ext4_realtime_model.hpp"
 #include "ok/abi/linux_user.hpp"
 #include "ok/fs/ext4/layout.hpp"
+#include "ok/fs/fat_fs.hpp"
 #include "ok/posix/posix.hpp"
 
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <vector>
 
 using namespace ok;
 namespace n = fs::notify;
@@ -168,7 +171,8 @@ public:
     explicit Disk(const char* path)
         : file(std::fopen(path, "r+b"))
     {
-        assert(file);
+        assert(file && !std::fseek(file, 0, SEEK_END));
+        sectors = static_cast<u64>(std::ftell(file)) / 512;
     }
 
     ~Disk()
@@ -178,7 +182,7 @@ public:
 
     driver::BlockGeometry geometry() const override
     {
-        return {32768, 512, true};
+        return {sectors, 512, true};
     }
 
     Status read_blocks(u64 sector, std::span<std::byte> bytes) override
@@ -206,6 +210,7 @@ public:
 
     bool reject{};
     std::FILE* file;
+    u64 sectors{};
 };
 
 struct Files
@@ -519,13 +524,465 @@ void cold(Files& fixture, bool unrelated)
         m.notify_locks,
         m.notify_pages
     );
-    assert(m.notify_checks == 128 && !m.notify_locks && !m.notify_pages);
+    // An open looks twice, for its name and for its event.
+    assert(m.notify_checks == 160 && !m.notify_locks && !m.notify_pages);
     assert(files.unlink("/cold"));
     if (unrelated)
     {
         assert(files.rmdir("/other"));
         watcher.expect(1, n::ignored);
     }
+}
+
+constexpr u32 at_empty = 0x1000;
+
+// What a caller that never comes back does with a parked open.
+void cancel(Files& fixture, posix::PosixService::Truncation& pending)
+{
+    auto& scheduler = fixture.scheduler;
+    scheduler.cancel_descriptor_slot(scheduler.find(fixture.files.getpid())->resources(), pending.slot);
+    assert(scheduler.release_description(pending.description));
+    pending = {};
+}
+
+void parked(Files& fixture, const lu::ProfileData& profile, bool fifo)
+{
+    auto& files = fixture.files;
+    using Pending = posix::PosixService::Truncation;
+    constexpr u32 write = posix::o_WRONLY | posix::o_TRUNC;
+    assert(files.mkdir("/park"));
+    assert(files.close(files.open("/park/f", posix::o_CREAT | posix::o_RDWR).value()));
+    Stream s(profile);
+    const auto dir = fixture.watch(s.h, "/park", n::events);
+    const auto park = [&](std::string_view path, u32 flags)
+    {
+        Pending pending{};
+        const auto opened = files.openat_limited(posix::at_FDCWD, path, flags, 0, ~u64{0}, &pending);
+        assert(opened.status().code() == StatusCode::would_block && pending.slot && !n::available(s.h));
+        return pending;
+    };
+    const auto moved = [&](std::string_view from, std::string_view to)
+    {
+        s.expect(dir, n::moved_from, from);
+        s.expect(dir, n::moved_to, to);
+    };
+
+    auto pending = park("/park/f", write);
+    assert(files.rename("/park/f", "/park/g"));
+    moved("f", "g");
+    auto fd = files.finish_truncate(pending, 0);
+    assert(fd && files.close(fd.value()));
+    s.expect(dir, n::modify, "g");
+    s.expect(dir, n::opened, "g");
+    assert(!n::available(s.h) && fixture.scheduler.release_description(pending.description));
+    s.expect(dir, n::close_write, "g");
+
+    // Never opened: a cancelled open has no close to report.
+    pending = park("/park/g", write);
+    cancel(fixture, pending);
+    assert(!n::available(s.h));
+    assert(files.rename("/park/g", "/park/f"));
+    moved("g", "f");
+
+    // A path truncation has no descriptor, only its name.
+    Pending path{};
+    assert(files.truncate("/park/f", 0, &path).code() == StatusCode::would_block && !n::available(s.h));
+    assert(files.rename("/park/f", "/park/h"));
+    moved("f", "h");
+    assert(files.finish_truncate(path, 0));
+    s.expect(dir, n::modify, "h");
+
+    if (fifo)
+    {
+        assert(files.mkfifoat(posix::at_FDCWD, "/park/pipe", 0600));
+        s.expect(dir, n::created, "pipe");
+        pending = park("/park/pipe", posix::o_WRONLY);
+        assert(files.rename("/park/pipe", "/park/tube"));
+        moved("pipe", "tube");
+        fd = files.publish_truncate(pending);
+        assert(fd);
+        s.expect(dir, n::opened, "tube");
+        assert(files.close(fd.value()) && fixture.scheduler.release_description(pending.description));
+        s.expect(dir, n::close_write, "tube");
+        assert(files.unlink("/park/tube"));
+        s.expect(dir, n::deleted, "tube");
+    }
+
+    assert(fixture.watch(s.h, "/park", n::events | n::excl_unlink) == dir);
+    pending = park("/park/h", write);
+    assert(files.unlink("/park/h"));
+    s.expect(dir, n::deleted, "h");
+    fd = files.finish_truncate(pending, 0);
+    assert(fd && files.close(fd.value()) && fixture.scheduler.release_description(pending.description));
+    assert(!n::available(s.h));
+    assert(files.rmdir("/park"));
+    s.expect(dir, n::delete_self);
+    s.expect(dir, n::ignored);
+}
+
+// A directory with a watch of its own is displaced, then removed while open.
+void directories(Files& fixture, const lu::ProfileData& profile)
+{
+    auto& files = fixture.files;
+    assert(files.mkdir("/old") && files.mkdir("/new"));
+    Stream s(profile);
+    const auto victim = fixture.watch(s.h, "/old", n::events);
+    const auto moved = fixture.watch(s.h, "/new", n::events);
+    assert(files.rename("/new", "/old"));
+    s.expect(victim, n::attrib | n::isdir);
+    s.expect(moved, n::move_self);
+    s.expect(victim, n::delete_self);
+    s.expect(victim, n::ignored);
+    const auto fd = files.open("/old", posix::o_RDONLY | posix::o_DIRECTORY).value();
+    s.expect(moved, n::opened | n::isdir);
+    assert(files.rmdir("/old") && !n::available(s.h));
+    assert(files.close(fd));
+    s.expect(moved, n::close_nowrite | n::isdir);
+    s.expect(moved, n::delete_self);
+    s.expect(moved, n::ignored);
+}
+
+// The parent learns the directory's own name, whatever the path called it.
+void dots(Files& fixture, const lu::ProfileData& profile, std::string_view base = "/", bool modes = true)
+{
+    auto& files = fixture.files;
+    const auto at = [&](std::string_view name)
+    {
+        PathString path;
+        assert(path.assign(base) && path.append(name));
+        return path;
+    };
+    assert(files.mkdir(at("dots").view()) && files.mkdir(at("dots/sub").view()));
+    Stream s(profile);
+    const auto dir = fixture.watch(s.h, at("dots").view(), n::events);
+    const auto visit = [&](std::string_view path, std::string_view name)
+    {
+        const auto fd = files.open(path, posix::o_RDONLY | posix::o_DIRECTORY);
+        assert(fd);
+        s.expect(dir, n::opened | n::isdir, name);
+        return fd.value();
+    };
+    const auto leave = [&](posix::Fd fd, std::string_view name)
+    {
+        assert(files.close(fd));
+        s.expect(dir, n::close_nowrite | n::isdir, name);
+    };
+    leave(visit(at("dots/sub").view(), "sub"), "sub");
+    leave(visit(at("dots/sub/.").view(), "sub"), "sub");
+    assert(files.mkdir(at("dots/sub/inner").view()));
+    leave(visit(at("dots/sub/inner/..").view(), "sub"), "sub");
+    assert(files.chdir(at("dots/sub/inner").view()));
+    leave(visit("..", "sub"), "sub");
+    assert(files.chdir(at("dots/sub").view()));
+    const auto held = visit(".", "sub");
+    if (modes)
+    {
+        const u32 changed = n::attrib | n::isdir;
+        assert(files.chmod(".", 0700));
+        s.expect(dir, changed, "sub");
+        assert(files.change_mode_at(posix::at_FDCWD, "", 0755, at_empty).ok());
+        s.expect(dir, changed, "sub");
+        assert(files.change_owner_at(posix::at_FDCWD, "", 0, 0, at_empty).ok());
+        s.expect(dir, changed, "sub");
+        // The link itself is not what the call reached.
+        assert(files.symlinkat(".", posix::at_FDCWD, "inner/self"));
+        assert(files.symlinkat("..", posix::at_FDCWD, "inner/up"));
+        const auto link = fixture.watch(s.h, "inner", n::events);
+        assert(files.chmod("inner/up", 0700));
+        s.expect(dir, changed, "sub");
+        assert(files.chmod("inner/self", 0700));
+        s.expect(link, changed);
+        assert(n::Batch{}.remove(s.h, link));
+        s.expect(link, n::ignored);
+        assert(files.unlink("inner/self") && files.unlink("inner/up"));
+        assert(files.rename(at("dots/sub").view(), at("dots/new").view()));
+        s.expect(dir, n::moved_from | n::isdir, "sub");
+        s.expect(dir, n::moved_to | n::isdir, "new");
+        assert(files.chmod(".", 0755));
+        s.expect(dir, changed, "new");
+    }
+    leave(held, modes ? "new" : "sub");
+    assert(files.chdir("/"));
+    assert(files.rmdir(at(modes ? "dots/new/inner" : "dots/sub/inner").view()));
+    assert(files.rmdir(at(modes ? "dots/new" : "dots/sub").view()));
+    s.expect(dir, n::deleted | n::isdir, modes ? "new" : "sub");
+    assert(files.rmdir(at("dots").view()));
+    s.expect(dir, n::delete_self);
+    s.expect(dir, n::ignored);
+}
+
+// The provider lists a new file's alias in the operation that names the file.
+void creation(Files& fixture, std::string_view base, bool rename)
+{
+    auto& scheduler = fixture.scheduler;
+    PathString path, other;
+    assert(path.assign(base) && path.append("made") && other.assign(base) && other.append("moved"));
+    const auto id = scheduler.allocate_description({}).value();
+    assert(scheduler.retain_description(id));
+    auto* alias = scheduler.name_description(id);
+    {
+        const fs::ResolveContext context{.alias = alias};
+        auto made = fixture.vfs.create_file(context, path.view(), 0644, 0, 0, true);
+        assert(made && n::tracked(*alias) && alias->name.view() == "made");
+        assert(alias->self == n::identify(*made.value().node(), made.value().node()->metadata()));
+        if (rename)
+        {
+            assert(fixture.files.rename(path.view(), other.view()) && alias->name.view() == "moved");
+        }
+        assert(!alias->unlinked && fixture.files.unlink(rename ? other.view() : path.view()) && alias->unlinked);
+    }
+    assert(scheduler.release_description(id) && !n::aliases[id].alias.load());
+}
+
+// Another CPU closes the slot's file and opens the next one in the middle of
+// a scan, after the scanner asked for the slow path.
+void reuse()
+{
+    struct Flag
+    {
+        bool value{};
+        std::function<void()> stored{};
+
+        void store(bool next)
+        {
+            value = next;
+            if (stored)
+            {
+                std::exchange(stored, {})();
+            }
+        }
+
+        bool load() const
+        {
+            return value;
+        }
+    };
+
+    struct Model
+    {
+        std::atomic<n::Alias*> alias{};
+        Flag slow{};
+    } slot;
+
+    n::Alias first, second;
+    slot.alias = &first;
+    slot.slow.stored = [&]
+    {
+        slot.alias = nullptr;
+        slot.slow.value = false;
+        slot.alias = &second;
+    };
+    // A borrowed alias has its slot marked, so its close waits for the lock.
+    assert(n::borrow(slot) == &second && slot.slow.value);
+    slot.slow.stored = [&] { slot.alias = nullptr; };
+    assert(!n::borrow(slot) && !n::borrow(slot));
+}
+
+// A provider that lets another CPU's rename in right after its lookup.
+class RaceNode final : public fs::Node
+{
+public:
+    RaceNode* owner{};
+    std::array<RaceNode*, 2> named{}; // "f" and "g"
+    bool race{};
+    usize lookups{};
+
+    std::string_view name() const override
+    {
+        return "race";
+    }
+
+    fs::Metadata metadata() const override
+    {
+        fs::Metadata result;
+        result.type = owner ? fs::NodeType::regular : fs::NodeType::directory;
+        result.mode = fs::mode_for(result.type, 0755);
+        result.link_count = 1;
+        return result;
+    }
+
+    const void* filesystem_identity() const override
+    {
+        return owner ? owner : this;
+    }
+
+    Node* lookup(std::string_view child) override
+    {
+        if (child == "..")
+        {
+            return owner ? owner : this;
+        }
+        ++lookups;
+        auto* found = child == "f" ? named[0] : child == "g" ? named[1] : nullptr;
+        if (std::exchange(race, false))
+        {
+            // f moves to g, and a new file takes the name f.
+            std::swap(named[0], named[1]);
+            n::Change move{n::moved_from, n::identify(*this, metadata()), "f"};
+            move.source = n::identify(*named[1], named[1]->metadata());
+            move.destination = move.parent;
+            move.replacement = "g";
+            move.commit();
+        }
+        return found;
+    }
+
+    Result<fs::FileBuffer> read(usize, usize) const override
+    {
+        return Status::unsupported("race fixture has names only");
+    }
+
+    Status write(usize, std::span<const std::byte>) override
+    {
+        return Status::unsupported("race fixture has names only");
+    }
+
+    Status create(std::string_view, fs::NodeType) override
+    {
+        return Status::unsupported("fixed race fixture");
+    }
+
+    Status chmod(u32) override
+    {
+        return {};
+    }
+
+    Status chown(u32, u32) override
+    {
+        return {};
+    }
+};
+
+void raced(const lu::ProfileData& profile)
+{
+    auto fixture = std::make_unique<Files>(nullptr);
+    auto& files = fixture->files;
+    RaceNode root, first, second;
+    first.owner = second.owner = &root;
+    root.named = {&first, &second};
+    assert(files.mkdir("/race") && fixture->vfs.mount("/race", root));
+    Stream s(profile);
+    const auto dir = fixture->watch(s.h, "/race", n::events);
+    const auto moved = [&]
+    {
+        s.expect(dir, n::moved_from, "f");
+        s.expect(dir, n::moved_to, "g");
+    };
+    root.race = true;
+    const auto fd = files.open("/race/f", posix::o_RDONLY).value();
+    moved();
+    s.expect(dir, n::opened, "f");
+    // The name reported is the name of the file that was opened.
+    assert(fixture->scheduler.find(files.getpid())->fd_table().entry(fd)->open->node == root.named[0]);
+    assert(files.close(fd));
+    s.expect(dir, n::close_nowrite, "f");
+    root.lookups = 0;
+    root.race = true;
+    assert(files.chmod("/race/f", 0700) && root.lookups == 2);
+    moved();
+    s.expect(dir, n::attrib, "f");
+    assert(n::Batch{}.remove(s.h, dir));
+    s.expect(dir, n::ignored);
+}
+
+// 1024 frames with half of them the kernel's reserve.
+void economy()
+{
+    constexpr usize count = 1024, reserve = 512;
+    alignas(4096) static std::array<std::byte, count * 4096> backing{};
+    static memory::FrameAllocator frames;
+    static memory::FrameMetadataStorage<count> metadata;
+    static sched::FilePages pool;
+    memory::MemoryRegion region{reinterpret_cast<uptr>(backing.data()), backing.size(), memory::RegionType::usable};
+    assert(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    assert(pool.activate(frames, sched::FilePages::Source::linker_reserved, reserve));
+    std::vector<n::Handle> handles;
+    const auto fill = [&](u32 uid)
+    {
+        for (;;)
+        {
+            auto made = n::create(&pool, {}, uid, false);
+            if (!made)
+            {
+                return made.status().code();
+            }
+            handles.push_back(made.value());
+        }
+    };
+    assert(fill(1) == StatusCode::process_file_limit);
+    assert(handles.size() >= 16 && pool.object_count() <= reserve / 8);
+    // The same user's watches come out of what the instances left.
+    i32 wd = 0;
+    for (u64 inode = 1;; ++inode)
+    {
+        auto added = n::add(handles[0], {&pool, inode}, &pool, 0, n::events, n::detach_sequence);
+        if (!added)
+        {
+            assert(added.status().code() == StatusCode::no_space);
+            break;
+        }
+        wd = added.value();
+    }
+    assert(wd > 56 && pool.object_count() <= reserve / 8);
+    for (u32 uid = 2; uid < 40; ++uid)
+    {
+        static_cast<void>(fill(uid));
+    }
+    assert(pool.object_count() <= reserve / 4);
+    // With no page to be had a queue still says what it lost.
+    const auto stage = [&](u32 events)
+    {
+        for (u32 i = 0; i < events; ++i)
+        {
+            n::Batch batch;
+            const n::Lock::Guard hold(n::lock);
+            batch.stage(*n::lookup(handles[0]), {7, n::moved_from, i + 1});
+        }
+    };
+    const auto drain = [&](n::Handle handle)
+    {
+        usize records = 0, lost = 0;
+        while (n::available(handle))
+        {
+            assert(!lost);
+            assert(
+                n::read(
+                    handle,
+                    16,
+                    [](u64) { return Status::success(); },
+                    [&](const std::byte* bytes, usize)
+                    {
+                        u32 word;
+                        std::memcpy(&word, bytes + 4, 4);
+                        (word == n::overflow ? lost : records) += 1;
+                        return true;
+                    }
+                )
+            );
+        }
+        return std::pair{records, lost};
+    };
+    for (int cycle = 0; cycle < 2; ++cycle)
+    {
+        stage(n::max_events);
+        const auto [records, lost] = drain(handles[0]);
+        assert(records && records < n::max_events && lost == 1);
+    }
+    for (auto handle : handles)
+    {
+        n::release(handle);
+    }
+    handles.clear();
+    assert(!pool.object_count());
+    // Pages for events come with the events and go when they are read.
+    handles.push_back(n::create(&pool, {}, 1, false).value());
+    const auto idle = pool.object_count();
+    assert(idle == 1);
+    stage(n::max_events);
+    assert(pool.object_count() > idle && drain(handles[0]) == std::pair(n::max_events, usize{0}));
+    assert(pool.object_count() == idle);
+    n::release(handles[0]);
+    assert(!pool.object_count());
 }
 
 void providers(const char* path)
@@ -542,7 +999,11 @@ void providers(const char* path)
         {
             handles(*f, profile);
             sharing(*f, profile);
+            parked(*f, profile, !provider);
+            dots(*f, profile);
+            directories(*f, profile);
         }
+        creation(*f, "/", true);
         cold(*f, false);
         cold(*f, true);
         Stream s(lu::profiles[1]);
@@ -565,21 +1026,51 @@ void providers(const char* path)
     }
 }
 
+// FAT has neither modes nor rename.
+void fat(const char* path)
+{
+    Disk disk(path);
+    auto provider = std::make_unique<fs::FatFileSystem>();
+    auto fixture = std::make_unique<Files>(nullptr);
+    auto& volume = *provider;
+    auto& f = *fixture;
+    assert(volume.mount(disk) && f.files.mkdir("/fat") && f.vfs.mount("/fat", *volume.root()));
+    for (const auto& profile : lu::profiles)
+    {
+        dots(f, profile, "/fat/", false);
+    }
+    creation(f, "/fat/", false);
+    // The volume folds case; the name is gone under every spelling.
+    Stream s(lu::profiles[0]);
+    const auto fd = f.files.open("/fat/file", posix::o_CREAT | posix::o_RDWR).value();
+    const auto other = f.files.open("/fat/FILE", posix::o_RDWR).value();
+    const auto dir = f.watch(s.h, "/fat", n::events | n::excl_unlink);
+    assert(f.files.unlink("/fat/File"));
+    s.expect(dir, n::deleted, "file");
+    assert(f.files.close(fd) && f.files.close(other));
+    assert(n::Batch{}.remove(s.h, dir));
+    s.expect(dir, n::ignored);
+}
+
 int main(int argc, char** argv)
 {
-    assert(argc == 3);
+    assert(argc == 4);
 #ifdef OK_HOSTED_LOCK_MODEL
     const smp::ScopedHostedCpu cpu{0};
 #endif
     providers(argv[1]);
     providers(argv[2]);
+    fat(argv[3]);
     for (const auto& profile : lu::profiles)
     {
         instance(profile);
         marks(profile);
         loss(profile);
     }
+    raced(lu::profiles[0]);
+    reuse();
     quota();
+    economy();
     std::array<n::Handle, n::max_instances> handles;
     for (auto& handle : handles)
     {

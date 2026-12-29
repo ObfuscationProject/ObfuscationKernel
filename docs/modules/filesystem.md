@@ -352,9 +352,10 @@ order for write-back, which then marks them clean. `evict_clean()` releases
 unpinned clean pages, `truncate()` drops pages past a new end and refuses while
 one of them is pinned, and `clear()` (node retirement) refuses while any page is
 pinned or dirty. The allocator can evict clean, unpinned pages under
-pressure. Ext4 excludes this reclaim while an operation or checkpoint
-owns the mount, including between checkpoint steps. Standalone serialized
-users pin a page to keep it across an allocation. The hosted
+pressure. During an ext4 operation the allocator records a request for
+the provider to evict eligible pages at handoff. Clean pages remain
+reclaimable between checkpoint steps. Standalone serialized users pin
+a page to keep it across an allocation. The hosted
 suite is `scripts/test_page_cache.py`; the debug test point
 `memory/discovered-ram-frames-and-objects` also drives a cache over real guest
 RAM on every profile.

@@ -166,7 +166,7 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
     return claim_description_locked(description, window_service);
 }
 
-Result<u16> SchedulerState::reserve_file_description(bool window_service, fs::notify::Alias*& alias)
+Result<u16> SchedulerState::reserve_file_description(bool window_service)
 {
     if (shutdown_admission_closed_)
     {
@@ -174,16 +174,7 @@ Result<u16> SchedulerState::reserve_file_description(bool window_service, fs::no
     }
     const OfdTableLock::Guard table(ofd_table_);
     static constexpr OpenFileDescription empty{};
-    auto result = claim_description_locked(empty, window_service, true);
-    if (result)
-    {
-        // This storage is private until finish_file_description attaches it.
-        alias = &descriptions_.alias(result.value());
-        alias->parent = {};
-        alias->name.clear();
-        alias->unlinked = alias->published = false;
-    }
-    return result;
+    return claim_description_locked(empty, window_service, true);
 }
 
 Result<u16> SchedulerState::claim_description_locked(
@@ -583,7 +574,7 @@ Status SchedulerState::release_description(u16 id)
         {
             // Consume the exact external edge before a fallible provider callback.
             // A callback cannot resurrect this old OFD or erase a newly reused slot.
-            if (open->alias && open->alias->published)
+            if (open->alias)
             {
                 fs::notify::closed_file(*open, notices);
             }
@@ -930,7 +921,7 @@ std::optional<Status> SchedulerState::try_close_descriptor(
             {
                 node = open->node;
                 resources.files.assign(fd, {});
-                if (open->alias && open->alias->published)
+                if (open->alias)
                 {
                     fs::notify::closed_file(*open, notices);
                 }
@@ -1175,7 +1166,7 @@ Status SchedulerState::install_reserved_descriptor(
         if (!slot->used && slot->reservation == reserved.token
             && (!file->process_job || has_job_alias(resources.files, description)))
         {
-            if (file->alias && !file->alias->published)
+            if (file->alias && !file->alias->opened)
             {
                 fs::notify::opened_file(*file, notices);
             }
@@ -1534,8 +1525,16 @@ Status SchedulerState::finish_file_description(u16 id, const FileOpen& file)
     open->mount_id = file.mount_id;
     open->control = file.control;
     static_cast<void>(open->path.assign(file.path.view()));
-    open->alias = file.alias;
     return {};
+}
+
+fs::notify::Alias* SchedulerState::name_description(u16 id)
+{
+    // The caller's reference keeps the page, and nobody else knows the record.
+    auto* open = open_description(id);
+    open->alias = &descriptions_.alias(id);
+    *open->alias = {.slot = id};
+    return open->alias;
 }
 
 void SchedulerState::discard_description(u16 id)

@@ -131,6 +131,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
         {
             bind_checkpoint(*ticket);
             ticket->retry = true;
+            set_cache_busy(false);
             gate_.leave();
             return Status::would_block("ext4 checkpoint owns the batch");
         }
@@ -284,6 +285,10 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
     std::optional<notify::Lock::Guard> notices;
     const auto prepare = [&]
     {
+        if (succeeded && change)
+        {
+            change->announce();
+        }
         if (succeeded && change && change->needed())
         {
             notices.emplace(notify::lock);
@@ -305,8 +310,8 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
         published_report_.write_back = cache_memory_ != nullptr;
         published_report_.staged_blocks = static_cast<u32>(transaction_count_);
         published_report_.cached_pages = static_cast<u32>(cache_account_.used());
-        // A suspended checkpoint still owns the batch between gate holds.
-        set_cache_busy(checkpoint_.phase != Phase::idle);
+        // Suspended writes borrow the batch or checkpoint scratch, never a clean page.
+        set_cache_busy(false);
         gate_.leave();
     };
     if (checkpoint_.phase != Phase::idle)
@@ -727,7 +732,20 @@ Result<Node*> Ext4Node::create_child_checked(
 )
 {
     notify::Change change{notify::created, {fs_, ino_}, name, attributes.type == NodeType::directory};
-    return name_operation(change, [&] { return create_active(name, attributes, true, context); }, true);
+    return name_operation(
+        change,
+        [&]
+        {
+            auto created = create_active(name, attributes, true, context);
+            if (created && context.alias)
+            {
+                context.alias->self = {fs_, static_cast<Ext4Node*>(created.value())->ino_};
+                change.opener = context.alias;
+            }
+            return created;
+        },
+        true
+    );
 }
 
 Status Ext4Node::create_symlink(std::string_view name, std::string_view target, u32 uid, u32 gid)

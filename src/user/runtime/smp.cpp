@@ -310,6 +310,62 @@ sched::QuiesceResult quiesce_group(
     return sched::quiesce_group(kernel.scheduler(), pid, claimer, kind, host, request, owed);
 }
 
+static void wait_for_progress(u64 timeout_ns, auto pending)
+{
+    if (!pending())
+    {
+        return;
+    }
+    RuntimeQuiesceHost host;
+    smp::require_class_wait("waiting for VM progress under a spin lock");
+    host.release_kernel_lock();
+    {
+        const smp::SpinningScope spinning;
+        const auto start = host.now_ns();
+        // The iteration limit also bounds a stopped clock.
+        for (usize i = 0; i < 1'000'000 && pending(); ++i)
+        {
+            smp::rcu_checkpoint();
+            host.serve();
+            arch::ArchOperations::spin_pause();
+            if ((i & 255) == 255 && host.now_ns() - start >= timeout_ns)
+            {
+                break;
+            }
+        }
+    }
+    host.retake_kernel_lock();
+}
+
+void wait_cache_reclaim()
+{
+    wait_for_progress(10'000'000, [] { return page_pool.reclaim_pending(); });
+}
+
+sched::SchedulerState::ClaimOutcome freeze_vfork(
+    sched::SchedulerState& scheduler,
+    sched::ProcessId pid,
+    sched::ThreadId caller,
+    bool wait
+)
+{
+    using Outcome = sched::SchedulerState::ClaimOutcome;
+    const auto claim = scheduler.claim_transition(pid, caller, sched::GroupTransition::exec, {}, !wait);
+    if (claim.outcome != Outcome::claimed || !claim.kick)
+    {
+        return claim.outcome;
+    }
+    // Freeze before kicking so a preempted spinner cannot be picked again.
+    kick(claim.kick);
+    wait_for_progress(50'000'000, [&] { return !scheduler.group_quiesced(pid, caller); });
+    if (scheduler.group_quiesced(pid, caller))
+    {
+        return Outcome::claimed;
+    }
+    scheduler.unfreeze(pid, caller);
+    return Outcome::busy;
+}
+
 void request_group_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest request)
 {
     kick(kernel.scheduler().request_group_exit(pid, request));
@@ -595,6 +651,12 @@ extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
     {
         ok::smp::bkl_unlock();
     }
+#ifdef OK_PRIVATE_POLL_MASK
+    if (private_timer_review_pending())
+    {
+        return true;
+    }
+#endif
     return stepped && !runtime_kernel->scheduler().cpu_idle(cpu);
 }
 

@@ -302,6 +302,7 @@ void SchedulerState::tcp_poll_channel_changed(net::TcpStreamHandle stream, u64 c
 void SchedulerState::announce_counter(
     u16 description,
     const EventfdObject& counter,
+    u32 event,
     EpollWakes& wakes,
     OwedWakeBatch& owed
 )
@@ -315,6 +316,11 @@ void SchedulerState::announce_counter(
         if (!counter_ready(counter, node->entry.events))
         {
             node->owner->unlink(*node);
+            continue;
+        }
+        // A read is an event for writers only, a write for readers only.
+        if (!(node->entry.events & event))
+        {
             continue;
         }
         wakes.add(open_description(node->owner->description)->desktop, owed);
@@ -1086,7 +1092,7 @@ Result<u64> SchedulerState::eventfd_read(u16 description, bool park)
         value = counter->semaphore ? 1 : counter->counter;
         owed.owe(static_cast<u8>(desktop_wait), key);
         counter->counter -= value;
-        announce_counter(description, *counter, wakes, owed);
+        announce_counter(description, *counter, epoll_write, wakes, owed);
     }
     wakes.send(*this);
     wake_waiters(desktop_wait, key);
@@ -1128,7 +1134,7 @@ Status SchedulerState::eventfd_write(u16 description, u64 value, bool park)
         }
         owed.owe(static_cast<u8>(desktop_wait), key);
         counter->counter += value;
-        announce_counter(description, *counter, wakes, owed);
+        announce_counter(description, *counter, epoll_read, wakes, owed);
     }
     wakes.send(*this);
     wake_waiters(desktop_wait, key);

@@ -42,6 +42,11 @@ public:
     Status create(std::string_view name, NodeType type) override;
     Result<Node*> create_child(std::string_view name, const InitialNodeAttributes& attributes) override;
     Result<Node*> create_child_retained(std::string_view name, const InitialNodeAttributes& attributes) override;
+    Result<Node*> create_child_checked(
+        std::string_view name,
+        const InitialNodeAttributes& attributes,
+        const ResolveContext& context
+    ) override;
     Status remove(std::string_view name, bool directory) override;
     Status remove_checked(
         std::string_view name,

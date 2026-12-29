@@ -581,9 +581,11 @@ settling its last slice before the stop report. SIGCONT makes the caller
 eligible to retry from its saved frame. Linux vfork and process-form clone
 use this same path, including the child stack supplied to CLONE_VFORK.
 A vfork borrower suspends the lender until exec commits or the child exits.
-If a sibling is on another CPU, the [copied child](process-resources.md)
-blocks only the caller. Dispatch checks the matching child PID even on
-explicit activation. Release queues an off-CPU caller when otherwise eligible.
+A [copied child](process-resources.md) blocks only the caller. A copy
+that runs short of memory or would populate a shared reservation gets
+one bounded attempt to freeze the group and borrow instead. Dispatch
+checks the matching child PID even on explicit activation. Release queues
+an off-CPU caller when otherwise eligible.
 For Linux callers, an unblocked queued default stop also prevents child
 creation. The caller returns to normal signal delivery in queue order with
 a restart at the captured syscall instruction, or EINTR without a qualified
@@ -753,8 +755,11 @@ tree. Reinserted timers join the tail even at deadline zero. Both minima
 contribute to the published deadline. The pre-lock pass expires only thread
 tickets, leaving all timer slots for the locked pass. The signal gate
 serializes one-shot reviews of charged CPU slices and clock changes.
-Interval timers share the process key with a one-millisecond retry for
-owed signals. Queued signals do not keep the idle CPU awake.
+A pending review prevents idle admission. A remote first request wakes
+CPU 0 and a secondary seeing the request waits for the kernel lock while
+serving interrupts. Interval timers share the process key with a
+one-millisecond retry for owed signals. Queued signals do not keep the
+idle CPU awake.
 Before resolving a picked wait, the owner checks its process timer key
 under the signal gate.
 A due key runs just that process’s interval and POSIX timers. A timed signal

@@ -684,6 +684,11 @@ void handoff(const std::vector<std::byte>& image)
         usize offset{};
         CHECK(file->write_some(offset, bytes("X"), false).status().code() == StatusCode::would_block);
     }
+    // A parked checkpoint owns its writes, but clean pages can fund an allocation.
+    auto& frames = host_memory().frames();
+    memory::ChargeAccount account;
+    auto reclaimed = frames.allocate(account, frames.free_frames());
+    CHECK(reclaimed && frames.release(reclaimed.value(), account));
     static usize leaves{};
     waiter.joins = fs::SyncTicket::join_limit;
     smp::detail::hosted_gate_leaving = [](smp::LockRank rank) { leaves += rank == smp::LockRank::fs_provider; };

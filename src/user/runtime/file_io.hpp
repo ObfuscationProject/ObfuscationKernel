@@ -385,15 +385,7 @@ inline void release(sched::SchedulerState& scheduler, Request& request)
             }
             else if (request.description != sched::invalid_description)
             {
-                auto& file = *scheduler.open_description(request.description);
-                if (request.truncation.slot && file.alias)
-                {
-                    fs::notify::report(*file.alias, fs::notify::modify);
-                }
-                else
-                {
-                    fs::notify::io(file, fs::notify::modify);
-                }
+                fs::notify::io(*scheduler.open_description(request.description), fs::notify::modify);
             }
         }
     }
@@ -418,6 +410,7 @@ inline void release(sched::SchedulerState& scheduler, Request& request)
     {
         scheduler.cancel_descriptor_slot(scheduler.find(request.caller.pid)->resources(), pending.slot);
     }
+    fs::notify::unfollow(pending.alias);
     if (pending.node)
     {
         static_cast<void>(pending.node->release());

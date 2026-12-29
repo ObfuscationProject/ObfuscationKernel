@@ -380,6 +380,7 @@ void FrameAllocator::unregister_cache(Cache& cache)
     const ReclaimLock::Guard guard(reclaim_lock_);
     if (cache.previous)
     {
+        finish_request(cache);
         *cache.previous = cache.next;
         if (cache.next)
         {
@@ -389,22 +390,55 @@ void FrameAllocator::unregister_cache(Cache& cache)
     }
 }
 
+void FrameAllocator::finish_request(Cache& cache)
+{
+    if (cache.requested)
+    {
+        cache.requested = false;
+        deferred_.store(deferred_.load(std::memory_order_relaxed) - 1, std::memory_order_release);
+    }
+}
+
 void FrameAllocator::set_cache_busy(bool& busy, bool value)
 {
     const ReclaimLock::Guard guard(reclaim_lock_);
     busy = value;
+    if (value || !deferred_.load(std::memory_order_relaxed))
+    {
+        return;
+    }
+    for (auto* cache = caches_; cache; cache = cache->next)
+    {
+        if (cache->busy == &busy && cache->requested)
+        {
+            cache->evict(*cache);
+            finish_request(*cache);
+        }
+    }
 }
 
 bool FrameAllocator::reclaim_clean()
 {
     const ReclaimLock::Guard guard(reclaim_lock_);
     usize released = 0;
+    usize deferred = 0;
     for (auto* cache = caches_; cache; cache = cache->next)
     {
         if (!cache->busy || !*cache->busy)
         {
             released += cache->evict(*cache);
+            cache->requested = false;
         }
+        else
+        {
+            cache->requested = true;
+            ++deferred;
+        }
+    }
+    deferred_.store(deferred, std::memory_order_release);
+    if (deferred)
+    {
+        pressure_.store(pressure_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     }
     return released != 0;
 }

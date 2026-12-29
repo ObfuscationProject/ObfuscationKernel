@@ -336,11 +336,11 @@ effective UID pays for its children, including queued children.
 The base accounts allow 4 MiB per UID and 6 MiB per table for default
 and explicitly sized rings. All 128 default pairs for one UID consume
 exactly 4 MiB. The 160 table slots need 5 MiB. Automatic growth above
-the default sizes shares a separate 2 MiB allowance, also capped at 2 MiB
+the default sizes shares a separate 2 MiB allowance, capped at 1 MiB
 per UID. Growth stops if the combined charge would cross either base
 limit. Subsequent default pairs can still use the full base accounts.
 Explicit settings can exhaust those accounts. The maximum combined
-commitment is 6 MiB per UID and 8 MiB per table. A serialized replacement
+commitment is 5 MiB per UID and 8 MiB per table. A serialized replacement
 can temporarily take another 1 MiB. Control blocks have a separate charge.
 Physical allocation can fail earlier, including from fragmentation.
 
@@ -358,12 +358,19 @@ Empty automatic rings return to their default size after ten seconds
 idle. Last close also trims empty pinned rings, waiting for ACKs before
 trimming any retained output. Under allocation pressure the table first
 trims empty automatic rings and then reclaims eligible FIN-WAIT-2 orphans.
-An idle receive ring with outstanding window credit retains the growth
-reservation for that credit. The receiver restores backing before accepting
-new data and leaves the bytes unacknowledged on allocation failure.
-Out-of-order ranges prevent trimming. TIME-WAIT needs only the control
-block for duplicate FINs and the final ACK. A live reader after SHUT_WR
-keeps its unread receive data until the last read or close.
+Trimming returns the growth charge immediately. The old advertised
+right edge remains valid. An in-order FIN needs no storage. Payload
+that fits the current ring, including any preceding hole, uses it directly.
+For a segment extending further into the offered window, TCP tries to
+restore the full ring with reclaim. A quota or allocation failure leads
+to a bounded search for the largest available page multiple that covers
+the arriving bytes. Only the installed ring retains a charge.
+If even the minimum fails, TCP can keep an in-order prefix and ACKs up
+to the first missing byte. Unstored bytes receive no SACK and can be
+retransmitted. Out-of-order ranges prevent trimming. TIME-WAIT needs
+only the control block for duplicate FINs and the final ACK. A live
+reader after SHUT_WR keeps its unread receive data until the last read
+or close.
 
 Linux `SO_SNDBUF` and `SO_RCVBUF` pin the selected direction to the
 requested payload capacity rounded up to 4 KiB pages, clamped to 4 KiB

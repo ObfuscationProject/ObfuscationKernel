@@ -135,6 +135,7 @@ public:
         Cache** previous{};
         usize (*evict)(Cache&){};
         const bool* busy{};
+        bool requested{};
     };
 
     void register_cache(Cache& cache);
@@ -215,6 +216,7 @@ private:
     using ReclaimLock = smp::FineLock<smp::LockRank::reclaim>;
 
     bool reclaim_clean();
+    void finish_request(Cache& cache);
 
     template <typename Operation>
     Result<PhysicalFrame> with_reclaim(usize count, ChargeAccount* account, Operation operation)
@@ -253,6 +255,8 @@ private:
     mutable Lock lock_{};
     ReclaimLock reclaim_lock_{};
     Cache* caches_{};
+    std::atomic<usize> deferred_{};
+    std::atomic<u32> pressure_{};
     usize promised_{};
     usize page_size_{4096};
     usize frame_count_{0};

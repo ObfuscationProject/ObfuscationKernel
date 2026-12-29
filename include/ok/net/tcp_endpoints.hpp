@@ -1127,7 +1127,7 @@ private:
                 to,
                 segment,
                 now,
-                [&]
+                [&](usize needed)
                 {
                     if constexpr (dynamic)
                     {
@@ -1139,8 +1139,7 @@ private:
                                        [&] { return promote(slot); }
                             ).ok();
                         }
-                        // Restore the backing before accepting any previously offered byte.
-                        return slot.reserved_receive && resize(slot, false, slot.reserved_receive);
+                        return restore_receive(slot, needed);
                     }
                     return true;
                 }
@@ -1606,7 +1605,6 @@ private:
         BufferSizes sizes{};
         usize drained{};
         u64 interval{}, retry_send{}, retry_receive{}, trim_send{}, trim_receive{};
-        u32 reserved_receive{};
         u32 uid{};
         u64 generation{}, sequence{}, parent_generation{}, queue_order{}, retire_deadline{};
         u64 accept_operation{}, accept_queue_order{};
@@ -1740,7 +1738,7 @@ private:
             }
             if constexpr (dynamic)
             {
-                if (slot.reserved_receive)
+                if (slot.core->honored_ > slot.core->rx_.size() - slot.core->rx_size_)
                 {
                     return false; // Ordinary ingress restores the ring behind the advertised credit first.
                 }
@@ -1781,8 +1779,13 @@ private:
                 return status;
             }
             // Credit beyond a dynamic ring was excluded above.
-            auto result =
-                to.ingress(from.local_.address, to.local_.address, {fields, {}, payload}, now, [] { return !dynamic; });
+            auto result = to.ingress(
+                from.local_.address,
+                to.local_.address,
+                {fields, {}, payload},
+                now,
+                [](usize) { return !dynamic; }
+            );
             return result ? Status{} : result.status();
         };
 #ifdef OK_NET_POINT
@@ -2001,7 +2004,7 @@ private:
             return {size};
         }
         const usize base = Core::min(size, initial);
-        return {base, (!send && slot.reserved_receive ? slot.reserved_receive : size) - base};
+        return {base, size - base};
     }
 
     Status resize(ConnectionSlot& slot, bool send, usize size, Resize mode = Resize::automatic)
@@ -2014,30 +2017,22 @@ private:
             return Status::not_initialized("TCP buffers released");
         }
         const auto previous = charge(slot, send);
+        if (mode == Resize::pin && size < (send ? core.tx_size_ : core.receive_extent()))
+        {
+            return Status::busy("TCP ring still holds data or advertised credit");
+        }
         if (size == ring.size() && (mode != Resize::pin || !previous.growth))
         {
             return {};
         }
-        if (mode != Resize::trim && size < (send ? core.tx_size_ : core.receive_extent()))
-        {
-            return Status::busy("TCP ring still holds data or advertised credit");
-        }
         const usize base = mode == Resize::pin ? size : Core::min(size, send ? SendBytes : ReceiveBytes);
-        // Idle receivers can return pages, but not spend the peer's credit.
-        const u32 reserved = !send && mode == Resize::trim && !slot.closing && !core.eof_ && core.honored_ > size
-                                 ? buffer_size(core.honored_)
-                                 : 0;
-        const BufferPool::Charge next{base, (reserved ? reserved : size) - base};
+        const BufferPool::Charge next{base, size - base};
         auto fresh = buffers_.acquire(storage_, *slot.owner, size, next, previous);
         if (!fresh)
         {
             return fresh.status();
         }
         auto old = core.replace_ring(send, fresh.value());
-        if (!send)
-        {
-            slot.reserved_receive = reserved;
-        }
         if (!buffers_.release(storage_, *slot.owner, old, previous, next))
         {
             retired_ = true;
@@ -2046,19 +2041,61 @@ private:
         return {};
     }
 
+    bool restore_receive(ConnectionSlot& slot, usize needed)
+    requires dynamic
+    {
+        const auto& core = *slot.core;
+        const usize target = buffer_size(core.rx_size_ + core.honored_);
+        const usize minimum = buffer_size(needed);
+        auto status =
+            with_reclaim(slot.uid, target - core.rx_.size(), [&] { return resize(slot, false, target); }, &slot);
+        if (status.code() != StatusCode::no_memory || retired_)
+        {
+            return status.ok();
+        }
+        // Probe page counts without copying the ring or holding two replacements.
+        const auto room = core.rx_.size() + buffers_.growth_room(*slot.owner);
+        usize high = Core::min(target - buffer_page, room) / buffer_page;
+        usize low = minimum / buffer_page;
+        if (high < low)
+        {
+            return false;
+        }
+        const auto previous = charge(slot, false);
+        while (low < high)
+        {
+            const auto mid = (low + high + 1) / 2;
+            const auto size = mid * buffer_page;
+            const BufferPool::Charge next{previous.base, size - previous.base};
+            auto trial = buffers_.acquire(storage_, *slot.owner, size, next, previous);
+            if (!trial)
+            {
+                if (trial.status().code() != StatusCode::no_memory)
+                {
+                    return false;
+                }
+                high = mid - 1;
+                continue;
+            }
+            if (!buffers_.release(storage_, *slot.owner, trial.value(), next, previous))
+            {
+                retired_ = true;
+                return false;
+            }
+            low = mid;
+        }
+        // A concurrent allocator may have taken the largest run since the probe.
+        status = resize(slot, false, low * buffer_page);
+        return status
+               || (status.code() == StatusCode::no_memory && low * buffer_page > minimum
+                   && resize(slot, false, minimum));
+    }
+
     bool trim(ConnectionSlot& slot, u64 now, bool pressure = false)
     requires dynamic
     {
         const auto& core = *slot.core;
         bool changed = false;
-        if (slot.reserved_receive && (slot.closing || core.eof_))
-        {
-            if (!buffers_.release_credit(*slot.owner, charge(slot, false).growth))
-            {
-                retired_ = true;
-            }
-            slot.reserved_receive = 0;
-        }
         if (!core.tx_size_ && core.tx_.size() > SendBytes && (!slot.sizes.send || slot.closing)
             && (pressure || slot.closing || (slot.trim_send && now >= slot.trim_send)))
         {
@@ -2215,7 +2252,7 @@ private:
     }
 
     template <class Attempt>
-    Status with_reclaim(u32 uid, usize bytes, Attempt attempt)
+    Status with_reclaim(u32 uid, usize bytes, Attempt attempt, const ConnectionSlot* restoring = nullptr)
     requires dynamic
     {
         auto result = attempt();
@@ -2227,7 +2264,7 @@ private:
         for (usize i = 0; i < Connections; ++i)
         {
             auto& slot = connections_[i];
-            if (slot.used && (slot.trim_send || slot.trim_receive) && !selected(i))
+            if (&slot != restoring && slot.used && (slot.trim_send || slot.trim_receive) && !selected(i))
             {
                 shrunk |= trim(slot, now_, true);
                 schedule(i);
@@ -2239,6 +2276,10 @@ private:
         }
         while (result.code() == StatusCode::no_memory && !retired_)
         {
+            if (restoring && bytes > buffers_.growth_room(*restoring->owner))
+            {
+                break; // Evicting an orphan cannot lift the automatic growth limit.
+            }
             const auto& account = owner_for(uid).bytes;
             const bool local = bytes > account.limit() - account.used();
             ConnectionSlot* oldest{};
@@ -2345,7 +2386,6 @@ private:
             slot.sizes = sizes;
             slot.drained = slot.interval = slot.retry_send = slot.retry_receive = slot.trim_send = slot.trim_receive =
                 0;
-            slot.reserved_receive = 0;
         }
         if (slot.used)
         {
@@ -2364,7 +2404,7 @@ private:
             const bool tx = core.tx_.empty() || buffers_.release(storage_, *slot.owner, core.tx_, charge(slot, true));
             const bool rx = buffers_.release(storage_, *slot.owner, core.rx_, charge(slot, false));
             core.tx_ = core.rx_ = {};
-            slot.trim_send = slot.trim_receive = slot.reserved_receive = 0;
+            slot.trim_send = slot.trim_receive = 0;
             if (!tx || !rx)
             {
                 retired_ = true;

@@ -768,6 +768,7 @@ public:
 private:
     Identity identity_{};
     State state_{};
+    State before_entry_{};
     u64 sequence_floor_{};
 
     [[nodiscard]] constexpr bool owns(Identity id) const noexcept
@@ -807,6 +808,16 @@ public:
         }
     }
 
+    // The entry begun last was turned back before user mode. The frame is the
+    // one that was admitted before, and so is what is known about it.
+    constexpr void refuse(Identity id) noexcept
+    {
+        if (owns(id) && state_ == State::awaiting_capture)
+        {
+            state_ = before_entry_;
+        }
+    }
+
     [[nodiscard]] constexpr bool ready(Identity id) const noexcept
     {
         return owns(id)
@@ -832,6 +843,7 @@ public:
         {
             return false;
         }
+        before_entry_ = state_ == State::awaiting_capture ? State::unverified : state_;
         state_ = State::awaiting_capture;
         sequence_floor_ = capability.sequence();
         return capability.admitted();

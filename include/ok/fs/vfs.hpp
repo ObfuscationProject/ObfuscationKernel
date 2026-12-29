@@ -1330,6 +1330,9 @@ public:
     // Automatic selection is for inspection only. Directory handles retain an ID.
     static constexpr usize automatic_mount_id = ~usize{0};
     Result<PathString> directory_path(Node& directory, usize mount_id = automatic_mount_id);
+    // Its parent and entry name, for the watches on the parent. A mount root,
+    // a removed directory and a system without watches leave the alias alone.
+    void name_directory(PathHandle directory, notify::Alias& alias);
     // The scheduler's terminal namespace, attached once before the device
     // filesystem is (DeviceFileSystem::attach_terminals); the same object again
     // succeeds, another one is busy.
@@ -1539,6 +1542,7 @@ private:
     [[nodiscard]] Status validate_mount_id(usize mount_id) const;
     [[nodiscard]] PathHandle root_handle() const;
     [[nodiscard]] Result<PathReference> parent_reference(PathHandle directory, PathHandle root);
+    void name_directory_unlocked(PathHandle directory, notify::Alias& alias);
     [[nodiscard]] Result<Node*> lookup_for_change(Node* parent, std::string_view name, bool final = true);
     [[nodiscard]] Result<Resolution> resolve_unlocked(
         const ResolveContext& context,

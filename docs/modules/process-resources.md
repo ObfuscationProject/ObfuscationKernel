@@ -24,9 +24,23 @@ and one allocator hold to validate exact tokens and take references.
 
 Linux vfork and the shared-VM spawn clone borrow the live root and VM
 directory when the reversible exec claim can freeze the lender immediately.
-If a sibling runs on another CPU, the same call builds an ordinary fork
-snapshot under the parent's mm gate. It preserves the requested child
-stack and parks only the calling thread before publishing the child.
+With a running sibling the call first tries an ordinary fork snapshot
+under the parent's mm gate. If the copy runs out of memory or encounters
+a deferred shared anonymous page, the kernel rolls back the embryo and
+retries once as a borrower. It freezes the group before kicking siblings
+so a preempted sibling cannot run again during the wait. The caller drops
+the kernel and signal locks and serves interrupts for up to 50 ms, with
+an iteration bound for a stopped clock. A timeout thaws the group and
+returns EAGAIN. The retry preserves the requested child stack and leaves
+untouched shared mappings cold.
+
+A copied vfork child parks only its caller and has a separate address
+space. Writes to private memory, including a stack variable used by a C
+library to report an exec error, are invisible to the parent. A spawn
+wrapper relying on that variable can return success even when exec failed.
+Use a close-on-exec error pipe or an explicitly shared mapping if the
+parent needs the child's error. Ordinary MAP_SHARED semantics still apply.
+
 Descriptors and signal state belong to the child in either case. Failed
 exec keeps the wait. Committed exec, exit and publication rollback release
 it. A borrower clears its handle before thawing the group and never retires

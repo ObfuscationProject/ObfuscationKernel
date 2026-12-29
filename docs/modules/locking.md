@@ -562,7 +562,12 @@ notification service nor the watch index enters a provider. Descriptor
 installation and retirement can stage open and close under `files` and
 `ofd_table`. Batches publish outside these locks. A blocking read takes
 the task and wait locks for registration while holding `inotify`. The
-queue head stays reserved during an unlocked user copy. Publication
+queue head stays reserved during an unlocked user copy. An open lists its
+name before it can wait, a creation under its provider's lock, and takes
+`inotify` for it only if a watch may match. Event pages are taken and given
+back under `inotify` (inner lock `page_pool`), for ext4 also inside the
+identity lock. The allocator's reclaim skips the cache of a busy provider
+and takes no provider lock. Publication
 marks the owed device wake before unlocking and settles it after wakeup.
 
 **Seat wake.** The BKL holder publishes leased input device pointers.

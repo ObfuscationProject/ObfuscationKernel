@@ -517,7 +517,7 @@ public:
     // fields. The codecs validate IP and mandatory TCP checksums before any state.
     Result<Ingress> receive(Bytes packet, u64 now)
     {
-        constexpr auto ready = [] { return true; };
+        constexpr auto ready = [](usize) { return true; };
         if (auto status = check_ingress(packet, now); !status)
         {
             return status;
@@ -806,7 +806,7 @@ private:
                 return Ingress::ignored;
             }
             // A failed promotion leaves the SYN-ACK timer and ACK data intact.
-            if (passive_ && !ensure())
+            if (passive_ && !ensure(0))
             {
                 return Ingress::ignored;
             }
@@ -817,13 +817,6 @@ private:
             {
                 rto_ = 3000;
             }
-        }
-        else if (
-            (!seg.payload.empty() || (f.flags & tcp_fin)) && !orphaned_ && !eof_ && honored_ > rx_.size() - rx_size_
-            && !ensure()
-        )
-        {
-            return Ingress::ignored;
         }
         else if (after(f.acknowledgment, snd_una_))
         {
@@ -876,6 +869,21 @@ private:
         if (state_ == State::time_wait)
         {
             return Ingress::ignored;
+        }
+        if (!orphaned_ && !eof_ && (!seg.payload.empty() || (f.flags & tcp_fin)) && honored_ > rx_.size() - rx_size_)
+        {
+            // Only payload consumes backing. Include the hole, but not a duplicate prefix.
+            const u32 end = f.sequence + static_cast<u32>(seg.payload.size()) - rcv_nxt_;
+            const usize needed = rx_size_ + min(end, acceptable_window());
+            if (needed > rx_.size() && !ensure(needed))
+            {
+                pending_ack_ = true;
+                if (after(f.sequence, rcv_nxt_) || rx_size_ == rx_.size())
+                {
+                    return Ingress::ignored;
+                }
+                // Keep a fitting prefix. The cumulative ACK requests the rest.
+            }
         }
         const auto start = rcv_nxt_;
         consume(seg, now);
@@ -1440,12 +1448,6 @@ private:
     {
         // Keep the right edge fixed until the receiver can offer a useful increment.
         const usize free = rx_.size() - rx_size_;
-        if (free < honored_)
-        {
-            // Idle backing was returned. Keep the promised edge in whole wire units.
-            const u32 mask = (1u << receive_shift_) - 1;
-            return (honored_ + mask) & ~mask;
-        }
         const usize threshold = min(local_mss_, (rx_.size() + 1) / 2);
         const auto credit = free >= honored_ + threshold ? free : honored_;
         const auto units = min(credit >> receive_shift_, 65535);
@@ -2150,7 +2152,13 @@ private:
         {
             return;
         }
-        const usize count = min(data.size(), free - offset);
+        // A trimmed receiver may still owe more credit than it can store.
+        const usize backed = rx_.size() - rx_size_;
+        if (offset > backed || (offset == backed && !data.empty()))
+        {
+            return;
+        }
+        const usize count = min(data.size(), min(free, backed) - offset);
         copy_in(rx_, rx_head_ + rx_size_ + offset, data.first(count));
         const bool closes = fin && count == data.size() && offset + count < free;
         if (offset)

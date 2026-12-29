@@ -627,9 +627,22 @@ Result<usize> resolve_withheld(
     }
     return resolved;
 }
-} // namespace
 
-bool resolve_user_fault(sched::ProcessResources& caller, const hw::Trap& trap, u32 translations)
+auto retry_after_reclaim(sched::ProcessResources& caller, auto attempt)
+{
+    const auto before = page_pool.cache_pressure();
+    auto result = attempt();
+    if (!result && result.status().code() == StatusCode::no_memory && runtime_failure
+        && page_pool.cache_pressure() != before && !caller.vm().mm.owned_by_current_cpu())
+    {
+        // The failed attempt has dropped mm and returned all staged ownership.
+        wait_cache_reclaim();
+        return attempt();
+    }
+    return result;
+}
+
+Result<bool> fault_once(sched::ProcessResources& caller, const hw::Trap& trap, u32 translations)
 {
     auto& resources = caller.vm();
     if (!smp::check_class_wait(__func__))
@@ -648,12 +661,12 @@ bool resolve_user_fault(sched::ProcessResources& caller, const hw::Trap& trap, u
         {
             runtime_failure = grown.status();
         }
-        return grown.ok();
+        return grown ? Result<bool>{true} : Result<bool>{grown.status()};
     }
     auto populated = populate_access(resources, trap.fault_address, 1, false, true);
     if (!populated || populated.value())
     {
-        return populated.ok();
+        return populated ? Result<bool>{true} : Result<bool>{populated.status()};
     }
     // A write to a withheld page: copy it or regain write access.
     auto resolved = resolve_withheld(resources, space, trap.fault_address, 1);
@@ -663,7 +676,7 @@ bool resolve_user_fault(sched::ProcessResources& caller, const hw::Trap& trap, u
         {
             runtime_failure = resolved.status();
         }
-        return false;
+        return resolved.status();
     }
     if (resolved.value())
     {
@@ -689,6 +702,13 @@ bool resolve_user_fault(sched::ProcessResources& caller, const hw::Trap& trap, u
     const uptr address = trap.fault_address & ~(hw::page_size - 1);
     const auto index = record_at(pages, address);
     return index < pages.size() && pages[index].virtual_address == address && (pages[index].shm & shm_revoked);
+}
+} // namespace
+
+bool resolve_user_fault(sched::ProcessResources& caller, const hw::Trap& trap, u32 translations)
+{
+    auto result = retry_after_reclaim(caller, [&] { return fault_once(caller, trap, translations); });
+    return result && result.value();
 }
 
 namespace
@@ -2877,9 +2897,8 @@ Status edit_reservations(sched::ProcessResources& resources, usize first, uptr a
     }
     return status;
 }
-} // namespace
 
-Result<uptr> native_mmap(
+Result<uptr> mmap_once(
     sched::ProcessResources& caller,
     uptr hint,
     usize length,
@@ -3177,6 +3196,44 @@ Result<uptr> native_mmap(
         return status;
     }
     return address;
+}
+} // namespace
+
+Result<uptr> native_mmap(
+    sched::ProcessResources& caller,
+    uptr hint,
+    usize length,
+    uptr protection,
+    uptr flags,
+    uptr fd,
+    uptr offset,
+    fs::Node* source,
+    usize file_size,
+    SharedFileHandle shared_file,
+    bool writable,
+    std::span<const std::byte> archive
+)
+{
+    return retry_after_reclaim(
+        caller,
+        [&]
+        {
+            return mmap_once(
+                caller,
+                hint,
+                length,
+                protection,
+                flags,
+                fd,
+                offset,
+                source,
+                file_size,
+                shared_file,
+                writable,
+                archive
+            );
+        }
+    );
 }
 
 namespace
@@ -4042,36 +4099,26 @@ Status store(Pages& pages, uptr address, const void* data, usize count)
     return Status::success();
 }
 
-i64 fork_process(
+namespace
+{
+struct ForkRequest
+{
+    uptr stack;
+    bool vfork, freeze{};
+};
+
+i64 fork_attempt(
     Kernel& kernel,
     sched::ProcessId pid,
     sched::ProcessControlBlock* process,
-    [[maybe_unused]] sched::ThreadId calling_tid,
+    sched::ThreadId calling_tid,
     bool& complete,
-    const sched::PinnedDescription* control
+    const sched::PinnedDescription* control,
+    ForkRequest& spawn
 )
 {
-    // A vfork-style clone's child stack (linux_vfork), taken before any
-    // failure path so that it never outlives this call.
-    const uptr vfork_stack = linux_bootstrap::take_vfork_stack();
-    const bool vfork = linux_bootstrap::take_vfork_request();
     constexpr bool share = copy_on_write_fork;
-    // A stop won the signal gate before dispatch. SIGCONT requeues the caller.
-    if (jobctl_stop_decided(*process))
-    {
-        complete = false;
-        return 0;
-    }
-#ifdef OK_PRIVATE_POLL_MASK
-    if (process->resources().personality == Personality::linux)
-    {
-        if (auto* caller = kernel.scheduler().find_thread(pid, calling_tid);
-            caller && private_fork_stop(kernel, *process, *caller, complete))
-        {
-            return complete ? -4 : 0; // EINTR without a qualified restart site.
-        }
-    }
-#endif
+    const auto vfork = spawn.vfork;
     const auto sequence = process->resources().vm().mm.translation_sequence.load(std::memory_order_acquire);
     auto result = vfork ? kernel.scheduler().stage_vfork(pid) : kernel.posix().fork(pid, false);
     if (!result)
@@ -4128,15 +4175,13 @@ i64 fork_process(
     {
         if (vfork)
         {
-            // Never wait for a sibling while holding the signal gate.
             if (!runtime_kernel || !process->resources().native_space.root)
             {
                 return Status::would_block("vfork parent is busy");
             }
             using Outcome = sched::SchedulerState::ClaimOutcome;
-            const auto claim =
-                kernel.scheduler().claim_transition(pid, calling_tid, sched::GroupTransition::exec, {}, true);
-            if (claim.outcome == Outcome::claimed)
+            const auto outcome = freeze_vfork(kernel.scheduler(), pid, calling_tid, spawn.freeze);
+            if (outcome == Outcome::claimed)
             {
                 auto& borrower = child->resources();
                 borrower.vfork_memory = &process->resources().vm();
@@ -4144,7 +4189,7 @@ i64 fork_process(
                 borrower.native_space = borrower.vm().native_space;
                 return {};
             }
-            if (claim.outcome != Outcome::busy)
+            if (outcome != Outcome::busy || spawn.freeze)
             {
                 return Status::would_block("vfork parent is in transition");
             }
@@ -4187,6 +4232,12 @@ i64 fork_process(
             const auto& page = source[first];
             if (page.deferred & hw::PageMapping::demand_shared)
             {
+                if (vfork)
+                {
+                    // A short-lived spawn must not commit the lender's cold shared pages.
+                    spawn.freeze = true;
+                    return Status::would_block("vfork requires a shared reservation");
+                }
                 // Establish the common backing before a second owner exists.
                 if (auto populated = populate_batch(parent, first, source.size()); !populated)
                 {
@@ -4369,6 +4420,10 @@ i64 fork_process(
     }
     if (!copied)
     {
+        if (vfork && copied.code() == StatusCode::no_memory)
+        {
+            spawn.freeze = true;
+        }
         rollback();
         return error(copied);
     }
@@ -4390,12 +4445,16 @@ i64 fork_process(
     }();
     if (!areas_copied)
     {
+        if (vfork && areas_copied.code() == StatusCode::no_memory)
+        {
+            spawn.freeze = true;
+        }
         rollback();
         return error(areas_copied);
     }
-    if (vfork_stack)
+    if (spawn.stack)
     {
-        lu::NativeBridge<lu::configured_native_profile()>::set_stack_pointer(child->leader().native_frame, vfork_stack);
+        lu::NativeBridge<lu::configured_native_profile()>::set_stack_pointer(child->leader().native_frame, spawn.stack);
     }
     if (auto status = encode_result(*child, child->leader().native_frame, 0); !status.ok())
     {
@@ -4439,6 +4498,44 @@ i64 fork_process(
         return 0;
     }
     return static_cast<i64>(child_pid);
+}
+} // namespace
+
+i64 fork_process(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    sched::ProcessControlBlock* process,
+    sched::ThreadId calling_tid,
+    bool& complete,
+    const sched::PinnedDescription* control
+)
+{
+    // A vfork-style clone's child stack (linux_vfork), taken before any
+    // failure path so that it never outlives this call.
+    ForkRequest spawn{linux_bootstrap::take_vfork_stack(), linux_bootstrap::take_vfork_request()};
+    // A stop won the signal gate before dispatch. SIGCONT requeues the caller.
+    if (jobctl_stop_decided(*process))
+    {
+        complete = false;
+        return 0;
+    }
+#ifdef OK_PRIVATE_POLL_MASK
+    if (process->resources().personality == Personality::linux)
+    {
+        if (auto* caller = kernel.scheduler().find_thread(pid, calling_tid);
+            caller && private_fork_stop(kernel, *process, *caller, complete))
+        {
+            return complete ? -4 : 0; // EINTR without a qualified restart site.
+        }
+    }
+#endif
+    const auto result = fork_attempt(kernel, pid, process, calling_tid, complete, control, spawn);
+    if (spawn.freeze && runtime_failure)
+    {
+        // Rollback has retired the first embryo, including all partial charges.
+        return fork_attempt(kernel, pid, process, calling_tid, complete, control, spawn);
+    }
+    return result;
 }
 } // namespace runtime_detail
 

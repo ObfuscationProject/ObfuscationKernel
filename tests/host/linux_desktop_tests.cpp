@@ -1578,6 +1578,43 @@ int main()
         bool complete = true;
         const auto resumed = native::resume_owned_wait(kernel, *process, process->leader(), complete);
         CHECK(resumed && *resumed == 1 && complete);
+        // On an eventfd a read is an edge for writers only, a write for readers only.
+        {
+            const auto counter = linux_call(D::eventfd2, 2, D::nonblock | D::efd_semaphore);
+            const auto in = linux_call(D::epoll_create1, 0), out = linux_call(D::epoll_create1, 0);
+            const auto both = linux_call(D::epoll_create1, 0), level = linux_call(D::epoll_create1, 0);
+            const auto add = [&](auto set, u32 events)
+            {
+                put_event(0, events, 0xe5);
+                CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, counter, ua(0)) == 0);
+                CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 1);
+            };
+            add(in, D::epollin | D::epollet);
+            add(out, D::epollout | D::epollet);
+            add(both, D::epollin | D::epollout | D::epollet);
+            add(level, D::epollin);
+            const auto reports = [&](i64 readers, i64 writers, i64 each)
+            {
+                CHECK(linux_call(D::epoll_wait, in, ua(1024), 4, 0) == readers);
+                CHECK(linux_call(D::epoll_wait, out, ua(1024), 4, 0) == writers);
+                CHECK(linux_call(D::epoll_wait, both, ua(1024), 4, 0) == each);
+            };
+            reports(0, 0, 0);
+            CHECK(linux_call(0, counter, ua(256), 8) == 8); // one is left
+            reports(0, 1, 1);
+            CHECK(linux_call(D::epoll_wait, level, ua(1024), 4, 0) == 1);
+            put<u64>(256, 1);
+            CHECK(linux_call(1, counter, ua(256), 8) == 8);
+            reports(1, 0, 1);
+            CHECK(linux_call(D::epoll_wait, level, ua(1024), 4, 0) == 1);
+            CHECK(linux_call(0, counter, ua(256), 8) == 8 && linux_call(0, counter, ua(256), 8) == 8);
+            reports(0, 1, 1);
+            CHECK(linux_call(D::epoll_wait, level, ua(1024), 4, 0) == 0);
+            for (auto fd : {in, out, both, level, counter})
+            {
+                CHECK(kernel.posix().close(fd));
+            }
+        }
         // EPOLLET with EPOLLONESHOT, and EPOLLEXCLUSIVE (ADD only).
         put_event(0, D::epollout | D::epollet | D::epolloneshot, 0xe2);
         CHECK(linux_call(D::epoll_ctl, ep, D::epoll_ctl_add, edge_write, ua(0)) == 0);
@@ -2020,7 +2057,7 @@ int main()
         {
             const auto before = native::page_pool.object_count();
             {
-                PagePressure pressure{2};
+                PagePressure pressure{0};
                 CHECK(linux_call(294, D::nonblock) == -12);
             }
             CHECK(native::page_pool.object_count() == before);

@@ -616,6 +616,14 @@ sched::QuiesceResult quiesce_group(
     sched::ExitRequest request = {},
     std::optional<sched::ExitRequest>* owed = nullptr
 );
+// A memory-constrained spawn can give up and thaw a slow sibling.
+sched::SchedulerState::ClaimOutcome freeze_vfork(
+    sched::SchedulerState& scheduler,
+    sched::ProcessId pid,
+    sched::ThreadId caller,
+    bool wait
+);
+void wait_cache_reclaim();
 // A kill or fatal decision that never waits: pending_exit, probes, queue
 // entries for parked threads and kicks for running ones (spec 4.8).
 void request_group_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest request);
@@ -660,6 +668,7 @@ bool private_mips_initial(const sched::ThreadControlBlock& thread);
 bool private_mips_inherit(const sched::ThreadControlBlock& parent, const sched::ThreadControlBlock& child);
 bool private_mips_begin(const sched::ThreadControlBlock& thread);
 bool private_mips_capture(const sched::ThreadControlBlock& thread);
+void private_mips_refuse(const sched::ThreadControlBlock& thread);
 void private_mips_revoke(const sched::ThreadControlBlock& thread);
 #endif
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
@@ -695,6 +704,7 @@ bool private_n64_begin(
     const sched::ThreadControlBlock& thread,
     const hw::KernelEntryStackView& view
 );
+void private_n64_refuse(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 bool private_n64_capture(
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread,

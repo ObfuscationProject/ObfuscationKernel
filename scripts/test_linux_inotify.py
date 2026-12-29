@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise RAM and ext4 notifications with all ten Linux record layouts."""
+"""Exercise RAM, ext4 and FAT notifications with all ten Linux record layouts."""
 
 import argparse
 import os
@@ -7,6 +7,8 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+
+from test_fat_fs import sparse_fat32
 
 SOURCES = (
     "tests/host/linux_inotify_tests.cpp", "tests/host/ext4_realtime_model.cpp",
@@ -16,6 +18,7 @@ SOURCES = (
     "src/fs/vfs.cpp", "src/fs/ext4_fs.cpp", "src/fs/ext4_journal.cpp",
     "src/fs/ext4_extent_tree.cpp", "src/fs/ext4_htree.cpp", "src/fs/ext4_page_cache.cpp",
     "src/fs/ext4_inline.cpp", "src/fs/page_cache.cpp", "src/net/native_udp.cpp",
+    "src/fs/fat.cpp", "src/fs/fat_fs.cpp",
     "src/driver/driver.cpp", "src/smp/smp.cpp", "src/arch/arch.cpp",
     "src/arch/terminal_power.cpp", "src/arch/x86_64/ops.cpp", "src/syscall/linux.cpp",
 )
@@ -50,7 +53,9 @@ def main():
             "-O", "none,has_journal,extent,filetype,sparse_super,large_file,metadata_csum,dir_index",
             "-E", "lazy_itable_init=0,lazy_journal_init=0", "-m", "0", str(durable), "16M",
         ], check=True)
-        subprocess.run([str(binary), str(image), str(durable)], check=True)
+        volume = Path(work) / "fat.img"
+        sparse_fat32(volume)
+        subprocess.run([str(binary), str(image), str(durable), str(volume)], check=True)
 
 
 if __name__ == "__main__":

@@ -1412,7 +1412,7 @@ public:
         return description_use_.refused + endpoint_use_.refused + pipe_use_.refused;
     }
 
-    Result<u16> reserve_file_description(bool window_service, fs::notify::Alias*& alias);
+    Result<u16> reserve_file_description(bool window_service);
     Result<u16> allocate_description(OpenFileDescription description, bool window_service = false);
     // Finish an open after the pending description has acquired its node.
     Status attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid);
@@ -1429,6 +1429,8 @@ public:
     };
 
     Status finish_file_description(u16 id, const FileOpen& file);
+    // The empty record of a held, unpublished description's name.
+    fs::notify::Alias* name_description(u16 id);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
     // A failed publication may already have released and recycled the slot.
@@ -3091,7 +3093,13 @@ private:
     void link_unix_channels(u16 id, const OpenFileDescription& open);
     void expire_timer(u16 id, TimerfdObject& timer, u64 now, bool setting = false);
     Status release_slow(u16 id);
-    void announce_counter(u16 description, const EventfdObject& counter, EpollWakes& wakes, OwedWakeBatch& owed);
+    void announce_counter(
+        u16 description,
+        const EventfdObject& counter,
+        u32 event,
+        EpollWakes& wakes,
+        OwedWakeBatch& owed
+    );
     void watch_epoll(EpollRegistration& node, const OpenFileDescription& open, bool added, u64 tcp_channel);
     [[nodiscard]] usize epoll_chain(u16 from, bool up, u16 stop);
     static constexpr usize wake_sequence_buckets = 256;
