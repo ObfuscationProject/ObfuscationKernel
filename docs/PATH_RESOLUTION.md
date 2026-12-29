@@ -26,7 +26,10 @@ newly retained object without a second pathname lookup. Cwd and directory descri
 existing retained node ownership. Permission changes through direct node APIs
 and filesystem-internal readers are not covered by a global concurrency claim.
 
-Symlink expansion uses at most 40 links and a 255-byte pending pathname. RAM
+Each input and each pending path after symlink expansion can contain up to
+4095 bytes, with at most 255 bytes per component and 40 link traversals.
+An overlong path or component returns ENAMETOOLONG. The suffix, including
+its separators, counts toward the expanded length. RAM
 symlink creation is atomic with publication. Device-backed ext4 uses Linux-format
 inline or single-block symlinks, initializes ownership and target before
 publication, and quarantines partial I/O failures; it is not crash-atomic.
@@ -48,5 +51,5 @@ separate SDK consumer gate.
 
 Remaining P08 work includes general dentry/mount
 lifetimes and unmount, full credential rules (fsuid, capabilities), concurrent
-chmod versus namespace operations, per-filesystem lock ordering, larger paths and
-pools, timestamps, inode/device IDs, and remaining filesystem/descriptor options.
+chmod versus namespace operations, per-filesystem lock ordering,
+timestamps, inode/device IDs, and remaining filesystem/descriptor options.

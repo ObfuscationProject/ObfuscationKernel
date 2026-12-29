@@ -405,12 +405,12 @@ void test_profile(
     CHECK(kernel.posix().stat("/work/file").value().size == 2 * (sizeof(data) - 1));
     std::memset(mock::memory.data() + 128, 'a', 256);
     CHECK(call(posix::at_FDCWD, path_address, 0) == -36);
-    const auto limit = "/work/" + std::string(31, 'a');
+    const auto limit = "/work/" + std::string(255, 'a');
     CHECK(open(limit, exclusive) == 4 && kernel.posix().close(4));
     CHECK(open(limit + "a", 0) == -36);
     CHECK(open(limit + "a", Open::create | Open::nofollow) == -36);
     CHECK(kernel.posix().unlink(limit));
-    CHECK(open(std::string(245, '/') + "/work/file", 0) == 4 && kernel.posix().close(4));
+    CHECK(open(std::string(4085, '/') + "/work/file", 0) == 4 && kernel.posix().close(4));
     if constexpr (lu::Codec<P>::profile.word_bytes == 8)
     {
         CHECK(open("/work/file", u64{1} << 40) == 4);
@@ -652,10 +652,10 @@ void test_legacy(
     );
 }
 
-template <typename Copy>
+template <typename String, usize Limit, typename Copy>
 void path_copies(Copy copy, StatusCode too_long)
 {
-    FixedString<256> result;
+    String result;
     const auto read = [&](uptr address) { return copy({}, address, result); };
     for (auto name : {"/f", "/a/b/f", "/a/b/c/d/e/f"})
     {
@@ -683,18 +683,18 @@ void path_copies(Copy copy, StatusCode too_long)
     CHECK(read(path_address).code() == StatusCode::fault);
     mock::forbidden = 0;
     CHECK(read(~uptr{0}).code() == StatusCode::fault);
-    std::memset(mock::memory.data() + 128, 'a', 256);
+    std::memset(mock::memory.data() + 128, 'a', Limit);
     CHECK(read(path_address).code() == too_long);
-    mock::memory[128 + 255] = std::byte{};
-    CHECK(read(path_address) && result.size() == 255);
+    mock::memory[128 + Limit - 1] = std::byte{};
+    CHECK(read(path_address) && result.size() == Limit - 1);
 }
 
 int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
-    path_copies(native::string_from_user, StatusCode::overflow);
-    path_copies(user::linux_bootstrap::copy_pathname, StatusCode::name_too_long);
+    path_copies<FixedString<256>, 256>(native::string_from_user, StatusCode::overflow);
+    path_copies<PathString, 4096>(user::linux_bootstrap::copy_pathname, StatusCode::name_too_long);
     auto made = kernel.scheduler().create_user_process(
         "openat",
         kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
@@ -712,7 +712,7 @@ int main()
         CHECK(complete);
         return result;
     };
-    const auto limit = "/work/" + std::string(31, 'n');
+    const auto limit = "/work/" + std::string(255, 'n');
     put_path(limit);
     fs::path_metrics = {};
     CHECK(invoke(syscall::Number::open, {path_address, posix::o_CREAT, 0644}) == 3 && kernel.posix().close(3));
@@ -721,7 +721,7 @@ int main()
     CHECK(fs::path_metrics.output_bytes == sizeof(ok_stat));
     put_path(limit + "n");
     CHECK(invoke(syscall::Number::open, {path_address, posix::o_CREAT, 0644}) == -36);
-    put_path(std::string(255 - limit.size(), '/') + limit);
+    put_path(std::string(4095 - limit.size(), '/') + limit);
     CHECK(invoke(syscall::Number::open, {path_address}) == 3 && kernel.posix().close(3));
     put_path(std::string(256, 'n'));
     CHECK(invoke(syscall::Number::open, {path_address}) == -36);
@@ -729,7 +729,27 @@ int main()
     CHECK(invoke(syscall::Number::unlink, {path_address}) == -36);
     put_path(limit, path_address + 512);
     CHECK(invoke(syscall::Number::rename, {path_address + 512, path_address}) == -36);
-    CHECK(invoke(syscall::Number::symlink, {path_address, path_address + 512}) == -36);
+    const auto target = std::string(4095 - limit.size(), '/') + limit;
+    put_path(target);
+    put_path("/work/full-link", path_address + 4608);
+    CHECK(invoke(syscall::Number::symlink, {path_address, path_address + 4608}) == 0);
+    CHECK(invoke(syscall::Number::readlink, {path_address + 4608, path_address, 4096}) == 4095);
+    CHECK(!std::memcmp(mock::memory.data() + 128, target.data(), target.size()));
+    CHECK(kernel.posix().unlink("/work/full-link"));
+    std::string cwd;
+    for (usize i = 0; i < 16; ++i)
+    {
+        cwd += "/" + std::string(i == 15 ? 254 : 255, 'a' + i);
+        CHECK(kernel.posix().mkdir(cwd));
+    }
+    put_path(cwd);
+    CHECK(invoke(syscall::Number::chdir, {path_address}) == 0);
+    CHECK(invoke(syscall::Number::getcwd, {hw::user_begin + 4096, 8192}) == 4095);
+    CHECK(!std::memcmp(mock::memory.data() + 4096, cwd.c_str(), 4096));
+    CHECK(kernel.posix().chdir("/"));
+    put_path(std::string(4096, 'n'));
+    put_path("/work/too-long", path_address + 4608);
+    CHECK(invoke(syscall::Number::symlink, {path_address, path_address + 4608}) == -36);
     CHECK(kernel.posix().unlink(limit));
     CHECK(kernel.posix().symlinkat("file", posix::at_FDCWD, "/work/link"));
     static LargeNode directory(true), large;

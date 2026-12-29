@@ -195,10 +195,11 @@ replaced or mount-covered directories cannot be reconstructed in the current
 namespace: `getcwd` returns `ENOENT`. Relative path operations start at the held
 object, including `.` in a removed directory and entries beneath a covered
 directory. They never resolve a reused pathname. New entries in detached RAM
-directories are rejected. Paths remain bounded to 95 bytes when reconstructed.
-The common [resolver](PATH_RESOLUTION.md) supports 255-byte paths and up to
-40 symbolic-link expansions; RAM link creation/readlink and no-follow operations
-are implemented, while ext4 link representation remains outstanding.
+directories are rejected. Reconstructed paths and the common
+[resolver](PATH_RESOLUTION.md) support 4095 bytes per path, 255 per
+component and up to 40 symbolic-link expansions. RAM and supported
+[ext4 profiles](modules/ext4-storage.md) provide symlinks, `readlink`
+and no-follow operations.
 
 Rename requires write/search access to both parents and honors sticky-directory
 ownership. Access checks count the process's supplementary groups: `setgroups`

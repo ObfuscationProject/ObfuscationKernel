@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <string>
 #include <thread>
 #include <type_traits>
 
@@ -194,7 +195,7 @@ struct Fixture
     std::unique_ptr<Adapter> adapter;
     Provider provider;
     sched::ProcessId earlier{}, pid{};
-    FixedString<256> user_path{"/tmp/provider"};
+    PathString user_path{"/tmp/provider"};
     u64 user_output = hw::user_begin + 1024;
     usize reads{}, stack_reads{}, admits{}, copies{};
     bool writable = true, copy_fails{};
@@ -366,7 +367,7 @@ struct Fixture
             *vfs,
             pid,
             pid,
-            [&](u64, FixedString<256>& path)
+            [&](u64, PathString& path)
             {
                 ++reads;
                 ++request_copies;
@@ -399,6 +400,7 @@ template <lu::Profile P>
 void copied_request_and_rearm()
 {
     Fixture<P> f;
+    CHECK(f.user_path.assign(std::string(4082, '/') + "/tmp/provider"));
     f.capture();
     const auto pc = f.thread().native_frame.pc;
     Pause held(*f.vfs, f.provider);

@@ -127,6 +127,7 @@ private:
         Metadata metadata() const override;
         Result<Metadata> query_metadata() const override;
         Result<FileBuffer> read(usize offset, usize count) const override;
+        Result<usize> read_link(std::span<std::byte> out) const override;
 
         Status write(usize, std::span<const std::byte>) override
         {
@@ -152,7 +153,7 @@ private:
             return owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         ControlNode control_node() const override;
         Node* lookup(std::string_view child) override;
         Result<Node*> lookup_child_retained(std::string_view child) override;

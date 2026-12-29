@@ -131,7 +131,7 @@ int main(int argc, char** argv)
     auto result = StatCallAdapter<Profile::x86_64>::execute(
         StatCall::statx,
         args,
-        [&](u64, FixedString<256>& path) -> Status
+        [&](u64, PathString& path) -> Status
         {
             order += 'R';
             return path.assign("/fast");

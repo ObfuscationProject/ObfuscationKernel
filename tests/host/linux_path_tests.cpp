@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <tuple>
 using namespace ok;
 namespace native = ok::user::native;
@@ -220,7 +221,27 @@ void paths(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     const uptr edge = hw::user_begin + mock::memory.size() - 2;
     CHECK(call(lu::Operation::getcwd, {edge, 4096, 0, 0}) == 2);
     equals(edge, "/");
+    std::string deep;
+    for (usize i = 0; i < 16; ++i)
+    {
+        deep += "/" + std::string(i == 15 ? 254 : 255, 'a' + i);
+        CHECK(kernel.posix().mkdir(deep));
+    }
+    CHECK(call(lu::Operation::chdir, {path(deep.c_str()), 0, 0, 0}) == 0);
+    CHECK(call(lu::Operation::getcwd, {output, 4095, 0, 0}) == -34);
+    CHECK(call(lu::Operation::getcwd, {output, 4096, 0, 0}) == 4096);
+    equals(output, deep.c_str());
+    CHECK(call(lu::Operation::chdir, {path((deep + "/").c_str()), 0, 0, 0}) == -36);
+    CHECK(kernel.posix().symlinkat(deep, posix::at_FDCWD, "/deep-link"));
+    CHECK(call(lu::Operation::readlinkat, {~uptr{0}, path("/deep-link"), output, 4096}) == 4095);
+    CHECK(!std::memcmp(mock::memory.data() + 512, deep.data(), deep.size()));
+    CHECK(kernel.posix().unlink("/deep-link"));
     CHECK(call(lu::Operation::chdir, {path("/path-home/sub"), 0, 0, 0}) == 0);
+    while (!deep.empty())
+    {
+        CHECK(kernel.posix().rmdir(deep));
+        deep.resize(deep.rfind('/'));
+    }
     CHECK(call(lu::Operation::getcwd, {output, 64, 0, 0}) == 15);
     equals(output, "/path-home/sub");
     auto retained = kernel.posix().open(".", posix::o_RDONLY | posix::o_DIRECTORY);

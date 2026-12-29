@@ -510,12 +510,12 @@ public:
         const sched::TerminalSubject& subject,
         const sched::TerminalRequest& request
     );
-    [[nodiscard]] Result<std::string_view> current_directory();
+    [[nodiscard]] Result<PathString> current_directory();
 
-    [[nodiscard]] std::string_view getcwd()
+    [[nodiscard]] PathString getcwd()
     {
         auto path = current_directory();
-        return path ? path.value() : std::string_view{};
+        return path ? std::move(path.value()) : PathString{};
     }
 
     Result<FileStatus> stat(std::string_view path);

@@ -226,8 +226,15 @@ after a successful block read on descent.
 The separate bounded writer selected by `--journal_root=mounted-metadata`
 accepts wall-clock seconds from 0 through 2147483647 (2038-01-19 03:14:07 UTC).
 Outside that range it refuses timestamped data writes and mode or owner changes.
-Its 31-byte component limit applies to lookups and namespace changes.
+Its 255-byte component limit applies to lookups and namespace changes.
 Longer components return ENAMETOOLONG before a directory search or update.
+The bounded writer emits version 2 recovery witnesses when either name
+exceeds 31 bytes. The name slots grow as needed. Patches can represent
+zero-filled directory slack by length, and a move can reuse the source
+name stored in the witness. Replay checks bounds and the full reconstructed
+blocks' checksums. A transaction whose complete preimage still cannot fit
+the descriptor is refused before writing. Short names keep version 1.
+Drain a journal with a version 2 reader before returning to an older kernel.
 
 ## Supported on-disk format (legacy profile)
 
@@ -270,7 +277,7 @@ link only after its last name and retained reference are released.
 
 Targets must be nonempty, contain no embedded NUL, and fit in one filesystem
 block including their terminator. The public pathname resolver independently
-limits expanded pathnames to 255 bytes and 40 link traversals. Encrypted,
+limits expanded pathnames to 4095 bytes and 40 link traversals. Encrypted,
 EA-backed and inline-data symlinks, malformed block accounting, holes, unwritten
 extents and pointers into filesystem metadata are rejected. This does not add
 support for arbitrary modern ext4 feature combinations.

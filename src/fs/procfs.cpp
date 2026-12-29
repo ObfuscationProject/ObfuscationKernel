@@ -568,9 +568,9 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
     return result;
 }
 
-Result<FixedString<96>> ProcFileSystem::ProcNode::directory_path(const Node& root) const
+Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) const
 {
-    FixedString<96> path;
+    PathString path;
     if (&root == this)
     {
         return path;
@@ -592,6 +592,22 @@ ControlNode ProcFileSystem::ProcNode::control_node() const
         return {};
     }
     return {.kind = ControlNodeKind::attribute};
+}
+
+Result<usize> ProcFileSystem::ProcNode::read_link(std::span<std::byte> out) const
+{
+    const auto& source = owner_->source_;
+    if (kind_ != Kind::self || !source.self)
+    {
+        return Status::invalid_argument("not a procfs link");
+    }
+    const auto name = decimal(source.self(source.context));
+    const auto count = name.size() < out.size() ? name.size() : out.size();
+    for (usize i = 0; i < count; ++i)
+    {
+        out[i] = static_cast<std::byte>(name.view()[i]);
+    }
+    return count;
 }
 
 Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) const

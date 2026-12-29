@@ -1338,7 +1338,6 @@ Status SchedulerState::finish_file_description(u16 id, const OpenFileDescription
     open->flags = file.flags;
     open->mount_id = file.mount_id;
     open->control = file.control;
-    open->path = file.path;
     return {};
 }
 

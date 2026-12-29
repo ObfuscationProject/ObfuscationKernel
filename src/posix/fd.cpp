@@ -376,7 +376,6 @@ Result<Fd> PosixService::openat_limited(
         {
             return bound.status();
         }
-        static_cast<void>(reserved->path.assign(path));
         const auto number = fd.fd();
         if (auto status = fd.publish(pending, (flags & o_CLOEXEC) != 0); !status.ok())
         {
@@ -456,8 +455,6 @@ Result<Fd> PosixService::openat_limited(
     entry.node = node;
     entry.mount_id = mount_id;
     entry.control = control; // A cpu_online write goes to the hotplug service.
-    // Diagnostic only: identity is carried by the retained node and mount.
-    static_cast<void>(entry.path.assign(path));
     if (auto status = scheduler_->finish_file_description(description.value(), entry); !status)
     {
         return status;

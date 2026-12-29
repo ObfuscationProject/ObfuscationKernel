@@ -330,13 +330,13 @@ Result<DirectoryListing> DeviceFileSystem::Directory::list(DirectoryReadIntent) 
     return result;
 }
 
-Result<FixedString<96>> DeviceFileSystem::Directory::directory_path(const Node& root) const
+Result<PathString> DeviceFileSystem::Directory::directory_path(const Node& root) const
 {
     if (&root != this)
     {
         return Status::not_found("directory is outside this root");
     }
-    return FixedString<96>{};
+    return PathString{};
 }
 
 Node* DeviceFileSystem::Directory::lookup(std::string_view child)
@@ -411,9 +411,9 @@ Result<DirectoryListing> DeviceFileSystem::Subdirectory::list(DirectoryReadInten
     return result;
 }
 
-Result<FixedString<96>> DeviceFileSystem::Subdirectory::directory_path(const Node& root) const
+Result<PathString> DeviceFileSystem::Subdirectory::directory_path(const Node& root) const
 {
-    FixedString<96> path;
+    PathString path;
     if (&root == this)
     {
         return path;
@@ -595,9 +595,9 @@ Result<DirectoryListing> DeviceFileSystem::InputDirectory::list(DirectoryReadInt
     return result;
 }
 
-Result<FixedString<96>> DeviceFileSystem::InputDirectory::directory_path(const Node& root) const
+Result<PathString> DeviceFileSystem::InputDirectory::directory_path(const Node& root) const
 {
-    FixedString<96> path;
+    PathString path;
     if (&root == this)
     {
         return path;
@@ -722,9 +722,9 @@ Result<DirectoryListing> DeviceFileSystem::ModuleDirectory::list(DirectoryReadIn
     return result;
 }
 
-Result<FixedString<96>> DeviceFileSystem::ModuleDirectory::directory_path(const Node& root) const
+Result<PathString> DeviceFileSystem::ModuleDirectory::directory_path(const Node& root) const
 {
-    FixedString<96> path;
+    PathString path;
     if (&root == this)
     {
         return path;

@@ -8,7 +8,7 @@ implementations remain intact in the selected composed ABI64 source V2.
 
 The first profile moves a singly linked ordinary regular file into an absent
 name in a different parent. Both parents use one checksummed 1 KiB directory
-block. Names contain 1–31 bytes; `.` and `..`, NUL and slash are rejected. The
+block. Names contain 1–255 bytes. The planner rejects `.`, `..`, NUL and slash. The
 file uses at most 16 already allocated data blocks in initialized inline extents;
 an empty regular file is also supported. The selected filesystem uses the
 existing bounded 32 MiB, four-group metadata profile and an independently

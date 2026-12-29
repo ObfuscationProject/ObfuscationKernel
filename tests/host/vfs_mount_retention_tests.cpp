@@ -151,9 +151,9 @@ struct ModelNode final : Node
         return nullptr;
     }
 
-    Result<FixedString<96>> directory_path(const Node& root) const override
+    Result<PathString> directory_path(const Node& root) const override
     {
-        FixedString<96> result;
+        PathString result;
         if (&root == this)
         {
             return result;

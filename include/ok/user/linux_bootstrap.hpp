@@ -241,7 +241,7 @@ i64 linux_chown(Kernel& kernel, const hw::AddressSpace& space, u64 number, const
     u32 uid = id(a[ids]), gid = id(a[ids + 1]);
     const i32 fd = static_cast<i32>(static_cast<u32>(a[0]));
     const i32 dirfd = at ? fd : posix::at_FDCWD;
-    FixedString<256> path;
+    PathString path;
     if (!by_fd)
     {
         if (auto status = copy_pathname(space, static_cast<uptr>(a[at ? 1 : 0]), path); !status.ok())
@@ -291,7 +291,7 @@ i64 linux_utimensat(Kernel& kernel, const hw::AddressSpace& space, const std::ar
     constexpr u64 utime_now = (u64{1} << 30) - 1, utime_omit = (u64{1} << 30) - 2;
     const i32 dirfd = static_cast<i32>(static_cast<u32>(a[0]));
     const u32 flags = static_cast<u32>(a[3]);
-    FixedString<256> path;
+    PathString path;
     if (a[1])
     {
         if (auto status = copy_pathname(space, static_cast<uptr>(a[1]), path); !status.ok())
@@ -396,7 +396,7 @@ i64 linux_statfs(Kernel& kernel, const hw::AddressSpace& space, bool by_fd, bool
     {
         return -22;
     }
-    FixedString<256> path;
+    PathString path;
     if (!by_fd)
     {
         if (auto status = copy_pathname(space, static_cast<uptr>(a[0]), path); !status.ok())
@@ -1072,7 +1072,7 @@ i64 dispatch(
             frame,
             [&](uptr address, std::span<u8> destination) -> Status
             { return uaccess::copy_from_user(space, destination.data(), address, destination.size()); },
-            [&](u64 address, FixedString<256>& path) -> Status
+            [&](u64 address, PathString& path) -> Status
             { return copy_pathname(space, static_cast<uptr>(address), path); }
         );
         if (!captured)
@@ -1654,9 +1654,9 @@ i64 dispatch(
             return -syscall::ErrnoMapper::errno_for(flags.status());
         }
         FixedString<256> name;
-        if (auto copied = copy_pathname(space, static_cast<uptr>(a[0]), name); !copied)
+        if (auto copied = uaccess::copy_string(space, static_cast<uptr>(a[0]), name); !copied)
         {
-            return -syscall::ErrnoMapper::errno_for(copied);
+            return copied.code() == StatusCode::overflow ? -36 : -syscall::ErrnoMapper::errno_for(copied);
         }
         auto created = kernel.posix().memfd_create(name.view(), flags.value());
         return created ? static_cast<i64>(created.value()) : -syscall::ErrnoMapper::errno_for(created.status());
@@ -1873,7 +1873,7 @@ i64 dispatch(
         return lu::ChmodCallAdapter<Profile>::execute(
             *chmod_call,
             std::span{a}.first(count),
-            [&](u64 address, FixedString<256>& path) -> Status
+            [&](u64 address, PathString& path) -> Status
             { return copy_pathname(space, static_cast<uptr>(address), path); },
             [&](lu::ChmodRequest request, std::string_view path) -> fs::ModeChangeResult
             {
@@ -1890,7 +1890,7 @@ i64 dispatch(
         return lu::AccessCallAdapter<Profile>::execute(
             *access_call,
             std::span{a}.first(count),
-            [&](u64 address, FixedString<256>& path) -> Status
+            [&](u64 address, PathString& path) -> Status
             { return copy_pathname(space, static_cast<uptr>(address), path); },
             [&](lu::AccessRequest request, std::string_view path) -> Status
             { return kernel.posix().faccessat(request.fd, path, request.mode, request.flags); }
@@ -1930,7 +1930,7 @@ i64 dispatch(
     if (is(Operation::mkdir) || is(Operation::mkdirat))
     {
         const bool relative = is(Operation::mkdirat);
-        FixedString<256> path;
+        PathString path;
         const auto copied = copy_pathname(space, static_cast<uptr>(a[relative ? 1 : 0]), path);
         if (!copied)
         {
@@ -2115,7 +2115,7 @@ i64 dispatch(
         }
         else
         {
-            FixedString<256> path;
+            PathString path;
             if (status = copy_pathname(space, static_cast<uptr>(a[0]), path); !status)
             {
                 return -syscall::ErrnoMapper::errno_for(status);
@@ -2580,7 +2580,7 @@ i64 dispatch(
         {
             return -syscall::ErrnoMapper::errno_for(current.status());
         }
-        const auto path = current.value();
+        const auto path = current.value().view();
         const usize bytes = path.size() + 1;
         if (a[1] < bytes)
         {
@@ -2971,7 +2971,7 @@ i64 dispatch(
         {
             return -22;
         }
-        FixedString<256> path;
+        PathString path;
         if (auto status = copy_pathname(space, static_cast<uptr>(a[relative ? 1 : 0]), path); !status.ok())
         {
             return -syscall::ErrnoMapper::errno_for(status);

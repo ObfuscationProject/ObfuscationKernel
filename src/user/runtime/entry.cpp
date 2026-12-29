@@ -22,6 +22,29 @@ inline namespace runtime_detail
 namespace
 {
 SharedNativeCapture<lu::configured_native_profile()> shared_capture{entry_stacks};
+
+// The extra byte distinguishes an oversized pipe write. A parked call
+// retains its own request, never this dispatch buffer.
+struct TransferBuffer
+{
+    std::atomic_flag busy{};
+    alignas(16) std::array<std::byte, sched::pipe_capacity + 1> bytes{};
+};
+
+constinit std::array<TransferBuffer, 32> transfer_buffers{};
+
+struct TransferLease
+{
+    TransferBuffer* slot{};
+
+    ~TransferLease()
+    {
+        if (slot)
+        {
+            slot->busy.clear(std::memory_order_release);
+        }
+    }
+};
 #if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
 memory::TaskRuns stack_runs;
 
@@ -586,7 +609,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             process->resources().personality == Personality::native,
             *operation,
             a,
-            [&](uptr address, FixedString<256>& path)
+            [&](uptr address, PathString& path)
             {
                 return native_metadata::copy_path(
                     address,
@@ -1399,7 +1422,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         || number == N::linkat)
     {
         const bool relative = number == N::renameat || number == N::renameat2 || number == N::linkat;
-        FixedString<256> source, destination;
+        PathString source, destination;
         if (auto status = pathname_from_user(space, a[relative ? 1 : 0], source); !status.ok())
         {
             return error(status);
@@ -1441,7 +1464,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     if (number == N::symlink || number == N::symlinkat)
     {
-        FixedString<256> target, path;
+        PathString target, path;
         if (auto status = pathname_from_user(space, a[0], target); !status.ok())
         {
             return error(status);
@@ -1594,8 +1617,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     {
         request.args[1] = static_cast<u64>(static_cast<__INTPTR_TYPE__>(a[1]));
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity + 1> buffer;
-    FixedString<256> path;
+    constexpr usize capacity = sched::pipe_capacity + 1;
+    PathString path;
     int path_arg = -1, output_arg = -1, input_arg = -1;
     usize output_size = 0, input_size = 0;
     bool variable_output = false;
@@ -1615,7 +1638,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             input_arg = 1;
             const usize limit = number == N::write && description && description->pipe != sched::invalid_description
-                                    ? buffer.size()
+                                    ? capacity
                                     : sched::pipe_capacity;
             input_size = a[2] < limit ? a[2] : limit;
             request.args[2] = input_size;
@@ -1673,14 +1696,14 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -22;
             }
-            output_size = a[size_arg] < buffer.size() ? a[size_arg] : buffer.size();
+            output_size = a[size_arg] < path_capacity ? a[size_arg] : path_capacity - 1;
             request.args[size_arg] = output_size;
             variable_output = true;
             break;
         }
         case N::getcwd:
             output_arg = 0;
-            output_size = a[1] < buffer.size() ? a[1] : buffer.size();
+            output_size = a[1] < capacity ? a[1] : capacity;
             request.args[1] = output_size;
             break;
         case N::uname:
@@ -1697,7 +1720,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             break;
         case N::getrandom:
             output_arg = 0;
-            output_size = a[1] < buffer.size() ? a[1] : buffer.size();
+            output_size = a[1] < capacity ? a[1] : capacity;
             request.args[1] = output_size;
             variable_output = true;
             break;
@@ -1808,6 +1831,25 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             );
         }
     }
+    alignas(16) std::array<std::byte, 256> small;
+    std::span<std::byte> buffer{small};
+    TransferLease lease;
+    if (input_size > small.size() || output_size > small.size())
+    {
+        for (auto& slot : transfer_buffers)
+        {
+            if (!slot.busy.test_and_set(std::memory_order_acquire))
+            {
+                lease.slot = &slot;
+                buffer = slot.bytes;
+                break;
+            }
+        }
+        if (!lease.slot)
+        {
+            return -12;
+        }
+    }
     if (input_arg >= 0)
     {
         if (!uaccess::copy_from_user(space, buffer.data(), a[input_arg], input_size))
@@ -1818,9 +1860,9 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     if (output_arg >= 0)
     {
-        // readlink has no side effects: validate only the bytes it returns,
-        // so unused capacity may extend beyond the caller's mapped buffer.
-        if (number != N::readlink && number != N::readlinkat
+        // Path queries copy only the returned bytes. Unused capacity can
+        // extend beyond the caller's mapped buffer.
+        if (number != N::readlink && number != N::readlinkat && number != N::getcwd
             && !uaccess::user_range(space, a[output_arg], output_size, true))
         {
             return -14;
@@ -1870,6 +1912,10 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     if (output_arg >= 0)
     {
+        if (number == N::getcwd)
+        {
+            output_size = static_cast<usize>(result.value) + 1;
+        }
         if (variable_output)
         {
             if (result.value < 0 || static_cast<u64>(result.value) > output_size)

@@ -6475,6 +6475,15 @@ class Ext4MountedMetadata final
             return result ? result.value() : nullptr;
         }
 
+        Result<usize> read_link(std::span<std::byte> out) const override
+        {
+            return mount_->read_operation(
+                [&] { return mount_->view_.read(inode_, 0, {reinterpret_cast<u8*>(out.data()), out.size()}); },
+                false,
+                &lifetime_key_
+            );
+        }
+
         Result<FileBuffer> read(usize offset, usize count) const override
         {
             return mount_->read_operation(
@@ -6564,7 +6573,7 @@ class Ext4MountedMetadata final
             return result;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override
+        Result<PathString> directory_path(const Node& root) const override
         {
             if (root.filesystem_identity() != mount_)
             {
@@ -6587,11 +6596,11 @@ class Ext4MountedMetadata final
                 return Status::not_found("unknown mounted root");
             }
             return mount_->read_operation(
-                [&]() -> Result<FixedString<96>>
+                [&]() -> Result<PathString>
                 {
                     u32 current = inode_;
-                    FixedString<96> suffix;
-                    for (usize depth = 0; depth < 48; ++depth)
+                    PathString suffix;
+                    for (usize depth = 0; depth < path_capacity / 2; ++depth)
                     {
                         auto metadata = mount_->metadata(current);
                         if (!metadata)
@@ -6645,15 +6654,13 @@ class Ext4MountedMetadata final
                         {
                             return Status::io_error("mounted parent lacks child");
                         }
-                        FixedString<96> path;
-                        if (!path.append('/') || !path.append(name.view()) || !path.append(suffix.view()))
+                        if (auto status = suffix.prepend_component(name.view()); !status)
                         {
-                            return Status::overflow("mounted directory path capacity");
+                            return status;
                         }
-                        suffix = path;
                         current = parent.value();
                     }
-                    return Status::overflow("mounted directory ancestry capacity");
+                    return Status::name_too_long("mounted directory ancestry capacity");
                 },
                 false,
                 &lifetime_key_
@@ -6876,7 +6883,7 @@ class Ext4MountedMetadata final
         {
             if (name.size() >= max_path_segment || other.size() >= max_path_segment)
             {
-                return Status::name_too_long("mounted metadata name exceeds 31 bytes");
+                return Status::name_too_long("mounted metadata name exceeds 255 bytes");
             }
             return {};
         }
@@ -7987,7 +7994,7 @@ private:
                 victim->inode_ = 0;
                 victim->lifetime_key_ = {};
                 victim->name_ = {};
-                victim->rename_names_ = {};
+                // Previously published views expire with this node identity.
                 victim->rename_count_ = 0;
                 pending_orphan_ = nullptr;
                 orphan_seconds_ = orphan_nanoseconds_ = 0;
@@ -10152,7 +10159,6 @@ private:
             node.inode_ = 0;
             node.lifetime_key_ = {};
             node.name_ = {};
-            node.rename_names_ = {};
             node.rename_count_ = 0;
             return &node;
         }

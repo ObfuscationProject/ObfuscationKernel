@@ -56,7 +56,7 @@ public:
         return Status::unsupported("FAT has no POSIX ownership fields");
     }
 
-    Result<FixedString<96>> directory_path(const Node& root) const override;
+    Result<PathString> directory_path(const Node& root) const override;
 
 private:
     Metadata metadata_active() const;

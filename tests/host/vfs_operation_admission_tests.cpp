@@ -248,10 +248,10 @@ struct Provider final : fs::Node
         return true;
     }
 
-    Result<FixedString<96>> directory_path(const fs::Node&) const override
+    Result<PathString> directory_path(const fs::Node&) const override
     {
         monitor.check('p');
-        FixedString<96> path;
+        PathString path;
         CHECK(path.assign("/"));
         return path;
     }

@@ -22,7 +22,7 @@ struct Inode
 
 struct Vnode
 {
-    FixedString<96> path{};
+    PathString path{};
     Inode inode{};
 };
 
@@ -58,7 +58,7 @@ struct File
 
 struct Mount
 {
-    FixedString<96> path{};
+    PathString path{};
     SuperBlock superblock{};
 };
 

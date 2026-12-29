@@ -2662,30 +2662,9 @@ SchedulerState::~SchedulerState()
 
 SchedulerState::SchedulerState()
 {
-    descriptions_.publish(
-        0,
-        OpenFileDescription{.used = true, .readable = true, .input_console = true, .path = FixedString<96>{"stdin"}}
-    );
-    descriptions_.publish(
-        1,
-        OpenFileDescription{
-            .used = true,
-            .writable = true,
-            .console = true,
-            .flags = 1u,
-            .path = FixedString<96>{"stdout"}
-        }
-    );
-    descriptions_.publish(
-        2,
-        OpenFileDescription{
-            .used = true,
-            .writable = true,
-            .console = true,
-            .flags = 1u,
-            .path = FixedString<96>{"stderr"}
-        }
-    );
+    descriptions_.publish(0, OpenFileDescription{.used = true, .readable = true, .input_console = true});
+    descriptions_.publish(1, OpenFileDescription{.used = true, .writable = true, .console = true, .flags = 1u});
+    descriptions_.publish(2, OpenFileDescription{.used = true, .writable = true, .console = true, .flags = 1u});
     description_use_.peak = 3;
     initialize_resources(boot_resources_);
     reset_console_terminal();
@@ -3172,7 +3151,6 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child_resources.personality = parent_resources.personality;
     child_resources.memory = std::move(memory);
     child_resources.mappings = parent_resources.mappings;
-    child_resources.cwd = parent_resources.cwd;
     child_resources.cwd_node = parent_resources.cwd_node;
     child_resources.cwd_mount_id = parent_resources.cwd_mount_id;
     child_resources.program_break_base = parent_resources.program_break_base;

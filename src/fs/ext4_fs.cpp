@@ -418,6 +418,34 @@ Result<Metadata> Ext4Node::query_metadata() const
     return fs_->operation(this, [&] { return query_metadata_active(); });
 }
 
+Result<usize> Ext4Node::read_link(std::span<std::byte> out) const
+{
+    if (!fs_ || !ino_)
+    {
+        return Status::not_found("ext4 node was removed");
+    }
+    return fs_->operation(
+        this,
+        [&]() -> Result<usize>
+        {
+            auto data = fs_->inode(ino_);
+            if (!data)
+            {
+                return data.status();
+            }
+            auto result = fs_->read_symlink(data.value(), 0, out);
+            if (result && !out.empty())
+            {
+                if (auto status = fs_->access_event(ino_, data.value()); !status)
+                {
+                    return status;
+                }
+            }
+            return result;
+        }
+    );
+}
+
 Result<FileBuffer> Ext4Node::read(usize offset, usize count) const
 {
     if (!fs_)
@@ -685,7 +713,7 @@ Result<bool> Ext4Node::rename_checked(
     return name_operation([&] { return rename_active(old_name, target, new_name, &check); });
 }
 
-Result<FixedString<96>> Ext4Node::directory_path(const Node& root) const
+Result<PathString> Ext4Node::directory_path(const Node& root) const
 {
     if (!fs_)
     {
@@ -745,8 +773,7 @@ Result<FilesystemStatistics> Ext4Node::filesystem_statistics() const
     return fs_->operation(this, [&] { return fs_->statistics(); });
 }
 
-// From the superblock counters, which every allocation keeps current. Names
-// are bounded by the VFS path component, not ext4's 255 bytes.
+// Every allocation keeps the superblock counters current.
 Result<FilesystemStatistics> Ext4FileSystem::statistics() const
 {
     Block super{};
@@ -2194,22 +2221,27 @@ Result<u32> Ext4FileSystem::symlink_block(const Inode& node) const
     return physical;
 }
 
-Result<FileBuffer> Ext4FileSystem::read_symlink(const Inode& node, usize offset, usize count) const
+Result<usize> Ext4FileSystem::read_symlink(const Inode& node, usize offset, std::span<std::byte> out) const
 {
     auto physical = symlink_block(node);
     if (!physical)
     {
         return physical.status();
     }
-    Block block{};
+    PathString scratch;
     const std::byte* target = node.data() + 40;
     if (physical.value())
     {
-        if (auto status = read_block(physical.value(), block); !status.ok())
+        auto block = scratch.scratch_page();
+        if (!block)
+        {
+            return block.status();
+        }
+        if (auto status = read_block(physical.value(), *block.value()); !status.ok())
         {
             return status;
         }
-        target = block.data();
+        target = block.value()->data();
     }
     const auto size = file_size(node.data());
     if (target[size] != std::byte{0})
@@ -2223,25 +2255,12 @@ Result<FileBuffer> Ext4FileSystem::read_symlink(const Inode& node, usize offset,
             return io_status(corrupt());
         }
     }
-    FileBuffer result{};
-    if (offset >= size)
-    {
-        return result;
-    }
-    if (count > size - offset)
-    {
-        count = size - offset;
-    }
-    if (count > result.data.size())
-    {
-        count = result.data.size();
-    }
+    const usize count = offset >= size ? 0 : (out.size() < size - offset ? out.size() : size - offset);
     for (usize i = 0; i < count; ++i)
     {
-        result.data[i] = target[offset + i];
+        out[i] = target[offset + i];
     }
-    result.size = count;
-    return result;
+    return count;
 }
 
 bool Ext4FileSystem::socket_inode(const Inode& node)
@@ -3545,7 +3564,12 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
     }
     if ((r16(data.value().data()) & mode_type_mask) == mode_symlink)
     {
-        auto output = fs_->read_symlink(data.value(), offset, count);
+        FileBuffer buffer{};
+        auto output = fs_->read_symlink(
+            data.value(),
+            offset,
+            std::span{buffer.data}.first(count < buffer.data.size() ? count : buffer.data.size())
+        );
         if (!output)
         {
             return output.status();
@@ -3557,7 +3581,8 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
                 return status;
             }
         }
-        return output;
+        buffer.size = output.value();
+        return buffer;
     }
     if ((r16(data.value().data()) & mode_type_mask) != mode_regular)
     {
@@ -4656,7 +4681,7 @@ Status Ext4Node::create_symlink_active(
     }
     if (target.size() >= fs_->block_size_)
     {
-        return Status::overflow("ext4 symbolic link target exceeds one block");
+        return Status::name_too_long("ext4 symbolic link target exceeds one block");
     }
     auto parent = fs_->inode(ino_);
     if (!parent)
@@ -4687,6 +4712,22 @@ Status Ext4Node::create_symlink_active(
     if (existing.status().code() != StatusCode::not_found)
     {
         return existing.status();
+    }
+    PathString scratch;
+    Ext4FileSystem::Block* contents{};
+    if (target.size() >= fast_symlink_capacity)
+    {
+        auto page = scratch.scratch_page();
+        if (!page)
+        {
+            return page.status();
+        }
+        contents = page.value();
+        contents->fill(std::byte{});
+        for (usize i = 0; i < target.size(); ++i)
+        {
+            (*contents)[i] = std::byte(target[i]);
+        }
     }
     Ext4FileSystem::Inode data{};
     w16(data.data(), static_cast<u16>(mode_symlink | 0777));
@@ -4799,12 +4840,7 @@ Status Ext4Node::create_symlink_active(
         w16(data.data() + 44, 4);
         w16(data.data() + 56, 1);
         w32(data.data() + 60, physical);
-        Ext4FileSystem::Block contents{};
-        for (usize i = 0; i < target.size(); ++i)
-        {
-            contents[i] = std::byte(target[i]);
-        }
-        if (auto status = fs_->write_block(physical, contents); !status.ok())
+        if (auto status = fs_->write_block(physical, *contents); !status.ok())
         {
             return status;
         }
@@ -4998,17 +5034,17 @@ Result<FixedString<name_capacity>> Ext4FileSystem::child_name(u32 dir, const Ino
     return Status::not_found("directory has no live parent entry");
 }
 
-Result<FixedString<96>> Ext4Node::directory_path_active(const Node& root) const
+Result<PathString> Ext4Node::directory_path_active(const Node& root) const
 {
     if (!fs_ || !ino_ || !fs_->owns(root))
     {
         return Status::not_found("directory belongs to another filesystem");
     }
     const auto root_ino = static_cast<const Ext4Node&>(root).ino_;
-    FixedString<96> suffix;
+    PathString suffix;
     u32 current = ino_;
     // Each non-root component consumes at least two bytes of the bounded path.
-    for (usize depth = 0; depth < 48; ++depth)
+    for (usize depth = 0; depth < path_capacity / 2; ++depth)
     {
         auto data = fs_->inode(current);
         if (!data)
@@ -5050,15 +5086,13 @@ Result<FixedString<96>> Ext4Node::directory_path_active(const Node& root) const
         {
             return name.status();
         }
-        FixedString<96> path;
-        if (!path.append('/').ok() || !path.append(name.value().view()).ok() || !path.append(suffix.view()).ok())
+        if (auto status = suffix.prepend_component(name.value().view()); !status)
         {
-            return Status::overflow("directory path exceeds capacity");
+            return status;
         }
-        suffix = path;
         current = parent_number.value();
     }
-    return Status::overflow("directory ancestry exceeds path capacity");
+    return Status::name_too_long("directory ancestry exceeds path capacity");
 }
 
 Status Ext4FileSystem::validate_move(u32 source, u32 destination_parent) const

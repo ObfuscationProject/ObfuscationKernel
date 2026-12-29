@@ -335,7 +335,7 @@ Status verify_permissions(Kernel& kernel)
 Status verify_naming_and_directory_identity(Kernel& kernel)
 {
     auto& posix = kernel.posix();
-    FixedString<96> previous_directory;
+    PathString previous_directory;
     if (auto status = previous_directory.assign(posix.getcwd()); !status.ok())
     {
         return status;
@@ -343,6 +343,24 @@ Status verify_naming_and_directory_identity(Kernel& kernel)
     if (!posix.mkdir("/tmp/vfs-names") || !posix.mkdir("/tmp/vfs-names/left") || !posix.mkdir("/tmp/vfs-names/right"))
     {
         return Status::fault("VFS naming directory setup failed");
+    }
+    PathString long_path;
+    if (!long_path.assign("/tmp/vfs-names/"))
+    {
+        return Status::fault("VFS long path setup failed");
+    }
+    for (usize i = 0; i < fs::max_name_length; ++i)
+    {
+        if (!long_path.append('n'))
+        {
+            return Status::fault("VFS component capacity");
+        }
+    }
+    if (!posix.mkdir(long_path.view()) || !posix.chdir(long_path.view()) || posix.getcwd() != long_path.view()
+        || !posix.chdir(previous_directory.view()) || !posix.rmdir(long_path.view()) || !long_path.append('n')
+        || posix.mkdir(long_path.view()).code() != StatusCode::name_too_long)
+    {
+        return Status::fault("VFS name or cwd limit");
     }
     auto left = posix.open("/tmp/vfs-names/left", posix::o_RDONLY | posix::o_DIRECTORY);
     auto right = posix.open("/tmp/vfs-names/right", posix::o_RDONLY | posix::o_DIRECTORY);

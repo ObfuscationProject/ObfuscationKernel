@@ -1548,7 +1548,7 @@ Result<uptr> native_brk(sched::ProcessResources& resources, uptr address);
 Status store(Pages& pages, uptr address, const void* data, usize count);
 Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result);
 
-inline Status pathname_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
+inline Status pathname_from_user(const hw::AddressSpace& space, uptr address, PathString& path)
 {
     return uaccess::copy_pathname(space, address, path);
 }

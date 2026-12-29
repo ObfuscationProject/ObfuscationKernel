@@ -1,6 +1,6 @@
 #pragma once
-
 #include "ok/core/fixed.hpp"
+#include "ok/core/path.hpp"
 #include "ok/fs/mode_change.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/uapi/syscall.h"
@@ -86,10 +86,10 @@ template <typename Word>
 // Copy exactly the bounded pathname at this boundary so overlong native paths
 // use ENAMETOOLONG without changing the generic user-string copier contract.
 template <typename Word, typename CopyByte>
-Status copy_path(Word address, FixedString<256>& path, CopyByte copy)
+Status copy_path(Word address, PathString& path, CopyByte copy)
 {
     path.clear();
-    for (usize index = 0; index < 256; ++index)
+    for (usize index = 0; index < path_capacity; ++index)
     {
         char value{};
         const auto offset = static_cast<Word>(index);
@@ -101,16 +101,16 @@ Status copy_path(Word address, FixedString<256>& path, CopyByte copy)
         {
             return Status::success();
         }
-        if (!path.append(value))
+        if (auto status = path.append(value); !status)
         {
-            return Status::name_too_long("native metadata path exceeds limit");
+            return status;
         }
     }
     return Status::name_too_long("native metadata path exceeds limit");
 }
 
 template <typename Word, typename ReadPath, typename Change>
-requires requires(ReadPath read, Change change, Word address, FixedString<256>& path, Request request) {
+requires requires(ReadPath read, Change change, Word address, PathString& path, Request request) {
     { read(address, path) } -> std::same_as<Status>;
     { change(request, path.view()) } -> std::same_as<fs::ModeChangeResult>;
 }
@@ -167,7 +167,7 @@ i64 dispatch(
         }
         request.flags = static_cast<u32>(flags);
     }
-    FixedString<256> path;
+    PathString path;
     if (!request.direct_fd)
     {
         const Word address = arguments[at ? 1 : 0];

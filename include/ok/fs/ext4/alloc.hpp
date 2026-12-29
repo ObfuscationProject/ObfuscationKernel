@@ -965,7 +965,7 @@ class Ext4CreatePlanner final
 
     [[nodiscard]] static bool valid_name(std::string_view name)
     {
-        if (name.empty() || name.size() > 31 || name == "." || name == "..")
+        if (name.empty() || name.size() > max_name_length || name == "." || name == "..")
         {
             return false;
         }
@@ -1585,7 +1585,8 @@ public:
     [[nodiscard]] static Status encode(const Ext4CreateUpdate& update, const Ext4CreatePlan& plan, Block& descriptor)
     {
         if ((plan.count != 5 && plan.count != 6) || update.parent != plan.parent
-            || update.attributes.type != NodeType::regular || update.name.empty() || update.name.size() > 31)
+            || update.attributes.type != NodeType::regular || update.name.empty()
+            || update.name.size() > max_name_length)
         {
             return Status::invalid_argument("create witness plan or name");
         }
@@ -1598,7 +1599,8 @@ public:
         {
             proposed[begin + i] = magic[i];
         }
-        store16(proposed, 136, 1);
+        const ext4_checked::WitnessNames names{update.name.size()};
+        store16(proposed, 136, names.version());
         proposed[140] = u8(plan.count);
         proposed[141] = u8(update.name.size());
         store32(proposed, 144, update.parent);
@@ -1612,7 +1614,7 @@ public:
         {
             proposed[200 + i] = u8(update.name[i]);
         }
-        usize cursor = patch_begin, runs = 0;
+        usize cursor = patch_begin + names.extra(), runs = 0;
         for (usize home = 0; home < plan.count; ++home)
         {
             store32(proposed, 172 + home * 4, jbd2::detail::crc32c(~u32{0}, plan.before[home]));
@@ -1628,16 +1630,16 @@ public:
                 {
                     ++at;
                 }
-                const usize length = at - first;
-                if (cursor > end || end - cursor < 5 || length > end - cursor - 5)
+                const auto patch = names.patch(std::span{plan.before[home]}.subspan(first, at - first));
+                if (cursor > end || end - cursor < 5 || patch.stored > end - cursor - 5)
                 {
                     return Status::unsupported("create complete before witness exceeds descriptor capacity");
                 }
                 proposed[cursor] = u8(home);
                 store16(proposed, cursor + 1, u16(first));
-                store16(proposed, cursor + 3, u16(length));
+                store16(proposed, cursor + 3, patch.encoded);
                 cursor += 5;
-                for (usize i = 0; i < length; ++i)
+                for (usize i = 0; i < patch.stored; ++i)
                 {
                     proposed[cursor++] = plan.before[home][first + i];
                 }
@@ -1661,14 +1663,15 @@ public:
     {
         using namespace ext4_checked;
         output = {};
-        if (!present(descriptor) || le16(descriptor, 136) != 1)
+        const WitnessNames names{descriptor[141]};
+        if (!present(descriptor) || le16(descriptor, 136) != names.version())
         {
             return Status::unsupported("create durable witness absent or version unknown");
         }
         const usize count = descriptor[140], length = descriptor[141];
         const usize limit = le16(descriptor, 138), runs = le16(descriptor, 142);
-        if ((count != 5 && count != 6) || after.size() != count || before.size() != count || !length || length > 31
-            || limit < patch_begin || limit > end)
+        if ((count != 5 && count != 6) || after.size() != count || before.size() != count || !length
+            || limit < patch_begin + names.extra() || limit > end)
         {
             return Status::invalid_argument("create witness header geometry");
         }
@@ -1686,7 +1689,7 @@ public:
                 return Status::io_error("create witness unused preimage CRC");
             }
         }
-        for (usize at = 200 + length; at < patch_begin; ++at)
+        for (usize at = 200 + length; at < patch_begin + names.extra(); ++at)
         {
             if (descriptor[at])
             {
@@ -1697,7 +1700,7 @@ public:
         {
             before[home] = after[home];
         }
-        usize cursor = patch_begin, prior_home = 0, prior_end = 0;
+        usize cursor = patch_begin + names.extra(), prior_home = 0, prior_end = 0;
         for (usize run = 0; run < runs; ++run)
         {
             if (cursor > limit || limit - cursor < 5)
@@ -1705,22 +1708,24 @@ public:
                 return Status::io_error("create witness truncated patch");
             }
             const usize home = descriptor[cursor], offset = le16(descriptor, cursor + 1);
-            const usize size = le16(descriptor, cursor + 3);
+            const auto patch = names.decode_patch(le16(descriptor, cursor + 3));
+            const usize size = patch.length;
             cursor += 5;
-            if (home >= count || offset >= 1024 || !size || size > 1024 - offset || size > limit - cursor
+            if (home >= count || offset >= 1024 || !size || size > 1024 - offset || patch.stored > limit - cursor
                 || (run && (home < prior_home || (home == prior_home && offset <= prior_end))))
             {
                 return Status::io_error("create witness patch bounds or canonical order");
             }
             for (usize i = 0; i < size; ++i)
             {
-                if (descriptor[cursor + i] == after[home][offset + i])
+                const u8 value = patch.byte(descriptor, cursor, i);
+                if (value == after[home][offset + i])
                 {
                     return Status::io_error("create witness patch includes unchanged byte");
                 }
-                before[home][offset + i] = descriptor[cursor + i];
+                before[home][offset + i] = value;
             }
-            cursor += size;
+            cursor += patch.stored;
             prior_home = home;
             prior_end = offset + size;
         }
@@ -2100,7 +2105,8 @@ public:
     [[nodiscard]] static Status encode(const Ext4CreateUpdate& update, const Ext4CreatePlan& plan, Block& descriptor)
     {
         if ((plan.count != 7 && plan.count != 8) || update.parent != plan.parent
-            || update.attributes.type != NodeType::directory || update.name.empty() || update.name.size() > 31)
+            || update.attributes.type != NodeType::directory || update.name.empty()
+            || update.name.size() > max_name_length)
         {
             return Status::invalid_argument("mkdir witness plan or name");
         }
@@ -2118,7 +2124,8 @@ public:
         {
             proposed[begin + i] = magic[i];
         }
-        store16(proposed, 168, 1);
+        const ext4_checked::WitnessNames names{update.name.size()};
+        store16(proposed, 168, names.version());
         proposed[172] = u8(plan.count);
         proposed[173] = u8(update.name.size());
         store32(proposed, 176, update.parent);
@@ -2129,12 +2136,12 @@ public:
         store32(proposed, 196, update.attributes.uid);
         store32(proposed, 200, update.attributes.gid);
         const u32 physical = plan.targets[plan.count - 2];
-        store32(proposed, 272, physical);
+        store32(proposed, 272 + names.first, physical);
         for (usize i = 0; i < update.name.size(); ++i)
         {
             proposed[240 + i] = u8(update.name[i]);
         }
-        usize cursor = patch_begin, runs = 0;
+        usize cursor = patch_begin + names.extra(), runs = 0;
         for (usize home = 0; home < plan.count; ++home)
         {
             store32(proposed, 204 + home * 4, jbd2::detail::crc32c(~u32{0}, plan.before[home]));
@@ -2150,16 +2157,16 @@ public:
                 {
                     ++at;
                 }
-                const usize length = at - first;
-                if (cursor > end || end - cursor < 5 || length > end - cursor - 5)
+                const auto patch = names.patch(std::span{plan.before[home]}.subspan(first, at - first));
+                if (cursor > end || end - cursor < 5 || patch.stored > end - cursor - 5)
                 {
                     return Status::unsupported("mkdir complete before witness exceeds descriptor capacity");
                 }
                 proposed[cursor] = u8(home);
                 store16(proposed, cursor + 1, u16(first));
-                store16(proposed, cursor + 3, u16(length));
+                store16(proposed, cursor + 3, patch.encoded);
                 cursor += 5;
-                for (usize i = 0; i < length; ++i)
+                for (usize i = 0; i < patch.stored; ++i)
                 {
                     proposed[cursor++] = plan.before[home][first + i];
                 }
@@ -2183,14 +2190,15 @@ public:
     {
         using namespace ext4_checked;
         output = {};
-        if (!present(descriptor) || le16(descriptor, 168) != 1)
+        const WitnessNames names{descriptor[173]};
+        if (!present(descriptor) || le16(descriptor, 168) != names.version())
         {
             return Status::unsupported("mkdir durable witness absent or version unknown");
         }
         const usize count = descriptor[172], length = descriptor[173];
         const usize limit = le16(descriptor, 170), runs = le16(descriptor, 174);
-        if ((count != 7 && count != 8) || after.size() != count || before.size() != count || !length || length > 31
-            || limit < patch_begin || limit > end)
+        if ((count != 7 && count != 8) || after.size() != count || before.size() != count || !length
+            || limit < patch_begin + names.extra() || limit > end)
         {
             return Status::invalid_argument("mkdir witness header geometry");
         }
@@ -2215,14 +2223,14 @@ public:
                 return Status::io_error("mkdir witness unused preimage CRC");
             }
         }
-        for (usize at = 240 + length; at < 272; ++at)
+        for (usize at = 240 + length; at < 272 + names.first; ++at)
         {
             if (descriptor[at])
             {
                 return Status::io_error("mkdir witness name padding");
             }
         }
-        for (usize at = 276; at < patch_begin; ++at)
+        for (usize at = 276 + names.first; at < patch_begin + names.extra(); ++at)
         {
             if (descriptor[at])
             {
@@ -2233,7 +2241,7 @@ public:
         {
             before[home] = after[home];
         }
-        usize cursor = patch_begin, prior_home = 0, prior_end = 0;
+        usize cursor = patch_begin + names.extra(), prior_home = 0, prior_end = 0;
         for (usize run = 0; run < runs; ++run)
         {
             if (cursor > limit || limit - cursor < 5)
@@ -2241,22 +2249,24 @@ public:
                 return Status::io_error("mkdir witness truncated patch");
             }
             const usize home = descriptor[cursor], offset = le16(descriptor, cursor + 1);
-            const usize size = le16(descriptor, cursor + 3);
+            const auto patch = names.decode_patch(le16(descriptor, cursor + 3));
+            const usize size = patch.length;
             cursor += 5;
-            if (home >= count || offset >= 1024 || !size || size > 1024 - offset || size > limit - cursor
+            if (home >= count || offset >= 1024 || !size || size > 1024 - offset || patch.stored > limit - cursor
                 || (run && (home < prior_home || (home == prior_home && offset <= prior_end))))
             {
                 return Status::io_error("mkdir witness patch bounds or canonical order");
             }
             for (usize i = 0; i < size; ++i)
             {
-                if (descriptor[cursor + i] == after[home][offset + i])
+                const u8 value = patch.byte(descriptor, cursor, i);
+                if (value == after[home][offset + i])
                 {
                     return Status::io_error("mkdir witness patch includes unchanged byte");
                 }
-                before[home][offset + i] = descriptor[cursor + i];
+                before[home][offset + i] = value;
             }
-            cursor += size;
+            cursor += patch.stored;
             prior_home = home;
             prior_end = offset + size;
         }
@@ -2279,7 +2289,7 @@ public:
             {NodeType::directory, le32(descriptor, 192), le32(descriptor, 196), le32(descriptor, 200)}
         };
         output.inode = le32(descriptor, 180);
-        output.physical = le32(descriptor, 272);
+        output.physical = le32(descriptor, 272 + names.first);
         output.count = count;
         output.runs = runs;
         output.bytes = limit - begin;

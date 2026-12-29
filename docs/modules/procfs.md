@@ -22,6 +22,10 @@ model in the hosted tests.
 | `PID/cmdline` | the arguments of the last exec with their NULs |
 | `PID/comm` | the name: the last component of the executed path, 15 bytes |
 
+The usual 4095-byte pathname limit includes the mount prefix. Reading
+`self` copies the caller's decimal PID directly into the link buffer,
+without a terminating NUL. Following it preserves the remaining path.
+
 The kernel's own records (idle, drivers, modules) are listed in state I,
 as idle kernel threads without memory; `ps` shows their names in brackets.
 Fields the kernel has no value for are zero (page faults, priorities, the

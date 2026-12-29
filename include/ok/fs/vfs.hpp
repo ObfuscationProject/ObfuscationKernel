@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/core/fixed.hpp"
+#include "ok/core/path.hpp"
 #include "ok/core/types.hpp"
 #include "ok/fs/attributes.hpp"
 #include "ok/fs/control_node.hpp"
@@ -20,6 +21,8 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -28,14 +31,12 @@
 namespace ok::fs
 {
 
-// Component capacity of the RAM tree, SimpleFS, the boot archive and FAT
-// names: 31 bytes. Those filesystems keep this limit.
-inline constexpr usize max_path_segment = 32;
 // Pathname components and directory entries otherwise hold up to 255 bytes,
 // ext4's (and Linux's NAME_MAX) limit; each filesystem refuses names beyond
 // its own capacity with ENAMETOOLONG.
 inline constexpr usize max_name_length = 255;
 inline constexpr usize name_capacity = max_name_length + 1;
+inline constexpr usize max_path_segment = name_capacity;
 // Entries per DirectoryListing page. A directory with more entries is read in
 // pages through Node::list_from; list() of such a directory fails with
 // overflow. 32 entries of 255-byte names keep a page (12.6 KiB) near the old
@@ -45,8 +46,8 @@ inline constexpr usize directory_listing_capacity = 32;
 // Exhaustion is ENOSPC, as on tmpfs. The first nodes are part of the VFS; the
 // others come in pages from the storage mount_shm binds, as they are used.
 // Each node's directory entry is embedded, and only a further hard link takes
-// one of max_ram_link_entries. A buffer holds a symlink's target or, without
-// that storage, a regular file of at most max_file_data bytes.
+// one of max_ram_link_entries. Without a page provider a writable
+// regular file uses one of max_ram_file_buffers.
 inline constexpr usize built_in_ram_nodes = 512;
 inline constexpr usize max_ram_nodes = 4096;
 inline constexpr usize max_ram_link_entries = 64;
@@ -274,13 +275,69 @@ enum class DirectoryReadIntent : u8
 // Private destinations of one bounded executable read. Discard all on error.
 using ImageBuffers = std::span<const std::span<std::byte>>;
 
+// Providers with only read() return a page by value. Construct it directly
+// in a leased slot even when the compiler inlines the fallback.
+struct ProviderReadSlot
+{
+    std::atomic_flag busy{};
+    alignas(Result<FileBuffer>) std::byte bytes[sizeof(Result<FileBuffer>)]{};
+};
+
+using ProviderReadPool = std::array<ProviderReadSlot, 8>;
+OK_KERNEL_STATE ProviderReadPool provider_reads OK_KERNEL_STATE_INIT({});
+
 class Node
 {
+    Result<usize> read_into(usize offset, std::span<std::byte> out) const
+    {
+        for (auto& slot : provider_reads)
+        {
+            if (slot.busy.test_and_set(std::memory_order_acquire))
+            {
+                continue;
+            }
+            auto* data = ::new (slot.bytes) Result<FileBuffer>(read(offset, out.size()));
+
+            struct Lease
+            {
+                ProviderReadSlot& slot;
+                Result<FileBuffer>* data;
+
+                ~Lease()
+                {
+                    std::destroy_at(data);
+                    slot.busy.clear(std::memory_order_release);
+                }
+            } lease{slot, data};
+
+            if (!*data)
+            {
+                return data->status();
+            }
+            const auto& bytes = data->value();
+            if (bytes.size > out.size() || bytes.size > bytes.data.size())
+            {
+                return Status::io_error("provider exceeded output capacity");
+            }
+            for (usize i = 0; i < bytes.size; ++i)
+            {
+                out[i] = bytes.data[i];
+            }
+            return bytes.size;
+        }
+        return Status::no_memory("provider read pool exhausted");
+    }
+
 public:
     virtual ~Node() = default;
     [[nodiscard]] virtual std::string_view name() const = 0;
     [[nodiscard]] virtual Metadata metadata() const = 0;
     virtual Result<FileBuffer> read(usize offset, usize count) const = 0;
+
+    virtual Result<usize> read_link(std::span<std::byte> out) const
+    {
+        return read_into(0, out);
+    }
 
     virtual Status read_image(usize offset, ImageBuffers buffers) const
     {
@@ -288,19 +345,15 @@ public:
         {
             while (!buffer.empty())
             {
-                auto part = read(offset, buffer.size());
+                auto part = read_into(offset, buffer);
                 if (!part)
                 {
                     return part.status();
                 }
-                const auto count = part.value().size;
-                if (!count || count > part.value().data.size() || count > buffer.size() || count > ~usize{} - offset)
+                const auto count = part.value();
+                if (!count || count > ~usize{} - offset)
                 {
                     return Status::invalid_argument("truncated executable");
-                }
-                for (usize i = 0; i < count; ++i)
-                {
-                    buffer[i] = part.value().data[i];
                 }
                 offset += count;
                 buffer = buffer.subspan(count);
@@ -506,7 +559,7 @@ public:
     }
 
     // Path relative to a filesystem directory root, rebuilt from live entries.
-    virtual Result<FixedString<96>> directory_path(const Node&) const
+    virtual Result<PathString> directory_path(const Node&) const
     {
         return Status::unsupported("directory path reconstruction unavailable");
     }
@@ -885,6 +938,7 @@ public:
 
     [[nodiscard]] Metadata metadata() const override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
@@ -915,7 +969,7 @@ public:
         std::string_view new_name,
         const RenameCheck& check
     ) override;
-    Result<FixedString<96>> directory_path(const Node& root) const override;
+    Result<PathString> directory_path(const Node& root) const override;
     Node* lookup(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
     Status create(std::string_view name, NodeType type) override;
@@ -996,9 +1050,23 @@ private:
     FixedString<max_path_segment> name_{};
     Metadata metadata_{};
     FileBuffer* data_{nullptr};
+
+    // Before a page provider is bound, each built-in inode contributes
+    // storage to the standalone tree. A long target owns several chunks.
+    struct LinkChunk
+    {
+        std::atomic_flag busy{};
+        LinkChunk* next{};
+        std::array<std::byte, 512> bytes{};
+    };
+
+    LinkChunk* link_{};
+    Status store_link(std::string_view target);
+    void* take_link_locked();
+    usize copy_link_locked(usize offset, std::span<std::byte> out) const;
     user::native::SharedFileHandle backing_{};
     [[nodiscard]] user::native::SharedFileHandle backing() const;
-    user::native::SharedFileHandle take_backing_locked();
+    user::native::SharedFileHandle take_backing_locked(void*& link_page);
     std::span<const std::byte> readonly_data_{};
     bool readonly_{false};
     Child entry_{};
@@ -1186,7 +1254,7 @@ public:
     // Zero is the underlying RAM namespace; mounted roots have stable nonzero IDs.
     // Automatic selection is for inspection only. Directory handles retain an ID.
     static constexpr usize automatic_mount_id = ~usize{0};
-    Result<FixedString<96>> directory_path(Node& directory, usize mount_id = automatic_mount_id);
+    Result<PathString> directory_path(Node& directory, usize mount_id = automatic_mount_id);
     // The scheduler's terminal namespace, attached once before the device
     // filesystem is (DeviceFileSystem::attach_terminals); the same object again
     // succeeds, another one is busy.
@@ -1437,7 +1505,7 @@ private:
         }
 
         MountPhase phase{MountPhase::unused};
-        FixedString<256> path{};
+        FixedString<path_capacity> path{};
         Node* root{nullptr};
         Node* covered{nullptr};
         usize covered_mount_id{0};
@@ -1460,6 +1528,7 @@ private:
     std::array<RamNode*, (max_ram_nodes - built_in_ram_nodes + nodes_per_page - 1) / nodes_per_page> node_pages_{};
     usize node_count_{built_in_ram_nodes};                            // Under ram_pool_.
     std::array<RamNode::Child, max_ram_link_entries> link_entries_{}; // under ram_topology_
+    std::array<RamNode::LinkChunk, built_in_ram_nodes> link_chunks_{};
     std::array<FileBuffer, max_ram_file_buffers> file_buffers_{};
     std::array<bool, max_ram_file_buffers> file_buffer_used_{};
     RamNode* root_{nullptr};

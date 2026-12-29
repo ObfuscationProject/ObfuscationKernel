@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <string>
 #include <type_traits>
 
 using namespace ok;
@@ -231,10 +232,13 @@ void provider_socket_inodes()
     auto bound = vfs.create_socket(ids(100, 100), "/foreign/made", 0600);
     CHECK(bound && bound.value().get() == &made && made.pins == 1 && vfs.socket_path_reference_count() == 1);
     CHECK(bound.value().release() && !made.pins && !vfs.socket_path_reference_count());
-    // A RAM directory keeps its 31-byte names: a longer socket name is ENAMETOOLONG.
     CHECK(vfs.create("/run", NodeType::directory));
     auto long_ram = vfs.create_socket(ids(0, 0), "/run/socket-name-longer-than-thirty-one-bytes", 0600);
-    CHECK(!long_ram && long_ram.status().code() == StatusCode::name_too_long);
+    CHECK(long_ram && long_ram.value().release());
+    const auto socket_name = "/run/" + std::string(255, 's');
+    CHECK(vfs.create_socket(ids(0, 0), socket_name, 0600));
+    CHECK(vfs.resolve_socket(ids(0, 0), socket_name));
+    CHECK(vfs.create_socket(ids(0, 0), socket_name + "s", 0600).status().code() == StatusCode::name_too_long);
     provider.queries = 0;
     provider.fail_query = 1;
     auto ram = vfs.mount_ram_owned("/foreign");

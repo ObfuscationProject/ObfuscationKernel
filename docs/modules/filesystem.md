@@ -46,15 +46,26 @@ paths, resolving `..` and rejecting cross-mount rename/link operations. Boot
 root selection explicitly rebinds the kernel service cwd to the selected root;
 ordinary covered directory handles remain unreachable by pathname.
 
-Linux pathname copies and native string arguments, including both rename
-paths and unlink, use checked copies bounded by the current page and the
-remaining 256-byte capacity. A refused range is retried in smaller pieces.
+Linux and native path arguments, including both rename paths, use checked
+copies of at most 256 bytes bounded by the current page and remaining space.
+A refused range is retried in smaller pieces.
 A copy may include bytes beyond the terminator on the same page. A NUL
 ends the walk before the next page. Both pathname boundaries report
-ENAMETOOLONG if no NUL appears in the first 256 bytes. Other native strings
-retain their overflow status. Native dispatch clears only the admitted
-output range. An open has no output buffer to clear, and stat clears
-the size of its ABI record.
+ENAMETOOLONG if no NUL appears in the first 4096 bytes. Other native strings
+retain their own limits and overflow status. Native dispatch clears only the
+admitted output range. An open has no output buffer to clear, and stat
+clears the size of its ABI record.
+
+Short paths fit inline. Longer arguments, pending expansions, reconstructed
+working directories and saved requests borrow one of 64 buffers of 4096
+bytes each until completion or cancellation. Exhaustion returns ENOMEM.
+Providers with only a by-value file read use eight shared slots for link and
+executable reads. A process retains a directory handle and reconstructs its
+name on demand.
+Mount paths use the same 4095-byte limit. The native mount snapshot record
+can hold 255 bytes and returns ENAMETOOLONG for a longer path. Unix socket
+addresses still have the separate `sun_path` bound. ELF interpreter paths
+use the pathname limit. The script interpreter line remains 256 bytes.
 
 Symlink creation returns the provider's publication status without looking
 up the new name again. A concurrent unlink cannot turn that success into
@@ -97,9 +108,11 @@ these pages stay until the VFS goes away. A directory holds as many names as
 there are nodes. Its entry is a list record embedded in the node, and only a
 further hard link takes one of 64 pooled records.
 
-A symlink's target takes one of 48 buffers of 4096 bytes. Without the storage,
-as in a standalone VFS and for files made earlier in the boot, a writable
-regular file takes such a buffer too and cannot grow beyond it. A reusable node
+Each new RAM symlink owns a storage page through its last name and
+reference. Before the page provider is bound, standalone targets own
+chains of 512-byte chunks, one chunk available per built-in node. These
+targets never take a regular file buffer. A standalone writable regular
+file takes one of 48 buffers of 4096 bytes and cannot grow beyond it. A reusable node
 can keep its buffer for the next user. Configuration clears it once before
 publication, including when it came from another node.
 
@@ -111,10 +124,10 @@ reports the free nodes and blocks. The boot archive may take at most
 beyond that, so that userland keeps room for sockets and runtime directories.
 Until ABI97 the tree had 128 nodes of 3320 bytes: the OS compositor fixture's
 105 archive entries and the boot-time nodes filled it exactly, and `mkdir`
-failed with ENOMEM. RAM, SimpleFS and FAT names are limited to 31 bytes
-(`max_path_segment`). Lookup and creation return ENAMETOOLONG for longer
-components. The boot archive parser treats a component over 31 bytes as
-malformed input and rejects the archive with EINVAL.
+failed with ENOMEM. RAM and FAT accept names up to 255 bytes. SimpleFS
+retains its 31-byte on-disk field. Lookup and creation return ENAMETOOLONG
+for longer components. The boot archive parser treats a component over 255
+bytes or path over 4095 bytes as malformed input and returns EINVAL.
 
 ## RAM timestamps
 
@@ -153,8 +166,10 @@ threshold.
 
 At the threshold the locked walk tries to build an immutable hash table
 in a reserved slot.
-It copies names and inode numbers under the directory and node locks. A failed
-try-lock, foreign child or pool pressure leaves the directory uncached. A
+It copies names and inode numbers under the directory and node locks.
+Entries point into 2304 bytes of immutable name storage in the same slot.
+A directory whose names do not fit stays on the locked walk. A failed
+try-lock, foreign child or pool pressure also leaves the directory uncached. A
 reader searches under [RCU](rcu.md), tries the parent lock, rechecks the
 publication and parent inode, then tries the child lock and validates the
 inode before retaining it. No stale reader can touch a reused slot through
@@ -288,9 +303,8 @@ retained, so `connect` finds the listener by identity), and the binding's
 release releases it like any retained path, outside the scheduler's
 `ofd_table` lock. `unlink` removes the inode like a blockless file. The
 read-only and non-durable ext4 profiles and the mounted-metadata lane refuse
-socket creation (EOPNOTSUPP). The mounted metadata provider enforces its
-31-byte planner limit at lookup, creation, rename and removal
-(`include/ok/fs/ext4/dir.hpp`).
+socket creation (EOPNOTSUPP). The [mounted metadata provider](ext4-storage.md)
+accepts names through 255 bytes in its namespace plans.
 
 Overwrites preserve bytes beyond the written range, zero-length writes preserve
 file size, reads beyond EOF return zero, and extension fills holes with zeros.
@@ -412,5 +426,4 @@ against the mount until the pool frees it. Recreating the name creates a
 different file. Shutdown detaches the mount and releases the contents of all
 RAM files (`retire_ram_contents`) before checking the shared file ledger.
 
-Standalone VFS users that mount without the native store keep the buffer
-implementation with its 48 buffers.
+Standalone VFS users keep the 48 buffers for writable regular files.

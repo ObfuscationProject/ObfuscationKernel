@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdio>
 #include <memory>
+#include <string>
 #include <thread>
 
 using namespace ok;
@@ -300,6 +301,28 @@ void backoff()
 
 void useful_indexes()
 {
+    {
+        auto tree = std::make_unique<VirtualFileSystem>();
+        auto& root = *tree->root_;
+        const std::string prefix(254, 'x');
+        assert(tree->create("/" + prefix + "a", NodeType::directory));
+        assert(tree->create("/" + prefix + "b", NodeType::directory));
+        auto* first = warm(root, prefix + "a");
+        assert(first != lookup(root, prefix + "b"));
+        assert(tree->rename("/" + prefix + "a", "/" + prefix + "c"));
+        missing(root, prefix + "a");
+        assert(lookup(root, prefix + "c") == first);
+        for (char c = 'd'; c <= 'z'; ++c)
+        {
+            assert(tree->create("/" + prefix + c, NodeType::directory));
+        }
+        for (int i = 0; i < 256; ++i)
+        {
+            assert(lookup(root, prefix + "c") == first);
+        }
+        assert(!root.index_.load());
+    }
+    assert(rcu_barrier());
     auto fs = std::make_unique<VirtualFileSystem>();
     auto& root = *fs->root_;
     auto reads = [&](int count)

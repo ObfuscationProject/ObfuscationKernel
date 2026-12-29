@@ -190,8 +190,6 @@ Result<bool> connect(posix::PosixService& s, posix::Fd fd, std::string_view path
     return s.connect_unix_description(description(s, fd), path);
 }
 
-// Pathnames stay within the resolver's 255 bytes (PATH capacity, unchanged),
-// so the long components are used relative to the working directory.
 void mutate(Fixture& f)
 {
     auto& s = f.service;
@@ -211,6 +209,15 @@ void mutate(Fixture& f)
     auto& root = *f.fs.root();
     CHECK(root.lookup_child_retained(too_long).status().code() == StatusCode::name_too_long);
     CHECK(root.create_symlink(too_long, "file", 0, 0).code() == StatusCode::name_too_long);
+    const usize block = root.filesystem_statistics().value().block_size;
+    const auto absolute = "/names/" + long_name(255, 'a');
+    const auto target = std::string(block - 1 - absolute.size(), '/') + absolute;
+    CHECK(root.create_symlink("too-big", target + "a", 0, 0).code() == StatusCode::name_too_long);
+    CHECK(root.create_symlink("long-link", target, 0, 0));
+    std::array<std::byte, 4096> buffer{};
+    auto read = s.readlinkat(posix::at_FDCWD, "/long-link", buffer);
+    CHECK(read && read.value() == target.size() && !std::memcmp(buffer.data(), target.data(), target.size()));
+    CHECK(s.stat("/long-link") && s.unlink("/long-link"));
     CHECK(root.link(too_long, root).code() == StatusCode::name_too_long);
     CHECK(root.rename("names", root, too_long).code() == StatusCode::name_too_long);
     CHECK(root.remove(too_long, false).code() == StatusCode::name_too_long);
@@ -218,6 +225,7 @@ void mutate(Fixture& f)
     const auto deep = long_name(240, 'd');
     CHECK(s.mkdir(deep, 0755));
     CHECK(s.chdir(deep));
+    CHECK(s.getcwd() == "/names/" + deep);
     write_file(s, long_name(250, 'e'), "deep");
     CHECK(s.chdir(".."));
     CHECK(s.rename(long_name(100, 'a'), long_name(200, 'r')));

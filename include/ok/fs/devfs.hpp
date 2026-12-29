@@ -208,7 +208,7 @@ private:
             return &owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         Node* lookup(std::string_view child) override;
 
         Status create(std::string_view, NodeType) override
@@ -264,7 +264,7 @@ private:
             return &owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         Node* lookup(std::string_view child) override;
 
         Status create(std::string_view, NodeType) override
@@ -449,7 +449,7 @@ private:
             return &owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         Node* lookup(std::string_view child) override;
 
         Status create(std::string_view, NodeType) override
@@ -568,7 +568,7 @@ private:
             return &owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         Node* lookup(std::string_view child) override;
 
         Status create(std::string_view, NodeType) override
