@@ -29,6 +29,8 @@ def main():
                         '-I', root / 'include', '-include', root / 'tests/host/net_cost.hpp', *sources, '-o', binary], check=True)
         subprocess.run([binary, 'single'], check=True)
         subprocess.run([binary], check=True)
+        for step in ('local-timer-uncalibrated', 'execution-backend', 'boot-clock'):
+            subprocess.run([binary, 'bringup', step], check=True)
 
 
 if __name__ == '__main__':

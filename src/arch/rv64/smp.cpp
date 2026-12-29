@@ -96,7 +96,7 @@ Status prepare_boot_cpu(const boot::CpuTopologyMap& map)
 {
     if (map.method != boot::CpuStartMethod::riscv_msip)
     {
-        return Status::unsupported("harts are released through CLINT MSIP only");
+        return Status::unsupported("start-method-not-msip");
     }
     Clint::clear_software();
     return Status::success();

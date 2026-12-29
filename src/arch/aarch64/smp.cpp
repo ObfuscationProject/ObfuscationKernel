@@ -151,7 +151,7 @@ Status prepare_boot_cpu(const boot::CpuTopologyMap& map)
 {
     if (map.method != boot::CpuStartMethod::psci_hvc && map.method != boot::CpuStartMethod::psci_smc)
     {
-        return Status::unsupported("secondary CPUs start only through PSCI");
+        return Status::unsupported("start-method-not-psci");
     }
     for (ok::smp::CpuId cpu = 0; cpu < ok::smp::max_cpus; ++cpu)
     {
@@ -162,7 +162,7 @@ Status prepare_boot_cpu(const boot::CpuTopologyMap& map)
     GicV2::set_cpu_interface(0, own_interface());
     if (GicV2::cpu_interface_number(0) == no_interface)
     {
-        return Status::unsupported("the GIC names no CPU interface for the boot CPU");
+        return Status::unsupported("gic-interface-missing");
     }
     conduit = map.method;
     cpu_on = map.psci_cpu_on;

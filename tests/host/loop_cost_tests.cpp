@@ -45,9 +45,11 @@ struct
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_FRAME_SYSCALL_MODEL 1
+#include "../../src/arch/tlb_tags.hpp"
 #include "../../src/core/shutdown_commit.hpp"
 #include "../../src/smp/cpu_time.hpp"
 #include "native_child_exit_runtime_fixture.hpp"
+#include "ok/arch/smp.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
@@ -83,6 +85,65 @@ Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEn
         *resident = live;
     }
     return trap;
+}
+} // namespace ok::arch::execution
+
+namespace
+{
+std::string_view refused{};
+std::string console_text;
+} // namespace
+
+extern "C" void ok_platform_console_write_char(char value)
+{
+    console_text += value;
+}
+
+namespace ok::arch::smp
+{
+// Four CPUs, of which bring-up uses only the first.
+Status discover(boot::CpuTopologyMap& map)
+{
+    map.count = 4;
+    map.method = boot::CpuStartMethod::x86_sipi;
+    for (usize i = 0; i < map.count; ++i)
+    {
+        map.cpus[i] = {.hardware_id = i, .enabled = true};
+    }
+    return {};
+}
+
+std::string_view start_method_name(const boot::CpuTopologyMap&) noexcept
+{
+    return "sipi";
+}
+
+Status prepare_boot_cpu(const boot::CpuTopologyMap&)
+{
+    constexpr std::string_view reason{"local-timer-uncalibrated"};
+    return refused == reason ? Status::io_error(reason) : Status::success();
+}
+
+u64 current_hardware_id() noexcept
+{
+    return 0;
+}
+
+std::string_view clock_sync_name() noexcept
+{
+    return {};
+}
+
+void send_ipi(ok::smp::CpuId, u64) noexcept
+{
+}
+} // namespace ok::arch::smp
+
+namespace ok::arch::execution
+{
+TlbTagReport tlb_tag_report(u32) noexcept
+{
+    return {};
 }
 } // namespace ok::arch::execution
 
@@ -1982,8 +2043,43 @@ void signals()
 }
 } // namespace
 
+// Bring-up runs once in a process, so each refused step is a run of its own.
+int bringup(std::string_view step)
+{
+    CHECK(kernel.boot({}));
+    refused = step;
+    const auto refusal = Status::io_error("model refusal");
+    mock::backend_start = step == "execution-backend" ? refusal : Status::success();
+    mock::clock_start = step == "boot-clock" ? refusal : Status::success();
+    smp::bkl_lock();
+    const auto status = smp::start_secondary_cpus(kernel);
+    smp::bkl_unlock();
+    const auto& report = smp::bringup_report();
+    std::printf(
+        "bringup %.*s status=%u reason=%.*s\n%s",
+        static_cast<int>(step.size()),
+        step.data(),
+        static_cast<unsigned>(status.code()),
+        static_cast<int>(report.reason.size()),
+        report.reason.data(),
+        console_text.c_str()
+    );
+    std::fflush(stdout);
+    const bool alone = step == "local-timer-uncalibrated";
+    CHECK(report.reason == step && report.discovered == 4 && report.online == 1);
+    CHECK(status.ok() == alone && smp::online_mask() == 1 && smp::discovered_cpus() == 1);
+    CHECK(console_text.find("OK_SMP scope=hardware cpus=4 online=1") == 0);
+    CHECK(console_text.find("reason=" + std::string{step}) != std::string::npos);
+    CHECK((console_text.find("OK_SMP_FAILED status=model refusal\n") != std::string::npos) == !alone);
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 3 && std::strcmp(argv[1], "bringup") == 0)
+    {
+        return bringup(argv[2]);
+    }
     const bool direct = argc == 1;
     CHECK(direct || (argc == 2 && std::strcmp(argv[1], "single") == 0));
     [[maybe_unused]] u64 (*const forks)(Kernel&, u64, u64) = &fork;

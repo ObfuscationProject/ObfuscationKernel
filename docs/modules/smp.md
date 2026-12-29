@@ -170,6 +170,12 @@ OK_SMP scope=hardware cpus=<discovered> online=<online> ap_start=<method> ipi=<p
 OK_SMP_TLB scope=hardware asid=<bits|none> pcid=<on|off>
 ```
 
+`reason=` names why fewer CPUs run than were discovered. A refusal of
+`arch::smp::prepare_boot_cpu` leaves the boot CPU alone and the boot goes on.
+A failure of the execution backend (`execution-backend`), the clock
+(`boot-clock`) or the topology publication (`cpu-topology`) ends the boot
+after the line and `OK_SMP_FAILED status=<message>`.
+
 `tsc=` appears on x86_64 once a secondary started: the worst TSC
 synchronization result over the online secondaries (below). When the three
 SMP profiles discovered more than one CPU, `OK_SMP_TLB` follows: the
@@ -200,7 +206,8 @@ exchange GS with `IA32_KERNEL_GS_BASE` using `swapgs`. NMI and machine check
 halt through GS-independent diagnostics at either privilege level.
 The xAPIC page and the I/O APIC page are mapped uncached in the
 boot tables. IPIs use vector 0xF0. All CPUs use the LAPIC one-shot at
-0xEF, calibrated once against the TSC on the boot CPU. A secondary
+0xEF, calibrated once against the TSC on the boot CPU (a failure leaves
+one CPU, `reason=local-timer-uncalibrated`). A secondary
 can remain halted without a timer. Opening admission posts to every
 secondary. Once the interrupt service starts on
 the I/O APIC, the 8259s and the boot CPU's LINT0 are masked and the PIT

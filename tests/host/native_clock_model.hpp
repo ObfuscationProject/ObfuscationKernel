@@ -40,6 +40,8 @@ void (*before_input)(uptr){};
 u64 copy_clock_step{};
 usize outputs{};
 usize partial_output{};
+// What the start of the clock and of the execution backend answers.
+Status clock_start{}, backend_start{Status::unsupported()};
 // The copy-out, counted from 1, that meets a page aged after its range check.
 usize withdraw_output{};
 uptr last_input{};
@@ -138,7 +140,7 @@ Result<time::EpochTime> realtime()
 
 Status initialize_clock()
 {
-    return Status::success();
+    return mock::clock_start;
 }
 
 Result<u64> monotonic_nanoseconds()
@@ -193,7 +195,7 @@ bool supported() noexcept
 
 Status initialize()
 {
-    return Status::unsupported();
+    return mock::backend_start;
 }
 
 Result<AddressSpace> create_space(MappingView)

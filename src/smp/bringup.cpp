@@ -114,6 +114,33 @@ void emit_tlb_report(u32 online)
     console(tags.pcid ? " pcid=on\n" : " pcid=off\n");
 }
 
+// The machine runs on its boot CPU alone, and the report names the reason.
+Status run_alone([[maybe_unused]] Kernel& kernel, std::string_view reason)
+{
+    report.reason = reason;
+    report.method = "unsupported";
+    emit_report();
+#if defined(OK_ENABLE_TEST_POINTS) && defined(OK_ARCH_SMP_START) && defined(OK_LOCK_DEBUG)
+    if (!arch::initialize_clock() || !ok::test::rcu_stress::run(kernel, console, console_number))
+    {
+        return Status::fault("RCU stress failed");
+    }
+#endif
+    return Status::success();
+}
+
+// A step that userland on the boot CPU needs as well: the boot fails, and the
+// report names the step and what it answered.
+Status refuse(std::string_view step, Status status)
+{
+    report.reason = step;
+    emit_report();
+    console("OK_SMP_FAILED status=");
+    console(status.message());
+    console("\n");
+    return status;
+}
+
 // Spins until `done` holds or `timeout_ns` passed on the boot CPU's clock.
 template <typename Done>
 bool wait_for(Done done, u64 timeout_ns)
@@ -418,37 +445,32 @@ Status start_secondary_cpus(Kernel& kernel)
     if (!discovered_status || map.count <= 1 || map.method == boot::CpuStartMethod::none)
     {
         report.discovered = map.count == 0 ? 1 : map.count;
-        report.reason = !discovered_status       ? std::string_view{"discovery-failed"}
-                        : !map.up_reason.empty() ? map.up_reason
-                                                 : std::string_view{"single-cpu"};
-        report.method = "unsupported";
-        emit_report();
-#if defined(OK_ENABLE_TEST_POINTS) && defined(OK_ARCH_SMP_START) && defined(OK_LOCK_DEBUG)
-        if (!arch::initialize_clock() || !ok::test::rcu_stress::run(kernel, console, console_number))
-        {
-            return Status::fault("RCU stress failed");
-        }
-#endif
-        return Status::success();
+        return run_alone(
+            kernel,
+            !discovered_status       ? std::string_view{"discovery-failed"}
+            : !map.up_reason.empty() ? map.up_reason
+                                     : std::string_view{"single-cpu"}
+        );
     }
     report.discovered = map.count;
-    detail::discovered.store(map.count, std::memory_order_release);
 
     // Secondaries use the execution backend's vectors, translation and per-CPU
     // tables from their first instruction, and the boot CPU's clock bounds the
     // waits below.
     if (auto status = arch::execution::initialize(); !status)
     {
-        return status;
+        return refuse("execution-backend", status);
     }
     if (auto status = arch::initialize_clock(); !status)
     {
-        return status;
+        return refuse("boot-clock", status);
     }
+    // Without its part no secondary can start, but the boot CPU still works.
     if (auto status = arch::smp::prepare_boot_cpu(map); !status)
     {
-        return status;
+        return run_alone(kernel, status.message());
     }
+    detail::discovered.store(map.count, std::memory_order_release);
     detail::ipi_sender = &arch::smp::send_ipi;
     detail::ipi_wake = []() noexcept { ok_interrupt_wake(); };
 
@@ -508,7 +530,7 @@ Status start_secondary_cpus(Kernel& kernel)
     report.ipi = delivered ? "pass" : "fail";
     if (auto status = kernel.publish_cpu_topology(map.count, started_mask); !status)
     {
-        return status;
+        return refuse("cpu-topology", status);
     }
     if (report.online != map.count)
     {

@@ -158,6 +158,49 @@ static void service(void* context, interrupt::IrqLine line)
     seen.masked_during = seen.chip->masked(line);
 }
 
+// A 1 GHz counter whose reads near the ends of a window lose `stall` cycles to
+// a busy host, against a timer at 62.5 MHz.
+struct Calibration
+{
+    u64 now{}, armed{}, stall{}, step{100};
+    unsigned attempts{};
+
+    arch::x86::Rate run()
+    {
+        return arch::x86::calibrate_local(
+            1'000'000'000,
+            [&] { return now += step; },
+            [&]
+            {
+                now += stall;
+                armed = now;
+                ++attempts;
+            },
+            [&] { return static_cast<u32>((now - armed) / 16); }
+        );
+    }
+};
+
+static void check_calibration()
+{
+    Calibration quiet;
+    const auto first = quiet.run();
+    CHECK(first.hz >= 62'500'000 && first.hz < 62'510'000 && quiet.attempts == 1 && quiet.now < 3'000'000);
+    // 200 us are a tenth of 2 ms, but under one percent of 32 ms.
+    Calibration busy{.stall = 200'000};
+    const auto rate = busy.run();
+    CHECK(rate.hz > 62'000'000 && rate.hz < 63'000'000 && busy.attempts == 5 && busy.now < 100'000'000);
+    // A host that takes 25 ms at once overshoots a window without spoiling it.
+    Calibration late{.step = 25'000'000};
+    late.run();
+    CHECK(late.now < 200'000'000);
+    Calibration hopeless{.stall = 5'000'000};
+    CHECK(!hopeless.run().hz && hopeless.now < 110'000'000);
+    Calibration stopped{.step = 0};
+    CHECK(!stopped.run().hz && stopped.attempts == 1);
+    CHECK(arch::x86::local_rate(1'000'000'000, 25'000'000, 1'562'500, 1'000).hz == 62'500'000);
+}
+
 static void check_pit()
 {
     using namespace arch::x86;
@@ -2759,6 +2802,7 @@ int main()
     time::HostedHistogram::check();
     check_latency_histogram();
     check_pit();
+    check_calibration();
     check_platform_drain();
     check_device_removal();
     check_interleavings();

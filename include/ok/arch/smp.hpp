@@ -19,7 +19,8 @@ Status discover(boot::CpuTopologyMap& map);
 // The method name printed in the OK_SMP line, e.g. "sipi".
 [[nodiscard]] std::string_view start_method_name(const boot::CpuTopologyMap& map) noexcept;
 // The boot CPU's part of bring-up, after execution::initialize(): enable the
-// local interrupt controller interface used for IPIs.
+// local interrupt controller interface used for IPIs. A refusal leaves the
+// machine with one CPU; its message is the OK_SMP line's reason= token.
 Status prepare_boot_cpu(const boot::CpuTopologyMap& map);
 // This CPU's identity as the firmware tables name it (APIC id, MPIDR affinity,
 // hart id), read from its own registers.

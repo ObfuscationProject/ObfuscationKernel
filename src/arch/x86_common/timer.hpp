@@ -62,29 +62,21 @@ struct alignas(64) PcTimer
         {
             setup(true);
             const auto tsc = clock_frequency();
+            lapic::reg(lapic::lvt_timer) = lapic::lvt_masked | lapic::timer_vector;
             // Relative one-shots never put a corrected TSC in a raw MSR.
-            for (unsigned attempt = 0; attempt < 4; ++attempt)
+            const auto rate = calibrate_local(
+                tsc,
+                [] { return detail::read_clock_counter(); },
+                [] { lapic::reg(lapic::timer_initial) = ~u32{0}; },
+                [] { return ~u32{0} - lapic::reg(lapic::timer_current); }
+            );
+            lapic::reg(lapic::timer_initial) = 0;
+            if (rate.hz)
             {
-                lapic::reg(lapic::lvt_timer) = lapic::lvt_masked | lapic::timer_vector;
-                const auto before = detail::read_clock_counter();
-                lapic::reg(lapic::timer_initial) = ~u32{0};
-                const auto start = detail::read_clock_counter();
-                u64 end = start;
-                for (unsigned n = 0; end - start < tsc / 500 && n < 2'000'000; ++n)
-                {
-                    end = detail::read_clock_counter();
-                }
-                const auto elapsed = ~u32{0} - lapic::reg(lapic::timer_current);
-                const auto after = detail::read_clock_counter();
-                lapic::reg(lapic::timer_initial) = 0;
-                const auto rate = local_rate(tsc, end - start, elapsed, (start - before) + (after - end));
-                if (rate.hz)
-                {
-                    local_hz = rate.hz;
-                    lapic::reg(lapic::lvt_timer) = lapic::timer_vector;
-                    report_rate("OK_TIMER", rate);
-                    return;
-                }
+                local_hz = rate.hz;
+                lapic::reg(lapic::lvt_timer) = lapic::timer_vector;
+                report_rate("OK_TIMER", rate);
+                return;
             }
         }
         report_rate("OK_TIMER", {pit_hz, "pit.0"});

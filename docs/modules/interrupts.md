@@ -416,7 +416,9 @@ watchdogs. Without a usable clock a finite idle deadline refuses sleep.
 
 The boot CPU checks CPUID and the enabled xAPIC base before touching
 MMIO. It measures the divide-by-16 LAPIC countdown once against the
-calibrated TSC. Every CPU starts with vector 0xef disarmed, including APs
+calibrated TSC. A 2 ms window that a busy host disturbed is retried with
+windows of up to 32 ms, for about 100 ms in all. Every CPU starts with
+vector 0xef disarmed, including APs
 after their TSC handshake. Relative counts avoid mixing a corrected TSC
 with a raw per-CPU comparator. CPU 0 can run on PIT channel 0 alone
 (mode 0, IRQ0 via the PIC or the MADT override). A secondary needs a
