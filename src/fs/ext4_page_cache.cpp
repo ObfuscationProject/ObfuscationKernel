@@ -86,7 +86,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     u32 ino,
     const Inode& inode,
     u64 index,
-    bool fill
+    usize ahead
 )
 {
     if (auto found = node.cache_.lookup(index); found)
@@ -121,7 +121,6 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
         auto evicted = node.cache_.evict_clean();
         return evicted ? status : io_status(evicted.status());
     };
-    if (fill)
     {
         const u32 per = page_bytes / block_size_;
         const u64 size = le32(inode.data() + 4);
@@ -133,7 +132,8 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
             {
                 break;
             }
-            auto physical = map(inode, static_cast<u32>(logical), ino);
+            u32 run{};
+            auto physical = map(inode, static_cast<u32>(logical), ino, false, &run);
             if (!physical)
             {
                 return failed_fill(physical.status());
@@ -141,6 +141,38 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
             if (!physical.value())
             {
                 continue;
+            }
+            // Stay inside one checked, initialized extent. Staged images
+            // (including a journalled truncate tail) take precedence.
+            if (!k && (queue_ || ahead) && run >= per && (!queue_ || limits_.bytes >= page_bytes))
+            {
+                usize pages{};
+                while (pages <= ahead && (pages + 1) * per <= run && (index + pages + 1) * page_bytes <= size)
+                {
+                    bool staged{};
+                    for (u32 j = 0; j < per; ++j)
+                    {
+                        if (transaction_slot(physical.value() + pages * per + j) < transaction_count_)
+                        {
+                            staged = true;
+                            break;
+                        }
+                    }
+                    if (staged)
+                    {
+                        break;
+                    }
+                    ++pages;
+                }
+                if (pages)
+                {
+                    auto status = fill_run(node, index, bytes_of(frame.value()), physical.value(), pages);
+                    if (!status)
+                    {
+                        return failed_fill(status);
+                    }
+                    break;
+                }
             }
             if (auto status = read_block(physical.value(), block); !status.ok())
             {
@@ -156,12 +188,87 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     return frame;
 }
 
+Status Ext4FileSystem::fill_run(Ext4Node& node, u64 index, std::byte* first, u32 physical, usize pages)
+{
+    // The provider holds off reclaim until all borrowed frames are retired.
+    auto& batch = checkpoint_.batch;
+    batch.reset();
+    auto& frames = cache_memory_->frames();
+    usize admitted{};
+    for (; admitted < pages; ++admitted)
+    {
+        auto* bytes = first;
+        if (admitted)
+        {
+            if (cache_account_.used() >= cache_account_.limit() || node.cache_.lookup(index + admitted)
+                || frames.free_frames() <= cache_memory_->objects().reserve_frames() + frames.total_frames() / 32 + 1)
+            {
+                break;
+            }
+            auto page = node.cache_.obtain(index + admitted);
+            if (!page)
+            {
+                break;
+            }
+            bytes = bytes_of(page.value());
+        }
+        const auto sector = static_cast<u64>(physical) * (block_size_ / 512) + admitted * (page_bytes / 512);
+        if (queue_)
+        {
+            if (auto status = batch.add({driver::BlockTransfer::Kind::read, sector, {bytes, page_bytes}}); !status)
+            {
+                return status;
+            }
+        }
+        else
+        {
+            // A legacy device may accept only one filesystem block.
+            for (usize offset = 0; offset < page_bytes; offset += block_size_)
+            {
+                if (auto status = device_->read_blocks(sector + offset / 512, {bytes + offset, block_size_}); !status)
+                {
+                    return admitted ? node.cache_.discard_fill(index + admitted) : io_status(status);
+                }
+            }
+            if (admitted)
+            {
+                if (auto status = node.cache_.mark_uptodate(index + admitted); !status)
+                {
+                    return status;
+                }
+            }
+        }
+    }
+    if (queue_)
+    {
+        static_cast<void>(batch.drain(*queue_));
+        for (usize i = 1; i < admitted; ++i)
+        {
+            auto status = batch.result(i) ? node.cache_.mark_uptodate(index + i) : node.cache_.discard_fill(index + i);
+            if (!status)
+            {
+                return io_status(status);
+            }
+        }
+        return io_status(batch.result(0));
+    }
+    return {};
+}
+
 Status Ext4FileSystem::cache_read(Ext4Node& node, u32 ino, const Inode& inode, usize offset, std::span<std::byte> out)
 {
     for (usize done = 0; done < out.size();)
     {
         const usize position = offset + done;
-        auto frame = cache_page(node, ino, inode, position / page_bytes, true);
+        const auto page = static_cast<u32>(position / page_bytes);
+        if (page != node.last_page_)
+        {
+            const bool sequential = page && page - 1 == node.last_page_;
+            const usize next = sequential ? 2 * node.ahead_ + 1 : 0;
+            node.ahead_ = next < block::Batch::capacity ? next : block::Batch::capacity - 1;
+            node.last_page_ = page;
+        }
+        auto frame = cache_page(node, ino, inode, page, node.ahead_);
         if (!frame)
         {
             return frame.status();
@@ -209,7 +316,7 @@ Status Ext4FileSystem::cache_write(
         {
             return status;
         }
-        auto frame = cache_page(node, ino, inode, index, true);
+        auto frame = cache_page(node, ino, inode, index);
         if (!frame)
         {
             return frame.status();
@@ -326,26 +433,28 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
     bool fresh_only
 )
 {
-    auto& cursor = checkpoint_.cursor;
+    auto& state = checkpoint_;
+    auto& cursor = state.cursor;
     const u32 per = page_bytes / block_size_;
     const u64 size = le32(inode.data() + 4);
-    auto& block = checkpoint_.data;
-    auto& from = cursor.page;
+    state.count = state.pages = state.blocks = 0;
+    const usize max_bytes = queue_ ? limits_.bytes : block_size_;
+    const usize max_runs = queue_ ? state.writes.size() : 1;
     for (;;)
     {
-        auto next = node.cache_.next_dirty(from);
+        auto next = node.cache_.next_dirty(cursor.page);
         if (!next)
         {
             break;
         }
-        const u64 index = next.value();
-        from = index;
+        const u64 index = cursor.page = next.value();
         auto frame = node.cache_.lookup(index);
         if (!frame)
         {
             return frame.status();
         }
         const bool submitted = !fresh_only && node.cache_.submitted(index);
+        const auto before = state.blocks;
         for (auto& k = cursor.block; !submitted && k < per; ++k)
         {
             const u64 logical = index * per + k;
@@ -372,42 +481,96 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
                 if (!fresh.value())
                 {
                     ++k;
-                    return WritebackStep::skipped;
+                    return state.count ? WritebackStep::write : WritebackStep::skipped;
                 }
             }
-            bulk::copy(block.data(), bytes_of(frame.value()) + k * block_size_, block_size_);
+            const auto sector = static_cast<u64>(physical.value()) * (block_size_ / 512);
+            auto* last = state.count ? &state.writes[state.count - 1] : nullptr;
+            const bool merge = last && last->first_block + last->bytes.size() / 512 == sector
+                               && last->bytes.size() <= max_bytes - block_size_;
+            if (state.blocks * block_size_ == state.data.size() || (!merge && state.count == max_runs))
+            {
+                return WritebackStep::write;
+            }
             if (auto status = check_data_write(physical.value()); !status)
             {
                 return status;
             }
-            checkpoint_.writes[0] = {
-                static_cast<u64>(physical.value()) * (block_size_ / 512),
-                {block.data(), block_size_}
-            };
-            return WritebackStep::write;
+            auto* bytes = state.data.data() + state.blocks * block_size_;
+            bulk::copy(bytes, bytes_of(frame.value()) + k * block_size_, block_size_);
+            if (merge)
+            {
+                last->bytes = {last->bytes.data(), last->bytes.size() + block_size_};
+            }
+            else
+            {
+                state.writes[state.count++] = {sector, {bytes, block_size_}};
+            }
+            ++state.blocks;
+            if (!queue_ && k + 1 < per)
+            {
+                ++k;
+                return WritebackStep::write;
+            }
         }
         cursor.block = 0;
-        if (fresh_only)
+        cursor.page = index + 1;
+        // A sub-page block can share a page with committed data.
+        if (!fresh_only || (per == 1 && state.blocks != before))
         {
-            from = index + 1;
-            continue;
+            state.completed[state.pages++] = index;
         }
-        if (auto status = node.cache_.mark_clean(index); !status)
+        if (state.pages == state.completed.size() || state.blocks * block_size_ == state.data.size()
+            || (!queue_ && state.count))
         {
-            return status;
+            if (state.count)
+            {
+                return WritebackStep::write;
+            }
+            if (auto status = complete_writeback(fresh_only); !status)
+            {
+                return status;
+            }
+            state.pages = 0;
         }
-        if (report_.dirty_pages)
-        {
-            --report_.dirty_pages;
-        }
-        ++report_.written_back_pages;
-        from = index + 1;
+    }
+    if (state.count)
+    {
+        return WritebackStep::write;
+    }
+    if (auto status = complete_writeback(fresh_only); !status)
+    {
+        return status;
     }
     if (!fresh_only)
     {
         node.cache_dirty_ = false;
     }
     return WritebackStep::done;
+}
+
+Status Ext4FileSystem::complete_writeback(bool ordered)
+{
+    auto& state = checkpoint_;
+    auto& cache = nodes_[state.cursor.node].cache_;
+    for (usize i = 0; i < state.pages; ++i)
+    {
+        const auto page = state.completed[i];
+        if (auto status = ordered ? cache.mark_submitted(page) : cache.mark_clean(page); !status)
+        {
+            return status;
+        }
+        if (!ordered)
+        {
+            if (report_.dirty_pages)
+            {
+                --report_.dirty_pages;
+            }
+            ++report_.written_back_pages;
+        }
+    }
+    write_sequence_ += state.blocks;
+    return {};
 }
 
 Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::next_writeback(bool fresh_only)
@@ -457,6 +620,8 @@ Status Ext4FileSystem::cache_truncate(Ext4Node& node, u32 ino, const Inode& inod
             return status;
         }
     }
+    node.last_page_ = ~u32{0};
+    node.ahead_ = 0;
     return node.cache_.truncate(size / page_bytes);
 }
 
@@ -475,7 +640,7 @@ Status Ext4FileSystem::cache_zero_tail(Ext4Node& node, u32 ino, const Inode& ino
         return status;
     }
     const u64 index = size / page_bytes;
-    auto frame = cache_page(node, ino, inode, index, true);
+    auto frame = cache_page(node, ino, inode, index);
     if (!frame)
     {
         return frame.status();

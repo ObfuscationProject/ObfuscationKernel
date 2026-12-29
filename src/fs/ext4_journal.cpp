@@ -15,6 +15,7 @@
 #include "ext4/credits.hpp"
 #include "ext4/latch.hpp"
 #include "ext4/metadata_cache.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "split_sync.hpp"
@@ -859,10 +860,7 @@ Status Ext4FileSystem::undo_save(usize slot)
     }
     undo_slot_[undo_count_] = static_cast<u32>(slot);
     undo_block_[undo_count_] = transaction_blocks_[slot];
-    for (usize i = 0; i < block_size_; ++i)
-    {
-        undo_data_[undo_count_][i] = transaction_data_[slot][i];
-    }
+    bulk::copy(undo_data_[undo_count_].data(), transaction_data_[slot].data(), block_size_);
     ++undo_count_;
     return Status::success();
 }
@@ -887,6 +885,7 @@ void Ext4FileSystem::undo_abort()
     for (usize i = 0; i < undo_count_; ++i)
     {
         transaction_blocks_[undo_slot_[i]] = undo_block_[i];
+        sealed_inode_[undo_slot_[i]] = 0;
         for (usize j = 0; j < block_size_; ++j)
         {
             transaction_data_[undo_slot_[i]][j] = undo_data_[i][j];
@@ -1064,6 +1063,7 @@ Status Ext4FileSystem::prepare_journal()
         {
             transaction_blocks_[live] = transaction_blocks_[index];
             transaction_data_[live] = transaction_data_[index];
+            sealed_inode_[live] = sealed_inode_[index];
         }
         ++live;
     }
@@ -1140,15 +1140,15 @@ Status Ext4FileSystem::prepare_journal()
         put_be32(block.data() + 4, jbd2_descriptor);
         put_be32(block.data() + 8, sequence);
         usize offset = 12;
+        auto& batch = checkpoint_.batch;
+        usize queued{};
+        batch.reset();
         const u32 descriptor_position = position;
         position = next(position);
         for (usize index = first; index < last; ++index)
         {
             const auto& staged = transaction_data_[index];
-            for (usize i = 0; i < block_size_; ++i)
-            {
-                payload[i] = staged[i];
-            }
+            bulk::copy(payload.data(), staged.data(), block_size_);
             u32 flags = index == first ? 0 : tag_same_uuid;
             if (be32(payload.data()) == jbd2_magic)
             {
@@ -1185,7 +1185,32 @@ Status Ext4FileSystem::prepare_journal()
                 }
                 offset += 16;
             }
-            if (auto status = journal_write(position, payload); !status)
+            if (queue_)
+            {
+                auto physical = journal_physical(position);
+                if (!physical)
+                {
+                    return fail(physical.status());
+                }
+                auto* bytes = checkpoint_.data.data() + queued * block_size_;
+                bulk::copy(bytes, payload.data(), block_size_);
+                const auto sector = static_cast<u64>(physical.value()) * (block_size_ / 512);
+                if (auto status = batch.add({driver::BlockTransfer::Kind::write, sector, {}, {bytes, block_size_}});
+                    !status)
+                {
+                    return fail(status);
+                }
+                if (++queued == block::Batch::capacity || index + 1 == last)
+                {
+                    if (auto status = batch.drain(*queue_); !status)
+                    {
+                        return fail(status);
+                    }
+                    batch.reset();
+                    queued = 0;
+                }
+            }
+            else if (auto status = journal_write(position, payload); !status)
             {
                 return fail(status);
             }
@@ -1224,7 +1249,28 @@ Status Ext4FileSystem::prepare_journal()
     {
         put_be32(block.data() + 16, jbd2_block_checksum(journal_.seed, block.data(), block_size_, 16));
     }
-    if (auto status = journal_write(position, block); !status)
+    if (queue_ && limits_.fua)
+    {
+        auto physical = journal_physical(position);
+        if (!physical)
+        {
+            return fail(physical.status());
+        }
+        auto& batch = checkpoint_.batch;
+        batch.reset();
+        const auto sector = static_cast<u64>(physical.value()) * (block_size_ / 512);
+        if (auto status =
+                batch.add({driver::BlockTransfer::Kind::write, sector, {}, {block.data(), block_size_}, true});
+            !status)
+        {
+            return fail(status);
+        }
+        if (auto status = batch.drain(*queue_); !status)
+        {
+            return fail(status);
+        }
+    }
+    else if (auto status = journal_write(position, block); !status)
     {
         return fail(status);
     }
@@ -1302,11 +1348,18 @@ void Ext4FileSystem::bind_checkpoint(SyncTicket& ticket)
     { return static_cast<Ext4FileSystem*>(mount)->poll_submission(serial, request); };
 }
 
-bool Ext4FileSystem::Submission::poll(driver::BlockSubmission& device)
+bool Ext4FileSystem::Submission::poll(Ext4FileSystem& mount)
 {
     if (!retired)
     {
-        auto result = device.poll();
+        if (mount.queue_)
+        {
+            auto& batch = mount.checkpoint_.batch;
+            retired = batch.poll(*mount.queue_);
+            status = batch.status();
+            return retired;
+        }
+        auto result = mount.submission_->poll();
         status = result.status();
         retired = !result || result.value();
     }
@@ -1330,7 +1383,7 @@ bool Ext4FileSystem::poll_submission(u64 serial, u64 request)
             return true;
         }
     }
-    const bool ready = state.request.poll(*submission_);
+    const bool ready = state.request.poll(*this);
     gate_.leave();
     return ready;
 }
@@ -1358,7 +1411,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
     {
         if (state.request.submitted)
         {
-            if (!state.request.poll(*submission_))
+            if (!state.request.poll(*this))
             {
                 if (ticket)
                 {
@@ -1425,7 +1478,6 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                     }
                     continue;
                 }
-                state.count = 1;
             }
             if (state.phase == Phase::empty_log)
             {
@@ -1460,7 +1512,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             if (state.phase == Phase::home)
             {
                 const auto remaining = transaction_count_ - state.home;
-                state.count = !async ? 1 : remaining < state.writes.size() ? remaining : state.writes.size();
+                state.count = !async && !queue_ ? 1 : remaining < state.writes.size() ? remaining : state.writes.size();
                 for (usize i = 0; i < state.count; ++i)
                 {
                     const auto index = state.home + i;
@@ -1470,7 +1522,28 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                     };
                 }
             }
-            if (data || state.phase == Phase::home)
+            if (queue_)
+            {
+                state.batch.reset();
+                if (data || state.phase == Phase::home)
+                {
+                    for (usize i = 0; i < state.count; ++i)
+                    {
+                        const auto& write = state.writes[i];
+                        status =
+                            state.batch.add({driver::BlockTransfer::Kind::write, write.first_block, {}, write.bytes});
+                        if (!status)
+                        {
+                            return fail(status);
+                        }
+                    }
+                }
+                else
+                {
+                    status = state.batch.add({driver::BlockTransfer::Kind::flush});
+                }
+            }
+            else if (data || state.phase == Phase::home)
             {
                 status = async ? async->submit_writes({state.writes.data(), state.count})
                                : device_->write_blocks(state.writes[0].first_block, state.writes[0].bytes);
@@ -1483,7 +1556,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             {
                 return fail(status);
             }
-            if (async)
+            if (queue_ || async)
             {
                 state.request = {.generation = state.request.generation + 1, .submitted = true};
                 continue;
@@ -1494,18 +1567,11 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
         switch (state.phase)
         {
             case Phase::ordered:
-                // Only a completed whole page can skip the overwrite pass.
-                if (block_size_ == state.data.size())
-                {
-                    if (auto status = nodes_[state.cursor.node].cache_.mark_submitted(state.cursor.page); !status)
-                    {
-                        return fail(status);
-                    }
-                }
-                [[fallthrough]];
             case Phase::overwrites:
-                ++state.cursor.block;
-                ++write_sequence_;
+                if (auto status = complete_writeback(state.phase == Phase::ordered); !status)
+                {
+                    return fail(status);
+                }
                 break;
             case Phase::commit_flush:
                 state.phase = Phase::home;

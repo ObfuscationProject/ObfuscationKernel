@@ -1091,34 +1091,43 @@ Result<usize> RamNode::read_chunk(usize offset, std::span<std::byte> out) const
     {
         out = out.first(max_file_data);
     }
-    if (const auto handle = backing())
+    user::native::SharedFileHandle handle;
     {
-        const auto& storage = owner_->storage_;
-        return storage.read(*storage.owner, handle, offset, out);
+        OK_PATH_COUNT(read_locks);
+        smp::ScopedSpinLock guard(lock_);
+        handle = backing_;
+        if (!handle)
+        {
+            if (metadata_.type == NodeType::directory)
+            {
+                return Status::is_directory();
+            }
+            if (metadata_.type != NodeType::regular && metadata_.type != NodeType::device
+                && metadata_.type != NodeType::symlink)
+            {
+                return Status::invalid_argument("node is not readable");
+            }
+            if (offset >= metadata_.size)
+            {
+                return usize{0};
+            }
+            const usize available = metadata_.size - offset;
+            const usize length = out.size() < available ? out.size() : available;
+            if (link_)
+            {
+                return copy_link_locked(offset, out.first(length));
+            }
+            if (!data_ && !readonly_)
+            {
+                return Status::invalid_argument("node has no file storage");
+            }
+            const auto* bytes = readonly_ ? readonly_data_.data() : data_->data.data();
+            bulk::copy(out.data(), bytes + offset, length);
+            return length;
+        }
     }
-    smp::ScopedSpinLock guard(lock_);
-    if (metadata_.type != NodeType::regular && metadata_.type != NodeType::device
-        && metadata_.type != NodeType::symlink)
-    {
-        return Status::invalid_argument("node is not readable");
-    }
-    if (offset >= metadata_.size)
-    {
-        return usize{0};
-    }
-    const usize available = metadata_.size - offset;
-    const usize length = out.size() < available ? out.size() : available;
-    if (link_)
-    {
-        return copy_link_locked(offset, out.first(length));
-    }
-    if (!data_ && !readonly_)
-    {
-        return Status::invalid_argument("node has no file storage");
-    }
-    const auto* bytes = readonly_ ? readonly_data_.data() : data_->data.data();
-    bulk::copy(out.data(), bytes + offset, length);
-    return length;
+    const auto& storage = owner_->storage_;
+    return storage.read(*storage.owner, handle, offset, out);
 }
 
 Status RamNode::read_image(usize offset, ImageBuffers buffers) const
@@ -3984,7 +3993,8 @@ Result<Metadata> VirtualFileSystem::stat_unlocked(
     usize* mount_id
 )
 {
-    auto resolved = resolve_unlocked(context, path, policy);
+    std::optional<Metadata> snapshot;
+    auto resolved = resolve_unlocked(context, path, policy, nullptr, &snapshot);
     if (!resolved)
     {
         return resolved.status();
@@ -3994,7 +4004,7 @@ Result<Metadata> VirtualFileSystem::stat_unlocked(
         [&]() -> Result<Metadata>
         {
             auto* node = resolved.value().object.node;
-            auto metadata = node->query_metadata();
+            auto metadata = snapshot ? Result<Metadata>{*snapshot} : node->query_metadata();
             if (!metadata)
             {
                 return metadata.status();
@@ -4265,7 +4275,8 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     const ResolveContext& context,
     std::string_view path,
     FinalComponent policy,
-    ModuleDevice* device
+    ModuleDevice* device,
+    std::optional<Metadata>* snapshot
 )
 {
     const LookupCaller caller{context.credentials.uid};
@@ -4424,6 +4435,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             }
             type = metadata.value().type;
             size = metadata.value().size;
+            if (final && snapshot && type != NodeType::symlink && node->reuse_lookup_metadata())
+            {
+                *snapshot = metadata.value();
+            }
             if (final && context.alias)
             {
                 context.alias->self = notify::identify(*node, metadata.value());
@@ -4533,6 +4548,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                     return status;
                 }
                 current = mounted;
+                if (snapshot)
+                {
+                    snapshot->reset();
+                }
                 if (final && context.alias)
                 {
                     *context.alias = {};
@@ -4547,7 +4566,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     }
     if (pending.back() == '/')
     {
-        auto metadata = current.node->query_metadata();
+        auto metadata = snapshot && *snapshot ? Result<Metadata>{**snapshot} : current.node->query_metadata();
         if (!metadata)
         {
             return metadata.status();

@@ -67,7 +67,7 @@ struct Request
     u16 description{sched::invalid_description};
     u16 source{sched::invalid_description}; // A copy reads this one.
     u64 writer{};
-    bool creating{}, admitted{}, position{}, source_position{}, owns{}, contested{}, unlocked{};
+    bool borrowed{}, creating{}, admitted{}, position{}, source_position{}, owns{}, contested{}, unlocked{};
     Request* next{};
     Request* polling_next{};
     sched::WaitTicket ticket{};
@@ -174,6 +174,14 @@ inline Status acquire(sched::SchedulerState& scheduler, Request& request)
     const Lock::Guard guard(lock);
     if (stop_signal(request).load(std::memory_order_relaxed))
     {
+        return {};
+    }
+    if (!request.position && !request.source_position && !request.writer)
+    {
+        // Stop still has to see a reader, but it conflicts with no position.
+        request.next = owners;
+        owners = &request;
+        request.owns = true;
         return {};
     }
     // Queue both claims together. Only older conflicts can block us.
@@ -422,7 +430,7 @@ inline void release(sched::SchedulerState& scheduler, Request& request)
     {
         static_cast<void>(pending.node->release());
     }
-    if (request.description != sched::invalid_description)
+    if (!request.borrowed && request.description != sched::invalid_description)
     {
         static_cast<void>(scheduler.release_description(request.description));
     }
@@ -629,10 +637,13 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         return result ? static_cast<i64>(result.value()) : error(result.status());
     }
     auto& sync = request.sync;
-    if (const auto now = arch::monotonic_nanoseconds(); now)
+    if (!request.borrowed)
     {
-        sync.started = now.value();
-        sync.yield = sync_slice;
+        if (const auto now = arch::monotonic_nanoseconds(); now)
+        {
+            sync.started = now.value();
+            sync.yield = sync_slice;
+        }
     }
     if (sync.mount)
     {
@@ -995,10 +1006,19 @@ i64 begin(
     {
         return -16;
     }
-    if (auto status = scheduler.retain_description(pin.id()); !status)
+    // A scalar pread cannot yield for a second chunk. The syscall pin
+    // covers this turn, including promotion if admission or a sync parks.
+    const bool borrow = !source && !call.writing && !call.vectors.count && call.size <= sched::pipe_capacity
+                        && (call.kind == Kind::positioned || call.kind == Kind::linux_positioned)
+                        && !scheduler.shutdown_admission_closed();
+    if (!borrow)
     {
-        return error(status);
+        if (auto status = scheduler.retain_description(pin.id()); !status)
+        {
+            return error(status);
+        }
     }
+    request.borrowed = borrow;
     if (source)
     {
         if (auto status = scheduler.retain_description(source->id()); !status)
@@ -1021,7 +1041,24 @@ i64 begin(
     request.position = !call.syncing() && call.kind != Kind::positioned && call.kind != Kind::linux_positioned
                        && call.kind != Kind::ftruncate && !(source && (call.copy.target_placed || call.copy.stream));
     request.writer = call.writing && !call.copy.stream ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
-    return run<Profile>(kernel, process, request, complete);
+    const auto result = run<Profile>(kernel, process, request, complete);
+    if (borrow && request.caller.tid)
+    {
+        if (auto status = scheduler.retain_description(pin.id()); !status)
+        {
+            if (request.ticket.thread)
+            {
+                unwatch(request);
+                scheduler.cancel_current_wait(request.ticket);
+                request.ticket = {};
+            }
+            release(scheduler, request);
+            complete = true;
+            return error(status);
+        }
+        request.borrowed = false;
+    }
+    return result;
 }
 
 inline i64 sync(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool persistent, bool& complete)

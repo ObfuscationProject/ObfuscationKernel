@@ -710,6 +710,7 @@ def main():
     print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
     image = tmp / 'reservations.img'
     mkfs(image, '1024', PROFILES['csum-htree'], '8M')
+    print(run([app, image, 'queued'], mode='batched').stdout.strip(), flush=True)
     run([app, image, 'reuse'], mode='batched')
     run([app, image, 'prefix'], mode='batched')
     run([app, image, 'late'], mode='batched')
@@ -739,6 +740,7 @@ def main():
             round_trip(app, tmp, block_size, profile, features)
     automatic = tmp / 'automatic.img'
     mkfs(automatic, '4096', PROFILES['csum-htree'], '8M')
+    print(run([app, automatic, 'queued'], mode='batched').stdout.strip(), flush=True)
     print(run([app, automatic, 'automatic'], mode='batched').stdout.strip(), flush=True)
     # D11: more than 32 groups (1 KiB blocks, 300 MiB: 39 groups, a
     # multi-block descriptor table), with 32- and 64-byte descriptors.

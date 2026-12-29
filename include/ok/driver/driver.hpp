@@ -4,6 +4,7 @@
 #include "ok/core/concepts.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/types.hpp"
+#include "ok/driver/block_queue.hpp"
 #include "ok/sched/scheduler.hpp"
 
 #include <array>
@@ -215,6 +216,11 @@ public:
     [[nodiscard]] virtual BlockIoStats io_stats() const
     {
         return {};
+    }
+
+    [[nodiscard]] virtual BlockQueue* block_queue()
+    {
+        return nullptr;
     }
 };
 

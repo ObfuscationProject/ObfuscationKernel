@@ -47,6 +47,8 @@ public:
         u64 index,
         memory::AllocationContext context = memory::AllocationContext::kernel
     );
+    // Discard a failed fill without disturbing other clean pages.
+    Status discard_fill(u64 index);
     Status mark_uptodate(u64 index);
     Status mark_dirty(u64 index);
     // A successful submission keeps the page dirty until the checkpoint.

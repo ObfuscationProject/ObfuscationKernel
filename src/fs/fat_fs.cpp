@@ -201,6 +201,7 @@ Status FatFileSystem::write_sector(u64 s, const Sector& in)
     {
         return corrupt();
     }
+    cached_node_ = nullptr;
     ++write_sequence_;
     auto result = device_->write_blocks(s, in);
     if (!result)
@@ -1580,7 +1581,7 @@ Status FatFileSystem::resize(FatNode& node, u64 size)
     return {};
 }
 
-Result<FileBuffer> FatFileSystem::read(const FatNode& node, u64 offset, usize count) const
+Result<usize> FatFileSystem::read(const FatNode& node, u64 offset, std::span<std::byte> destination)
 {
     if (!node.live_ && !node.references_)
     {
@@ -1588,24 +1589,23 @@ Result<FileBuffer> FatFileSystem::read(const FatNode& node, u64 offset, usize co
     }
     if (node.directory_)
     {
-        return Status::invalid_argument("cannot read directory bytes");
+        return Status::is_directory("cannot read directory bytes");
     }
-    Result<FileBuffer> checked{std::in_place};
-    auto& out = checked.value();
-    if (offset >= node.size_)
+    if (offset >= node.size_ || destination.empty())
     {
-        return checked;
+        return usize{0};
     }
-    u64 n = node.size_ - offset;
-    if (n > count)
+    const usize room = destination.size() < max_file_data ? destination.size() : max_file_data;
+    const usize count = node.size_ - offset < room ? static_cast<usize>(node.size_ - offset) : room;
+    if (cached_node_ == &node && offset >= cached_offset_ && offset - cached_offset_ <= cached_.size
+        && count <= cached_.size - (offset - cached_offset_))
     {
-        n = count;
+        bulk::copy(destination.data(), cached_.data.data() + (offset - cached_offset_), count);
+        return count;
     }
-    if (n > out.data.size())
-    {
-        n = out.data.size();
-    }
-    out.size = static_cast<usize>(n);
+    cached_node_ = nullptr;
+    auto& out = cached_;
+    out.size = count;
     auto c = chain(node.first_, node.contiguous_, node.size_);
     if (!c)
     {
@@ -1617,6 +1617,7 @@ Result<FileBuffer> FatFileSystem::read(const FatNode& node, u64 offset, usize co
         const u64 at = offset + copied;
         if (at >= node.valid_)
         {
+            bulk::fill(out.data.data() + copied, 0, count - copied);
             break;
         }
         if (at / cb >= c.value().count)
@@ -1642,13 +1643,13 @@ Result<FileBuffer> FatFileSystem::read(const FatNode& node, u64 offset, usize co
         {
             chunk = static_cast<usize>(node.valid_ - at);
         }
-        for (usize i = 0; i < chunk; ++i)
-        {
-            out.data[copied + i] = s[at % 512 + i];
-        }
+        bulk::copy(out.data.data() + copied, s.data() + at % 512, chunk);
         copied += chunk;
     }
-    return checked;
+    cached_node_ = &node;
+    cached_offset_ = offset;
+    bulk::copy(destination.data(), out.data.data(), count);
+    return count;
 }
 
 Status FatFileSystem::write(FatNode& node, u64 offset, std::span<const std::byte> bytes)
@@ -2085,6 +2086,18 @@ Result<Metadata> FatNode::query_metadata() const
 
 Result<FileBuffer> FatNode::read(usize offset, usize count) const
 {
+    Result<FileBuffer> result(std::in_place);
+    auto size = read_chunk(offset, std::span{result.value().data}.first(count < max_file_data ? count : max_file_data));
+    if (!size)
+    {
+        return size.status();
+    }
+    result.value().size = size.value();
+    return result;
+}
+
+Result<usize> FatNode::read_chunk(usize offset, std::span<std::byte> out) const
+{
     if (!fs_)
     {
         return Status::not_found();
@@ -2094,7 +2107,7 @@ Result<FileBuffer> FatNode::read(usize offset, usize count) const
     {
         return guard.status;
     }
-    return fs_->read(*this, offset, count);
+    return fs_->read(*this, offset, out);
 }
 
 Status FatNode::write(usize offset, std::span<const std::byte> bytes)

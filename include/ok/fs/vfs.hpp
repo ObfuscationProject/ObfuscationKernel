@@ -706,6 +706,27 @@ public:
         return current + 1;
     }
 
+    // A provider can check the type and read in one admission.
+    virtual Result<usize> read_positioned(usize offset, std::span<std::byte> out) const
+    {
+        auto info = query_metadata();
+        if (!info)
+        {
+            return info.status();
+        }
+        if (info.value().type == NodeType::directory)
+        {
+            return Status::is_directory("directory cannot be read as a byte stream");
+        }
+        return out.empty() ? Result<usize>{usize{0}} : read_chunk(offset, out);
+    }
+
+    // A retained lookup's checked metadata can satisfy the same stat walk.
+    [[nodiscard]] virtual bool reuse_lookup_metadata() const
+    {
+        return false;
+    }
+
     constexpr Node() = default;
 
 private:
@@ -972,6 +993,12 @@ public:
     [[nodiscard]] Metadata metadata() const override;
     Result<FileBuffer> read(usize offset, usize count) const override;
     Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
+
+    Result<usize> read_positioned(usize offset, std::span<std::byte> out) const override
+    {
+        return out.empty() ? Node::read_positioned(offset, out) : read_chunk(offset, out);
+    }
+
     Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
@@ -1534,7 +1561,8 @@ private:
         const ResolveContext& context,
         std::string_view path,
         FinalComponent policy,
-        ModuleDevice* device = nullptr
+        ModuleDevice* device = nullptr,
+        std::optional<Metadata>* snapshot = nullptr
     );
     [[nodiscard]] Status parent_access(const ResolveContext& context, PathHandle parent, Node* victim = nullptr);
     [[nodiscard]] Result<bool> protects_mount(Node& node);

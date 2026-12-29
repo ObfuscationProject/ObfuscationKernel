@@ -29,7 +29,7 @@ class Disk final : public driver::BlockDevice
     u64 size_{};
 
 public:
-    usize writes{}, fail_at{}, fail_read{};
+    usize reads{}, writes{}, fail_at{}, fail_read{};
     bool model{};
     fs::Node* probe{};
 
@@ -57,6 +57,7 @@ public:
         {
             return Status::invalid_argument();
         }
+        ++reads;
         if (probe)
         {
             auto* node = probe;
@@ -314,7 +315,24 @@ int main(int argc, char** argv)
         disk.probe = node;
         CHECK(node->read(0, 1) && !disk.probe);
         disk.probe = root;
-        CHECK(node->read(0, 1) && !disk.probe);
+        CHECK(node->read(1, 1) && !disk.probe);
+        std::array<std::byte, 4096> page{};
+        page.back() = std::byte{71};
+        CHECK(node->write(0, page));
+        page.back() = {};
+        CHECK(node->read_positioned(0, page).value() == page.size() && page.back() == std::byte{71});
+        const auto reads = disk.reads;
+        page.back() = {};
+        CHECK(node->read_positioned(0, page).value() == page.size() && page.back() == std::byte{71});
+        CHECK(disk.reads == reads && root->read_positioned(0, page).status().code() == StatusCode::is_directory);
+        std::printf("FAT cached pread bytes=%zu device reads=%zu\n", page.size(), disk.reads - reads);
+        page[1] = std::byte{42};
+        CHECK(node->write(1, {&page[1], 1}));
+        page[1] = {};
+        disk.fail_read = 1;
+        CHECK(!node->read_positioned(0, page) && !disk.fail_read);
+        CHECK(node->read_positioned(0, page).value() == page.size() && page[1] == std::byte{42});
+        CHECK(node->truncate(123) && node->read_positioned(0, page).value() == 123);
         CHECK(node->metadata().size == 123);
         auto listing = root->list();
         CHECK(listing && listing.value().count == 1 && listing.value().entries[0].metadata.size == 123);

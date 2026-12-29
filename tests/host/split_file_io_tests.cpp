@@ -193,6 +193,15 @@ void exercise(Kernel& kernel)
     std::memset(user(input), 'A', 3 * page);
     std::memset(user(output), 'B', 2 * page);
     CHECK(submit(first, N::write, fd, input, 3 * page) == 3 * page && !first.syscall_pending);
+#ifdef OK_HOST_PATH_METRICS
+    fs::path_metrics = {};
+    const auto references = original->references;
+    CHECK(submit(first, N::pread64, fd, output, page) == page && !first.syscall_pending);
+    CHECK(original->references == references && !io::owners && !fs::path_metrics.description_retains);
+    CHECK(!std::memcmp(user(output), user(input), page));
+    std::printf("pread bytes=%zu extra description retains=%u\n", page, fs::path_metrics.description_retains);
+    std::memset(user(output), 'B', page);
+#endif
     file.size = 0;
     const auto tid = peer(kernel, pid);
     auto& second = *scheduler.find_thread(pid, tid);
@@ -1619,6 +1628,25 @@ void joined_read(Kernel& kernel, const std::vector<std::byte>& image)
         CHECK(!std::memcmp(user(output), user(input), 2 * page));
         CHECK(s.open_description(id.value())->offset == 2 * page && other.poll(true) && !io::owners);
     }
+    // A short pread that meets a checkpoint must keep its original pin.
+    activate(kernel, pid, pid);
+    s.settle_wait_links(0);
+    fs::SyncTicket barrier{};
+    {
+        const fs::SyncScope scope(node, barrier);
+        CHECK(!node->sync() && barrier.waiting);
+    }
+    std::memset(user(output), 0, page);
+    t.syscall_pending = true;
+    bool complete = true;
+    CHECK(native::dispatch(kernel, pid, {OK_SYS_PREAD64, {4, output, page, 0}}, complete) == 0 && !complete);
+    CHECK(kernel.posix().close(4) && s.open_description(id.value()) && kernel.posix().activate(0));
+    for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
+    {
+        CHECK(native::step(kernel));
+    }
+    CHECK(!t.syscall_pending && t.native_frame.registers[14] == page && !s.open_description(id.value()));
+    CHECK(!std::memcmp(user(output), user(input), page) && barrier.poll(true) && !io::owners);
     release(kernel, pid);
 }
 

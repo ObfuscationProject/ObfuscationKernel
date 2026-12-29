@@ -101,10 +101,6 @@ roadmap tests and future loadable driver work. It includes:
   bounded kernel-thread records;
 - native operation interfaces for block, network, input, and display devices.
 
-The optional [block submission companion](ext4-storage.md#driver-and-sdk-boundary)
-adds write batches, flush submission and completion polling for durable ext4.
-The synchronous device virtual interface is unchanged.
-
 Linux driver adaptation is owned by ObfuscationOS under `compat/linux`. The
 existing PCI shim and its tests live there as a behavior model, consuming the
 exported native Kernel SDK. The native fake PCI driver is a test fixture under
@@ -134,6 +130,40 @@ The PCIe/USB driver plan keeps discovery separate from transport:
   keyboard, and mouse report objects.
 - Real xHCI MMIO rings, MSI/MSI-X, DMA mapping, and hotplug handling are future
   transport implementations behind the existing driver interfaces.
+
+## Tagged block I/O
+
+`BlockDevice::block_queue()` defaults to null. Existing synchronous
+devices and the single-outstanding [submission companion](ext4-storage.md#driver-and-sdk-boundary)
+remain valid after recompilation. For concurrent I/O the ObfuscationOS
+virtio-blk device overrides this accessor to return a stable
+`driver::BlockQueue*` for the same device. Implement the three methods
+from `ok/driver/block_queue.hpp` as follows.
+
+1. `BlockLimits limits() const` returns the stable usable depth, maximum
+   bytes per request and FUA support. Count complete descriptor chains,
+   including DMA and segment limits. Leave FUA false unless the transport
+   really persists a write before reporting success.
+2. `Result<u64> submit(BlockTransfer)` copies the descriptor and returns
+   a tag unique among live requests. Translate `first_block` in device
+   blocks (512 bytes for ext4). Use `out` for reads, `in` for writes and
+   neither for flush. Reserve an independent header, DMA mapping or bounce
+   buffer, status byte and chain per request. Publish its head and kick
+   without waiting. A refusal, including a full queue, borrows nothing.
+   Drain predecessors before a flush or FUA write and exclude successors
+   through its completion. Coordinate synchronous methods with the same ring.
+3. `Result<bool> poll_tag(u64)` reaps used heads in any order. Associate
+   each head with its live tag and retain other results for their pollers.
+   Finish read copies and release DMA ownership before returning true or
+   an error. Return false while pending. Permit another CPU to poll, hold
+   no CPU lock across calls and provide polling progress without IRQs or
+   another scheduler turn. On timeout fence DMA before retiring affected
+   tags. A reset must account for every outstanding chain and exclude late
+   completions from the old ring.
+
+Stop new clients, let the filesystem drain and flush, then retire remaining
+tags before releasing the ring or device. Keep the queue alive for the
+device registration and mount lifetime.
 
 ## Display And GUI
 

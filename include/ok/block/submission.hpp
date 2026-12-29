@@ -1,7 +1,10 @@
 #pragma once
 
 #include "ok/core/types.hpp"
+#include "ok/driver/block_queue.hpp"
+#include "ok/smp/lock.hpp"
 
+#include <array>
 #include <span>
 
 namespace ok::driver
@@ -31,3 +34,120 @@ public:
     virtual Result<bool> poll() = 0;
 };
 } // namespace ok::driver
+
+namespace ok::block
+{
+// One owner serializes progress. Results stay in issue order. A failure
+// stops admission but never returns borrowed storage before the last poll.
+class Batch final : private NonCopyable
+{
+public:
+    static constexpr usize capacity = driver::BlockSubmission::batch_limit;
+
+    Status add(driver::BlockTransfer request)
+    {
+        if (issued_ || count_ == capacity || (count_ && (request.barrier() || slots_[0].request.barrier())))
+        {
+            return Status::busy("block batch full or fenced");
+        }
+        slots_[count_++] = {.request = request};
+        return {};
+    }
+
+    bool poll(driver::BlockQueue& queue)
+    {
+        const auto depth = queue.limits().depth;
+        if (!depth)
+        {
+            status_ = Status::unsupported("block queue has no slots");
+        }
+        while (status_ && issued_ < count_ && pending_ < depth)
+        {
+            auto& slot = slots_[issued_];
+            auto tag = queue.submit(slot.request);
+            if (!tag)
+            {
+                if (pending_
+                    && (tag.status().code() == StatusCode::busy || tag.status().code() == StatusCode::would_block))
+                {
+                    break;
+                }
+                slot.status = status_ = tag.status();
+                ++issued_;
+                break;
+            }
+            slot.tag = tag.value();
+            slot.pending = true;
+            ++pending_;
+            ++issued_;
+        }
+        for (usize i = 0; i < issued_; ++i)
+        {
+            auto& slot = slots_[i];
+            if (!slot.pending)
+            {
+                continue;
+            }
+            const auto result = queue.poll_tag(slot.tag);
+            if (result && !result.value())
+            {
+                continue;
+            }
+            slot.pending = false;
+            --pending_;
+            slot.status = result.status();
+            if (status_ && !result)
+            {
+                status_ = slot.status;
+            }
+        }
+        return !pending_ && (!status_ || issued_ == count_);
+    }
+
+    Status drain(driver::BlockQueue& queue)
+    {
+        const smp::SpinningScope spinning;
+        while (!poll(queue))
+        {
+            smp::serve_while_spinning();
+        }
+        return status_;
+    }
+
+    Status status() const
+    {
+        return status_;
+    }
+
+    Status result(usize index) const
+    {
+        if (index >= issued_)
+        {
+            return Status::interrupted("block request was not issued");
+        }
+        return slots_[index].pending ? Status::would_block() : slots_[index].status;
+    }
+
+    void reset()
+    {
+        if (!pending_)
+        {
+            issued_ = count_ = 0;
+            status_ = {};
+        }
+    }
+
+private:
+    struct Slot
+    {
+        driver::BlockTransfer request{};
+        Status status{};
+        u64 tag{};
+        bool pending{};
+    };
+
+    std::array<Slot, capacity> slots_{};
+    usize count_{}, issued_{}, pending_{};
+    Status status_{};
+};
+} // namespace ok::block

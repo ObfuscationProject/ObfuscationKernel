@@ -342,7 +342,10 @@ to transfer changes to its storage cache.
 
 Pages are frames of kind `page_cache` from the kernel allocator, charged to the
 cache's page account; the sorted page index grows through the kernel slab and
-is charged to the cache in bytes. Per-page state is the frame's descriptor:
+is charged to the cache in bytes. A dense hit checks the index at the
+page number directly. Sparse ranges retain the sorted search.
+Only an incomplete, unpinned clean fill can be discarded by
+`discard_fill`. Per-page state is the frame's descriptor:
 uptodate, dirty and submitted flags and a pin count for mappings and in-flight I/O.
 A submitted page stays dirty until the provider marks it clean. A new dirty
 mark cancels the submission even when the page was already dirty.
@@ -414,13 +417,34 @@ a missing directory. The exclusive namespace gate protects the free mount
 slot through creation and attachment. A failed attachment removes the new
 directory. Shutdown detaches the mount after draining process resources.
 
-## Contents of RAM files
+## Cached reads and stat
 
 For file reads `Node::read_chunk` takes a caller-owned kernel span. RAM and
-ext4 nodes fill it directly, including on cache hits. Other providers can
+ext4 and FAT nodes fill it directly, including on cache hits. Other providers can
 use the default adapter for a by-value `FileBuffer`. On an error the caller
 discards the chunk. A user copy can fault, so positional I/O stages a chunk
 before committing a write or publishing a read.
+
+`Node::read_positioned` normally checks metadata before reading. RAM,
+ext4 and FAT validate nonempty reads inside the same operation that
+copies the bytes. Empty requests still check metadata and reject
+directories. For stat, ext4 and FAT opt into reusing the last component's
+checked metadata during that walk. A mount crossing discards it. Symlink
+expansion, search permissions and retained-reference cleanup still apply.
+
+FAT caches the last successful range of up to 4 KiB under the volume
+gate. A contained read on that node skips chain traversal and sector
+reads. A miss invalidates the range before loading, and every sector
+write invalidates it before dispatch, including a write that fails.
+The [ext4 read window](ext4-storage.md#sequential-reads) uses charged
+file pages shared by reads, executable loading and shared mapping fills.
+
+## Contents of RAM files
+
+RAM nodes inspect the backing handle and copy inline data under one
+node lock. A backed read releases that lock before entering storage.
+A shared-memory read contained in one page resolves and validates its
+frame once. Multi-page reads still check the whole range before copying.
 
 When the native runtime mounts /dev/shm, it also binds the storage of every
 RAM filesystem of the VFS. From then on each new regular file, in `/tmp` and

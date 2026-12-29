@@ -619,6 +619,22 @@ public:
                 const usize count = offset < file->size
                                         ? (output.size() < file->size - offset ? output.size() : file->size - offset)
                                         : 0;
+                const auto within_page = offset % page_size;
+                if (count && count <= page_size - within_page)
+                {
+                    const auto& frame = file->frames[offset / page_size];
+                    if (!valid_frame(frame))
+                    {
+                        return Status::fault("shared file read lost its canonical page");
+                    }
+                    bulk::read_shared(
+                        output.data(),
+                        reinterpret_cast<const std::byte*>(frame.address) + within_page,
+                        count
+                    );
+                    return count;
+                }
+                // Validate the full range before changing any destination byte.
                 if (count)
                 {
                     for (usize index = offset / page_size; index <= (offset + count - 1) / page_size; ++index)
@@ -1369,8 +1385,7 @@ private:
 
     [[nodiscard]] bool valid_frame(const memory::PhysicalFrame& frame) const
     {
-        const auto actual = pool_->handle(frame.address);
-        return actual && same_frame(frame, *actual) && pool_->reference_count(frame.address);
+        return pool_->referenced(frame);
     }
 
     [[nodiscard]] Location locate(const memory::PhysicalFrame& frame) const

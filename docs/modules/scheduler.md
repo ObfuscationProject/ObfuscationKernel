@@ -362,6 +362,13 @@ removes the request and wakes its successors. The claims survive the
 slice. The step unwinds the provider, user copy, descriptor binding and
 all CPU locks before another pick.
 
+A scalar positioned read of at most one chunk borrows the syscall's
+description pin for its first turn while shutdown admission is open.
+It skips the slice clock sample and the conflict scan, and remains
+visible to stop and exec. If it parks, it takes its own counted
+reference before returning the original pin. A failed promotion cancels
+the wait and unwinds the request.
+
 Ownership, checkpoint and exec waits publish their deferred signal
 class under the task lock at arm time. Both process and directed signals
 can queue. Caught signals wait for syscall completion without a restart.

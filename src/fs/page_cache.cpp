@@ -3,6 +3,7 @@
 #include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/smp/lock.hpp"
+#include "path_metrics.hpp"
 #include "split_sync.hpp"
 #include "storage_work.hpp"
 
@@ -173,10 +174,20 @@ Status FilePageCache::bind(memory::MemoryManager& memory, memory::ChargeAccount&
 
 usize FilePageCache::position(u64 index) const
 {
+    // Dense files and sequential appends need no binary search.
+    if (count_ && index > entries_[count_ - 1].index)
+    {
+        return count_;
+    }
+    if (index < count_ && entries_[static_cast<usize>(index)].index == index)
+    {
+        return static_cast<usize>(index);
+    }
     usize low = 0;
     usize high = count_;
     while (low < high)
     {
+        OK_PATH_COUNT(page_probes);
         const usize middle = low + (high - low) / 2;
         if (entries_[middle].index < index)
         {
@@ -203,6 +214,7 @@ memory::PageDescriptor* FilePageCache::state(u64 index) const
 
 Result<memory::PhysicalFrame> FilePageCache::lookup(u64 index) const
 {
+    OK_PATH_COUNT(page_lookups);
     if (memory_ == nullptr)
     {
         return Status::not_initialized("page cache is not bound");
@@ -282,6 +294,21 @@ Result<memory::PhysicalFrame> FilePageCache::obtain(u64 index, memory::Allocatio
     entries_[at] = {index, frame.value()};
     ++count_;
     return frame;
+}
+
+Status FilePageCache::discard_fill(u64 index)
+{
+    const auto at = position(index);
+    if (at == count_ || entries_[at].index != index)
+    {
+        return Status::not_found();
+    }
+    auto* descriptor = memory_->frames().descriptor(entries_[at].frame);
+    if (!descriptor || descriptor->pins || descriptor->flags)
+    {
+        return Status::busy("file page is already in use");
+    }
+    return remove_at(at);
 }
 
 Status FilePageCache::mark_uptodate(u64 index)

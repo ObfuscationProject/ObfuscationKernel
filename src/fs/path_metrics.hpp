@@ -6,6 +6,7 @@ namespace ok::fs
 {
 struct PathMetrics
 {
+    unsigned page_lookups{}, page_probes{}, read_locks{}, staged_inodes{};
     unsigned walks{}, searches{}, crossings{}, sweeps{}, parents{}, operations{};
     unsigned clears{}, nodes{}, buffers{};
     unsigned duplicate_slots{}, description_slots{}, detached_slots{};

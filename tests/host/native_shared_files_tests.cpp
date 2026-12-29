@@ -396,6 +396,20 @@ void ownership_and_retry(Fixture& f)
 
 int main()
 {
+    test(
+        [](Fixture& f)
+        {
+            const auto file = f.file();
+            std::array<std::byte, page_size> data{};
+            data.back() = std::byte{73};
+            CHECK(f.store.write(file, 0, data).value() == page_size);
+            data.back() = {};
+            Work::reset();
+            CHECK(f.store.read(file, 0, data).value() == page_size && data.back() == std::byte{73});
+            CHECK(Work::holds == 1 && Work::entries == 1);
+            CHECK(f.store.release_description(file));
+        }
+    );
     test(ownership_and_retry);
     test<Store<1024, 32>>(fragmented_growth);
     test<Store<512, 16>>(allocation_boundaries);

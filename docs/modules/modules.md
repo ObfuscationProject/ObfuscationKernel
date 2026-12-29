@@ -122,6 +122,13 @@ relocatable objects placed, relocated and initialized at run time, with
 dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
+## Pending storage changes
+
+The [block I/O slice](../qualification/ASTRA_4_BLOCKIO.md) changes the
+`BlockDevice` and `Node` virtual tables, block session storage, and
+ext4 and FAT provider layouts. Include these in the coordinated ABI
+change at merge. Rebuild every consumer against the matching SDK.
+
 ## Pending window service changes
 
 The window UAPI has one version, 3, with 56-byte events. Rebuild every

@@ -284,6 +284,29 @@ int main(int argc, char** argv)
     CHECK(mount);
     auto* root = volume.root();
     const std::string_view mode = argc == 3 ? argv[2] : "";
+    if (mode == "ahead")
+    {
+        auto* file = root->create_child_retained("stream", {}).value();
+        std::array<std::byte, 3 * size> data{};
+        data[2 * size] = std::byte{63};
+        CHECK(file && file->write(0, data) && file->sync());
+        auto* cache = file->page_cache();
+        CHECK(cache && cache->evict_clean() && !cache->lookup(2));
+        Fixture fixture;
+        auto& r = fixture.resources;
+        const auto first = native::native_mmap(r, 0, 2 * size, 1, posix::map_SHARED, 3, 0, file, 0, {}, false);
+        CHECK(first && cache->lookup(2) && cache->accounting().uptodate == 3);
+        const auto last = native::native_mmap(r, 0, size, 1, posix::map_SHARED, 3, 2 * size, file, 0, {}, false);
+        CHECK(last);
+        auto* page = mock::page(r.native_space, last.value());
+        CHECK(page && *reinterpret_cast<std::byte*>(page->physical_address) == std::byte{63});
+        native::release_address_space(r);
+        native::drain_mapped_files();
+        CHECK(file->release() && vfs.detach(mount.value()) && volume.freeze_clean());
+        CHECK(!smp::lock_violation_count(smp::current_cpu()) && !std::fclose(device.image));
+        std::puts("PASS sequential shared mapping fills read ahead on a single-request disk");
+        return 0;
+    }
     if (mode == "nodes")
     {
         const fs::ResolveContext ordinary{.credentials = {1000, 1000}, .check_search = true};

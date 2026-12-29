@@ -298,6 +298,17 @@ public:
     Result<Node*> lookup_child_retained(std::string_view child) override;
     Result<FileBuffer> read(usize offset, usize count) const override;
     Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
+
+    Result<usize> read_positioned(usize offset, std::span<std::byte> out) const override
+    {
+        return out.empty() ? Node::read_positioned(offset, out) : read_chunk(offset, out);
+    }
+
+    [[nodiscard]] bool reuse_lookup_metadata() const override
+    {
+        return true;
+    }
+
     Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
@@ -451,6 +462,8 @@ private:
     FixedString<name_capacity> name_{};
     // Durable write-back: this node's file pages; dirty until written home.
     FilePageCache cache_{};
+    u32 last_page_{~u32{0}};
+    u8 ahead_{};
     bool cache_dirty_{false};
     bool reserved_{};
     Ext4Node* hash_next_{};
@@ -639,7 +652,7 @@ private:
     Result<Inode> inode(u32 ino, FileAttributes* times = nullptr) const;
     Status save_inode(u32 ino, const Inode& data);
     // A nonzero owner verifies extent block checksums with its inode seed.
-    Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0, bool writing = false) const;
+    Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0, bool writing = false, u32* run = nullptr) const;
     Status append(Inode& inode, u32 logical, u32 physical);
 
     // Durable profile (src/fs/ext4_journal.cpp, ext4_extent_tree.cpp, ext4_htree.cpp).
@@ -683,7 +696,7 @@ private:
         bool submitted{}, retired{};
         Status status{};
 
-        bool poll(driver::BlockSubmission& device);
+        bool poll(Ext4FileSystem& mount);
     };
 
     struct HomeBitmap
@@ -700,7 +713,10 @@ private:
         Submission request{};
         WritebackCursor cursor{};
         HomeBitmap bitmap{};
-        Block data{};
+        block::Batch batch{};
+        std::array<std::byte, block::Batch::capacity * 4096> data{};
+        std::array<u64, block::Batch::capacity> completed{};
+        usize pages{}, blocks{};
         u32 head{};
         u32 truncate_ino{};
         usize home{}, count{};
@@ -709,6 +725,9 @@ private:
     } checkpoint_{};
 
     driver::BlockSubmission* submission_{};
+    driver::BlockQueue* queue_{};
+    driver::BlockLimits limits_{};
+    Status complete_writeback(bool ordered);
     Status prepare_journal();
     Status start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce);
     void bind_checkpoint(SyncTicket& ticket);
@@ -737,7 +756,8 @@ private:
     }
 
     Status cache_bind(memory::MemoryManager* memory, u32 pages);
-    Result<memory::PhysicalFrame> cache_page(Ext4Node& node, u32 ino, const Inode& inode, u64 index, bool fill);
+    Result<memory::PhysicalFrame> cache_page(Ext4Node& node, u32 ino, const Inode& inode, u64 index, usize ahead = 0);
+    Status fill_run(Ext4Node& node, u64 index, std::byte* first, u32 physical, usize pages);
     Status cache_read(Ext4Node& node, u32 ino, const Inode& inode, usize offset, std::span<std::byte> out);
     Status cache_write(
         Ext4Node& node,
@@ -943,6 +963,8 @@ private:
     static constexpr usize operation_reserve = 40;
     std::array<u32, transaction_capacity> transaction_blocks_{};
     std::array<Block, transaction_capacity> transaction_data_{};
+    // Only this inode in a staged table block was sealed by save_inode.
+    std::array<u32, transaction_capacity> sealed_inode_{};
     usize transaction_count_{0};
     // Undo of the running operation inside a batch: images of batch blocks
     // before the operation first changed them, and the batch size before it.

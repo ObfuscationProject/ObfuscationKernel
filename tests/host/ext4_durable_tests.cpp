@@ -796,6 +796,8 @@ std::string read_all(fs::Node& node)
     return out;
 }
 
+#include "ext4_queued_io.hpp"
+
 std::vector<std::string> names(fs::Node& directory)
 {
     std::vector<std::string> out;
@@ -2337,6 +2339,11 @@ int main(int argc, char** argv)
     {
         CHECK(argc == 5);
         return commit_cuts(argv[1], argv[3], static_cast<usize>(std::atoi(argv[4])));
+    }
+    if (mode == "queued")
+    {
+        queued_io(load(argv[1]));
+        return 0;
     }
     if (mode == "automatic")
     {
