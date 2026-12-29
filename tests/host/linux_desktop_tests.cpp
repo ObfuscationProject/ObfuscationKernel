@@ -31,6 +31,7 @@ namespace lu = ok::abi::linux_user;
 namespace mock
 {
 alignas(16) std::array<std::byte, 16384> memory{};
+uptr fault_output{};
 u64 now = 3000000042;
 void (*clock_read)(){}; // Runs once, at the next read of the clock.
 u64 advance{};
@@ -164,7 +165,7 @@ Status copy_from_user(const AddressSpace& space, void* out, uptr address, usize 
 
 Status copy_to_user(const AddressSpace& space, uptr address, const void* in, usize size)
 {
-    if (!user_range(space, address, size, true))
+    if (address == mock::fault_output || !user_range(space, address, size, true))
     {
         return Status::fault();
     }
@@ -268,8 +269,16 @@ void put_event(usize offset, u32 events, u64 data)
 
 int main()
 {
+    // Give overflow wait links a fallible provider as in the kernel.
+    constexpr usize frame_count = 512;
+    alignas(4096) static std::array<std::byte, frame_count * 4096> ram{};
+    static memory::FrameMetadataStorage<frame_count> metadata;
+    static memory::FrameAllocator frames;
+    const memory::MemoryRegion map{reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable};
+    CHECK(frames.initialize({&map, 1}, 4096, metadata.bytes));
     static Kernel kernel;
     kernel_ptr = &kernel;
+    CHECK(kernel.scheduler().bind_process_frames(frames, frame_count));
     CHECK(kernel.boot({}));
     auto created = kernel.scheduler().create_user_process(
         "desktop-abi",
@@ -396,6 +405,119 @@ int main()
         "PASS hosted Linux epoll: create flags, ctl errors, level reports, layout, capacity, oneshot, park and resume, "
         "close purge"
     );
+
+    // Two parked owners hold the same original order. Resume the child first.
+    {
+        auto& scheduler = kernel.scheduler();
+        const auto alias = kernel.posix().duplicate(epfd);
+        CHECK(alias);
+        std::array<i32, 7> fds{};
+        for (usize i = 0; i < fds.size(); ++i)
+        {
+            fds[i] = linux_call(D::eventfd2, 0, D::nonblock);
+            put_event(0, D::epollin | (i == 5 ? D::epollexclusive : 0), i);
+            CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, fds[i], ua(0)) == 0);
+        }
+        const auto parent = pid;
+        const auto child = kernel.posix().fork(parent);
+        CHECK(child);
+        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1, -1) == 0 && !done);
+        scheduler.put_prev(0);
+        pid = child.value();
+        CHECK(kernel.posix().activate(pid));
+        scheduler.find(pid)->leader().native_active = true;
+        CHECK(linux_call(D::epoll_pwait, alias.value(), ua(1024), 1, -1) == 0 && !done);
+        scheduler.put_prev(0);
+        for (auto fd : fds)
+        {
+            CHECK(scheduler.eventfd_write(process->fd_table().entry(fd)->description, 1, false));
+        }
+        for (auto owner : {child.value(), parent})
+        {
+            pid = owner;
+            CHECK(kernel.posix().activate(pid));
+            scheduler.settle_wait_links(0);
+            auto& caller = *scheduler.find(pid);
+            bool complete = true;
+            CHECK(native::resume_owned_wait(kernel, caller, caller.leader(), complete) == 1 && complete);
+            CHECK(get<u64>(1028) == (owner == parent ? 1u : 0u));
+        }
+        CHECK(kernel.posix().exit(child.value(), 0));
+        CHECK(kernel.posix().wait(parent, child.value()).value() == 0);
+
+        const auto outer = linux_call(D::epoll_create1, 0);
+        put_event(0, D::epollin | D::epollet, 91);
+        CHECK(linux_call(D::epoll_ctl, outer, D::epoll_ctl_add, epfd, ua(0)) == 0);
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 1, 0) == 1);
+        usize next = 2;
+        for (auto capacity : {3u, 1u, 2u, 7u, 4u, 1u})
+        {
+            auto revision = scheduler.epoll_revision(epoll_id);
+            CHECK(linux_call(D::epoll_wait, capacity % 2 ? alias.value() : epfd, ua(1024), capacity, 0) == capacity);
+            for (usize j = 0; j < capacity; ++j)
+            {
+                CHECK(get<u64>(1028 + 12 * j) == next);
+                next = (next + 1) % fds.size();
+            }
+            CHECK((scheduler.epoll_revision(epoll_id) == revision) == (capacity == fds.size()));
+            CHECK(linux_call(D::epoll_wait, outer, ua(1024), 1, 0) == 0);
+        }
+        CHECK(kernel.posix().close(outer) && kernel.posix().close(alias.value()));
+        for (auto fd : fds)
+        {
+            CHECK(kernel.posix().close(fd));
+        }
+    }
+
+    // Continuous appends must not keep the rotation from wrapping.
+    {
+        auto control = [&](u32 op, i32 fd, u32 flags = 0)
+        { CHECK(kernel.scheduler().epoll_control(epoll_id, op, writer, fd, D::epollout | flags, fd)); };
+        auto one = [&](u64 expected)
+        { CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1, 0) == 1 && get<u64>(1028) == expected); };
+        for (i32 fd : {1, 2, 3, 4})
+        {
+            control(1, fd);
+        }
+        one(1);
+        control(2, 2);
+        control(1, 2);
+        for (i32 fd : {3, 4, 1, 2, 3, 4})
+        {
+            control(3, 1);
+            one(fd);
+            control(2, fd);
+            control(1, fd);
+        }
+        for (i32 fd : {1, 2, 3, 4})
+        {
+            control(2, fd);
+        }
+        control(1, 1);
+        control(1, 2, D::epolloneshot);
+        control(1, 3, D::epollet);
+        control(1, 4);
+        mock::fault_output = ua(1024);
+        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 3, 0) == -14);
+        mock::fault_output = ua(1048);
+        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 4, 0) == 2);
+        CHECK(get<u64>(1028) == 1 && get<u64>(1040) == 2);
+        mock::fault_output = 0;
+        one(3);
+        one(4);
+        one(1);
+        one(4);
+        control(3, 2, D::epolloneshot);
+        control(3, 3, D::epollet);
+        one(1);
+        one(2);
+        one(3);
+        for (i32 fd : {1, 2, 3, 4})
+        {
+            control(2, fd);
+        }
+    }
+    std::puts("PASS hosted epoll rotation across parked owners, dup, fork, nesting, edits and copy faults");
 
     // A batch boundary survives deletion of either side and reuse of both slots.
     for (bool reuse : {false, true})
@@ -712,6 +834,7 @@ int main()
         CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
         CHECK(get<u64>(1028) == static_cast<u64>(second) && wait(0) == 0);
         CHECK(native::page_pool.object_count() == pages);
+        CHECK(scheduler.read_pipe(late, {&data, 1}, true));
         const auto wrapper = linux_call(D::epoll_create1, 0);
         CHECK(wrapper >= 3 && scheduler.epoll_control(id(wrapper), 1, root, outer, D::epollin, outer));
         const auto collect = [](native::ChannelScan& scan)
@@ -729,7 +852,7 @@ int main()
             CHECK(native::page_pool.object_count() > pages + 1);
         }
         CHECK(native::page_pool.object_count() == pages);
-        // Leave only the poll object. Neither a failed stamp nor an arm may lose coverage.
+        // Leave only the poll object. Even an unlinked source must be seen.
         const auto held = native::page_pool.kernel_reserve_count() - pages - 1;
         const auto pressure = native::page_pool.allocate_object_run(held, 4096, false);
         CHECK(pressure);
@@ -738,14 +861,26 @@ int main()
             collect(scan);
             CHECK(scan.status.code() == StatusCode::no_memory && !scan.unwatched);
         }
-        CHECK(wait(0) == -12 && done);
-        CHECK(linux_call(D::epoll_wait, wrapper, ua(1024), 4, 0) == -12 && done);
+        CHECK(wait(0) == 0 && done);
+        CHECK(linux_call(D::epoll_wait, wrapper, ua(1024), 4, 0) == 0 && done);
+        CHECK(scheduler.write_pipe(early, {&byte, 1}, true));
+        CHECK(linux_call(D::epoll_wait, wrapper, ua(1024), 4, 0) == 1 && done);
+        CHECK(wait(0) == 1 && done && get<u64>(1028) == static_cast<u64>(first));
+        CHECK(wait(0) == 0 && done);
+        CHECK(scheduler.read_pipe(early, {&data, 1}, true));
         CHECK(kernel.posix().close(wrapper));
         CHECK(scheduler.epoll_control(root, 3, id(first), first, D::epollin, first));
         CHECK(scheduler.epoll_control(root, 3, id(second), second, D::epollin, second));
-        CHECK(scheduler.read_pipe(late, {&data, 1}, true));
-        CHECK(wait(-1) == -12 && done);
+        CHECK(wait(-1) == 0 && !done);
+        CHECK(scheduler.earliest_deadline() == mock::now + native::poll_retry_ns);
+        CHECK(scheduler.write_pipe(late, {&byte, 1}, true));
+        mock::now += native::poll_retry_ns;
+        std::array<u16, sched::max_processes> due{};
+        CHECK(scheduler.expire_deadlines(mock::now, due) == 0);
+        CHECK(process->state() != sched::ProcessState::blocked);
         process->leader().state = sched::ProcessState::running;
+        CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
+        CHECK(get<u64>(1028) == static_cast<u64>(second));
         CHECK(!process->leader().wait_registration.active() && !scheduler.wait_channels().claimed());
         CHECK(scheduler.open_description(root)->references == 1);
         CHECK(native::page_pool.release_object_run(pressure.value(), held));
@@ -783,7 +918,7 @@ int main()
     CHECK(linux_call(0, semaphore, ua(256), 8) == 8 && get<u64>(256) == 1);
     CHECK(linux_call(0, semaphore, ua(256), 8) == 8 && get<u64>(256) == 1);
     CHECK(linux_call(0, semaphore, ua(256), 8) == -11);
-    // A failed nested probe leaves the original ticket for the real wake.
+    // A quiet nested probe leaves the original ticket for the real wake.
     {
         auto& thread = process->leader();
         put_event(0, D::epollin, 1);
@@ -808,7 +943,7 @@ int main()
         CHECK(linux_call(0, efd, ua(256), 8) == 8);
         CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_del, efd) == 0);
     }
-    // After a consumed wake the final nested check needs one spare page.
+    // The final nested check must also work when links took the last page.
     for (bool fill_links : {false, true})
     {
         auto& scheduler = kernel.scheduler();
@@ -855,21 +990,42 @@ int main()
         {
             PagePressure pressure{1};
             const auto result = native::resume_owned_wait(kernel, *process, thread, complete);
-            if (fill_links)
-            {
-                CHECK(result == -12 && complete);
-                CHECK(get<u64>(1232) == 0 && get<u64>(1240) == 750'000'000);
-                CHECK(!thread.wait_registration.active() && links.claimed() == held.size());
-                thread.state = sched::ProcessState::running;
-            }
-            else
-            {
-                CHECK(result == 0 && !complete && thread.wait_registration.active());
-                CHECK(links.claimed() == 10); // Nine targets and the instance.
-            }
+            CHECK(result == 0 && !complete && thread.wait_registration.active());
+            CHECK(links.claimed() == (fill_links ? held.size() + 3 : 10));
         }
+        CHECK(scheduler.eventfd_write(target, 1, false));
+        thread.state = sched::ProcessState::running;
+        complete = true;
+        CHECK(native::resume_owned_wait(kernel, *process, thread, complete) == 1 && complete);
+        CHECK(get<u64>(1232) == 0 && get<u64>(1240) == 750'000'000);
+        CHECK(scheduler.eventfd_read(target, false).value() == 1);
         if (fill_links)
         {
+            CHECK(links.claimed() == held.size());
+            // Refuse both a shared link page and the scheduler's overflow page.
+            PagePressure pressure{1};
+            std::array<memory::PhysicalFrame, frame_count> taken{};
+            usize count = 0;
+            while (frames.free_frames())
+            {
+                auto frame = frames.allocate();
+                CHECK(frame);
+                taken[count++] = frame.value();
+            }
+            const auto refused = scheduler.unqueued_waits();
+            CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1, 3) == 0 && !done);
+            CHECK(scheduler.unqueued_waits() == refused + 1);
+            mock::now += 3'000'000;
+            CHECK(scheduler.earliest_deadline() == mock::now);
+            std::array<u16, sched::max_processes> due{};
+            CHECK(scheduler.expire_deadlines(mock::now, due) == 0);
+            thread.state = sched::ProcessState::running;
+            CHECK(native::resume_owned_wait(kernel, *process, thread, complete) == 0 && complete);
+            CHECK(links.claimed() == held.size());
+            while (count)
+            {
+                CHECK(frames.release(taken[--count]));
+            }
             CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_del, semaphore) == 0);
             for (auto id : held)
             {
@@ -878,11 +1034,6 @@ int main()
         }
         else
         {
-            CHECK(scheduler.eventfd_write(target, 1, false));
-            thread.state = sched::ProcessState::running;
-            complete = true;
-            CHECK(native::resume_owned_wait(kernel, *process, thread, complete) == 1 && complete);
-            CHECK(scheduler.eventfd_read(target, false).value() == 1);
             for (auto fd : extra)
             {
                 CHECK(kernel.posix().close(fd));
@@ -1542,6 +1693,65 @@ int main()
     std::puts(
         "PASS hosted Linux AF_UNIX blocking: flagged recvfrom parks on the stream, wakes on a write, DONTWAIT does not"
     );
+
+    // Even a failed snapshot or partial report reserve can reach a later batch.
+    {
+        auto& scheduler = kernel.scheduler();
+        scheduler.bind_pipe_pages(native::page_pool);
+        const auto instance = linux_call(D::epoll_create1, 0);
+        CHECK(instance >= 3);
+        const auto set = process->fd_table().entry(instance)->description;
+        const auto path = kernel.posix().open("/", posix::o_PATH);
+        CHECK(path);
+        const auto timer = linux_call(D::timerfd_create, 1, D::nonblock);
+        static const auto closing = linux_call(D::eventfd2, 0, D::nonblock);
+        CHECK(timer >= 3 && closing >= 3);
+        const auto counter = linux_call(D::eventfd2, 1, D::nonblock);
+        const auto id = process->fd_table().entry(counter)->description;
+        const auto timer_id = process->fd_table().entry(timer)->description;
+        // Inject POLLNVAL ahead of ready entries through the scheduler model.
+        CHECK(scheduler.epoll_control(set, 1, process->fd_table().entry(path.value())->description, 0, D::epollin, 0));
+        CHECK(scheduler.epoll_control(set, 1, timer_id, 1, D::epollin, 1));
+        for (i32 i = 2; i < 19; ++i)
+        {
+            const auto target = i == 8 ? process->fd_table().entry(closing)->description : id;
+            CHECK(scheduler.epoll_control(set, 1, target, i, i < 16 ? 0 : D::epollin, i));
+        }
+        // Close the next batch's first entry while sampling the timer.
+        mock::clock_read = [] { CHECK(kernel_ptr->posix().close(closing)); };
+        const auto pages = native::page_pool.object_count();
+        for (usize spare : {0, 1, 3, 4})
+        {
+            PagePressure pressure{spare};
+            for (u64 expected : {16, 17, 18})
+            {
+                CHECK(linux_call(D::epoll_wait, instance, ua(1024), 1, 0) == 1 && get<u64>(1028) == expected);
+            }
+            CHECK(scheduler.open_description(id)->references == 1);
+        }
+        CHECK(!mock::clock_read && native::page_pool.object_count() == pages);
+        CHECK(linux_call(0, counter, ua(256), 8) == 8);
+        {
+            PagePressure pressure{0};
+            CHECK(linux_call(D::epoll_wait, instance, ua(1024), 1, 0) == 0 && done);
+            CHECK(linux_call(D::epoll_wait, instance, ua(1024), 1, -1) == -12 && done);
+        }
+        {
+            PagePressure pressure{1};
+            CHECK(scheduler.timerfd_settime(timer_id, mock::now, mock::now + 1000, 0));
+            CHECK(linux_call(D::epoll_wait, instance, ua(1024), 1, -1) == 0 && !done);
+            mock::now += 1000;
+            CHECK(scheduler.earliest_deadline() == mock::now);
+            std::array<u16, sched::max_processes> due{};
+            CHECK(scheduler.expire_deadlines(mock::now, due) == 0);
+            process->leader().state = sched::ProcessState::running;
+            bool complete = true;
+            CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
+            CHECK(get<u64>(1028) == 1);
+        }
+        CHECK(kernel.posix().close(path.value()) && kernel.posix().close(timer));
+        CHECK(kernel.posix().close(counter) && kernel.posix().close(instance));
+    }
 
     native::release_process(kernel, pid);
     CHECK(kernel.scheduler().terminate_process(pid, 9));

@@ -78,6 +78,7 @@ struct EpollRegistration
     EpollRegistration *reverse{}, **back{}, *collision{}, **bucket{};
     u16 index{}, previous{}, next{};
     u64 order{};
+    u16 before{}, after{};
 };
 
 struct EpollCursor
@@ -85,6 +86,7 @@ struct EpollCursor
     u64 after{};
     u16 last{0xffff};
     bool more{};
+    bool delivery{}; // Inline batches of one locked wait.
 };
 
 struct EpollObject
@@ -106,6 +108,7 @@ struct EpollObject
     u32 retired{};  // Entries reported or closed: an owner's copy is stale, no new edge.
     usize count{};
     u16 head{none}, tail{none};
+    u16 first{none}, last{none}; // Delivery order, independent of inspection.
     u64 sequence{};
     std::array<Page*, (max_epoll_entries + width - 1) / width> pages{};
     std::array<EpollRegistration*, 64> buckets{};
@@ -209,6 +212,17 @@ struct EpollObject
             at(tail)->next = node.index;
         }
         tail = node.index;
+        node.before = last;
+        node.after = none;
+        if (last == none)
+        {
+            first = node.index;
+        }
+        else
+        {
+            at(last)->after = node.index;
+        }
+        last = node.index;
         ++count;
         return {};
     }
@@ -241,6 +255,22 @@ struct EpollObject
         {
             at(node.next)->previous = node.previous;
         }
+        if (node.before == none)
+        {
+            first = node.after;
+        }
+        else
+        {
+            at(node.before)->after = node.after;
+        }
+        if (node.after == none)
+        {
+            last = node.before;
+        }
+        else
+        {
+            at(node.after)->before = node.before;
+        }
         --count;
         auto*& page = pages[node.index / width];
         page->free |= 1u << (node.index % width);
@@ -249,6 +279,22 @@ struct EpollObject
             release_file_page(page->pool, page);
             page = nullptr;
         }
+    }
+
+    // Append the scanned prefix behind every registration still owed a turn.
+    void rotate(EpollRegistration& through)
+    {
+        if (through.after == none)
+        {
+            return;
+        }
+        at(last)->after = first;
+        at(first)->before = last;
+        first = through.after;
+        at(first)->before = none;
+        last = through.index;
+        through.after = none;
+        ++retired;
     }
 
     // What a parked owner compares its registrations with.

@@ -728,9 +728,9 @@ take the oldest thread within the fairness granule in logarithmic time.
 Steals consider only queued work and apply the destination's affinity rules.
 Each thread owns two channel entries in its control block. Additional
 poll watches borrow shared slots, then charged pages returned on owner
-unlink. Exhausting memory fails the wide poll with ENOMEM. A channel
-wake never needs a retry timer. Poll sources without a channel retain
-their periodic readiness check.
+unlink. Exhausting link storage fails a wide poll with ENOMEM.
+[Epoll waits](desktop-abi.md#page-pressure) keep partial links and use
+the same periodic readiness check as sources without a channel.
 
 Deadline service detaches up to 32 keys per lock hold and 256 per pass.
 It alternates due threads and timers, taking the oldest due entry in each

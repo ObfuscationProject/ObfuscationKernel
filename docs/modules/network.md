@@ -163,7 +163,8 @@ Layers:
   local MSS, independent of the peer and path send limits. Reads
   accumulate space until the smaller of one local MSS and half the
   buffer is free beyond the last advertised edge (RFC 9293
-  §3.8.6.2.2). Until then even an immediate ACK holds that edge fixed.
+  §3.8.6.2.2). Until then an immediate ACK holds that edge fixed,
+  subject to rounding down to a whole window unit.
   A blocking peek returns its contiguous prefix if the window stays
   closed. Reads request a standalone update when the old window is
   small or half a buffer has opened. An MTU decrease can reopen a
@@ -226,7 +227,7 @@ Layers:
   64 queued children per listener. An effective UID can hold 128 streams,
   128 connections and 16 listeners. The process descriptor limit remains
   64 including standard I/O, the listener and any other open files.
-  Each connection takes 16 KiB per direction on demand. TCP advertises
+  Each connection starts with 16 KiB per direction by default. TCP advertises
   a 1460-byte MSS for IPv4 and 1440 for IPv6 on a 1500-byte MTU.
   Active and passive opens derive the local MSS from the interface MTU
   less 40 bytes for IPv4 or 60 for IPv6. IPv6 follows changes to the
@@ -289,10 +290,66 @@ Layers:
   A valid late completion leaves the COMMIT count unchanged.
 
 Limits: no dual-stack (IPv4-mapped addresses are refused), no IPv6 flow
-labels or scope selection (one interface), no fragmentation, no forwarding. TCP sends a sliding window
-under NewReno congestion control, reassembles out-of-order segments and
-probes zero windows; it has no window scaling, timestamps or SACK. Design notes and evidence:
-[NET_CORE](../qualification/NET_CORE.md).
+labels or scope selection (one interface), no fragmentation, no forwarding.
+TCP sends a sliding window under NewReno congestion control, reassembles
+out-of-order segments and probes zero windows.
+See [NET_CORE](../qualification/NET_CORE.md) and
+[the TCP window models](../qualification/astra-tcpwin.md).
+
+## TCP buffers and wire options
+
+The native table allocates a control block and two separate rings from the
+kernel object allocator on active open or receipt of a listener's SYN.
+A ring can grow to 1 MiB. Ring storage is limited to 4 MiB per opening
+effective UID and 6 MiB for the table, including replacement allocations.
+The listener owns the charges for its children, including queued children.
+They stay with the connection through close until slot reclamation.
+The control blocks have their own table charge and connection count limits.
+
+TCP doubles the send ring on ACK progress when at least half the ring was
+queued and the congestion window reaches half its size. It doubles the
+receive ring when the application drains half a ring within a measured
+RTT (100 ms before a nonzero sample). Without scaling, automatic growth
+stops at 64 KiB. The old allocation stays live until the new one holds
+the retained data and all receive gaps at their original sequence offsets.
+Failed growth leaves the size and bytes intact. Automatic retries wait
+one second. Standalone transport models can still use fixed in-object rings.
+
+Linux `SO_SNDBUF` and `SO_RCVBUF` pin the selected direction to the
+requested payload capacity rounded up to 4 KiB pages, clamped to 4 KiB
+through 1 MiB. They do not include a bookkeeping multiplier. Before open,
+reads return the configured initial sizes. Listener changes apply to future
+SYNs. On a live stream getsockopt reports the current allocation, including
+automatic growth. A resize that would discard queued data or revoke
+receive credit fails. The native ABI still has no setsockopt call.
+
+TCP offers Window Scale and SACK-Permitted on SYN and answers each
+independently on SYN-ACK. The SYN and SYN-ACK fields always count bytes.
+With scaling negotiated, the native receive shift is four by default.
+A receive size pinned at or below 65,535 bytes before open selects
+shift zero for byte precision. The shift stays fixed even on a later
+resize. The peer's shift is capped at 14. The largest local advertisement
+is 1 MiB less 16 bytes. A receiver honors earlier credit after rounding
+down a later advertisement. An unscaled peer sees at most 65,535 bytes.
+
+The receive ring holds up to 16 disjoint ranges beyond the readable
+prefix. Each range occupies its actual position in the window. Overlaps
+count once. The advertised right edge already includes this space.
+ACKs report up to four merged SACK blocks in most-recent-first order.
+A full range table drops additional disjoint data for retransmission.
+SACK bytes share the segment's MTU budget with data.
+
+The sender tracks up to 32 SACK ranges within submitted data. It uses
+new reports to detect loss, estimate remaining data in flight and select
+holes for retransmission before the timeout. Only cumulative ACKs release
+send bytes. Timeout or entry to persist clears the reports. Without SACK,
+three duplicate ACKs and NewReno partial ACKs drive fast recovery.
+
+TCP retains the RFC 6298 RTT estimator and Karn's retransmission rule.
+It does not negotiate timestamps or provide PAWS. At 100 Mbit/s even
+a continuous payload takes over 343 seconds to reuse sequence numbers,
+longer than the 120-second maximum segment lifetime. Faster links that
+can wrap within that lifetime lack protection against old duplicates.
 
 ## Idle and packet work
 

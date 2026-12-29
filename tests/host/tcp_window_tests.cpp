@@ -1,4 +1,5 @@
 #include <ok/net/tcp_endpoints.hpp>
+#include "tcp_test_storage.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -49,12 +50,12 @@ struct Packet
     }
 };
 
-Packet peer(TcpFields fields, Bytes payload = {})
+Packet peer(TcpFields fields, Bytes payload = {}, Bytes options = {})
 {
     Packet p;
     fields.source_port = right.port;
     fields.destination_port = left.port;
-    auto n = build_tcp(p.bytes, right.address.ipv4(), left.address.ipv4(), 10, 64, fields, {}, payload);
+    auto n = build_tcp(p.bytes, right.address.ipv4(), left.address.ipv4(), 10, 64, fields, options, payload);
     CHECK(n);
     p.length = n.value();
     return p;
@@ -138,6 +139,415 @@ std::vector<Tcp> burst(C& c, u64 now, std::deque<Packet>& store)
         out.push_back(store.back().parsed());
     }
     return out;
+}
+
+void scaled_windows()
+{
+    constexpr std::array scale{std::byte{3}, std::byte{3}, std::byte{15}};
+    using Wide = Connection<4096, 131072, 536>;
+    Wide active;
+    CHECK(active.active_open(left, right, iss, 0));
+    auto syn = seen(take(active, 0));
+    CHECK(syn.fields.window == 65535 && syn.options.size() == 12);
+    CHECK(byte(syn.options, 7) == 3 && byte(syn.options, 9) == 4);
+    auto retry = seen(take(active, 1000));
+    CHECK(retry.fields.window == 65535 && std::equal(syn.options.begin(), syn.options.end(), retry.options.begin()));
+    input(active, peer({0, 0, irs, iss + 1, tcp_syn | tcp_ack, 321}, {}, scale), 1001);
+    CHECK(active.snapshot().peer_window == 321);
+    auto final = seen(take(active, 1001));
+    CHECK(final.fields.window == 8192 && final.options.empty());
+    input(active, ack(iss + 1, 65535), 1002);
+    CHECK(active.snapshot().peer_window == (65535u << 14));
+    input(active, ack(iss + 1, 0), 1003);
+    CHECK(!active.snapshot().peer_window);
+    CHECK(active.write(pattern(1)) && !next(active, 1003));
+    auto probe = seen(take(active, active.snapshot().retransmit_deadline));
+    CHECK(probe.payload.size() == 1 && probe.fields.window == 8192);
+
+    Wide passive;
+    CHECK(passive.passive_open(left, iss, 0));
+    constexpr std::array zero_shift{std::byte{3}, std::byte{3}, std::byte{0}};
+    input(passive, peer({0, 0, irs, 0, tcp_syn, 4096}, {}, zero_shift), 0);
+    auto response = seen(take(passive, 0));
+    CHECK(response.fields.window == 65535 && response.options.size() == 8);
+    CHECK(byte(response.options, 5) == 3 && byte(response.options, 7) == 4);
+    input(passive, ack(iss + 1, 300), 10);
+    CHECK(passive.snapshot().peer_window == 300 && passive.snapshot().receive_window == 131072);
+    input(passive, peer({0, 0, irs, iss + 1, tcp_ack, 300}), 10);
+    CHECK(seen(take(passive, 10)).fields.window == 8192);
+    input(passive, peer({0, 0, irs + 1, iss + 1, tcp_ack, 300}, pattern(1), scale), 11);
+    CHECK(seen(take(passive, 11)).fields.window == 8191 && passive.snapshot().peer_window == 300);
+    // A rounded-down ACK still admits the final byte of the previous offer.
+    input(passive, peer({0, 0, irs + 2, iss + 1, tcp_ack, 300}, pattern(15)), 12);
+    CHECK(seen(take(passive, 12)).fields.window == 8191);
+    input(passive, peer({0, 0, irs + 17, iss + 1, tcp_ack, 300}, pattern(1)), 13);
+    CHECK(seen(take(passive, 13)).fields.window == 8190);
+    input(passive, peer({0, 0, irs + 131072, iss + 1, tcp_ack, 300}, pattern(1)), 14);
+    CHECK(passive.snapshot().out_of_order == 1);
+
+    Wide plain;
+    CHECK(plain.passive_open(left, iss, 0));
+    input(plain, peer({0, 0, irs, 0, tcp_syn, 60000}), 0);
+    auto legacy = seen(take(plain, 0));
+    CHECK(legacy.options.size() == 4 && legacy.fields.window == 65535);
+    input(plain, ack(iss + 1), 1);
+    input(plain, peer({0, 0, irs + 8, iss + 1, tcp_ack, 60000}, pattern(1), scale), 2);
+    auto unscaled = seen(take(plain, 2));
+    CHECK(unscaled.options.empty() && unscaled.fields.window == 65535 && plain.snapshot().peer_window == 60000);
+}
+
+constexpr std::array sack_permitted{std::byte{4}, std::byte{2}};
+
+void sack_reports()
+{
+    constexpr u32 base = 0xffffff00;
+    Connection<8192, 8192, 1460> c;
+    CHECK(c.passive_open(left, iss, 0));
+    input(c, peer({0, 0, base - 1, 0, tcp_syn, 8192}, {}, sack_permitted), 0);
+    auto response = seen(take(c, 0));
+    CHECK(response.options.size() == 8 && byte(response.options, 4) == 4 && byte(response.options, 5) == 2);
+    const auto data = pattern(10000);
+    const auto push = [&](u32 offset, usize length)
+    { input(c, peer({0, 0, base + offset, iss + 1, tcp_ack, 8192}, Bytes{data}.subspan(offset, length)), 1); };
+    push(0, 0);
+    for (u32 offset : {200, 500, 800, 1100, 1400, 500})
+    {
+        push(offset, 100);
+        const auto report = seen(take(c, 1));
+        CHECK(report.fields.acknowledgment == base && byte(report.options, 2) == 5);
+        CHECK(tcp_detail::be32(report.options, 4) == base + offset);
+        CHECK(tcp_detail::be32(report.options, 8) == base + offset + 100);
+    }
+    CHECK(c.snapshot().out_of_order == 500 && !c.snapshot().receive_buffered);
+    push(300, 200);
+    const auto merged = seen(take(c, 1));
+    CHECK(merged.options.size() == 36 && byte(merged.options, 3) == 34);
+    CHECK(tcp_detail::be32(merged.options, 4) == base + 200 && tcp_detail::be32(merged.options, 8) == base + 600);
+    CHECK(c.snapshot().out_of_order == 700);
+    push(8150, 100);
+    CHECK(c.snapshot().out_of_order == 742);
+    CHECK(c.write(data).value() == 8192);
+    const auto combined = seen(take(c, 1));
+    CHECK(combined.options.size() == 36 && combined.payload.size() == 500);
+    CHECK(tcp_detail::be32(combined.options, 8) == base + 8192);
+    for (u32 at = 0; at < 8192; at += 1024)
+    {
+        push(at, 1024);
+    }
+    CHECK(!c.snapshot().out_of_order && c.snapshot().receive_buffered == 8192);
+    CHECK(seen(take(c, 1)).options.empty());
+    std::array<std::byte, 8192> result{};
+    CHECK(c.read(result).value() == result.size() && std::equal(result.begin(), result.end(), data.begin()));
+}
+
+void selective_recovery()
+{
+    constexpr u32 base = 0xffffff00;
+    for (bool timeout : {false, true})
+    {
+        Connection<4096, 4096, 100> c;
+        CHECK(c.active_open(left, right, base - 401, 0));
+        take(c, 0);
+        input(c, peer({0, 0, irs, base - 400, tcp_syn | tcp_ack, 5000}, {}, sack_permitted), 1);
+        take(c, 1);
+        const auto data = pattern(1200);
+        CHECK(c.write(data).value() == data.size());
+        std::deque<Packet> packets;
+        CHECK(burst(c, 1, packets).size() == 4);
+        for (u32 i : {3, 2, 1, 0})
+        {
+            input(c, ack(base - 100 * i, 5000), 2);
+        }
+        CHECK(burst(c, 2, packets).size() == 8);
+        std::array<std::byte, 18> blocks{std::byte{5}, std::byte{18}};
+        auto set = [&](usize i, u32 start, u32 end)
+        {
+            tcp_detail::be32(blocks, 2 + i * 8, base + start);
+            tcp_detail::be32(blocks, 6 + i * 8, base + end);
+        };
+        const auto report = [&] { input(c, peer({0, 0, irs + 1, base, tcp_ack, 4500}, {}, blocks), 3); };
+        set(0, 100, 200);
+        set(1, 300, 801);
+        for (usize i = 0; i < 4; ++i)
+        {
+            report();
+        }
+        CHECK(!c.snapshot().recovering && c.snapshot().duplicate_acks == 1 && !next(c, 3));
+        set(1, 300, 800);
+        report();
+        CHECK(c.snapshot().recovering && c.snapshot().send_buffered == 800);
+        Packet refused;
+        auto offer = c.prepare(refused.bytes, 3);
+        CHECK(offer && offer.value() && c.complete_transmit(offer.value()->token, false, 3));
+        for (u32 hole : {0, 200})
+        {
+            auto retry = seen(take(c, 3));
+            CHECK(retry.fields.sequence == base + hole && retry.payload.size() == 100);
+            CHECK(std::equal(retry.payload.begin(), retry.payload.end(), data.begin() + 400 + hole));
+        }
+        CHECK(!next(c, 3) && c.snapshot().in_flight == 800);
+        if (timeout)
+        {
+            const auto deadline = c.snapshot().retransmit_deadline;
+            CHECK(seen(take(c, deadline)).fields.sequence == base);
+            input(c, ack(base + 100, 4500), deadline + 1);
+            CHECK(seen(take(c, deadline + 1)).fields.sequence == base + 100);
+        }
+        else
+        {
+            input(c, ack(base + 200, 4500), 4);
+            CHECK(!next(c, 4) && c.snapshot().send_buffered == 600);
+            input(c, ack(base + 800, 4500), 5);
+            CHECK(!c.snapshot().recovering && !c.snapshot().flight && !c.snapshot().send_buffered);
+        }
+    }
+}
+
+void listener_buffers()
+{
+    using namespace ok::net;
+    NativeTcpStreamService service{TableIdentity{94}};
+    HostedTcpStorage storage{service};
+    auto& table = service.endpoints();
+    auto create = [&](u32 uid)
+    {
+        auto stream = service.open(Family::ipv4, uid);
+        CHECK(stream);
+        TcpSocketOptions options{};
+        options.reuse_port = options.keep_alive = true;
+        CHECK(service.set_options(stream.value(), options));
+        return stream.value();
+    };
+    const auto first = create(8), second = create(8);
+    CHECK(service.bind(first, left) && service.bind(second, left));
+    CHECK(!service.bind(create(9), left));
+    CHECK(service.set_buffer(first, false, 4096));
+    CHECK(service.listen(first, 3) && service.listen(second, 3));
+    CHECK(service.set_buffer(second, false, 131072));
+    CHECK(service.set_buffer(second, true, 32768));
+    const auto source = [](Endpoint, Endpoint) -> Result<u32> { return 4000; };
+    for (u16 i = 0; i < 3; ++i)
+    {
+        const u16 port = right.port + i;
+        const auto deliver = [&](u8 flags, Bytes options)
+        {
+            Packet p;
+            auto n = build_tcp(
+                p.bytes,
+                right.address.ipv4(),
+                left.address.ipv4(),
+                10,
+                64,
+                {port, left.port, flags == tcp_syn ? 500u : 501u, flags == tcp_syn ? 0u : 4001u, flags, 1234},
+                options,
+                {}
+            );
+            CHECK(n);
+            p.length = n.value();
+            auto result = table.ingest(p.view(), 1, source);
+            CHECK(result && result.value().matched && !result.value().dropped);
+            return result.value().allocated;
+        };
+        constexpr std::array extensions{std::byte{3}, std::byte{3}, std::byte{7}, std::byte{4}, std::byte{2}};
+        CHECK(deliver(tcp_syn, extensions));
+        Packet p;
+        auto plan = table.prepare(p.bytes, 1);
+        CHECK(plan && plan.value());
+        p.length = plan.value()->length;
+        CHECK(table.complete(plan.value()->ticket, true, 1));
+        auto reply = p.parsed();
+        CHECK(reply.fields.destination_port == port && reply.options.size() == 12);
+        CHECK(byte(reply.options, 9) == (i == 1 ? 4 : 0));
+        CHECK(reply.fields.window == (i == 1 ? 65535 : i == 0 ? 4096 : 8192));
+        CHECK(!deliver(tcp_ack, {}));
+        if (!i)
+        {
+            CHECK(service.set_buffer(first, false, 8192));
+        }
+    }
+    CHECK(service.readiness(first).value().accept_count == 2 && service.readiness(second).value().accept_count == 1);
+    for (u16 i = 0; i < 3; ++i)
+    {
+        auto child = service.accept(i == 1 ? second : first);
+        CHECK(child && service.snapshot(child.value()).value().options.keep_alive);
+        CHECK(service.buffer_size(child.value(), false).value() == (i == 1 ? 131072u : i == 0 ? 4096u : 8192u));
+        CHECK(service.buffer_size(child.value(), true).value() == (i == 1 ? 32768u : 16384u));
+        const auto endpoint = *service.snapshot(child.value()).value().endpoint;
+        CHECK(table.state(endpoint).value().transport.peer_window == 1234u << 7);
+    }
+}
+
+void buffer_pressure()
+{
+    struct Allocator : HostedTcpStorage::Allocator
+    {
+        usize calls{}, live{}, fail{3};
+
+        Result<void*> allocate(usize size, memory::ChargeAccount& account)
+        {
+            if (++calls == fail)
+            {
+                return Status::no_memory();
+            }
+            auto block = HostedTcpStorage::Allocator::allocate(size, account);
+            live += block ? size : 0;
+            return block;
+        }
+
+        Status release(void* ptr, usize size, memory::ChargeAccount& account)
+        {
+            live -= size;
+            return HostedTcpStorage::Allocator::release(ptr, size, account);
+        }
+    } storage;
+
+    {
+        ok::net::NativeTcpStreamService service{TableIdentity{84}};
+        auto& table = service.endpoints();
+        CHECK(table.attach_storage(storage));
+        auto socket = service.open(ok::net::Family::ipv4, 123);
+        CHECK(socket && service.bind(socket.value(), left));
+        const auto stream = socket.value();
+        CHECK(!service.connect(stream, right, iss, 0));
+        CHECK(!storage.live && !table.pools().connections);
+        CHECK(service.connect(stream, right, iss, 0));
+        const auto handle = *service.snapshot(stream).value().endpoint;
+        auto state = [&] { return table.state(handle).value().transport; };
+        auto send = [&]
+        {
+            Packet p;
+            auto plan = table.prepare(p.bytes, table.now());
+            CHECK(plan && plan.value());
+            p.length = plan.value()->length;
+            CHECK(table.complete(plan.value()->ticket, true, table.now()));
+            return seen(p);
+        };
+        auto receive = [&](const Packet& p)
+        {
+            auto source = [](Endpoint, Endpoint) -> Result<u32> { return 700; };
+            auto result = table.ingest(p.view(), table.now() + 1, source);
+            CHECK(result && result.value().matched && !result.value().dropped);
+        };
+        CHECK(send().fields.window == 16384);
+        const std::array extensions{
+            std::byte{2},
+            std::byte{4},
+            std::byte{5},
+            std::byte{180},
+            std::byte{3},
+            std::byte{3},
+            std::byte{5},
+            std::byte{4},
+            std::byte{2}
+        };
+        receive(peer({0, 0, irs, iss + 1, tcp_syn | tcp_ack, 6000}, {}, extensions));
+        CHECK(send().fields.window == 1024 && state().peer_window == 6000);
+        const auto data = pattern(32768);
+        CHECK(service.write(stream, data).value() == 16384);
+        for (usize i = 0; i < 3; ++i)
+        {
+            CHECK(send().payload.size() == 1460);
+        }
+        receive(ack(iss + 1 + 4380, 65535));
+        CHECK(send().payload.size() == 1460 && send().payload.size() == 1460);
+        receive(ack(iss + 1 + 7300, 65535));
+        CHECK(send().payload.size() == 1460);
+        const auto initial = storage.live;
+        storage.fail = storage.calls + 1;
+        receive(ack(iss + 1 + 8760, 65535));
+        CHECK(storage.calls == storage.fail && storage.live == initial && state().send_capacity == 16384);
+        CHECK(state().peer_window == 2097120 && service.readiness(stream).value().writable_bytes == 8760);
+        CHECK(service.write(stream, Bytes{data}.subspan(16384)).value() == 8760);
+        CHECK(!service.set_buffer(stream, true, 4096));
+        storage.fail = storage.calls + 1;
+        CHECK(!service.set_buffer(stream, true, 65536));
+        CHECK(storage.live == initial && state().send_capacity == 16384);
+        CHECK(service.set_buffer(stream, true, 65536));
+        CHECK(service.buffer_size(stream, true).value() == 65536);
+        for (usize offset = 8760; offset < 16384 + 8760;)
+        {
+            auto packet = send();
+            CHECK(packet.fields.sequence == iss + 1 + offset);
+            CHECK(std::equal(packet.payload.begin(), packet.payload.end(), data.begin() + offset));
+            offset += packet.payload.size();
+            receive(ack(iss + 1 + offset));
+        }
+        receive(ack(iss + 1 + 16384 + 8760));
+        CHECK(service.set_buffer(stream, true, 1));
+        CHECK(service.readiness(stream).value().writable_bytes == 4096);
+        const auto push = [&](u32 offset, usize length)
+        {
+            receive(peer(
+                {0, 0, irs + 1 + offset, iss + 1 + 16384 + 8760, tcp_ack, 2000},
+                Bytes{data}.subspan(offset, length)
+            ));
+        };
+        for (u32 i = 0; i < 10; ++i)
+        {
+            push(i * 1100, 1100);
+        }
+        send();
+        std::array<std::byte, 17000> out{};
+        storage.fail = storage.calls + 1;
+        CHECK(service.read(stream, std::span{out}.first(10000)).value() == 10000);
+        CHECK(storage.calls == storage.fail && state().receive_capacity == 16384);
+        send();
+        push(16000, 1000);
+        CHECK(state().out_of_order == 1000 && state().receive_buffered == 1000);
+        storage.fail = storage.calls + 1;
+        CHECK(!service.set_buffer(stream, false, 131072));
+        CHECK(state().receive_capacity == 16384 && !service.set_buffer(stream, false, 4096));
+        CHECK(service.set_buffer(stream, false, 131072));
+        auto report = send();
+        CHECK(report.fields.window == (131072 - 1000) / 16 && tcp_detail::be32(report.options, 4) == irs + 16001);
+        for (u32 offset = 11000; offset < 16000; offset += 1250)
+        {
+            push(offset, 1250);
+        }
+        CHECK(state().out_of_order == 0 && state().receive_buffered == 7000);
+        CHECK(service.read(stream, std::span{out}.subspan(10000)).value() == 7000);
+        CHECK(std::equal(out.begin(), out.end(), data.begin()));
+    }
+    CHECK(!storage.live);
+
+    // A replacement must own both rings before an orphan loses its slot.
+    {
+        EndpointTable<3, 1, 1, 4096, 4096, 536, 0> table{{85}};
+        CHECK(table.attach_storage(storage));
+        constexpr BufferSizes large{buffer_limit, buffer_limit};
+        auto original = table.connect(left, right, iss, 0, 7, large);
+        const auto original_bytes = storage.live;
+        CHECK(original);
+        const auto transmit = [&]
+        {
+            Packet p;
+            auto plan = table.prepare(p.bytes, table.now());
+            CHECK(plan && plan.value() && table.complete(plan.value()->ticket, true, table.now()));
+        };
+        auto source = [](Endpoint, Endpoint) -> Result<u32> { return 700; };
+        transmit();
+        CHECK(table.ingest(peer({0, 0, irs, iss + 1, tcp_syn | tcp_ack, 4096}).view(), 1, source));
+        transmit();
+        CHECK(table.release(original.value(), 2));
+        transmit();
+        CHECK(table.ingest(ack(iss + 2).view(), 3, source));
+        CHECK(table.pools().retiring == 1);
+        CHECK(table.connect({left.address, 32002}, right, iss, 3, 8, large));
+        CHECK(table.connect({left.address, 32003}, right, iss, 3, 8));
+        const Endpoint other{left.address, 32004};
+        const auto charged = storage.live;
+        CHECK(!table.connect(other, right, iss, 3, 8, large));
+        storage.fail = storage.calls + 2;
+        CHECK(!table.connect(other, right, iss, 3, 9));
+        CHECK(storage.calls == storage.fail && storage.live == charged);
+        CHECK(table.pools().retiring == 1 && table.local_reserved(left).value());
+        auto reused = table.connect(other, right, iss, 3, 9, large);
+        CHECK(reused && reused.value().generation != original.value().generation);
+        CHECK(storage.calls == storage.fail && !table.local_reserved(left).value());
+        CHECK(table.release(reused.value(), 3) && table.status());
+        CHECK(storage.live == charged - original_bytes);
+    }
+    CHECK(!storage.live);
 }
 
 void wrapped_copy()
@@ -428,20 +838,20 @@ void reassembly()
     const auto many = pattern(4000, 11);
     const auto piece = [&](usize at)
     { return peer({0, 0, irs + 1 + static_cast<u32>(at), iss + 1, tcp_ack, 60000}, Bytes{many.data() + at, 100}); };
-    for (usize i = 1; i <= 6; ++i)
+    for (usize i = 1; i <= d.max_out_of_order + 2; ++i)
     {
         input(d, piece(i * 200), 300);
         take(d, 300);
     }
-    CHECK(d.snapshot().out_of_order == 400 && d.snapshot().receive_buffered == 0);
-    input(d, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, Bytes{many.data(), 1300}), 301);
-    take(d, 301);
-    CHECK(
-        d.snapshot().receive_next == irs + 1 + 1300 && d.snapshot().receive_buffered == 1300
-        && d.snapshot().out_of_order == 0
-    );
-    std::vector<std::byte> got(1300);
-    CHECK(d.read(got).value() == 1300 && std::equal(got.begin(), got.end(), many.begin()));
+    CHECK(d.snapshot().out_of_order == d.max_out_of_order * 100 && d.snapshot().receive_buffered == 0);
+    for (usize at = 0; at < many.size(); at += 100)
+    {
+        input(d, piece(at), 301);
+        take(d, 301);
+    }
+    CHECK(d.snapshot().receive_next == irs + 1 + many.size() && d.snapshot().out_of_order == 0);
+    std::vector<std::byte> got(many.size());
+    CHECK(d.read(got).value() == many.size() && got == many);
 }
 
 void simultaneous_probes()
@@ -673,7 +1083,7 @@ void ipv6_endpoints()
     CHECK(plan && plan.value());
     request.length = plan.value()->length;
     auto offer = tcp<Ipv6Family>(ipv6(request.view()).value());
-    CHECK(offer && offer.value().options.size() == 4 && be16(offer.value().options, 2) == 1220);
+    CHECK(offer && offer.value().options.size() == 12 && be16(offer.value().options, 2) == 1220);
     CHECK(small.complete_transmit(plan.value()->token, true, 0));
 
     Connection<> mixed;
@@ -1349,8 +1759,119 @@ void route_failure()
     CHECK(seen(take(c, 1104)).fields.acknowledgment == irs + 2);
 }
 
+// Full duplex FIFO, 25 ms propagation each way, 100 Mbit/s including IP headers.
+void delayed_path()
+{
+    using ok::net::NativeTcpStreamService;
+    NativeTcpStreamService service{TableIdentity{83}};
+    HostedTcpStorage storage{service};
+    auto listener = service.open();
+    auto client = service.open();
+    CHECK(listener && client);
+    CHECK(service.bind(listener.value(), right));
+    CHECK(service.listen(listener.value(), 1));
+    CHECK(service.bind(client.value(), left));
+    CHECK(service.connect(client.value(), right, 0xffff0000, 0));
+    auto& table = service.endpoints();
+    auto source = [](Endpoint, Endpoint) -> Result<u32> { return 300; };
+
+    struct Delivery
+    {
+        Packet packet{};
+        u64 due{};
+    };
+
+    std::deque<Delivery> link[2];
+    u64 free_at[2]{};
+    std::optional<ok::net::TcpStreamHandle> child;
+    const auto bytes = pattern(65536);
+    std::array<std::byte, 4096> output{};
+    usize sent{}, received{}, warm{};
+    constexpr u64 ms = 1000000;
+    for (u64 at = 0; at < 10000 * ms;)
+    {
+        const u64 now = at / ms;
+        for (auto& queue : link)
+        {
+            if (!queue.empty() && queue.front().due == at)
+            {
+                auto result = table.ingest(queue.front().packet.view(), now, source);
+                CHECK(result && result.value().matched && !result.value().dropped);
+                queue.pop_front();
+            }
+        }
+        if (!child && service.readiness(listener.value()).value().accept_count)
+        {
+            auto accepted = service.accept(listener.value());
+            CHECK(accepted);
+            child = accepted.value();
+        }
+        if (child)
+        {
+            while (service.readiness(*child).value().readable_bytes)
+            {
+                auto n = service.read(*child, output);
+                CHECK(n && n.value());
+                for (usize i = 0; i < n.value(); ++i)
+                {
+                    CHECK(output[i] == bytes[(received + i) % bytes.size()]);
+                }
+                received += n.value();
+            }
+        }
+        while (service.readiness(client.value()).value().writable_bytes)
+        {
+            auto n = service.write(client.value(), Bytes{bytes}.subspan(sent % bytes.size()));
+            CHECK(n && n.value());
+            sent += n.value();
+        }
+        for (;;)
+        {
+            Packet p;
+            auto result = table.prepare(p.bytes, now);
+            CHECK(result);
+            if (!result.value())
+            {
+                break;
+            }
+            p.length = result.value()->length;
+            CHECK(table.complete(result.value()->ticket, true, now));
+            const usize dir = p.parsed().fields.source_port == left.port ? 0 : 1;
+            free_at[dir] = std::max(at, free_at[dir]) + p.length * 80;
+            link[dir].push_back({p, free_at[dir] + 25 * ms});
+        }
+        if (now < 2000)
+        {
+            warm = received;
+        }
+        at = (now + 1) * ms;
+        for (const auto& queue : link)
+        {
+            if (!queue.empty())
+            {
+                at = std::min(at, queue.front().due);
+            }
+        }
+    }
+    std::printf(
+        "TCP path 50 ms 100 Mbit/s: %zu bytes in 8 s after 2 s warmup, %.3f Mbit/s, service %zu bytes\n",
+        received - warm,
+        (received - warm) / 1e6,
+        sizeof(service)
+    );
+    CHECK(received - warm > 85000000);
+    CHECK(service.buffer_size(client.value(), true).value() == buffer_limit);
+    CHECK(child && service.buffer_size(*child, false).value() == buffer_limit);
+}
+
 int main()
 {
+    listener_buffers();
+    buffer_pressure();
+    scaled_windows();
+    sack_reports();
+    selective_recovery();
+    delayed_path();
     persist_recovery();
     probe_window();
     route_failure();

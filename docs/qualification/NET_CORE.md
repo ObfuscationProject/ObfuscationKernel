@@ -74,12 +74,12 @@ also honours the receive timeout.
   One retransmission timer covers SND.UNA to SND.MAX. A timeout resends
   the first segment, backs the RTO off and collapses the window to one
   segment. The rest follows as the window reopens (no RTT samples from
-  resent data, Karn). The third
-  duplicate ACK retransmits the first segment and enters recovery; partial
-  ACKs retransmit the next hole. Segments beyond RCV.NXT are kept in the
-  receive ring (four ranges) and joined when the gap fills, including a kept
-  FIN. A zero window is probed with one byte after one RTO; a timed-out
-  probe keeps the congestion window. The handshake, token protocol, RST and
+  resent data, Karn). Without SACK the third duplicate ACK enters recovery
+  and partial ACKs retransmit the next hole. For negotiated options and
+  buffer sizing see [TCP window models](astra-tcpwin.md). Segments beyond
+  RCV.NXT stay in the receive ring (16 ranges) and join when the gap fills,
+  including a kept FIN. A zero window is probed with one byte after one RTO.
+  A timed-out probe keeps the congestion window. The token protocol, RST and
   TIME_WAIT rules are unchanged.
 - `net::IpAddress` (`address.hpp`) holds either family. `tcp::Endpoint` uses
   it: the connection and the endpoint table parse and build IPv4 and IPv6
@@ -271,8 +271,9 @@ also honours the receive timeout.
   and 64 children per listener. The creating effective UID owns the stream
   and the listener owns its children through acceptance. Each UID can hold
   128 streams, 128 connections and 16 listeners. Every connection charges
-  the kernel allocator on demand for its control block and two 16 KiB
-  buffers. The charge rounds up to whole pages and lasts through closing
+  the kernel allocator on demand for its control block and two rings.
+  Rings start at 16 KiB each by default and can grow to 1 MiB.
+  Their whole-page charges last through closing
   until reclamation. TCP advertises at most 1460 bytes for IPv4 and 1440
   for IPv6. Both open paths use the interface MTU minus fixed IP and TCP
   headers. IPv6 router MTU changes apply to live connections. IPv4
@@ -345,7 +346,7 @@ also honours the receive timeout.
   | --- | --- | --- |
   | `SO_TYPE`, `SO_ERROR` | as before | as before |
   | `SO_REUSEADDR`, `SO_KEEPALIVE` | stored flag | 0 |
-  | `SO_SNDBUF`, `SO_RCVBUF` | 16384, 16384 (fixed buffers) | 1472, 2944 |
+  | `SO_SNDBUF`, `SO_RCVBUF` | current sizes, initially 16384 each | 1472, 2944 |
   | `SO_SNDTIMEO` | Linux connect and send timeout | - |
   | `SO_RCVTIMEO` | Linux receive and accept timeout | Linux receive timeout |
   | `SO_ACCEPTCONN` | 1 on a listener | 0 |
@@ -363,7 +364,7 @@ also honours the receive timeout.
     representable nanosecond of the sampled clock. The native ABI has
     no setsockopt. For integer values Linux setsockopt sets
     `SO_REUSEADDR`, `SO_KEEPALIVE` and `TCP_NODELAY` on a TCP stream and
-    accepts `SO_SNDBUF` and `SO_RCVBUF` without resizing. At `SOL_SOCKET` and
+    sets `SO_SNDBUF` and `SO_RCVBUF` in whole pages. At `SOL_SOCKET` and
     `SOL_TCP` a length below an int is EINVAL and the int is copied before
     the name is checked; read-only and unknown names are ENOPROTOOPT. Other
     levels are ENOPROTOOPT without a copy (`ip_setsockopt`). An accepted
@@ -485,7 +486,7 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
 
 ## Not yet
 
-- TCP has no window scaling, timestamps or SACK. Delayed ACKs and
+- TCP has no timestamps or PAWS. Delayed ACKs and
   receive-window reopening use the current local MSS. Path MTU discovery
   only lowers the send limit on an ICMP report (segments carry DF).
   The learned path limit is never raised and there is no black-hole detection.

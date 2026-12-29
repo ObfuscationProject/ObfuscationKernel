@@ -38,8 +38,8 @@ write-back in `scripts/test_mapped_files.py`.
 
 An epoll instance or eventfd counter is an open description whose `desktop`
 handle (`ok/sched/desktop_objects.hpp`) names a slot of the scheduler's
-`DesktopObjects`: 16 epoll instances of up to 64 registrations (one per
-descriptor of a process), 32 eventfd counters and 64 flock locks. The table
+`DesktopObjects`. The table holds 16 epoll instances of up to 1024 registrations each
+(`max_process_fds`), 32 eventfd counters and 64 flock locks. The table
 is open-description state under `ofd_table` (rank 32): every operation takes
 that lock briefly, and a description's last release, in its locked phase,
 removes it from every epoll set and releases its locks (Linux
@@ -100,8 +100,8 @@ instance to the longest one below the target, so the order in which a chain is
 built does not matter. `poll` of the topmost instance reaches the last one, as
 its `epoll_wait` does.
 
-Registrations live on demand-allocated pages with separate registration
-order, lookup by description and fd, and reverse links for final close.
+Registrations live on demand-allocated pages with separate insertion and
+delivery orders, lookup by description and fd, and reverse links for final close.
 An add uses a free resident slot before requesting another page. If a new
 page is needed and unavailable, it returns `ENOMEM` without changing the set.
 The snapshot takes a reference on the instance and each enabled target
@@ -126,29 +126,61 @@ edge that moved only the generation for an expiry, not for a lost wake.
 
 `epoll_wait` pins its instance and takes references to its enabled targets
 under the description lock. Nested readiness and channel scans hold their
-own snapshots through evaluation. Every poll links the instance change channel,
-even for an empty set, and links nested instances too. A successful ADD,
+own snapshots through evaluation. A blocking wait watches the instance
+change channel even for an empty set, and watches nested instances too. A successful ADD,
 MOD or DEL wakes that channel after dropping the lock. The owner refreshes
 the snapshot when either count changes and rebuilds the links if it sleeps
 again. A change during linking forces another pass even for a quiet target.
 
-Channel collection deduplicates the whole nested set. Small scans stay on
-the stack. Wider scans borrow charged native object pages and release them
-after linking or sampling an edge. If a scan or link cannot grow, the call
-returns ENOMEM and releases its pins and links. This also applies to
-immediate waits and to edge checks inside another instance.
+The open instance owns one delivery queue, shared across threads, `dup`
+and `fork`. ADD appends, MOD keeps the entry in place and DEL or final
+close unlinks it. A wait copies at most `maxevents` records. If ready
+entries or unexamined batches remain, it moves the prefix through the
+last copied record to the tail. This uses one lookup and a constant number
+of link changes. A full report needs no rotation. The kernel
+lock serializes reports. Rotation changes the snapshot generation under
+`ofd_table` so another parked owner refreshes its order. It produces no
+edge for an enclosing instance. Polling or inspecting the instance
+does not consume a turn.
 
-The common readiness wait (`begin_poll`) reports ready registrations
-as `epoll_event` records in registration order, at most
-`maxevents`, and returns how many it wrote. Events are poll's bits plus
-`EPOLLRDHUP` on a hangup; `EPOLLONESHOT` disables a registration once
-reported until `EPOLL_CTL_MOD`. The timeout is milliseconds (negative:
-forever).
+For a fixed set of R ready registrations and capacity M, all report in
+at most `ceil(R/M)` successful waits with normal storage and no copy faults.
+If the queue has N entries when one becomes continuously reportable,
+it reports within N successful nonempty waits even with edits. Each wait either
+reports it or moves at least one predecessor behind it. New registrations
+cannot overtake it. This bounds service across callers, regardless of
+which waiter runs. Linux poll, select and native poll return all matching
+positions or bits in the supplied request and have no separate output cap.
+
+The return count, edge stamps and one-shot disables cover complete copies
+only. A fault on the first record returns `EFAULT`. A later fault returns
+the copied count and leaves the failed record eligible. Events are poll's
+bits plus `EPOLLRDHUP` on a hangup. `EPOLLONESHOT` stays disabled until
+`EPOLL_CTL_MOD`. The timeout is in milliseconds, with negative values
+waiting indefinitely.
 
 A caught, unmasked signal interrupts a pending Linux `epoll_wait` or
 `epoll_pwait` with `EINTR`, even with `SA_RESTART`. No event records are
 written on interruption. The wait checks readiness and timeout first and
 uses the temporary mask of `epoll_pwait` where supported.
+
+### Page pressure
+
+Edge checks take the latest wake serial as they walk the channels.
+Nested readiness uses eight inline entries per level on the kernel stack,
+bounded by `max_epoll_depth`. If the full snapshot or report buffers cannot
+grow, the wait scans in pinned batches of eight in delivery order. It may
+return a short report from the first ready batch. It checks every batch
+before sleeping and retains the earliest timer deadline.
+
+Channel collection deduplicates the nested set and releases any scratch
+pages after linking. If collection or linking runs short of pages, epoll
+keeps the available links and arms a 10 ms retry, with an earlier timer
+or timeout taking precedence. Rearming tries full coverage again. If even the wait
+object is unavailable, a stack check can still complete a ready or
+immediate call. A quiet call that must park then returns `ENOMEM`.
+Its pins, signal mask binding and ticket need a persistent owner across
+dispatches. The page pool has no blocking allocation or reclaim service.
 
 ## Not implemented
 
@@ -181,7 +213,8 @@ uses the temporary mask of `epoll_pwait` where supported.
 
 - Model: `scripts/test_linux_desktop.py` (`tests/host/linux_desktop_tests.cpp`:
   the actual Linux bootstrap and runtime with a hosted copy backend -- epoll
-  flags, errors, layout, capacity, oneshot, park and resume, purge on close;
+  flags, errors, layout, rotation across parked owners and aliases, edits,
+  copy faults, page pressure, oneshot, park and resume, purge on close;
   edge-triggered reports per wake, parking on a reported edge, oneshot with
   edges, exclusive, nesting, poll of an epoll descriptor and ELOOP; eventfd
   readv and writev; timerfd clocks, flags, relative and absolute settings,
@@ -227,6 +260,12 @@ The idle-deadline worktree moves registration snapshots out of
 `EpollOutput`. It now describes only the instance and output layout.
 The scheduler owns the readiness generation and the retained snapshot
 operation. These header changes join the worktree's merge-time ABI bump.
+
+The fairness worktree adds delivery links to `EpollRegistration` in
+`EpollObject::Page`, queue endpoints to `EpollObject` in `DesktopObjects`
+and a delivery flag to `EpollCursor`. `SchedulerState` gains
+`epoll_rotate`. Each page still holds 32 registrations. The UAPI and
+module ABI number are unchanged in this worktree.
 
 ## Advisory file locks
 
