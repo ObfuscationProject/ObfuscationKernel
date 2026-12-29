@@ -37,6 +37,88 @@ struct RouteChangeRequest
         return attrs[attr].empty() ? fallback : static_cast<u32>(L::load(attrs[attr], 0, 4));
     }
 
+    static i32 query(Bytes msg, u16 type, bool single, u32& index)
+    {
+        // The short rtgenmsg form has up to three bytes of padding.
+        if (!single && msg.size() <= 20)
+        {
+            return 0;
+        }
+        const usize fixed = type == 18 ? 32 : type == 22 ? 24 : 28;
+        if (msg.size() < fixed)
+        {
+            return -22;
+        }
+        if (type == 18)
+        {
+            index = L::load(msg, 20, 4);
+        }
+        if (!single && index)
+        {
+            return unsupported;
+        }
+        if (type == 26 && msg[20] && msg[20] != 254)
+        {
+            return unsupported;
+        }
+        auto tail = msg.subspan(fixed);
+        while (!tail.empty())
+        {
+            if (tail.size() < 4)
+            {
+                return -22;
+            }
+            const usize len = L::load16(tail, 0), id = L::load16(tail, 2);
+            if (len < 4 || len > tail.size() || (len != tail.size() && align(len) > tail.size()))
+            {
+                return -22;
+            }
+            auto value = tail.subspan(4, len - 4);
+            if (type == 18 && id == 29)
+            {
+                if (value.size() != 4)
+                {
+                    return -22;
+                }
+                if (L::load(value, 0, 4) & ~9u)
+                {
+                    return unsupported;
+                }
+            }
+            else if (type == 18 && single && id == 3)
+            {
+                if (value.empty() || value.size() > 16 || value.back())
+                {
+                    return -22;
+                }
+                const std::string_view name{reinterpret_cast<const char*>(value.data()), value.size() - 1};
+                const u32 named = name == "eth0" ? 1 : name == "lo" ? 2 : 0;
+                if (!named || (index && index != named))
+                {
+                    return -19;
+                }
+                index = named;
+            }
+            else if (type == 26 && id == 15)
+            {
+                if (value.size() != 4)
+                {
+                    return -22;
+                }
+                if (L::load(value, 0, 4) != 254)
+                {
+                    return unsupported;
+                }
+            }
+            else
+            {
+                return unsupported;
+            }
+            tail = tail.subspan(std::min(align(len), tail.size()));
+        }
+        return single && !index ? -22 : 0;
+    }
+
     i32 parse()
     {
         if (message.size() < 16)
@@ -45,6 +127,19 @@ struct RouteChangeRequest
         }
         type = L::load16(message, 4);
         flags = L::load16(message, 6);
+        if (type == 16 || type == 19)
+        {
+            if (message.size() < 32 || !(flags & request))
+            {
+                return -22;
+            }
+            if (message.size() != 32 || (flags & ~(request | ack)) || L::load(message, 28, 4) != 1
+                || (L::load(message, 24, 4) & ~1u))
+            {
+                return unsupported;
+            }
+            return 0;
+        }
         const bool address = type == new_address || type == del_address;
         if (!address && type != new_route && type != del_route)
         {
@@ -345,6 +440,14 @@ struct RouteChangeRequest
         {
             return -19;
         }
+        if (type == 16 || type == 19)
+        {
+            if (L::load(message, 20, 4) != nic.index)
+            {
+                return -19;
+            }
+            return result(nic.set_up(L::load(message, 24, 4) & 1));
+        }
         if (type == new_address || type == del_address)
         {
             return address(nic);
@@ -376,7 +479,17 @@ struct RouteChangeRequest
 
     // Requests occupy the tail of the page. Reserve every possible echo
     // before writing replies from the front, so unread input stays intact.
-    static i64 send(sched::RouteDump& pending, net::EthernetInterface& nic, usize count, bool admin, u32 port)
+    template <class Changed = std::nullptr_t>
+    static i64 send(
+        sched::RouteDump& pending,
+        net::EthernetInterface& nic,
+        usize count,
+        bool admin,
+        u32 port,
+        usize room = sched::FilePages::page_size,
+        u32* single_link = nullptr,
+        Changed changed = nullptr
+    )
     {
         if (pending.type || pending.queued)
         {
@@ -407,15 +520,39 @@ struct RouteChangeRequest
             }
             const auto msg = tail.first(len);
             const auto type = L::load16(msg, 4);
-            if (type == 18 || type == 22 || type == 26 || type == 68)
+            if (type == 18 || type == 22 || type == 26 || type == 30 || type == 68)
             {
                 if (len < 17 || budget || align(len) < count)
                 {
                     return -22;
                 }
-                if (L::load16(msg, 6) != 0x301)
+                const auto options = L::load16(msg, 6);
+                const bool single = type == 18 && single_link && (options == request || options == (request | ack));
+                if (!single && options != 0x301)
                 {
                     return -95;
+                }
+                u32 index{};
+                auto code = type == 68 ? 0 : query(msg, type, single, index);
+                if (single && !code && index != 2 && (index != nic.index || !nic.configured()))
+                {
+                    code = -19;
+                }
+                if (code || (single && (options & ack)))
+                {
+                    if (20 + align(len) > room)
+                    {
+                        return -105;
+                    }
+                    reply(pending, msg, code, port);
+                    if (code)
+                    {
+                        return count;
+                    }
+                }
+                if (single)
+                {
+                    *single_link = index;
                 }
                 pending.sequence = L::load(msg, 8, 4);
                 pending.family = msg[16];
@@ -423,7 +560,7 @@ struct RouteChangeRequest
                 return count;
             }
             budget += 20 + align(len);
-            if (budget > pending.buffer->size())
+            if (budget > room)
             {
                 return -105;
             }
@@ -450,6 +587,13 @@ struct RouteChangeRequest
                 reply(pending, change.message, code, port);
             }
             tail = tail.subspan(std::min(align(len), tail.size()));
+            if constexpr (!std::is_same_v<Changed, std::nullptr_t>)
+            {
+                if (!code && !tail.empty())
+                {
+                    changed(budget);
+                }
+            }
         }
         return count;
     }

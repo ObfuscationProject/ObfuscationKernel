@@ -122,6 +122,17 @@ class ImmediatePoll
         {
             return {};
         }
+        if constexpr (std::same_as<std::remove_cvref_t<decltype(file)>, sched::PollSource>)
+        {
+            if (file.route_socket)
+            {
+                return OK_POLLOUT | file.route_ready;
+            }
+        }
+        else if (file.route.socket)
+        {
+            return OK_POLLOUT | file.route.ready();
+        }
         constexpr auto both = posix::ReadyEvents::readable | posix::ReadyEvents::writable;
         const auto sample = [&]() -> Result<posix::DescriptorReadiness>
         {

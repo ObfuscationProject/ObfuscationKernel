@@ -177,11 +177,68 @@ struct RouteDump
     u16 type{};
     u8 family{};
     bool socket{};
+    u32 port{}, groups{};
+    static constexpr u32 supported_groups = 0x551;
     using Buffer = std::array<u8, FilePages::page_size>;
     Buffer* buffer{};
     FilePages* pool{};
     usize queued{};
+
+    struct Packet
+    {
+        Packet* next{};
+        u32 length{}, group{};
+        std::array<u8, FilePages::page_size - 16> bytes{};
+    };
+
+    static constexpr u32 max_packets = 16;
+    static constexpr u32 capacity = max_packets * FilePages::page_size;
+    Packet *head{}, *tail{};
+    u64 timeout_us{};
+    u32 sndbuf{FilePages::page_size + 32}, rcvbuf{capacity};
+    u32 packets{};
+    bool overflow{};
+    u8 events{};
+
+    void publish()
+    {
+        __atomic_store_n(&events, static_cast<u8>((head ? 1 : 0) | (overflow ? 8 : 0)), __ATOMIC_RELEASE);
+    }
+
+    void consume()
+    {
+        auto* packet = head;
+        head = head->next;
+        if (!head)
+        {
+            tail = nullptr;
+        }
+        queued -= packet->length;
+        --packets;
+        publish();
+        release_file_page(pool, packet);
+    }
+
+    void clear()
+    {
+        while (head)
+        {
+            consume();
+        }
+        release_file_page(pool, buffer);
+        buffer = nullptr;
+    }
+
+    u8 ready() const
+    {
+        return __atomic_load_n(&events, __ATOMIC_ACQUIRE);
+    }
 };
+
+constexpr u64 route_wait_key(u16 id)
+{
+    return 0x4e4c000000000000ULL | id;
+}
 
 struct OpenFileDescription
 {

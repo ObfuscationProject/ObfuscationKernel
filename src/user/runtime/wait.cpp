@@ -549,6 +549,10 @@ void description_channels(
         scan.add(Reason::device_read, module_file_wait_key(description->module_file));
         scan.unaudited = true;
     }
+    else if (description->route_socket)
+    {
+        scan.add(Reason::device_read, sched::route_wait_key(id));
+    }
     else if (description->native_tcp_handle)
     {
         const net::ServiceScope net;
@@ -920,6 +924,14 @@ Result<posix::DescriptorReadiness> source_readiness(
                            && (description->process_job ? !kernel.scheduler().job_status(description->process_job).live
                                                         : child_wait_probe(kernel, pid, any_exit) > 0);
         return posix::DescriptorReadiness{.events = ready ? Events::readable : Events::none};
+    }
+    if (description->route_socket)
+    {
+        using Events = posix::ReadyEvents;
+        const auto events = static_cast<Events>(description->route_ready);
+        return posix::DescriptorReadiness{
+            .events = (requested & (Events::writable | events)) | (events & Events::error)
+        };
     }
     if (!description->native_tcp_handle && !description->native_udp_handle)
     {

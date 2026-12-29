@@ -11,6 +11,7 @@
 #include "ok/fs/module_file_table.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/smp/hotplug.hpp"
+#include "ok/user/linux_route_dump.hpp"
 #include "ok/user/native_shared_files.hpp"
 #include "storage_accounting.hpp"
 
@@ -683,8 +684,14 @@ Result<i32> ipv6_conf(void* context, std::string_view key, std::optional<i32> va
     const bool admin = value && kernel.posix().user_credentials().euid == 0;
     using Access = net::ServiceScope::Access;
     const net::ServiceScope service{value ? Access::update : Access::inspect};
-    return kernel.network_interface()
-        .ipv6_setting(key, value, admin, kernel.posix().entropy_source() ? temporary_iid : nullptr, context);
+    auto result =
+        kernel.network_interface()
+            .ipv6_setting(key, value, admin, kernel.posix().entropy_source() ? temporary_iid : nullptr, context);
+    if (result && value)
+    {
+        user::linux_bootstrap::RouteNotifications<abi::linux_user::configured_native_profile()>::publish(kernel);
+    }
+    return result;
 }
 
 Status adjust_oom(void* context, u64 pid, u64 image, i32 adjustment)

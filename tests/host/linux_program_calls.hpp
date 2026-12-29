@@ -396,6 +396,200 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     const auto opened = socket(16, 3);
     CHECK(opened >= 0);
     const u64 route = opened;
+    {
+        using D = lu::DesktopCodec<P>;
+        using T = native::TcpTimeout<P>;
+        constexpr auto stride = M::header_bytes + M::word_bytes;
+        constexpr auto numbers = lu::batch_numbers<P>;
+        const auto run = [&](u32 number, std::array<u64, 6> args)
+        {
+            const auto frame = raw(number, args);
+            CHECK(!model.route(frame).free);
+            t.native_frame = frame;
+            bool complete = true;
+            const auto result = native::batch_messages<P>(kernel, process, t, native::linux_udp_operations(), complete);
+            CHECK(complete);
+            return result;
+        };
+        const auto name = record + 64;
+        std::memset(bytes(name, 16).data(), 0, 16);
+        put(name, 16, 2);
+        CHECK(!model.locked(raw(lu::tcp_bind_numbers[profile], {route, name, 12})));
+        put(record, 12, 4);
+        CHECK(!model.locked(raw(lu::tcp_getsockname_numbers[profile], {route, name, record})));
+        CHECK(get(name + 4, 4) == pid);
+        put(name + 4, 0, 4);
+        CHECK(!model.locked(raw(lu::tcp_connect_numbers[profile], {route, name, 12})));
+        const auto option = [&](bool set, u32 level, u32 option, u64 length)
+        {
+            auto frame =
+                raw(set ? lu::tcp_setsockopt_numbers[profile] : lu::tcp_getsockopt_numbers[profile],
+                    {route, level, option, input, length});
+            CHECK(native::linux_tcp_direct_call<P>(frame, scheduler, process) == lu::TcpCall::none);
+            return model.locked(frame);
+        };
+        for (u32 o : {10, 11, 12})
+        {
+            CHECK(option(true, 270, o, 4) == -92);
+        }
+        const u32 level = lu::tcp_sol_socket[profile];
+        for (u32 o : {lu::tcp_so_sndbuf[profile], lu::tcp_so_rcvbuf[profile]})
+        {
+            put(input, 2048, 4);
+            CHECK(option(true, level, o, 3) == -22 && !option(true, level, o, 4));
+            put(record, 4, 4);
+            CHECK(!option(false, level, o, record) && get(input, 4) == 4096);
+        }
+        put(input, 0);
+        put(input + M::word_bytes, 1000000);
+        CHECK(option(true, level, T::receive_legacy, 2 * M::word_bytes) == -33);
+        put(input + M::word_bytes, 5000);
+        CHECK(!option(true, level, T::receive_legacy, 2 * M::word_bytes));
+        put(record, 16, 4);
+        CHECK(!option(false, level, 66, record) && get(input + 8, 8) == 5000);
+        const auto epoll = model.locked(raw(D::epoll_create1, {}));
+        CHECK(epoll >= 0);
+        const auto id = service.pin(route).id();
+        CHECK(scheduler.epoll_control(service.pin(epoll).id(), 1, id, route, 1, 19));
+        const auto ready = [&](bool readable)
+        {
+            native::PollWait wait;
+            wait.pid = pid;
+            wait.linux_events = true;
+            wait.count = 1;
+            wait.fds[0] = {static_cast<i32>(route), 5, 0};
+            wait.descriptions[0] = id;
+            CHECK(native::poll_ready(kernel, wait).value() == 1 && wait.fds[0].revents == (readable ? 5 : 4));
+            wait.select({});
+            wait.sets.interests[0].set(route);
+            wait.sets.interests[1].set(route);
+            CHECK(native::poll_ready(kernel, wait).value() == 1 + usize{readable});
+            CHECK(wait.ready_sets[0].test(route) == readable && wait.ready_sets[1].test(route));
+            CHECK(model.locked(raw(D::epoll_pwait, {static_cast<u64>(epoll), output + 4096, 1, 0})) == readable);
+        };
+        ready(false);
+        std::memset(bytes(input, 1024).data(), 0, 1024);
+        const auto prepare = [&](usize i, bool receive, usize length)
+        {
+            const auto h = input + i * stride, v = input + 256 + 64 * i,
+                       data = receive ? output + i * 1024 : input + 512 + 32 * i;
+            put(h, name);
+            put(h + M::name_length_offset, 12, 4);
+            put(h + M::vectors_offset, v);
+            put(h + M::vector_count_offset, 2);
+            put(v, data);
+            put(v + M::word_bytes, std::min<usize>(length, 7));
+            put(v + 2 * M::word_bytes, data + 7);
+            put(v + 3 * M::word_bytes, length > 7 ? length - 7 : 0);
+            if (!receive)
+            {
+                put(data, 20, 4);
+                put(data + 4, i ? 22 : 18, 2);
+                put(data + 6, 0x301, 2);
+                put(data + 8, 100 + i, 4);
+            }
+        };
+        prepare(0, false, 20);
+        CHECK(run(M::numbers.sendmsg, {route, input, 0}) == 20);
+        ready(true);
+        prepare(0, true, 0);
+        auto length = run(M::numbers.recvmsg, {route, input, 34});
+        CHECK(length > 20 && get(input + M::flags_offset, 4) == 32);
+        prepare(0, true, 16);
+        CHECK(run(M::numbers.recvmsg, {route, input, 2}) == 16 && get(input + M::flags_offset, 4) == 32);
+        CHECK(get(output + 12, 4) == pid && get(name, 2) == 16 && get(name + 4, 4) == 0);
+        prepare(0, true, 1024);
+        CHECK(run(M::numbers.recvmsg, {route, input, 0}) == length && !get(input + M::flags_offset, 4));
+        CHECK(run(M::numbers.recvmsg, {route, input, 64}) == -11);
+        ready(false);
+        for (usize i = 0; i < 2; ++i)
+        {
+            prepare(i, false, 20);
+        }
+        CHECK(run(numbers.send, {route, input, 2, 0}) == 2 && get(input + stride + M::header_bytes, 4) == 20);
+        for (usize i = 0; i < 2; ++i)
+        {
+            prepare(i, true, 1024);
+        }
+        const auto receive = numbers.time64 ? numbers.time64 : numbers.receive;
+        CHECK(run(receive, {route, input, 2, 64}) == 2);
+        CHECK(get(output + 8, 4) == 100 && get(output + 1032, 4) == 101);
+        CHECK(
+            get(input + M::header_bytes, 4) == static_cast<u64>(length) && get(input + stride + M::header_bytes, 4) > 20
+        );
+        CHECK(run(receive, {route, input, 2, 64}) == -11);
+        prepare(0, false, 20);
+        CHECK(run(lu::tcp_writev_numbers[profile], {route, input + 256, 2}) == 20);
+        CHECK(run(lu::tcp_read_numbers[profile], {route, output, 1024}) == length);
+        CHECK(run(lu::tcp_write_numbers[profile], {route, input + 512, 20}) == 20);
+        prepare(0, true, 1024);
+        CHECK(run(lu::tcp_readv_numbers[profile], {route, input + 256, 2}) == length);
+        t.native_frame = raw(M::numbers.recvmsg, {route, input, 0});
+        bool complete = true;
+        CHECK(native::batch_messages<P>(kernel, process, t, native::linux_udp_operations(), complete) == -11);
+        auto wait = scheduler.wait_snapshot(process, t);
+        CHECK(!complete && wait.active && t.batch_installation && t.batch_socket_deadline);
+        scheduler.cancel_current_wait(wait.ticket);
+        scheduler.settle_wait_links(0);
+        t.batch_installation = t.batch_socket_deadline = 0;
+        // A full subscriber must not steal ACK space or another listener's events.
+        auto& nic = kernel.network_interface();
+        if (!nic.configured())
+        {
+            CHECK(nic.configure({.mac = {2, 0, 0, 0, 0, 1}, .ipv6 = false}));
+        }
+        const auto subscriber = socket(16, 3);
+        CHECK(subscriber >= 0);
+        const auto subscribe = [&](u64 fd, u32 mask)
+        {
+            put(name + 4, 0, 4);
+            put(name + 8, mask, 4);
+            CHECK(!model.locked(raw(lu::tcp_bind_numbers[profile], {fd, name, 12})));
+            put(record, 12, 4);
+            CHECK(!model.locked(raw(lu::tcp_getsockname_numbers[profile], {fd, name, record})));
+            CHECK(get(name + 8, 4) == mask && get(name + 4, 4));
+        };
+        subscribe(subscriber, 1);
+        subscribe(route, 1);
+        const auto credentials = process.credentials();
+        process.set_credentials(user::root_credentials());
+        for (usize i = 0; i < 18; ++i)
+        {
+            std::memset(bytes(input + 512, 32).data(), 0, 32);
+            put(input + 512, 32, 4);
+            put(input + 516, 16, 2);
+            put(input + 518, 5, 2);
+            put(input + 520, 50 + i, 4);
+            put(input + 532, 1, 4);
+            put(input + 536, i % 2, 4);
+            put(input + 540, 1, 4);
+            CHECK(run(lu::tcp_write_numbers[profile], {route, input + 512, 32}) == 32);
+            CHECK(run(lu::tcp_read_numbers[profile], {route, output, 128}) == 36 && get(output + 16, 4) == 0);
+            ready(true);
+            prepare(0, true, 128);
+            CHECK(run(M::numbers.recvmsg, {route, input, 64}) > 32);
+            CHECK(get(name + 8, 4) == 1 && !get(output + 8, 8) && get(output + 4, 2) == 16);
+            ready(false);
+        }
+        // Both transitions are visible even though the final link state is unchanged.
+        std::memcpy(bytes(input + 544, 32).data(), bytes(input + 512, 32).data(), 32);
+        put(input + 536, 0, 4);
+        put(input + 552, 99, 4);
+        CHECK(run(lu::tcp_write_numbers[profile], {route, input + 512, 64}) == 64);
+        CHECK(run(M::numbers.recvmsg, {route, input, 64}) > 32 && get(name + 8, 4) == 1 && !(get(output + 24, 4) & 1));
+        CHECK(
+            run(M::numbers.recvmsg, {route, input, 64}) == 72 && !get(name + 8, 4) && !get(output + 16, 4)
+            && !get(output + 52, 4)
+        );
+        CHECK(run(M::numbers.recvmsg, {route, input, 64}) > 32 && get(name + 8, 4) == 1 && (get(output + 24, 4) & 1));
+        process.set_credentials(credentials);
+        const auto fetch = [&]() { return run(M::numbers.recvmsg, {static_cast<u64>(subscriber), input, 64}); };
+        CHECK(fetch() == -105 && fetch() > 32);
+        subscribe(route, 0);
+        CHECK(service.close(subscriber));
+        CHECK(!scheduler.route_monitor().listeners.load());
+        CHECK(service.close(epoll));
+    }
     for (u32 type : {18, 22})
     {
         put(input, 20, 4);
@@ -432,8 +626,10 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         CHECK(L::load(link, L::load(link, 0, 4) + 20, 4) == 2);
         CHECK(addr[16] == 2 && addr[17] == 24 && L::load(addr, 20, 4) == 1);
         CHECK(L::load16(addr, 26) == 1 && addr[28] == 192 && addr[31] == 33);
-        CHECK(L::load16(addr, 34) == 3 && !std::memcmp(addr.data() + 36, "eth0", 5));
-        CHECK(L::load16(addr, 46) == 4 && addr[51] == 255);
+        CHECK(L::load16(addr, 34) == 2 && !std::memcmp(addr.data() + 36, addr.data() + 28, 4));
+        CHECK(L::load16(addr, 42) == 6 && L::load(addr, 48, 4) == ~u32{0});
+        CHECK(L::load16(addr, 62) == 3 && !std::memcmp(addr.data() + 64, "eth0", 5));
+        CHECK(L::load16(addr, 74) == 4 && addr[79] == 255);
     }
     {
         const net::ServiceScope gate;
