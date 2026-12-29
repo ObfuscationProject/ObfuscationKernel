@@ -250,11 +250,21 @@ void authority_controls(bool old)
         f.unchanged();
     }
     {
-        const auto before = f.process().fd_table().occupied();
+        const auto& files = f.process().fd_table();
+        const auto occupied = [&]
+        {
+            std::array<bool, sched::max_process_fds> slots{};
+            for (i32 fd = 0; fd < static_cast<i32>(slots.size()); ++fd)
+            {
+                slots[fd] = files.lowest_free(fd, fd + 1) < 0;
+            }
+            return slots;
+        };
+        const auto before = occupied();
         auto reservation = f.scheduler->prepare_descriptor(f.pid);
         CHECK(reservation);
         const auto fd = reservation.value().descriptor();
-        CHECK(f.process().fd_table().occupied().from(fd).before(fd + 1) == sched::SlotIndices{u64{1} << fd});
+        CHECK(!before[fd] && files.lowest_free(fd, fd + 1) < 0);
         const auto token = f.process().fd_table().entry(reservation.value().descriptor())->reservation;
         const u16 id = [&]
         {
@@ -274,7 +284,7 @@ void authority_controls(bool old)
         CHECK(reservation.value().validate().ok() == old);
         description->native_shared_file = {};
         CHECK(reservation.value().cancel());
-        CHECK(f.process().fd_table().occupied() == before);
+        CHECK(occupied() == before);
         f.unchanged();
     }
     {
@@ -339,12 +349,12 @@ void shared_rights_and_accept()
         shared->used && shared->description == f.file_id && shared->close_on_exec && shared->installation == unix_token
     );
     CHECK(listener->used && listener->description == f.listener_id && listener->close_on_exec);
-    CHECK(f.process().fd_table().occupied().from(tcp_fd).before(tcp_fd + 1) == sched::SlotIndices{u64{1} << tcp_fd});
+    CHECK(f.process().fd_table().next_open(tcp_fd) == tcp_fd);
     CHECK(connection->used && connection->installation == tcp_token && connection->close_on_exec);
-    CHECK(
-        !f.scheduler->open_description(connection->description)->native_shared_file
-        && f.scheduler->open_description(connection->description)->native_tcp_handle
-    );
+    auto* accepted_file = f.scheduler->open_description(connection->description);
+    CHECK(!accepted_file->native_shared_file && accepted_file->native_tcp_handle);
+    CHECK(f.tcp.set_buffer(accepted_file->native_tcp_handle, true, 65536));
+    CHECK(f.tcp.readiness(accepted_file->native_tcp_handle).value().writable_bytes == 65536);
     CHECK(
         f.scheduler->open_description(f.file_id)->native_shared_file == f.handle
         && !f.scheduler->open_description(f.file_id)->native_tcp_handle

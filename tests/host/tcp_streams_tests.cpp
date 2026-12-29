@@ -1064,7 +1064,7 @@ void ethernet_small_mtu()
         CHECK(fd && f.operations.bind(f.pid, fd.value(), local));
         CHECK(f.operations.connect(f.pid, fd.value(), peer, 100, 0));
         poll(0);
-        CHECK(segment(0).options.size() == 4 && wire::be16(segment(0).options, 2) == mtu - 40u);
+        CHECK(segment(0).options.size() == 12 && wire::be16(segment(0).options, 2) == mtu - 40u);
         const std::array mss{std::byte{2}, std::byte{4}, std::byte{5}, std::byte{180}};
         device.push(ethernet(packet(peer, local, 200, 101, tcp_syn | tcp_ack, {}, mss)));
         poll(1);
@@ -1219,7 +1219,9 @@ void interface_mss(typename IP::Address self, typename IP::Address remote, u16 m
         auto plan = table.prepare(p.bytes, now);
         CHECK(plan && !plan.value());
     };
-    auto opened = passive ? table.listen(here, 1) : table.connect(here, there, 700, 0);
+    constexpr u32 capacity = 16384;
+    const tcp::BufferSizes fixed{capacity, capacity};
+    auto opened = passive ? table.listen(here, 1, 0, false, fixed) : table.connect(here, there, 700, 0, 0, fixed);
     CHECK(opened);
     if (passive)
     {
@@ -1227,7 +1229,7 @@ void interface_mss(typename IP::Address self, typename IP::Address remote, u16 m
     }
     auto syn = f.take(0);
     const auto options = parse(syn).options;
-    CHECK(options.size() == 4 && wire::be16(options, 2) == offered);
+    CHECK(options.size() == (passive ? 4 : 12) && wire::be16(options, 2) == offered);
     ingress(passive ? 201 : 200, 701, passive ? tcp_ack : tcp_syn | tcp_ack, 1);
     if (!passive)
     {
@@ -1239,7 +1241,6 @@ void interface_mss(typename IP::Address self, typename IP::Address remote, u16 m
     CHECK(state().peer_mss == peer_limit && state().congestion_window == initial_window(mss));
     std::array<std::byte, 8192> data{};
     // Count full segments independently of the peer's send limit.
-    constexpr u32 capacity = 16384;
     u32 received{};
     bool delayed{};
     while (received < capacity)

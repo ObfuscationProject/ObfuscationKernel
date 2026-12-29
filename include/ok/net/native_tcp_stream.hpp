@@ -300,7 +300,7 @@ public:
         {
             return Status::invalid_argument("TCP stream has already started");
         }
-        auto endpoint = table_.listen(entry->local, backlog, entry->uid, entry->options.reuse_port);
+        auto endpoint = table_.listen(entry->local, backlog, entry->uid, entry->options.reuse_port, entry->buffers);
         if (!endpoint)
         {
             return endpoint.status();
@@ -329,8 +329,15 @@ public:
         {
             local.address = source;
         }
-        auto endpoint =
-            table_.connect(local, peer, iss, now, entry->uid, entry->options.reuse_port && !entry->automatic);
+        auto endpoint = table_.connect(
+            local,
+            peer,
+            iss,
+            now,
+            entry->uid,
+            entry->buffers,
+            entry->options.reuse_port && !entry->automatic
+        );
         if (!endpoint)
         {
             return endpoint.status();
@@ -388,6 +395,46 @@ public:
             entry->local = {entry->family == Family::ipv6 ? IpAddress{wire::Ipv6{}} : IpAddress{}, 0};
             entry->automatic = false;
         }
+    }
+
+    Result<u32> buffer_size(TcpStreamHandle handle, bool send) const
+    {
+        const auto* entry = find(handle);
+        if (!entry)
+        {
+            return stale();
+        }
+        if (entry->endpoint && entry->endpoint->kind == tcp::HandleKind::connection)
+        {
+            const auto state = table_.state(*entry->endpoint);
+            if (!state)
+            {
+                return state.status();
+            }
+            const auto& t = state.value().transport;
+            return static_cast<u32>(send ? t.send_capacity : t.receive_capacity);
+        }
+        const auto configured = send ? entry->buffers.send : entry->buffers.receive;
+        return configured ? configured : static_cast<u32>(send ? Table::send_bytes : Table::receive_bytes);
+    }
+
+    Status set_buffer(TcpStreamHandle handle, bool send, u32 bytes)
+    {
+        auto* entry = find(handle);
+        if (!entry)
+        {
+            return stale();
+        }
+        const auto size = tcp::buffer_size(bytes);
+        if (entry->endpoint)
+        {
+            if (auto status = table_.set_buffer(*entry->endpoint, send, size); !status)
+            {
+                return status;
+            }
+        }
+        (send ? entry->buffers.send : entry->buffers.receive) = size;
+        return {};
     }
 
     Status set_options(TcpStreamHandle handle, TcpSocketOptions options)
@@ -644,6 +691,7 @@ private:
         TcpSocketState state{TcpSocketState::unconnected};
         bool automatic{};
         TcpSocketOptions options{};
+        tcp::BufferSizes buffers{};
         tcp::AcceptPreview prepared{};
         TcpStreamHandle prepared_listener{};
     };

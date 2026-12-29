@@ -46,7 +46,7 @@ struct End
     std::array<std::byte, 768> data{};
     usize consumed{};
     u32 start{}, high{}, cursor{};
-    std::optional<u32> fast_head{};
+    std::array<bool, 768> fast{};
     u32 route_until{}, pause_until{};
 };
 
@@ -100,6 +100,10 @@ void transfer()
             auto& end = ends[wire[j].destination];
             CHECK(end.core.receive(wire[j].view(), now));
             auto state = end.core.snapshot();
+            if (!state.recovering)
+            {
+                end.fast.fill(false);
+            }
             if (!state.peer_window)
             {
                 // Persist retires the old flight. Credit can resume at UNA.
@@ -134,11 +138,15 @@ void transfer()
                 empty_run = 0;
             }
             // No byte may be submitted twice in a burst without feedback.
-            u32 burst_end{};
+            std::array<bool, 768> submitted{};
             for (usize turn = 0;; ++turn)
             {
-                CHECK(turn < 16);
+                CHECK(turn <= submitted.size() + 1);
                 const auto before = c.snapshot();
+                if (!before.recovering)
+                {
+                    end.fast.fill(false);
+                }
                 const auto wake = c.next_deadline();
                 Frame f;
                 auto p = c.prepare(f.bytes, now);
@@ -181,9 +189,13 @@ void transfer()
                     empty_run = 0;
                     const u32 at = s.fields.sequence - end.start, last = at + s.payload.size();
                     const u32 head = before.send_unacknowledged - end.start;
-                    CHECK(at >= burst_end && at >= head && last <= end.data.size());
+                    CHECK(at >= head && last <= end.data.size());
                     CHECK(std::equal(s.payload.begin(), s.payload.end(), end.data.begin() + at));
-                    burst_end = last;
+                    for (u32 byte = at; byte < last; ++byte)
+                    {
+                        CHECK(!submitted[byte]);
+                        submitted[byte] = true;
+                    }
                     const bool due = before.retransmit_deadline && before.retransmit_deadline <= now;
                     if (!before.peer_window)
                     {
@@ -196,11 +208,11 @@ void transfer()
                         // Only loss recovery can go back within a live flight.
                         if (at < end.cursor)
                         {
-                            CHECK(at == head && (due || before.recovering));
+                            CHECK(due ? at == head : before.recovering);
                             if (!due)
                             {
-                                CHECK(end.fast_head != head);
-                                end.fast_head = head;
+                                CHECK(!end.fast[at]);
+                                end.fast[at] = true;
                             }
                         }
                         if (due || last > end.cursor)
@@ -241,6 +253,15 @@ void transfer()
 
 int main(int argc, char** argv)
 {
+    if (argc == 1)
+    {
+        // Rescue followed by a higher SACK, then two distinct recoveries.
+        for (u32 replay : {8554, 14542})
+        {
+            seed = replay;
+            transfer();
+        }
+    }
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     seed = argc > 1 ? std::strtoul(argv[1], nullptr, 0) : 1;
     u32 runs{};
