@@ -1,6 +1,6 @@
 # Alpha 2 SDK integration checklist
 
-The joined kernel exports **module ABI 107 and UAPI 0.24.0** with manifest
+The joined kernel exports **module ABI 108 and UAPI 0.24.0** with manifest
 schema 1. It combines the window and file interfaces, child events (1036,
 version 1), process jobs (1037 to 1040, version 1), playback v1, desktop
 services, 1,024 process slots and larger TCP tables.
@@ -11,7 +11,7 @@ Keep the following checks together when regenerating the SDK.
 
 - In `include/ok/core/module.hpp` check `kernel_module_abi_version` and
   the cohort comment. In `include/ok/uapi/syscall.h` verify minor 24.
-- Check each module ABI marker below for 107. Paths are relative to
+- Check each module ABI marker below for 108. Paths are relative to
   `include/ok/`.
 
 | Directory | Headers |
@@ -33,8 +33,8 @@ Keep the following checks together when regenerating the SDK.
 ## Kernel tests
 
 Check positive declarations, assertions, manifest expectations, diagnostics
-and replacement strings. Include superseded versions through ABI 106 and
-UAPI minor 23 in rejection cases. Keep future controls at 108 and 25.
+and replacement strings. Include superseded versions through ABI 107 and
+UAPI minor 23 in rejection cases. Keep future controls at 109 and 25.
 
 | Directory | Files |
 | --- | --- |

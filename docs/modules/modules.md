@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 107`;
+- `abi_version`, currently `kernel_module_abi_version == 108`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 107 with public UAPI 0.24.0 and SDK manifest
+The current contract is module ABI 108 with public UAPI 0.24.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -1221,3 +1221,14 @@ cost. `Kernel`, `FrameAllocator`, `MemoryManager`, `SchedulerState`,
 `Ext4FileSystem`, `tcp::EndpointTable` and its buffers, `NativeUdpService`,
 `IdleWindow` and the lock ranks change layout; file system nodes gain
 `read_chunk`. UAPI 0.24.0 adds `OK_MAP_POPULATE`.
+
+ABI 108 adds tagged block queues (`driver::BlockQueue`, `block::Batch`), PCI
+functions claimed by a module with their BARs, DMA memory and MSI-X lines
+(`driver/pci.hpp`), interrupt waits against an event sequence with bounded
+polling, IPv6 address and route state in `InterfaceConfig`, FAT and ISO media,
+batched page faults, reservation credits per processor and optional compressed
+memory. The IRQ router, `Kernel`, `FrameAllocator`, `MemoryManager`,
+`SchedulerState`, `ProcessResources`, `IdleWindow`, `FilePageCache`,
+`Ext4FileSystem`, the socket services and the process information types change
+layout. Storage drivers sample the line before they probe readiness. The public
+UAPI stays 0.24.0.
