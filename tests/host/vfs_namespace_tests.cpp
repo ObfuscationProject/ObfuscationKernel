@@ -536,6 +536,16 @@ void path_limits()
     MountSnapshot snapshot{};
     CHECK(vfs.mount_snapshot(1, snapshot).code() == StatusCode::name_too_long);
     CHECK(vfs.mount_ram_owned(path + "a").status().code() == StatusCode::name_too_long);
+    {
+        std::array<PathString, parked_path_pages> parked;
+        for (auto& name : parked)
+        {
+            CHECK(name.assign_parked(path));
+        }
+        PathString more;
+        CHECK(more.assign_parked(path).code() == StatusCode::no_memory && more.assign_parked("/short"));
+        CHECK(more.assign(path)); // Calls that finish still have pages.
+    }
     std::array<PathString, path_pages.size()> all;
     for (auto& name : all)
     {

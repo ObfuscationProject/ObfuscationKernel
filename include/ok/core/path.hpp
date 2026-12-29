@@ -26,6 +26,8 @@ struct PathPage
 
 using PathPool = std::array<PathPage, 64>;
 OK_KERNEL_STATE PathPool path_pages OK_KERNEL_STATE_INIT({});
+// Parked calls may hold only these. The rest serve calls that finish.
+inline constexpr usize parked_path_pages = std::tuple_size_v<PathPool> - 16;
 
 // Owner rows are trivially destructible. Their completion and cancellation
 // paths must clear a saved path before recycling the row.
@@ -133,6 +135,17 @@ public:
         return append(value);
     }
 
+    // For a call that keeps the path while it waits.
+    Status assign_parked(std::string_view value)
+    {
+        clear();
+        if (auto status = reserve(value.size(), parked_path_pages); !status)
+        {
+            return status;
+        }
+        return append(value);
+    }
+
     Status append(char byte)
     {
         return append({&byte, 1});
@@ -204,7 +217,7 @@ private:
         return storage_.page ? storage_.page->data() : storage_.local.data();
     }
 
-    Status reserve(usize length)
+    Status reserve(usize length, usize usable = std::tuple_size_v<PathPool>)
     {
         if (length >= path_capacity)
         {
@@ -214,8 +227,10 @@ private:
         {
             return {};
         }
-        for (auto& page : path_pages)
+        // From the end: short calls leave the parked calls' pages alone.
+        while (usable)
         {
+            auto& page = path_pages[--usable];
             if (!page.busy.test_and_set(std::memory_order_acquire))
             {
                 for (usize i = 0; i <= size(); ++i)

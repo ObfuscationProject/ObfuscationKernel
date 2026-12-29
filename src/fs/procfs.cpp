@@ -721,18 +721,26 @@ ControlNode ProcFileSystem::ProcNode::control_node() const
 
 Result<usize> ProcFileSystem::ProcNode::read_link(std::span<std::byte> out) const
 {
+    const auto copy = [&](std::string_view text)
+    {
+        const auto count = text.size() < out.size() ? text.size() : out.size();
+        for (usize i = 0; i < count; ++i)
+        {
+            out[i] = static_cast<std::byte>(text[i]);
+        }
+        return count;
+    };
     const auto& source = owner_->source_;
+    if (kind_ == Kind::link)
+    {
+        const auto path = owner_->target(entry_, owner_->links_[link_].fd);
+        return path ? Result<usize>{copy(path.value().view())} : path.status();
+    }
     if (kind_ != Kind::self || !source.self)
     {
         return Status::invalid_argument("not a procfs link");
     }
-    const auto name = decimal(source.self(source.context));
-    const auto count = name.size() < out.size() ? name.size() : out.size();
-    for (usize i = 0; i < count; ++i)
-    {
-        out[i] = static_cast<std::byte>(name.view()[i]);
-    }
-    return count;
+    return copy(decimal(source.self(source.context)).view());
 }
 
 Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) const

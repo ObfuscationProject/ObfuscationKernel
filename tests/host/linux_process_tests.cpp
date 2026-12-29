@@ -653,6 +653,19 @@ void procfs_idle(Kernel& kernel)
     );
     CHECK(service.close(dir.value()) && service.close(file.value()));
     CHECK(!service.readlinkat(posix::at_FDCWD, "/dev/fd/" + name, link));
+    // A directory whose name does not fit must not shorten the file's path.
+    const auto deep = "/" + std::string(100, 'd');
+    CHECK(kernel.vfs().create(deep, fs::NodeType::directory));
+    CHECK(kernel.vfs().create(deep + "/file", fs::NodeType::regular));
+    dir = service.open(deep, posix::o_DIRECTORY);
+    CHECK(dir);
+    file = service.openat(dir.value(), "file", posix::o_RDONLY);
+    CHECK(file);
+    const auto read = service.readlinkat(posix::at_FDCWD, "/proc/self/fd/" + std::to_string(file.value()), link);
+    CHECK(
+        read && std::string_view(reinterpret_cast<const char*>(link.data()), read.value()) == "(path too long)"
+        && service.close(file.value()) && service.close(dir.value())
+    );
     const auto check = [](std::string_view name, std::string_view prefix)
     {
         auto* node = kernel_procfs.root().lookup(name);

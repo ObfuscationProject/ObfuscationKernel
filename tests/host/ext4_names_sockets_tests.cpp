@@ -299,6 +299,10 @@ void mutate(Fixture& f)
     CHECK(s.close(temporary.value()));
     CHECK(s.mkfifoat(posix::at_FDCWD, "fifo", 0600));
     CHECK(s.mkfifoat(posix::at_FDCWD, "fifo", 0600).code() == StatusCode::already_exists);
+    CHECK(s.rename("fifo", "moved") && s.rename("moved", "fifo"));
+    // O_PATH only names the pipe: no peer to wait for.
+    const auto named = s.open("fifo", posix::o_PATH);
+    CHECK(named && s.close(named.value()));
     CHECK(f.fs.sync());
 }
 
