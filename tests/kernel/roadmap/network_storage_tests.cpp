@@ -3,6 +3,7 @@
 #include "ok/fs/fat.hpp"
 #include "ok/fs/fat_fs.hpp"
 #include "ok/fs/storage.hpp"
+#include "ok/fs/volume.hpp"
 #include "ok/net/interface.hpp"
 #include "ok/net/native_udp.hpp"
 #include "ok/net/tcp_endpoints.hpp"
@@ -266,11 +267,12 @@ Status test_fat_mounted_block_model()
     {
         return status;
     }
-    if (auto status = volume.mount(disk); !status)
+    auto mounted = fs::mount_volume(disk, {.fat = &volume}, true);
+    if (!mounted)
     {
-        return status;
+        return mounted.status();
     }
-    auto* root = volume.root();
+    auto* root = mounted.value();
     if (!root || !root->create("directory", fs::NodeType::directory))
     {
         return Status::fault("FAT mounted directory create failed");
@@ -279,6 +281,11 @@ Status test_fat_mounted_block_model()
     if (!directory || !directory->create("Long file.txt", fs::NodeType::regular))
     {
         return Status::fault("FAT mounted file create failed");
+    }
+    if (!directory->rename("long FILE.txt", *directory, "Media 🌍")
+        || !directory->rename("Media 🌍", *directory, "Long file.txt"))
+    {
+        return Status::fault("FAT Unicode rename failed");
     }
     auto* file = directory->lookup("long FILE.txt");
     const auto payload = as_bytes("mounted FAT bytes");

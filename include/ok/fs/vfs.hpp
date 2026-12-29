@@ -706,6 +706,36 @@ public:
         return current + 1;
     }
 
+    // Positioned media I/O keeps offsets wide on ILP32. Buffer sizes stay native.
+    virtual Result<u64> size64() const
+    {
+        auto current = query_metadata();
+        return current ? Result<u64>{current.value().size} : Result<u64>{current.status()};
+    }
+
+    virtual Result<usize> read64(u64 offset, std::span<std::byte> out) const
+    {
+        if (offset > ~usize{} || out.size() > ~usize{} - offset)
+        {
+            return Status::overflow();
+        }
+        return read_chunk(static_cast<usize>(offset), out);
+    }
+
+    virtual Status write64(u64 offset, std::span<const std::byte> data)
+    {
+        if (offset > ~usize{} || data.size() > ~usize{} - offset)
+        {
+            return Status::overflow();
+        }
+        return write(static_cast<usize>(offset), data);
+    }
+
+    virtual Status truncate64(u64 size)
+    {
+        return size > ~usize{} ? Status::overflow() : truncate(static_cast<usize>(size));
+    }
+
     [[nodiscard]] bool ram_node() const
     {
         return ram_;

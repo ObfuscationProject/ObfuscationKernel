@@ -47,7 +47,8 @@ returns EINVAL. A watch covers immediate children only.
 Watches contain weak identities. RAM assigns inode numbers independently
 of reusable node slots. Device-backed ext4 keys on the mount object and
 inode number, so eviction of an idle cache entry preserves a watch. FAT
-uses the retained node slot for its supported operations. The mounted
+uses the retained node slot. A rename also updates open descriptions
+that used a case variant or short alias of the moved name. The mounted
 metadata ext4 provider reports changes at its verified publication epoch
 and retires an orphan's watch at reclamation. The provider retires the
 old watch before a freed identity can be used again. A mount
@@ -159,7 +160,8 @@ test checks the target syscall registers, move records and `FIONREAD`
 on every profile. The x86_64 desktop and signal models exercise user
 copies, poll, select, epoll, blocking, interruption and page exhaustion.
 The FAT32 orphan and mounted ext4 rename tests check their own provider
-hooks. The debug kernel checks the configured record codec. These are
+hooks. `scripts/test_media.py` checks paired exFAT move events and an
+open name tracked through an alternate spelling. The debug kernel checks the configured record codec. These are
 model checks.
 
 Build [the guest program](../../tests/linux/inotify.c) with the target

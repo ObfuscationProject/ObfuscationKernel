@@ -3,7 +3,7 @@
 The syscall namespace uses POSIX/Linux-compatible numbers for common calls such
 as `read`, `write`, `open`, `close`, `getpid`, `fork`, `execve`, and `exit`.
 
-The current kernel exposes a bounded POSIX service over RAM and mounted ext4 nodes. It is not a
+The current kernel exposes a bounded POSIX service over RAM and mounted filesystems. It is not a
 complete POSIX implementation yet, but it provides enough real file-descriptor,
 time, identity, and memory-mapping behavior for kernel debug tests, early
 user-mode ABI work, and glibc startup probes.
@@ -12,6 +12,38 @@ Downstream code should treat `include/ok/uapi/syscall.h` as the public 0.1.x
 UAPI. Kernel C++ headers under `include/ok/syscall`, `include/ok/posix`, and
 `include/ok/fs` remain implementation headers unless this document says
 otherwise.
+
+## Removable media limits
+
+An OS mount may expose FAT32, exFAT or read-only ISO 9660 (including
+Rock Ridge and Joliet). One uid, gid and mask apply per mount. Defaults give
+root-owned 0644 files and 0755 directories before read-only restrictions.
+FAT creation requires the resulting owner and mode. FAT supports rename,
+replacement, unlink, open unlinked files and truncation. It has no hard
+links, symlinks, per-file chmod or chown. ISO symlinks come from Rock Ridge.
+Shared file mappings are unavailable on these mounts.
+
+* Names must fit 255 bytes after UTF-8 encoding. FAT uses at most 255 UTF-16
+  units, rejects trailing dots and spaces and shares long names with 8.3
+  aliases. exFAT uses the medium's case mapping. ISO lookup preserves case.
+* FAT32 files have a 4294967295-byte limit. exFAT file lengths and ISO
+  multi-extent reads support 64-bit addressing through the kernel node
+  operations. The native-width descriptor and syscall paths still have their
+  existing offset limits on ILP32. A native-width metadata size saturates at
+  SIZE_MAX. Kernel callers use `size64()` for the exact length.
+* FAT mounts admit 128 node identities, 8192 cluster runs and 65536 slots
+  per directory. ISO admits 256 identities and 1024 extents per volume.
+  Unsupported layouts or capacity exhaustion can fail mount.
+* FAT timestamps cover 1980 through 2107. FAT32 stores access dates and
+  two-second modification times. exFAT stores two-second access times,
+  10 ms modification times and signed quarter-hour UTC offsets. Unknown
+  offsets use the configured mount offset, UTC by default. Creation time
+  does not populate POSIX change time.
+* Ordinary sync flushes FAT media. A retained unlinked allocation keeps
+  sync busy. Interrupted exFAT changes can leave a dirty, read-only volume,
+  lost names or allocated but unreachable space. Check it before writing
+  again. A multi-sector write or rename has no crash-atomic guarantee.
+  [Ordering and limits](fs/FAT_MOUNTED_PROFILE.md) describe the cut model.
 
 ## Trusted-buffer kernel/model calls
 

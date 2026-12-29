@@ -1,83 +1,105 @@
 # Mounted FAT32 and exFAT profile
 
-`fs::FatFileSystem` owns the native, bounded FAT32/exFAT VFS provider.
-`mount(BlockDevice &, bool writable = true)` admits the whole volume. The
-caller mounts `*root()` at its chosen VFS path and keeps both the provider and
-block device alive for every reference. Distribution mount policy belongs to
-ObfuscationOS. The provider cannot be copied, moved, or rebound.
+`FatFileSystem::mount(device, writable, options)` scans a volume before
+returning its root. Keep the provider and device alive for the attachment
+and every retained reference. Allocate the provider outside the kernel
+stack. Provider storage includes the decoded up-case table, extent pool
+and file page indexes. A provider cannot be copied, moved or rebound.
 
-## Implemented operations
+## Operations
 
-The provider supports directory listing, case-insensitive ASCII lookup, regular
-file reads/writes, zero-filled gaps and extension, truncation, file/directory
-creation, file unlink, empty-directory removal and ordinary sync. FAT32 long
-names and 8.3 aliases share one namespace; new aliases avoid existing long names
-and aliases. exFAT supports checksummed entry sets, allocation bitmap/upcase
-validation and reading/extending `NoFatChain` files. Both formats use the actual
-mounted VFS interfaces rather than treating boot-sector parsing as a filesystem.
+Files support read, write, append, truncate, unlink, rename and ordinary
+sync. Directories support lookup, paged enumeration, creation, rename
+across directories and empty removal. Replacement preserves open references.
+Lookup and mutation use UTF-8 components of at most 255 bytes. The codec
+rejects overlong UTF-8 and unmatched UTF-16 surrogates. FAT32 long names
+share the directory with CP437 short aliases. FAT32 folds ASCII and common
+Latin-1, Greek and Cyrillic ranges, leaving other code units unchanged.
+exFAT expands the volume's checksummed up-case table and uses it for
+comparison and the stream name hash. There is no Unicode normalization.
 
-Permissions are fixed at root-owned 0644 files and 0755 directories. Readonly
-attributes remove write permission. Creation rejects other modes or nonzero
-UID/GID before writing. Rename, hard links, symlinks, chmod, chown, general
-Unicode and maintained POSIX inode/timestamp attributes are unsupported. The
-attribute-validity mask does not claim unavailable inode/timestamp metadata.
+The root directory label overrides the FAT32 boot label. `set_label` writes
+the root label and the FAT32 boot copies. FAT32 labels fit 11 OEM bytes,
+exFAT labels 11 UTF-16 units. Metadata exposes access and modification
+times. `FatNode::creation_time()` exposes a recorded creation timestamp
+separately. Reads leave access time alone. The mount's quarter-hour
+offset applies to FAT32 and to exFAT
+timestamps without a valid offset. Explicit changes round down to the
+medium's granularity. An optional epoch clock supplies creation and update
+times. Without a clock new entries start on 1980-01-01 and subsequent
+automatic updates leave their times alone. The mount uid, gid and mask set
+the required creation attributes. Read-only attributes remove write access.
 
-## Bounds and ownership
+## Admission and lifetime
 
-The admitted profile uses 512-byte sectors, at most 128 sectors per cluster,
-262144 data clusters, 1024 clusters per chain and 128 node identities. FAT32 must
-also have at least 65525 data clusters. Names must fit the existing 31-character
-VFS component limit. The general VFS read/list buffer bounds still apply. These
-bounds are explicit admission/operation limits, not full FAT/exFAT coverage.
+Logical sectors are powers of two from 512 through 4096 bytes, each covering
+one or more device blocks. FAT32 requires at least 65525 clusters, clean
+flags and mirrored operation when two tables are present. Free counts come
+from a table scan. Sync writes the count and a search hint to signed FSInfo
+records. Invalid hints have no allocation authority. exFAT admits revision
+1.00 with one FAT, checks both boot regions and validates the allocation
+bitmap, up-case table, file sets, hashes and stream lengths. The bitmap
+covers all live runs including the root and both metadata files. Unused
+FAT entries in a contiguous allocation have no authority.
 
-A complete bounded namespace scan rejects cycles, crosslinked clusters,
-invalid allocation data, unsupported records and names before enabling writes.
-FAT32 mirrors and clean flags are checked. Both exFAT boot regions, checksums,
-allocation bitmap, entry-set/name checksums and ASCII upcase mapping are checked.
+The mounted namespace has 128 identities, 8192 adjacent cluster runs in
+total, a budget of 16777216 chained cluster visits at admission and 65536
+entry slots per directory. Each run claims a disjoint interval. This
+bounds cycles, cross-links and aliasing of file data with metadata.
+Contiguous files consume one run regardless of size. Their first extension
+past the allocation can materialize a chain. A file may allocate space
+past ValidDataLength. Reads synthesize zeros there, and a write beyond
+the valid prefix zeroes its gap before publishing a longer prefix.
 
-Names are limited to 31 bytes. Runtime lookup, creation and removal return
-ENAMETOOLONG for longer components before any directory search.
+The VFS name gate precedes the volume operation gate. Checked removal and
+rename compare retained identities before mutation. A mismatch restarts
+the walk. Unlinked files remain usable while held. Final release consumes
+the reference even on a reclamation error. An unexposed identity can be
+reused when the references and clusters are gone. Borrowed identities
+remain tombstones. Same-CPU gate re-entry returns busy. Other CPUs wait
+while servicing interrupts.
 
-Retained lookup/create acquires lifetime ownership within the provider operation.
-Creation and removal take the shared VFS name gate before provider admission.
-Removal compares the retained victim with the live entry, including alias
-lookups, before changing the disk. A mismatch restarts the VFS walk.
-Unlinked files remain usable through held references. Final release consumes
-the reference even if freeing the data fails. Unexposed slots become reusable
-once the last reference and cluster are gone. Borrowed raw-node
-identities remain tombstones for the provider lifetime. The 128-node bound counts
-live nodes, retained or pending unlinked nodes and borrowed tombstones. Pure VFS
-retained create/delete loops can exceed 128 total operations. Operations serialize
-through the volume gate. Another CPU waits, while re-entry on the owning CPU
-returns `busy`. Checked metadata queries and directory listings take snapshots
-under this gate. The raw `metadata()` accessor returns default metadata if
-the checked query fails. Use `query_metadata()` to distinguish errors.
-This is not SMP filesystem qualification.
+## Sync and interruption
 
-## Sync and failure policy
+The exFAT order assumes atomic device blocks, an exclusively held volume
+and a flush that makes all preceding writes persistent before subsequent
+writes. Only the main boot flags are authoritative. The driver sets and
+flushes VolumeDirty before mutation. It initializes allocation and directory
+storage before linking a cluster, then flushes data and allocation changes
+before publishing a directory set. New name records precede their primary.
+The stream and its checksum change together when they fit a device block.
+Across a boundary the driver withdraws the primary, flushes the stream and
+publishes the new primary last. A shrink publishes the shorter length,
+severs the tail and then frees it. Deletion withdraws the primary before
+reclamation. Rename withdraws a replacement and the source before exposing
+the destination, so two names never claim the same allocation.
 
-Writes mark the media dirty before changing allocation or namespace state.
-Ordinary sync flushes changes, publishes the clean flag, then flushes again.
-Sync returns `busy` while an unlinked retained file still owns clusters, so an
-orphan allocation cannot be published as clean. It decides this before its
-first device access, whatever else is pending. If final release fails before
-writing the chain, the dead node still records its allocation. Sync retries
-these nodes under the volume gate before publishing clean state. A retry that
-fails before writing leaves the orphan pending. A partial free disables writes
-and further retries. Allocator hints are marked unknown.
+A cut can leave old or new sectors in an overwrite, lose an extension,
+remove an entry during split publication, or lose either or both names
+during replacement. Losing a directory name can hide its subtree. An
+interrupted allocation or release can strand clusters or a chain tail.
+A dirty mount verifies all visible sets and their allocation, ignores
+orphan stream/name records, tolerates excess chain tails and disables
+writes. Unrecoverable structures fail admission. This preserves a
+consistent reachable namespace under the stated assumptions. It does
+not guarantee leak-free allocation, transaction rollback or an atomic
+rename. Check dirty media externally before returning it to writable use.
+FAT32 rejects dirty media and mirror disagreements.
 
-This provider is nonjournalled. Device write failure or an operation failing after
-partial mutation disables further writes. There is no rollback or power-loss
-qualification; dirty/failed media must be checked by an external filesystem tool
-before another writable mount. `sync_persistent()` remains unsupported. A
-successful ordinary sync is not evidence of physical-device durability.
+Sync refuses to clear dirty state while an unlinked open file still has
+clusters. It retries reclamation that failed before the first free. A
+partial mutation or failed write disables further writes. Successful
+sync flushes changes, clears the dirty flag and flushes again.
+`sync_persistent()` remains unsupported.
 
 ## Validation
 
-`tests/kernel/roadmap/network_storage_tests.cpp` invokes a sparse writable FAT32
-block model through the Debug roadmap suite reached from `kernel_main`. It checks
-create/read/write/gap/truncate/unlink/sync and a fresh-provider remount. The test
-remains a block model even when the containing Debug kernel boots in QEMU.
+`scripts/test_media.py` exercises independent sparse FAT32, exFAT and
+ISO builders, malformed images, wide offsets, cache invalidation, notices,
+a seeded file history with a cut after each write and optional independent
+formatters. Cuts replay device writes in issue order. The debug roadmap
+model in `tests/kernel/roadmap/network_storage_tests.cpp` exercises the
+type-free mount, Unicode rename and FAT32 remount through `kernel_main`.
 
 Run the sparse hosted FAT32 model with
 `python3 scripts/test_fat_fs.py --model --output="$TMPDIR/fat-model"`.
