@@ -138,7 +138,7 @@ constexpr bool descriptor_node(Kind kind)
 constexpr u64 tick_ns = 1000000000 / ProcFileSystem::user_hz;
 constexpr u64 pid_inode_stride = 65536;
 
-[[nodiscard]] std::string_view name_of(Kind kind)
+[[nodiscard]] constexpr std::string_view name_of(Kind kind)
 {
     if (kind == Kind::self)
     {
@@ -154,6 +154,15 @@ constexpr u64 pid_inode_stride = 65536;
     }
     return kind == Kind::root ? "/" : system_names[static_cast<usize>(kind) - static_cast<usize>(Kind::stat)];
 }
+
+// Positional names and parent ranges must move together when sysctls are added.
+static_assert(
+    name_of(Kind::sysvipc) == "sysvipc" && name_of(Kind::sys) == "sys" && name_of(Kind::sys_fs) == "fs"
+    && name_of(Kind::mqueue) == "mqueue" && name_of(Kind::mq_queues_max) == "queues_max"
+    && name_of(Kind::mq_waiters_max) == "waiters_max" && name_of(Kind::shmmax) == "shmmax"
+    && name_of(Kind::msgmni) == "msgmni" && name_of(Kind::ipc_shm) == "shm" && name_of(Kind::ipc_msg) == "msg"
+    && name_of(Kind::unix_sockets) == "unix"
+);
 
 using Text = ProcText;
 using IpcLimits = ipc::sysv::Limits;
@@ -188,7 +197,7 @@ void ipc_inventory(Text& text, Kind kind)
                     .put(' ')
                     .number(s.change)
                     .put(' ')
-                    .number(s.pages() * IpcLimits::page)
+                    .number(s.resident * IpcLimits::page)
                     .put(" 0\n");
             }
         }
@@ -1682,8 +1691,8 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         case Kind::msgmnb:
         case Kind::msgmni:
             text.number(
-                    kind_ == Kind::shmmax   ? IpcLimits::shmmax
-                    : kind_ == Kind::shmall ? IpcLimits::shmall
+                    kind_ == Kind::shmmax   ? ipc::sysv::objects.limits.shmmax
+                    : kind_ == Kind::shmall ? ipc::sysv::objects.limits.shmall
                     : kind_ == Kind::shmmni ? IpcLimits::shmmni
                     : kind_ == Kind::msgmax ? IpcLimits::msgmax
                     : kind_ == Kind::msgmnb ? IpcLimits::msgmnb

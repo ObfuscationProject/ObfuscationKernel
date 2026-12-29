@@ -7,10 +7,11 @@ void sysv_calls(Call call)
     constexpr auto wire = lu::SysvWire::target<P>();
     constexpr uptr addr = hw::user_begin + 1024;
     auto* p = reinterpret_cast<u8*>(mock::memory.data() + 1024);
+    ipc::sysv::objects.limits = ipc::sysv::ShmLimits::from_pool(32768);
     CHECK(call(Op::shmget, {0, 0, 0600}) == -22);
     CHECK(call(Op::shmctl, {0, 3, addr}) == 0);
-    CHECK(wire.load(p, wire.word) == ipc::sysv::Limits::shmmax);
-    CHECK(wire.load(p + 4 * wire.word, wire.word) == ipc::sysv::Limits::shmall);
+    CHECK(wire.load(p, wire.word) == 33554432);
+    CHECK(wire.load(p + 4 * wire.word, wire.word) == 16384);
     CHECK(call(Op::shmctl, {0, 3, 0}) == -14);
     CHECK(call(Op::shmat, {0, 0, 040000}) == -22);
     CHECK(call(Op::shmdt, {0}) == -22);

@@ -39,7 +39,7 @@ and the [proc manual](https://man7.org/linux/man-pages/man5/proc.5.html).
 | `cpuinfo` | Online processor numbers and the architecture name |
 | `sys/kernel/pid_max` | Exclusive task number limit |
 | `sys/kernel/{shmmax,shmall,shmmni,sem,msgmax,msgmnb,msgmni}` | [System V IPC](sysv-ipc.md) limits. Shared memory uses bytes for shmmax and pages for shmall. The semaphore fields are SEMMSL, SEMMNS, SEMOPM and SEMMNI. |
-| `sysvipc/{shm,sem,msg}` | Live objects, including segments awaiting last detach. Keys are signed, permissions octal and timestamps in seconds. |
+| `sysvipc/{shm,sem,msg}` | Live objects, including segments awaiting last detach. Keys are signed, permissions octal and timestamps in seconds. Shared segment size is the requested byte count and RSS counts resident backing bytes once across aliases. |
 | `sys/fs/mqueue/*` | [Read-only POSIX message queue limits](mqueue.md) |
 | `sys/kernel/random/boot_id`, `sys/kernel/random/uuid` | Version 4 UUID from trusted random bytes, cached for the boot or fresh per read. EAGAIN without entropy |
 | `sys/net/ipv6/conf/eth0/disable_ipv6` | 1 suspends IPv6 and clears learned configuration. 0 restores manual configuration and restarts DAD where required |
