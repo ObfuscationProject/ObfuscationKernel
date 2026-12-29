@@ -88,8 +88,11 @@ FAT32 rejects dirty media and mirror disagreements.
 
 Sync refuses to clear dirty state while an unlinked open file still has
 clusters. It retries reclamation that failed before the first free. A
-partial mutation or failed write disables further writes. Successful
-sync flushes changes, clears the dirty flag and flushes again.
+partial mutation or failed device write disables further access. A full
+volume or run table is an ordinary refusal: the clusters taken for the
+refused change go back, reads and later changes go on, and sync still
+publishes a clean volume. Successful sync flushes changes, clears the
+dirty flag and flushes again.
 `sync_persistent()` remains unsupported.
 
 ## Validation
