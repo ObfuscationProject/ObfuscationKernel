@@ -398,10 +398,9 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
         if (auto status = set_pty_lock(subject.description, request.scalar != 0); !status) return status;
         return reply;
     }
-    // The wakes below (terminal_changed, wake_pty, wake_waiters) take only
-    // higher ranks (wait_hash, task, run_queue).
     PtyNotification notice;
-    const TtyLock::Guard guard(tty_lock_);
+    OwedWakeBatch owed{owed_wakes_};
+    std::optional<TtyLock::Guard> guard{std::in_place, tty_lock_};
     const auto set_attributes = [&] {
         const auto old = tty.termios;
         // Another way of reading is another question to the user.
@@ -415,11 +414,21 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
         // readers re-plan (the console under console_read_termios(), which the
         // ldisc's readability ignores) and re-block when still unmet.
         static_cast<void>(tty.ldisc.set_termios(old, request.termios));
+        // Epoll announcements take ofd_table below tty.
+        if (console)
+        {
+            owed.owe(static_cast<u8>(ThreadWaitReason::console_read), console_input_.epoch());
+        }
+        else
+        {
+            owe_pty(
+                owed,
+                endpoint,
+                private_pty::wake_slave_read | private_pty::wake_slave_write | private_pty::wake_master_write
+            );
+        }
+        guard.reset();
         terminal_changed(subject.terminal);
-    };
-    const auto flush_input = [&] {
-        tty.ldisc.flush_input();
-        if (!console) terminal_changed(subject.terminal);
     };
     switch (request.operation)
     {
@@ -480,7 +489,7 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
         return reply;
     }
     case Op::set_flush:
-        flush_input();
+        tty.ldisc.flush_input();
         set_attributes();
         return reply;
     case Op::set_now:
@@ -500,7 +509,12 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
             return reply;
         }
         const auto flushed = pty_transport_.flush(endpoint, input, output);
-        if (!flushed) return flushed.status();
+        if (!flushed)
+        {
+            return flushed.status();
+        }
+        owe_pty(owed, endpoint, flushed.value().wakes);
+        guard.reset();
         wake_pty(endpoint, flushed.value().wakes);
         return reply;
     }
@@ -588,7 +602,8 @@ TerminalLdisc::Input SchedulerState::console_input(char value, WakeSource source
 {
     if (console_input_.active() && !console_authorized(console_input_.leader(), console_input_.epoch()))
         abort_console_input();
-    const TtyLock::Guard tty(tty_lock_);
+    OwedWakeBatch owed{owed_wakes_};
+    std::optional<TtyLock::Guard> tty{std::in_place, tty_lock_};
     if (!console_input_.admit()) return {};
     auto &console = console_terminal_;
     const std::array<std::byte, 1> bytes{static_cast<std::byte>(value)};
@@ -602,7 +617,13 @@ TerminalLdisc::Input SchedulerState::console_input(char value, WakeSource source
     // Non-canonical readers wake on any buffered data (Linux __receive_buf):
     // their plan needs min(VMIN, count) bytes with VTIME taken as 0.
     const bool raw_data = !(console.termios.lflag & tty::lflag::icanon) && input.consumed && console.ldisc.buffered();
-    if (input.became_readable || raw_data) wake_waiters(ThreadWaitReason::console_read, console_input_.epoch(), source);
+    if (input.became_readable || raw_data)
+    {
+        const auto epoch = console_input_.epoch();
+        owed.owe(static_cast<u8>(ThreadWaitReason::console_read), epoch);
+        tty.reset();
+        wake_waiters(ThreadWaitReason::console_read, epoch, source);
+    }
     return input;
 }
 

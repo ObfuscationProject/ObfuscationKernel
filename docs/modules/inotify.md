@@ -112,7 +112,9 @@ releases the lock for copying, then consumes it only on success. An empty
 nonblocking read gives EAGAIN. A blocking reader registers an interruptible
 wait under the same lock as its empty check. The descriptor restart
 binding supplies EINTR or a fresh read under SA_RESTART. Poll, select,
-epoll and `FIONREAD` observe the same published bytes.
+epoll and `FIONREAD` observe the same published bytes. After publication
+the queue wakes the channel for that instance and generation. Epoll
+queues the matching watches and rechecks the byte count before delivery.
 
 ## Checks
 

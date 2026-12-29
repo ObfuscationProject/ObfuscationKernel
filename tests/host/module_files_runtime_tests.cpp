@@ -888,7 +888,25 @@ void window_waits(Kernel& kernel)
             CHECK(native_call(syscall::Number::poll, ua(128), 1, 0) == 0);
             smp::clear_cpu_mode(0, smp::mode_kernel_free);
             CHECK(smp::take_locked_retry() && native::poll_objects.accounting().allocations == allocations);
+            CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, 0) == 0);
+            const auto window_file = scheduler.open_description(process.fd_table().entry(fd)->description)->module_file;
+            auto file = fs::kernel_module_files.acquire(window_file);
+            CHECK(file);
+            native_module_file_wake(file.value());
+            CHECK(fs::kernel_module_files.put(file.value()));
+            {
+                sched::EpollSnapshot pending;
+                sched::EpollCursor delivery{.delivery = true};
+                const auto set = process.fd_table().entry(epfd)->description;
+                CHECK(scheduler.epoll_registrations(set, pending, &delivery).value() == 2);
+                CHECK(pending[1].fd == fd && !pending.ticket(1).scan);
+            }
             CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, -1) == 0 && !done);
+            sched::EpollSnapshot entries;
+            sched::EpollCursor cursor{.delivery = true};
+            const auto instance = process.fd_table().entry(epfd)->description;
+            CHECK(scheduler.epoll_registrations(instance, entries, &cursor).value() == 1 && !cursor.more);
+            CHECK(entries.ticket(0).scan && entries[0].fd == child.value());
         }
         else
         {

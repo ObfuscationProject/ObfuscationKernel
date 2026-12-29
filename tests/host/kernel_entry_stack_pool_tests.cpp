@@ -409,7 +409,8 @@ void transition_coverage(bool suffix, bool migrate)
             && !pool.can_repeat(lease, owner, 0, view, view.lower(), view.top() - 16),
         "repeat checks captured SP and cached top together"
     );
-    const auto repeat = [&] { return pool.can_repeat(lease, owner, 0, view); };
+    Pool::RepeatEdges edges;
+    const auto repeat = [&] { return pool.can_repeat(lease, owner, 0, view, 0, 0, &edges); };
     auto stale = lease;
     ++stale.generation;
     check(

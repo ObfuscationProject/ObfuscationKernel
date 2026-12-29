@@ -211,26 +211,21 @@ Result<Fd> PosixService::openat_limited(
     }
     const bool service_open = path == "/dev/windows" && !(flags & o_CREAT) && window::reserved_open
                               && window::reserved_open(static_cast<u32>(getpid()), euid());
-    auto description = scheduler_->allocate_description({}, service_open);
+    fs::notify::Alias* alias{};
+    auto description = scheduler_->reserve_file_description(service_open, alias);
     if (!description)
     {
         return description.status();
     }
     auto* reserved = scheduler_->open_description(description.value());
-    if (auto status = scheduler_->retain_description(description.value()); !status.ok())
-    {
-        scheduler_->discard_description(description.value());
-        return status;
-    }
     PendingDescription pending(*scheduler_, description.value());
     bool created = false;
     const bool exclusive = (flags & (o_CREAT | o_EXCL)) == (o_CREAT | o_EXCL);
     const auto policy = (flags & o_NOFOLLOW) || exclusive ? fs::FinalComponent::no_follow : fs::FinalComponent::follow;
     context.value().for_change = (flags & o_CREAT) != 0;
-    fs::notify::Alias alias;
     if (!path_only)
     {
-        context.value().alias = &alias;
+        context.value().alias = alias;
     }
     fs::ModuleDevice walked{};
     auto open_node = [&]() -> Result<fs::PathReference>
@@ -354,7 +349,7 @@ Result<Fd> PosixService::openat_limited(
     }
     if (!path_only && !created)
     {
-        if (auto status = fs::require_access(metadata, credentials(), required_access); !status.ok())
+        if (auto status = fs::require_access(metadata, context.value().credentials, required_access); !status.ok())
         {
             return status;
         }
@@ -402,13 +397,19 @@ Result<Fd> PosixService::openat_limited(
     {
         return Status::overflow("regular file exceeds selected open size policy");
     }
-    // Acquire the only node reference owned by this pending description before
-    // truncation. The retained path independently protects namespace traversal.
-    if (auto status = node->retain(); !status.ok())
+    // A RAM lookup already owns the node. Other providers can fail path cleanup.
+    if (node->ram_node())
     {
-        return status;
+        reserved->node = resolved.value().take_node();
     }
-    reserved->node = node;
+    else
+    {
+        if (auto status = node->retain(); !status.ok())
+        {
+            return status;
+        }
+        reserved->node = node;
+    }
     // A native module's character device node: the module opens a file for
     // this description (docs/modules/module-files.md). Recorded at once, so
     // that a failure below releases it with the description.
@@ -462,7 +463,7 @@ Result<Fd> PosixService::openat_limited(
         return status;
     }
 
-    FileDescriptor entry{};
+    sched::SchedulerState::FileOpen entry{};
     entry.readable = !path_only && is_readable(flags);
     entry.writable = is_writable(flags);
     entry.large_file = !path_only && max_regular_size > 0x7fff'ffffu;
@@ -470,10 +471,10 @@ Result<Fd> PosixService::openat_limited(
     entry.node = node;
     if (!path_only)
     {
-        alias.self = fs::notify::identify(*node, metadata);
-        alias.directory = metadata.type == fs::NodeType::directory;
-        alias.truncated = truncating;
-        entry.alias = &alias;
+        alias->self = fs::notify::identify(*node, metadata);
+        alias->directory = metadata.type == fs::NodeType::directory;
+        alias->truncated = truncating;
+        entry.alias = alias;
     }
     entry.mount_id = mount_id;
     entry.control = control; // A cpu_online write goes to the hotplug service.

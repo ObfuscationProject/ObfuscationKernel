@@ -387,13 +387,22 @@ public:
     }
 
     // Only the pinned owner may repeat. Failure goes through normal deactivation.
+    // Reuse only the expected words. Every trap still reads both edges.
+    class RepeatEdges
+    {
+        friend class KernelEntryStackPool;
+        KernelEntryStackHandle lease_{};
+        std::array<u64, 8> words_{};
+    };
+
     [[nodiscard]] bool can_repeat(
         KernelEntryStackHandle handle,
         KernelEntryStackOwner owner,
         u16 cpu,
         const arch::execution::KernelEntryStackView& view,
         uptr capture = 0,
-        uptr top = 0
+        uptr top = 0,
+        [[maybe_unused]] RepeatEdges* edges = nullptr
     ) const
     {
         if (handle.pool != this || cpu >= smp::max_cpus || handle.slot >= capacity || active_slot_[cpu] != handle.slot
@@ -402,9 +411,34 @@ public:
             return false;
         }
         const auto& record = records_[handle.slot];
-        return view.record_ == &record && (!capture || record.top == top) && record.generation == handle.generation
-               && record.cpu == cpu && record.pid == owner.pid && record.tid == owner.tid
-               && check_edges(record, handle.slot).ok();
+        if (view.record_ != &record || (capture && record.top != top) || record.generation != handle.generation
+            || record.cpu != cpu || record.pid != owner.pid || record.tid != owner.tid)
+        {
+            return false;
+        }
+#ifndef OK_ENABLE_TEST_POINTS
+        if (edges)
+        {
+            if (edges->lease_ != handle)
+            {
+                edges->lease_ = handle;
+                for (usize i = 0; i < 4; ++i)
+                {
+                    edges->words_[i] = canary(handle.slot, handle.generation, canary_bytes - 32 + 8 * i);
+                    edges->words_[i + 4] = canary(handle.slot, handle.generation, 8 * i);
+                }
+            }
+            const auto intact = [&](usize i)
+            {
+                u64 low, high;
+                __builtin_memcpy(&low, reinterpret_cast<const void*>(record.lower - 32 + 8 * i), sizeof(low));
+                __builtin_memcpy(&high, reinterpret_cast<const void*>(record.top + 8 * i), sizeof(high));
+                return low == edges->words_[i] && high == edges->words_[i + 4];
+            };
+            return intact(0) && intact(1) && intact(2) && intact(3);
+        }
+#endif
+        return check_edges(record, handle.slot).ok();
     }
 
     Status release(KernelEntryStackHandle handle, KernelEntryStackOwner owner, const uptr* expected_top = nullptr)

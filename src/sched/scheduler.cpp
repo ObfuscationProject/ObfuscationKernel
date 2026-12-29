@@ -5013,7 +5013,16 @@ u64 SchedulerState::wakes(WakeSource source) const
 
 void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource source)
 {
-    // Channel buckets and task locks only (spec 4.3 A2).
+    // Provider locks are dropped before entering the reverse index.
+    using R = ThreadWaitReason;
+    if (reason == R::pipe_read || reason == R::pipe_write || reason == R::udp_receive || reason == R::tcp_stream
+        || reason == R::pty_read || reason == R::pty_write || reason == R::console_read
+        || (reason == R::device_read
+            && (key < 65536 || (key >> 56) == (timerfd_wait_key({}) >> 56)
+                || (key >> 56) == (inotify_wait_key({}) >> 56))))
+    {
+        announce_channel(reason, reason == R::console_read ? 0 : key, source);
+    }
     // Serials come from one counter, so a sample that shows this serial or a
     // later one also shows the condition committed before it.
     u32 serial{};

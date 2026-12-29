@@ -1927,11 +1927,12 @@ void description_pages()
     CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
     CHECK(pool.activate(frames, FilePages::Source::linker_reserved, 1));
     scheduler.bind_pipe_pages(pool);
-    constexpr u16 first = 4, end = 2 * first;
+    constexpr u16 first = 8, end = first + 4;
     for (u16 id = 3; id < end; ++id)
     {
         auto made = scheduler.allocate_description({});
         CHECK(made && made.value() == id);
+        CHECK(pool.object_count() == (id < first ? 0u : 1u));
     }
     CHECK(pool.object_count() == 1);
     // No frame is left: the kernel's own caller gets a system entry.
@@ -2319,6 +2320,24 @@ void retained_provider_counts()
     CHECK(ep && scheduler.install_descriptor(resources, 12, ep.value()));
     CHECK(scheduler.epoll_control(ep.value(), 1, reader, pipe.value()[0], 1, 1));
     CHECK(scheduler.epoll_control(ep.value(), 1, master, pair.value().descriptors()[0], 1, 2));
+    const auto probe = [&](usize expected)
+    {
+        EpollSnapshot entries;
+        EpollCursor cursor{.delivery = true};
+        CHECK(scheduler.epoll_registrations(ep.value(), entries, &cursor).value() == expected);
+        if (expected)
+        {
+            CHECK(entries[0].description == master && !entries.ticket(0).scan);
+            scheduler.epoll_finish(ep.value(), entries.ticket(0), entries[0].edge, false, false, 0);
+        }
+    };
+    probe(1);
+    probe(0);
+    const auto key = scheduler.pty_wait_key(scheduler.open_description(master)->pty_endpoint);
+    scheduler.wake_waiters(ThreadWaitReason::pty_write, key);
+    probe(0);
+    scheduler.wake_waiters(ThreadWaitReason::pty_read, key);
+    probe(1);
     auto child = scheduler.fork_process(pid);
     CHECK(child);
     auto& inherited = f.resources(child.value());

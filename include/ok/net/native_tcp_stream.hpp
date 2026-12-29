@@ -62,6 +62,7 @@ struct TcpWaitObserver
     void* context{};
     void (*closed)(void*, const void*, i32, u16){};
     void (*process_cancelled)(void*, u64){};
+    void (*channel_changed)(void*, TcpStreamHandle, std::optional<tcp::Handle>){};
 };
 
 class NativeTcpStreamService final
@@ -315,6 +316,10 @@ public:
             return endpoint.status();
         }
         entry->endpoint = endpoint.value();
+        if (observer_.channel_changed)
+        {
+            observer_.channel_changed(observer_.context, handle, entry->endpoint);
+        }
         return {};
     }
 
@@ -353,6 +358,10 @@ public:
         }
         entry->endpoint = endpoint.value();
         entry->state = TcpSocketState::connecting;
+        if (observer_.channel_changed)
+        {
+            observer_.channel_changed(observer_.context, handle, entry->endpoint);
+        }
         return {};
     }
 
@@ -393,6 +402,10 @@ public:
         entry->endpoint.reset();
         entry->state = TcpSocketState::unconnected;
         release_autobind(handle);
+        if (observer_.channel_changed)
+        {
+            observer_.channel_changed(observer_.context, handle, entry->endpoint);
+        }
         return {};
     }
 

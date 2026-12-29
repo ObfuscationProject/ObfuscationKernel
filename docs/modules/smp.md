@@ -616,6 +616,9 @@ lease per CPU; the scheduler's no-argument current thread and activation act
 for the calling CPU. Activation verifies the cached stack top against the
 lease under the pool lock. Activation, deactivation, detachment, resumption
 and immediate return check both inner canary edges (32 bytes each).
+The return budget caches the expected words for the current lease.
+Every trap rereads the stack bytes. RCU entry and resumption each use one
+lookup of the local CPU record and retain the pass exchange with the coordinator.
 Immediate returns verify the CPU, owner, lease, epoch, top and captured
 stack pointer. Detachment invalidates the view. Contiguous growth crosses
 an edge first. A discontinuous overwrite can escape detection until the

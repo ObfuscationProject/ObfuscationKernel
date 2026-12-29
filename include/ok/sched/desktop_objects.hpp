@@ -72,18 +72,57 @@ struct EpollEntry
 // Stable nodes have separate order, lookup and watched-description chains.
 struct EpollObject;
 
+// One pair of channel links per watched description, shared by every alias.
+struct EpollChannel
+{
+    EpollChannel *next{}, **back{};
+    u64 key{};
+    u16 description{};
+    u8 reason{};
+
+    void detach()
+    {
+        if (back)
+        {
+            *back = next;
+            if (next)
+            {
+                next->back = back;
+            }
+            back = nullptr;
+        }
+    }
+};
+
+struct EpollSource
+{
+    std::array<EpollChannel, 2> channels{};
+    u64 deadline{};
+    usize registrations{};
+
+    void detach()
+    {
+        for (auto& link : channels)
+        {
+            link.detach();
+        }
+    }
+};
+
 struct EpollRegistration
 {
     EpollEntry entry{};
     EpollObject* owner{};
     EpollRegistration *reverse{}, **back{}, *collision{}, **bucket{};
     u64 order{};
-    EpollRegistration *pipe_next{}, **pipe_back{};
+    EpollSource* source{};
     u64 turn{};
     u32 modification{};
     u16 index{}, previous{}, next{};
     u16 before{0xffff}, after{0xffff};
     bool scan{};
+    bool wall{};
+    u16 earlier{0xffff}, later{0xffff};
 };
 
 struct EpollTicket
@@ -134,6 +173,50 @@ struct EpollObject
     };
 
     List ready{}, scan_list{};
+    std::array<u16, 2> timers{none, none};
+
+    void unschedule(EpollRegistration& node)
+    {
+        if (auto* prior = at(node.earlier))
+        {
+            prior->later = node.later;
+        }
+        else if (timers[node.wall] == node.index)
+        {
+            timers[node.wall] = node.later;
+        }
+        if (auto* next = at(node.later))
+        {
+            next->earlier = node.earlier;
+        }
+        node.earlier = node.later = none;
+    }
+
+    // Expiry is lazy. Only the earliest timer in each clock domain needs a sample.
+    void schedule(EpollRegistration& node, u64 deadline, bool wall)
+    {
+        unschedule(node);
+        node.source->deadline = deadline;
+        if (!deadline || node.entry.disabled)
+        {
+            return;
+        }
+        node.wall = wall;
+        auto* link = &timers[wall];
+        while (auto* next = at(*link))
+        {
+            if (next->source->deadline >= deadline)
+            {
+                next->earlier = node.index;
+                break;
+            }
+            node.earlier = next->index;
+            link = &next->later;
+        }
+        node.later = *link;
+        *link = node.index;
+    }
+
     u64 turns{};
     u64 sequence{};
     std::array<Page*, (max_epoll_entries + width - 1) / width> pages{};
@@ -235,7 +318,6 @@ struct EpollObject
             chain,
             &chain,
             ++sequence,
-            nullptr,
             nullptr,
             0,
             0,
@@ -372,13 +454,10 @@ struct EpollObject
             at(node.next)->previous = node.previous;
         }
         unlink(node);
-        if (node.pipe_back)
+        unschedule(node);
+        if (node.source && !--node.source->registrations)
         {
-            *node.pipe_back = node.pipe_next;
-            if (node.pipe_next)
-            {
-                node.pipe_next->pipe_back = node.pipe_back;
-            }
+            node.source->detach();
         }
         --count;
         auto*& page = pages[node.index / width];
@@ -625,12 +704,9 @@ public:
         return const_cast<DesktopObjects*>(this)->eventfd(handle);
     }
 
-    void expire(u16 description, TimerfdObject& timer, u64 now)
+    void expired(u16 description, u32 parents)
     {
-        if (timer.expire(now))
-        {
-            notify_parents(description);
-        }
+        notify_parents(description, parents);
     }
 
     void changed(EpollObject& object)
@@ -757,7 +833,7 @@ public:
 
 private:
     // Visit each ancestor once even if several paths lead to the same file.
-    void notify_parents(u16 description)
+    void notify_parents(u16 description, u32 parents = 0)
     {
         std::array<u16, max_epoll_objects + 1> pending{description};
         std::array<bool, max_epoll_objects> seen{};
@@ -769,6 +845,13 @@ private:
                 auto& parent = epolls_[slot];
                 if (!parent.used || seen[slot])
                 {
+                    continue;
+                }
+                if (!next && (parents & (1u << slot)))
+                {
+                    ++parent.revision;
+                    seen[slot] = true;
+                    pending[end++] = parent.description;
                     continue;
                 }
                 for (auto* node = parent.at(parent.scan_list.first); node; node = parent.at(node->after))

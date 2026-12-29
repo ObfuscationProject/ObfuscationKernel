@@ -1810,9 +1810,43 @@ void display_poll_timeout(Kernel& kernel, u64 now);
 // the description is none of them.
 bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, u16 requested, u16& events);
 bool display_poll_events(sched::ProcessId pid, fs::DisplayNode node, u16 requested, u16& events);
+
 // desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
 // (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
 // instances, whose readiness wait.cpp evaluates from their registrations.
+inline u16 reported_events(u16 events, u16 requested, u16 read_normal, u16 write_normal, bool epoll)
+{
+    // POLLNVAL alone must not end a scan before a later batch.
+    u16 result = events & (OK_POLLERR | OK_POLLHUP | (epoll ? 0 : OK_POLLNVAL));
+    if (events & OK_POLLIN)
+    {
+        result |= requested & (OK_POLLIN | read_normal);
+    }
+    if (events & OK_POLLOUT)
+    {
+        result |= requested & (OK_POLLOUT | write_normal);
+    }
+    return result;
+}
+
+inline u32 epoll_mask(u16 revents, u32 requested)
+{
+    // EPOLLRDHUP follows a hangup here.
+    return (revents & ~u32{OK_POLLNVAL}) | ((revents & OK_POLLHUP) ? requested & 0x2000u : 0);
+}
+
+inline std::array<u8, 16> epoll_record(u32 events, u64 data, usize offset, bool swap)
+{
+    std::array<u8, 16> record{};
+    const u32 mask = swap ? std::byteswap(events) : events;
+    const u64 value = swap ? std::byteswap(data) : data;
+    __builtin_memcpy(record.data(), &mask, sizeof(mask));
+    __builtin_memcpy(record.data() + offset, &value, sizeof(value));
+    return record;
+}
+
+Result<u64> sample_epoll_timers(sched::SchedulerState& scheduler, u16 instance, u32 generation);
+Result<sched::TimerfdTime> timerfd_sample(sched::SchedulerState& scheduler, u16 id, bool require_wall = false);
 bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopHandle handle, u16& events);
 bool desktop_io(
     Kernel& kernel,

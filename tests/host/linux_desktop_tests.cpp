@@ -273,6 +273,17 @@ void put_event(usize offset, u32 events, u64 data)
     put(offset + 4, data);
 }
 
+void delivery_count(Kernel& kernel, u16 id, usize count)
+{
+    sched::EpollSnapshot entries;
+    sched::EpollCursor cursor{.delivery = true};
+    CHECK(kernel.scheduler().epoll_registrations(id, entries, &cursor).value() == count && !cursor.more);
+    for (usize i = 0; i < count; ++i)
+    {
+        CHECK(!entries.ticket(i).scan);
+    }
+}
+
 void last_close(Kernel& kernel, sched::ProcessControlBlock& process, bool socket, bool park)
 {
     const auto endpoints =
@@ -286,6 +297,17 @@ void last_close(Kernel& kernel, sched::ProcessControlBlock& process, bool socket
     const auto instance = process.fd_table().entry(set)->description;
     put_event(0, socket ? D::epollin : 0, 1);
     CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, watched, ua(0)) == 0);
+    CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 0);
+    delivery_count(kernel, instance, 0);
+    if (socket)
+    {
+        CHECK(linux_call(1, peer, ua(256), 1) == 1);
+        delivery_count(kernel, instance, 1);
+        CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 1);
+        CHECK(linux_call(0, watched, ua(256), 1) == 1);
+        CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 0);
+        delivery_count(kernel, instance, 0);
+    }
     if (park)
     {
         CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, -1) == 0 && !done);
@@ -362,8 +384,8 @@ void delete_between_batches(Kernel& kernel, bool reuse, bool ready_last = false)
         {
             break;
         }
-        // Idle eventfds stay off the ready list. Timers really fill the first batch.
-        fd = linux_call(D::timerfd_create, 1, D::nonblock);
+        // Empty nested sets still occupy scan positions.
+        fd = linux_call(D::epoll_create1, 0);
         put_event(0, D::epollin, 1);
         CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, fd, ua(0)) == 0);
     }
@@ -387,7 +409,7 @@ void delete_between_batches(Kernel& kernel, bool reuse, bool ready_last = false)
     CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, ready, ua(0)) == 0);
     {
         PagePressure pressure{0};
-        mock::clock_read = []
+        native::after_epoll_batch = []
         {
             CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_del, last, 0) == 0);
             if (next >= 0)
@@ -398,7 +420,7 @@ void delete_between_batches(Kernel& kernel, bool reuse, bool ready_last = false)
                 CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, next, ua(0)) == 0);
             }
         };
-        CHECK(linux_call(D::epoll_wait, set, ua(1024), ready_last ? 1 : 4, 0) == 1 && !mock::clock_read);
+        CHECK(linux_call(D::epoll_wait, set, ua(1024), ready_last ? 1 : 4, 0) == 1 && !native::after_epoll_batch);
         CHECK(get<u64>(1028) == 8);
         CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == (reuse ? 2 : 1));
     }
@@ -489,7 +511,9 @@ int main()
         put_event(0, D::epollin | D::epollet, 23);
         CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, alias, ua(0)) == 0);
         CHECK(linux_call(D::epoll_wait, epfd, ua(256), 1, 0) == 0);
+        delivery_count(kernel, epoll_id, 0);
         CHECK(kernel.posix().mkdir("/doc"));
+        delivery_count(kernel, epoll_id, 1);
         CHECK(linux_call(16, alias, 0x541b, ua(96)) == 0 && get<u32>(96) == 32);
         CHECK(linux_call(D::epoll_wait, epfd, ua(256), 1, 0) == 1 && get<u64>(260) == 23);
         CHECK(linux_call(D::epoll_wait, epfd, ua(256), 1, 0) == 0);
@@ -1112,7 +1136,8 @@ int main()
         std::byte data{};
         CHECK(scheduler.read_pipe(early, {&data, 1}, true));
         CHECK(wait(-1) == 0 && !done);
-        CHECK(process->leader().wait_links.count == 203);
+        // Both child sets announce their own changes regardless of socket count.
+        CHECK(process->leader().wait_links.count == 3);
         CHECK(scheduler.write_pipe(late, {&byte, 1}, true));
         CHECK(process->state() != sched::ProcessState::blocked);
         process->leader().state = sched::ProcessState::running;
@@ -1138,7 +1163,7 @@ int main()
             CHECK(native::page_pool.object_count() > pages + 1);
         }
         CHECK(native::page_pool.object_count() == pages);
-        // Leave only the poll object. Even an unlinked source must be seen.
+        // Leave only the poll object. The three instance links still fit.
         const auto held = native::page_pool.kernel_reserve_count() - pages - 1;
         const auto pressure = native::page_pool.allocate_object_run(held, 4096, false);
         CHECK(pressure);
@@ -1158,11 +1183,8 @@ int main()
         CHECK(scheduler.epoll_control(root, 3, id(first), first, D::epollin, first));
         CHECK(scheduler.epoll_control(root, 3, id(second), second, D::epollin, second));
         CHECK(wait(-1) == 0 && !done);
-        CHECK(scheduler.earliest_deadline() == mock::now + native::poll_retry_ns);
+        CHECK(process->leader().wait_links.count == 3);
         CHECK(scheduler.write_pipe(late, {&byte, 1}, true));
-        mock::now += native::poll_retry_ns;
-        std::array<u16, sched::max_processes> due{};
-        CHECK(scheduler.expire_deadlines(mock::now, due) == 0);
         CHECK(process->state() != sched::ProcessState::blocked);
         process->leader().state = sched::ProcessState::running;
         CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
@@ -1244,7 +1266,7 @@ int main()
         const usize extras = fill_links ? 2 : extra.size();
         for (usize i = 0; i < extras; ++i)
         {
-            extra[i] = static_cast<i32>(linux_call(D::timerfd_create, 1, D::nonblock));
+            extra[i] = static_cast<i32>(linux_call(D::epoll_create1, 0));
             CHECK(extra[i] >= 0 && linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, extra[i], ua(0)) == 0);
         }
         put<ok_pollfd>(1200, {static_cast<i32>(epfd), OK_POLLIN, 0});
@@ -1653,6 +1675,8 @@ int main()
         CHECK(linux_call(D::epoll_ctl, inner, D::epoll_ctl_add, timer, ua(0)) == 0);
         CHECK(linux_call(D::epoll_ctl, inner, D::epoll_ctl_add, quiet, ua(0)) == 0);
         CHECK(linux_call(D::epoll_ctl, outer, D::epoll_ctl_add, inner, ua(0)) == 0);
+        CHECK(kernel.scheduler()
+                  .timerfd_settime(process->fd_table().entry(timer)->description, mock::now, mock::now + 1000000, 0));
         race = {&kernel, quiet, process->fd_table().entry(quiet)->description, false};
         (linking ? native::during_nested_links : mock::clock_read) = +[]
         {
@@ -1724,6 +1748,28 @@ int main()
         };
         const auto spec_value = [&](usize at) { return u64(get<i64>(at + 16)) * 1000000000 + u64(get<i64>(at + 24)); };
         const auto spec_interval = [&](usize at) { return u64(get<i64>(at)) * 1000000000 + u64(get<i64>(at + 8)); };
+        // Moving two aliases past another deadline must leave that timer first.
+        {
+            auto& scheduler = kernel.scheduler();
+            const auto set = linux_call(D::epoll_create1, 0);
+            const auto a = linux_call(D::timerfd_create, 1, D::nonblock);
+            const auto b = linux_call(D::timerfd_create, 1, D::nonblock);
+            const auto id = [&](i32 fd) { return process->fd_table().entry(fd)->description; };
+            CHECK(scheduler.epoll_control(id(set), 1, id(a), a, D::epollin, 1));
+            CHECK(scheduler.epoll_control(id(set), 1, id(a), 100, D::epollin, 2));
+            CHECK(scheduler.epoll_control(id(set), 1, id(b), b, D::epollin | D::epollet, 3));
+            delivery_count(kernel, id(set), 0);
+            CHECK(scheduler.timerfd_settime(id(a), mock::now, mock::now + 1000, 0));
+            CHECK(scheduler.timerfd_settime(id(b), mock::now, mock::now + 2000, 0));
+            CHECK(scheduler.timerfd_settime(id(a), mock::now, mock::now + 3000, 0));
+            delivery_count(kernel, id(set), 0);
+            mock::now += 2000;
+            CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 1 && get<u64>(1028) == 3);
+            delivery_count(kernel, id(set), 0);
+            mock::now += 1000;
+            CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 2);
+            CHECK(kernel.posix().close(a) && kernel.posix().close(b) && kernel.posix().close(set));
+        }
         CHECK(linux_call(D::timerfd_create, 3, 0) == -22);
         CHECK(linux_call(D::timerfd_create, 9 /* BOOTTIME_ALARM */, 0) == -1);
         CHECK(linux_call(D::timerfd_create, 1, 0x4) == -22);
@@ -2014,8 +2060,8 @@ int main()
             const auto target = i == 8 ? process->fd_table().entry(closing)->description : id;
             CHECK(scheduler.epoll_control(set, 1, target, i, i < 16 ? 0 : D::epollin, i));
         }
-        // Close the next batch's first entry while sampling the timer.
-        mock::clock_read = [] { CHECK(kernel_ptr->posix().close(closing)); };
+        // Close a target after selecting the first batch.
+        native::after_epoll_batch = [] { CHECK(kernel_ptr->posix().close(closing)); };
         const auto pages = native::page_pool.object_count();
         for (usize spare : {0, 1, 3, 4})
         {
@@ -2026,7 +2072,7 @@ int main()
             }
             CHECK(scheduler.open_description(id)->references == 1);
         }
-        CHECK(!mock::clock_read && native::page_pool.object_count() == pages);
+        CHECK(!native::after_epoll_batch && native::page_pool.object_count() == pages);
         CHECK(linux_call(0, counter, ua(256), 8) == 8);
         {
             PagePressure pressure{0};

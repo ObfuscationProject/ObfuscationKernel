@@ -52,9 +52,9 @@ Waits use `ThreadWaitReason::device_read` with keys above the display nodes'
 registers its wait in the same `ofd_table` hold as the check that found it
 must wait, and every producer owes the channel's wake from before its change
 until `wake_waiters` returned (spec 4.10), so a wake can neither fall between
-the check and the link nor go unaudited. The calls carry no generated free
-row and run under the kernel lock; eventfd and epoll descriptors are also
-routed to it for `read`/`write` (the console rule of `route_linux`).
+the check and the link nor go unaudited. The ordinary desktop dispatcher
+holds the kernel lock. This includes `read` and `write` on eventfd and epoll
+descriptors. Immediate readiness returns have a separate admission below.
 
 ## Timers and signals
 
@@ -80,9 +80,11 @@ signalfd re-check every 10 ms (as poll's other channel-less sources do).
 
 ## Edge-triggered and nested epoll
 
-Ordinary anonymous pipes and eventfds announce readiness to each interested
-instance. ADD and MOD test current readiness. A subsequent producer wake
-advances the registration's serial and queues it once, even if several
+Pipes, FIFOs, eventfds, UNIX sockets, UDP sockets, TCP streams with an
+endpoint, terminal endpoints, display and input nodes, native windows,
+inotify and timerfds announce changes to interested instances. ADD and
+MOD sample the provider or queue an initial probe. A subsequent producer
+wake advances the registration's serial and queues it once, even if several
 writes precede a wait. The waiter rechecks readiness. A stale sample can
 remove a quiet entry or consume an `EPOLLET` edge only if its serial still
 matches. A newer announcement stays queued. A complete one-shot report
@@ -90,12 +92,20 @@ disables the same registration until MOD, including when the target is
 still ready. A ticket identifies the insertion and MOD version so a late
 report cannot change a replacement.
 
-The separate `scan_list` contains FIFOs, sockets, timers, signals, nested
-instances and other providers that still need a probe. For these sources
-`EPOLLET` compares the latest channel wake serial sampled before readiness
+The separate `scan_list` contains nested instances, process-local sources,
+streams without a channel, signalfds and other providers that still need
+a probe. A generic module can share a queue across several opens while
+waking only the writing file. Its registrations stay on the scan list.
+For these sources `EPOLLET` compares the latest channel wake serial sampled before readiness
 with the last report. Buckets are hashed, so collisions can report early.
-A timerfd uses its expiration total. An uncovered source such as a signalfd
-reports while ready. MOD clears the stamp.
+An uncovered source such as a signalfd reports while ready. MOD clears
+the stamp.
+
+Each instance orders armed timers by deadline in two lists, one for
+monotonic time and one for absolute wall time. A pass samples each head
+and advances through due timers. A setting wakes the instance to recheck
+its deadline. Only an expiration advances the timer edge. All aliases
+leave the old list before their shared deadline changes.
 
 An epoll descriptor polled, or watched by another instance, evaluates its
 own registrations one level deeper (Linux `ep_eventpoll_poll`) and is
@@ -128,11 +138,20 @@ edge that moved only the generation for an expiry, not for a lost wake.
 
 ## epoll_wait
 
-`epoll_wait` pins its instance. Registrations, delivery batches, nested
+On a fresh trap a sole caller can complete an unmasked poll, ppoll,
+select, pselect, epoll_wait or epoll_pwait inside the current user turn.
+The backend checks the lease and return budget, uses resident user copies
+and borrows stable slots. A ready result or a zero timeout requires no
+wait owner, second capture or scheduler selection. A call needing a signal
+mask, fault recovery, a serving provider or a sleep goes through the
+ordinary dispatcher. A result already copied and committed survives
+return work posted during the call.
+
+The ordinary `epoll_wait` pins its instance. Registrations, delivery batches, nested
 probes and channel walks take no references on watched descriptions.
 Duplicates, inherited descriptors and other genuine file owners still
 keep a watch alive. Last release unlinks every reverse watch, including
-pipe links, under `ofd_table` before recycling the slot. Pipe EOF and socket
+channel and deadline links, under `ofd_table` before recycling the slot. Pipe EOF and socket
 teardown can therefore proceed while the waiter sleeps or copies a report.
 The separate pinned inspection snapshot remains available to kernel callers.
 
@@ -152,8 +171,11 @@ The two lists share one turn counter per open instance across threads,
 counter sampled at the start of the pass. A successful level report
 appends to the tail, past this cutoff. ADD appends, MOD preserves a queued
 turn if still eligible, and DEL removes it. Polling an instance never
-consumes a turn. The kernel lock serializes delivery, and `ofd_table`
-protects queue changes and ticket validation across user copies.
+consumes a turn. The kernel lock serializes shared delivery. The immediate
+path requires an exclusively held instance with no scan entries. It
+handles up to eight ready candidates when they suffice to fill the
+requested capacity or finish the pass.
+`ofd_table` protects queue changes and ticket validation across user copies.
 
 ### Publication and wake ordering
 
@@ -166,6 +188,14 @@ sample locked first, the pipe lock orders publication before the producer's
 check. The producer then takes `ofd_table` and samples the pipe in the
 same lock order as ADD. Only the table holder can clear an empty list's
 interest flag. No producer retains a registration pointer after unlocking.
+
+The reverse channel index uses the wake reason and full object key within
+each bucket. Aliases share the links of the open description. The network
+services feed it through their existing `take_changed` passes. UDP transmit
+credit and terminal write wakes select output interests. A TCP endpoint
+change moves the stream's registrations between the scan and ready lists
+under the network gate. Terminal producers
+record the owed wake before dropping the terminal lock and announcing it.
 
 The producer queues and records an owed wake for each distinct instance
 before dropping the table lock, then wakes its generation-qualified key.
@@ -318,6 +348,15 @@ The close fix adds the instance slot and generation to `EpollTicket`,
 changes the embedded tickets in `EpollSnapshot` and adds the generation
 to `EpollCursor`. `PollSource` is a new value type. The scheduler and POSIX
 service gain operations without additional stored state.
+
+The poll path adds `EpollChannel` and `EpollSource`, changes the links in
+`EpollRegistration` and its page, and adds two timer heads per `EpollObject`.
+This affects `DesktopObjects`, `DescriptionStore`, its pages, and the
+enclosing scheduler and kernel. The scheduler replaces the pipe heads
+with channel buckets. `ProcessControlBlock` publishes its live mask
+atomically. `TcpWaitObserver` gains an endpoint callback, also changing
+`NativeTcpStreamService`. The SDK includes new helper types and methods.
+This worktree leaves the module ABI number and native UAPI unchanged.
 
 ## Advisory file locks
 
