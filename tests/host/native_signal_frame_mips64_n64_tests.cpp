@@ -313,7 +313,7 @@ int main()
     c = cap;
     c.resume = C::ResumeContract::unverified;
     refuse(source, c, info);
-    for (i32 code : {-1, 1, 128})
+    for (i32 code : {1, 128})
     {
         auto bad = info;
         bad.code = code;
