@@ -129,7 +129,7 @@ public:
                            ? -95
                            : -syscall::ErrnoMapper::errno_for(value.status());
             }
-            std::array<u8, 256> bytes{};
+            std::array<u8, 256> bytes;
             const usize length = StatCodec::size(operation_.layout);
             const auto encoded = StatCodec::encode(value.value(), operation_.layout, {bytes.data(), length});
             if (!encoded)
@@ -192,17 +192,26 @@ public:
         ReadPath&& read_path
     )
     {
-        // Freeze the saved frame before either checked user copy callback runs.
-        const Frame saved = frame;
-        const auto registers = Bridge::snapshot(saved);
-        const u64 number = registers.integer[Codec::profile.number_register];
+        const u64 number = Bridge::syscall_number(frame);
         const auto call = select(number);
         if (!call)
         {
             return Status::unsupported("Linux stat syscall number is not supported");
         }
         const usize count = Adapter::argument_count(*call);
-        const auto captured = Bridge::decode_call_copying_stack(saved, count, std::forward<CopyStack>(copy_stack));
+        const auto captured = [&]
+        {
+            // Only O32 calls user code before all argument registers have been sampled.
+            if constexpr (Selected == abi::linux_user::Profile::mips)
+            {
+                const Frame saved = frame;
+                return Bridge::decode_call_copying_stack(saved, count, std::forward<CopyStack>(copy_stack));
+            }
+            else
+            {
+                return Bridge::decode_call(frame, count);
+            }
+        }();
         if (!captured)
         {
             return captured.status();

@@ -30,7 +30,7 @@ void return_point(Point);
 
 struct
 {
-    unsigned tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{};
+    unsigned tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{}, descriptions{};
 } services;
 } // namespace
 
@@ -107,6 +107,13 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         f.registers[14] = number;
         f.registers[9] = number == 35 || number == 99 ? info_address : 1;
         f.registers[10] = number == 35 ? 0 : info_address;
+        if (number == 232 || number == 7)
+        {
+            f.registers[9] = number == 232 ? pipe_fd : info_address;
+            f.registers[10] = number == 232 ? info_address : 1;
+            f.registers[11] = number == 232 ? 1 : 0;
+            f.registers[5] = 0;
+        }
         if (number == 202)
         {
             f.registers[9] = info_address;
@@ -347,6 +354,76 @@ void ordinary()
     CHECK(kernel.posix().read(pipe_fd, {&byte, 1}).status().code() == StatusCode::would_block);
     CHECK(kernel.posix().activate(0));
     release(kernel, pid);
+    number = 228;
+}
+
+void polling_costs()
+{
+    const auto pid = create(kernel);
+    auto& s = kernel.scheduler();
+    auto& p = *s.find(pid);
+    auto& t = p.leader();
+    CHECK(kernel.posix().activate(pid));
+    auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);
+    const auto epfd = native::desktop_epoll_create(kernel, pid, false);
+    CHECK(pipe && epfd >= 0 && kernel.posix().activate(0));
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    const auto ep = p.fd_table().entry(epfd)->description;
+    const auto reader = p.fd_table().entry(pipe.value()[0])->description;
+    const auto writer = p.fd_table().entry(pipe.value()[1])->description;
+    const auto run = [&](const char* name, usize size, usize visits, u64 result)
+    {
+        calls = captures = services.descriptions = 0;
+        const auto ofd = smp::lock_stat_total(smp::LockStat::ofd_table, false);
+        const auto locks = smp::bkl_cpus[0].acquired.load();
+        const auto pages = smp::lock_stat_total(smp::LockStat::page_pool, false);
+        measure(name, 8, true);
+        const auto delta = smp::lock_stat_total(smp::LockStat::ofd_table, false) - ofd;
+        const auto pool = smp::lock_stat_total(smp::LockStat::page_pool, false) - pages;
+        std::printf(
+            "set=%zu captures=%zu visits=%u ofd=%llu pool=%llu\n",
+            size,
+            captures,
+            services.descriptions,
+            static_cast<unsigned long long>(delta),
+            static_cast<unsigned long long>(pool)
+        );
+        std::fflush(stdout);
+        CHECK(t.native_frame.registers[14] == result && !t.syscall_pending);
+        CHECK(captures == (number == 7 ? 1u : 8u) && services.descriptions == visits);
+        return std::array<u64, 3>{delta, pool, smp::bkl_cpus[0].acquired.load() - locks};
+    };
+    const ok_pollfd poll{pipe.value()[0], OK_POLLIN, 0};
+    std::memcpy(mock::memory.data() + info_address - hw::user_begin, &poll, sizeof(poll));
+    number = 7;
+    run("poll1", 1, 8, 0);
+    number = 232;
+    pipe_fd = static_cast<i32>(epfd);
+    std::array<u64, 3> idle{}, ready{};
+    i32 registered{};
+    // Distinct dup keys keep the test independent of the pipe and fd quotas.
+    for (i32 size : {16, 64, 1024})
+    {
+        while (registered < size)
+        {
+            CHECK(s.epoll_control(ep, 1, reader, registered, 1, registered));
+            ++registered;
+        }
+        auto quiet = run("epoll-idle", size, 0, 0);
+        CHECK(s.epoll_control(ep, 2, reader, 0, 0, 0));
+        CHECK(s.epoll_control(ep, 1, writer, 0, 4, 42));
+        auto busy = run("epoll-ready", size, 8, 1);
+        CHECK(s.epoll_control(ep, 2, writer, 0, 0, 0));
+        CHECK(s.epoll_control(ep, 1, reader, 0, 1, 0));
+        if (size == 16)
+        {
+            idle = quiet;
+            ready = busy;
+        }
+        CHECK(quiet == idle && busy == ready);
+    }
+    release(kernel, pid);
+    calls = captures = 0;
     number = 228;
 }
 
@@ -1209,6 +1286,7 @@ int main(int argc, char** argv)
     if (direct)
     {
         ordinary();
+        polling_costs();
         bounds();
         interrupt_return();
         proc_snapshot();

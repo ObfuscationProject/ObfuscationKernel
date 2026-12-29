@@ -1105,6 +1105,11 @@ public:
         return revision_;
     }
 
+    [[nodiscard]] EpollTicket ticket(usize i) const
+    {
+        return tickets_[i];
+    }
+
     void transfer_targets(FileBuffer<u16, descriptor_ceiling, 8>& descriptions)
     {
         static_assert(max_epoll_entries <= max_process_fds);
@@ -1123,6 +1128,7 @@ private:
     u32 revision_{};
     usize count_{};
     FileBuffer<EpollEntry, descriptor_ceiling, 8> entries_{};
+    std::array<EpollTicket, 8> tickets_{};
 };
 
 // Nonvirtual shared storage/mechanisms keep each policy instantiation small.
@@ -1411,7 +1417,7 @@ public:
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
     // EPOLLET keeps the stamp of the reported readiness sample.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp);
-    void epoll_rotate(u16 epoll, u16 target, i32 fd);
+    void epoll_finish(u16 epoll, EpollTicket ticket, u64 sampled, bool reported, bool partial, u64 stamp);
 
     // timerfd (Linux timerfd_settime/gettime/read): times are sampled
     // in nanoseconds, `next` absolute (0 disarms). settime returns the previous
@@ -2987,6 +2993,27 @@ private:
     mutable OfdTableLock ofd_table_{};
     RecordLocks record_locks_{};
     DesktopObjects desktop_objects_{}; // Under ofd_table.
+
+    struct PipeWatches
+    {
+        EpollRegistration* head{};
+        std::atomic<bool> interested{};
+    };
+
+    std::array<PipeWatches, max_process_pipes> pipe_watches_{};
+
+    struct EpollWakes
+    {
+        std::array<u64, max_epoll_objects> keys;
+        u32 mask{};
+        void add(DesktopHandle handle, OwedWakeBatch& owed);
+        void send(SchedulerState& scheduler);
+    };
+
+    void announce_pipe(u16 pipe, bool readable);
+    Status release_slow(u16 id);
+    void announce_counter(u16 description, const EventfdObject& counter, EpollWakes& wakes, OwedWakeBatch& owed);
+    void watch_epoll(EpollRegistration& node, const OpenFileDescription& open, bool added);
     [[nodiscard]] usize epoll_chain(u16 from, bool up, u16 stop);
     static constexpr usize wake_sequence_buckets = 256;
 

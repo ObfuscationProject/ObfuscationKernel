@@ -110,9 +110,25 @@ public:
         {
             return Status::overflow("Linux legacy time32 seconds");
         }
-        // Validate first: failed conversion must not partially publish a user record.
-        write_word(bytes.first(width), static_cast<u64>(value.seconds));
-        write_word(bytes.subspan(width), static_cast<u64>(value.nanoseconds));
+        // The ABI permits an unaligned output and needs exactly two words.
+        const auto encode = [&]<class Word>()
+        {
+            Word fields[]{static_cast<Word>(value.seconds), static_cast<Word>(value.nanoseconds)};
+            if constexpr (profile.big_endian != (std::endian::native == std::endian::big))
+            {
+                fields[0] = std::byteswap(fields[0]);
+                fields[1] = std::byteswap(fields[1]);
+            }
+            __builtin_memcpy(bytes.data(), fields, sizeof(fields));
+        };
+        if (width == 4)
+        {
+            encode.template operator()<u32>();
+        }
+        else
+        {
+            encode.template operator()<u64>();
+        }
         return Status::success();
     }
 
@@ -229,7 +245,7 @@ public:
         return Return{0, static_cast<u32>(value)};
     }
 
-    [[nodiscard]] static Status encode_return(RegisterFile& frame, Return result)
+    [[nodiscard]] static Status encode_result(u64& word, Return result)
     {
         if (result.error > 4095 || (result.error != 0 && result.value != 0))
         {
@@ -245,11 +261,23 @@ public:
             {
                 return Status::invalid_argument("successful Linux value collides with reserved errno range");
             }
-            frame.integer[profile.return_register] = result.error != 0 ? word_mask - result.error + 1 : result.value;
+            word = result.error != 0 ? word_mask - result.error + 1 : result.value;
         }
         else
         {
-            frame.integer[profile.return_register] = result.error != 0 ? result.error : result.value;
+            word = result.error != 0 ? result.error : result.value;
+        }
+        return {};
+    }
+
+    [[nodiscard]] static Status encode_return(RegisterFile& frame, Return result)
+    {
+        if (auto status = encode_result(frame.integer[profile.return_register], result); !status)
+        {
+            return status;
+        }
+        if constexpr (profile.error_convention != ErrorConvention::negative)
+        {
             if constexpr (profile.error_convention == ErrorConvention::mips_a3)
             {
                 frame.integer[7] = result.error != 0 ? 1 : 0;
@@ -282,15 +310,6 @@ private:
             result |= static_cast<u64>(bytes[index]) << shift;
         }
         return result;
-    }
-
-    static constexpr void write_word(std::span<u8> bytes, u64 value)
-    {
-        for (usize index = 0; index < bytes.size(); ++index)
-        {
-            const usize shift = profile.big_endian ? (bytes.size() - index - 1) * 8 : index * 8;
-            bytes[index] = static_cast<u8>(value >> shift);
-        }
     }
 
     [[nodiscard]] static constexpr i64 signed_value(u64 value, usize width)

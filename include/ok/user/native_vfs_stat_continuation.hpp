@@ -119,16 +119,31 @@ public:
         sched::SchedulerState& scheduler
     )
     {
+        return stage_impl(process, thread, view, scheduler, 0);
+    }
+
+private:
+    Result<CaptureStage> stage_impl(
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        const arch::execution::KernelEntryStackView& view,
+        sched::SchedulerState& scheduler,
+        u64 validated_epoch
+    )
+    {
         smp::check_owner_or_bkl(thread.owner, thread.tid, "VfsStatContinuation::stage_capture");
         auto* record = owned(thread);
         if (!record || !record->image || record->pending || thread.syscall_pending || !thread.native_active
-            || thread.state != sched::ProcessState::running || scheduler.find(process.pid()) != &process
-            || scheduler.find_thread(thread.owner, thread.tid) != &thread || process.pid() != thread.owner)
+            || thread.state != sched::ProcessState::running
+            || (!validated_epoch && scheduler.find(process.pid()) != &process)
+            || (!validated_epoch && scheduler.find_thread(thread.owner, thread.tid) != &thread)
+            || process.pid() != thread.owner)
         {
             return Status::denied("VFS entry has no canonical prepared native owner");
         }
         record->captured = false;
-        const auto epoch = pool_->active_epoch(thread.entry_stack, {thread.owner, thread.tid}, view);
+        const auto epoch = validated_epoch ? Result<u64>{validated_epoch}
+                                           : pool_->active_epoch(thread.entry_stack, {thread.owner, thread.tid}, view);
         if (!epoch)
         {
             return epoch.status();
@@ -136,6 +151,7 @@ public:
         return CaptureStage(*this, thread.entry_stack, record->image, epoch.value());
     }
 
+public:
     Status observe(
         CaptureStage& stage,
         const BackendCapture::Observation& observation,
@@ -154,7 +170,7 @@ private:
     template <bool Joint>
     Status observe_impl(
         CaptureStage& stage,
-        const BackendCapture::Observation& observation,
+        const auto& observation,
         sched::ProcessControlBlock& process,
         sched::ThreadControlBlock& thread,
         const arch::execution::KernelEntryStackView& view,
@@ -165,18 +181,23 @@ private:
         auto* record = owned(thread);
         if (stage.owner_ != this || !stage.image_ || !record || record->image != stage.image_
             || stage.lease_ != thread.entry_stack || stage.lease_ != observation.lease()
-            || stage.epoch_ != observation.epoch()
-            || (!Joint
-                && !BackendCapture::claim(
+            || stage.epoch_ != observation.epoch())
+        {
+            return Status::denied("VFS continuation has no shared owned capture stage");
+        }
+        if constexpr (!Joint)
+        {
+            if (!BackendCapture::claim(
                     observation,
                     BackendCapture::Observer::vfs_continuation,
                     scheduler,
                     process,
                     thread,
                     view
-                )))
-        {
-            return Status::denied("VFS continuation has no shared owned capture stage");
+                ))
+            {
+                return Status::denied("observer lost its independent claim");
+            }
         }
         stage.owner_ = nullptr;
         stage.image_ = 0;

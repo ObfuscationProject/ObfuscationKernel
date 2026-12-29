@@ -806,16 +806,29 @@ public:
         sched::SchedulerState& scheduler
     )
     {
+        return stage_impl(process, thread, view, scheduler, 0);
+    }
+
+private:
+    Result<CaptureStage> stage_impl(
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        const arch::execution::KernelEntryStackView& view,
+        sched::SchedulerState& scheduler,
+        u64 validated_epoch
+    )
+    {
         auto* record = owned(thread);
         if (!record || !record->identity.image || process.pid() != thread.owner || !thread.native_active
-            || thread.syscall_pending || scheduler.find(process.pid()) != &process
-            || scheduler.find_thread(thread.owner, thread.tid) != &thread)
+            || thread.syscall_pending || (!validated_epoch && scheduler.find(process.pid()) != &process)
+            || (!validated_epoch && scheduler.find_thread(thread.owner, thread.tid) != &thread))
         {
             return Status::denied("syscall origin entry owner is not prepared");
         }
         record->live = false;
         record->bound = false;
-        const auto epoch = pool_->active_epoch(thread.entry_stack, {thread.owner, thread.tid}, view);
+        const auto epoch = validated_epoch ? Result<u64>{validated_epoch}
+                                           : pool_->active_epoch(thread.entry_stack, {thread.owner, thread.tid}, view);
         if (!epoch)
         {
             return epoch.status();
@@ -823,6 +836,7 @@ public:
         return CaptureStage(*this, thread.entry_stack, record->identity.image, epoch.value());
     }
 
+public:
     Status observe(
         CaptureStage& stage,
         const BackendCapture::Observation& observation,
@@ -841,23 +855,35 @@ private:
     template <bool Joint>
     Status observe_impl(
         CaptureStage& stage,
-        const BackendCapture::Observation& observation,
+        const auto& observation,
         sched::ProcessControlBlock& process,
         sched::ThreadControlBlock& thread,
         const arch::execution::KernelEntryStackView& view,
-        sched::SchedulerState& scheduler
+        sched::SchedulerState& scheduler,
+        abi::linux_user::ClassifiedCall<Selected> classified = {}
     )
     {
         namespace hw = arch::execution;
         auto* record = owned(thread);
         if (stage.owner_ != this || !stage.image_ || !record || record->identity.image != stage.image_
             || stage.lease_ != thread.entry_stack || stage.lease_ != observation.lease()
-            || stage.epoch_ != observation.epoch()
-            || (!Joint
-                && !BackendCapture::
-                       claim(observation, BackendCapture::Observer::restart_origin, scheduler, process, thread, view)))
+            || stage.epoch_ != observation.epoch())
         {
             return Status::denied("syscall origin has no shared owned capture stage");
+        }
+        if constexpr (!Joint)
+        {
+            if (!BackendCapture::claim(
+                    observation,
+                    BackendCapture::Observer::restart_origin,
+                    scheduler,
+                    process,
+                    thread,
+                    view
+                ))
+            {
+                return Status::denied("observer lost its independent claim");
+            }
         }
         stage.owner_ = nullptr;
         stage.image_ = 0;
@@ -930,22 +956,21 @@ private:
         {
             return {};
         }
-        if (capture_sequence_.exhausted())
+        const auto number = Adapter::Bridge::syscall_number(observation.frame());
+        if (classified.number() != number)
         {
-            return Status::overflow("syscall origin capture sequence exhausted");
+            classified = abi::linux_user::ClassifiedCall<Selected>{number};
         }
-        const u64 sequence = capture_sequence_.next();
-        // These operations never arm a wait or grant a restart capability.
-        const auto dispatch_family =
-            dispatch_policy::linux_number_family<Selected>(Adapter::Bridge::syscall_number(observation.frame()));
-        if (dispatch_family == smp::KernelFamily::identity || dispatch_family == smp::KernelFamily::clock)
+        if (!classified.restart() && classified.socket() == abi::linux_user::TcpCall::none)
         {
             return {};
         }
-        // Only socket numbers and descriptor I/O can acquire a socket origin.
-        using F = smp::KernelFamily;
-        if (dispatch_family != F::other && dispatch_family != F::fd && dispatch_family != F::file_io
-            && dispatch_family != F::net && dispatch_family != F::unix_socket)
+        const u64 sequence = capture_sequence_.next();
+        if (!sequence)
+        {
+            return Status::overflow("syscall origin capture sequence exhausted");
+        }
+        if (classified.socket() == abi::linux_user::TcpCall::none)
         {
             const auto family = Adapter::family(observation.frame());
             if (family != Adapter::Family::none)
@@ -1099,7 +1124,7 @@ public:
     // Before observe(): makes the argument words that it reads of a socketcall
     // readable. Under `hold` no page of a shared file can be restored.
     static void prepare_words(
-        const BackendCapture::Observation& observation,
+        const auto& observation,
         sched::ProcessControlBlock& process,
         BackendCapture::SpaceHold& hold
     )
@@ -2166,7 +2191,7 @@ private:
         Record& record,
         u64 epoch,
         u64 sequence,
-        const BackendCapture::Observation& observation,
+        const auto& observation,
         const sched::ProcessControlBlock& process,
         const arch::execution::KernelEntryStackView& view,
         sched::SchedulerState& scheduler,
@@ -2174,22 +2199,18 @@ private:
     )
     {
         namespace hw = arch::execution;
-        const auto plan = Adapter::prepare_copy(
-            observation.frame(),
-            observation.trap(),
-            hw::user_begin,
-            hw::user_end,
-            [&](uptr address, std::span<u8> bytes)
-            {
-                if (!executable(process.resources(), address, bytes.size()))
-                {
-                    return Status::fault("syscall origin opcode is not completely executable");
-                }
-                return uaccess::copy_from_user(observation.space(), bytes.data(), address, bytes.size());
-            },
-            family
-        );
-        if (!plan)
+        // Save the original frame once. Rewind only when a restart is admitted.
+        const auto site = Adapter::locate(observation.frame(), observation.trap(), hw::user_begin, hw::user_end);
+        if (!site || family == Adapter::Family::none)
+        {
+            return;
+        }
+        std::array<u8, 4> opcode{};
+        const auto bytes = std::span<u8>{opcode}.first(site.value().bytes);
+        const auto address = site.value().instruction;
+        if (!executable(process.resources(), address, bytes.size())
+            || !uaccess::copy_from_user(observation.space(), bytes.data(), address, bytes.size())
+            || !Adapter::instruction(site.value(), bytes))
         {
             return;
         }
@@ -2203,8 +2224,8 @@ private:
         record.trap = observation.trap();
         record.family = family;
         record.kind = Kind::linux_restart;
-        record.site = plan.value().site;
-        record.opcode = plan.value().opcode;
+        record.site = site.value();
+        record.opcode = opcode;
         record.live = true;
     }
 
