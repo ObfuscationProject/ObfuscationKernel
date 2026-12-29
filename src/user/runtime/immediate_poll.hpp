@@ -256,6 +256,13 @@ class ImmediatePoll
         {
             return {};
         }
+#if defined(OK_ARCH_TARGET_X86_64) && (defined(OK_KERNEL_FREESTANDING) || defined(OK_POLL_OUTPUT_MODEL))
+        static_assert(stride == 8 && sizeof(ok_pollfd) == stride && offsetof(ok_pollfd, revents) == 6);
+        if (count > 1 && count * stride <= hw::page_size - address % hw::page_size)
+        {
+            return hw::write_poll_results(space, address, {results.data(), count}) ? ResultCount{ready} : ResultCount{};
+        }
+#endif
         for (usize i = 0; i < count; ++i)
         {
             if (!hw::copy_to_user(space, address + i * stride + offsetof(ok_pollfd, revents), &results[i], sizeof(u16)))

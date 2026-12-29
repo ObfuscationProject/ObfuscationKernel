@@ -1215,6 +1215,14 @@ bool write_clock_pair(const AddressSpace& space, uptr address, const void* in)
     return scalar_copy<true, 16>(space, address, in);
 }
 
+#if defined(OK_KERNEL_FREESTANDING)
+bool write_poll_results(const AddressSpace& space, uptr address, std::span<const u16> events)
+{
+    const smp::KernelWindow window(space.root);
+    return store_poll_results(address, events, [&](uptr at, usize) { return user_bytes(space, at, true); });
+}
+#endif
+
 Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size)
 {
     const smp::KernelWindow window(space.root);

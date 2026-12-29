@@ -21,6 +21,31 @@ bool write_mask_word(const AddressSpace&, uptr, const void*);
 bool write_clock_pair(const AddressSpace&, uptr, const void*);
 #endif
 
+#if defined(OK_ARCH_TARGET_X86_64) && (defined(OK_KERNEL_FREESTANDING) || defined(OK_POLL_OUTPUT_MODEL))
+bool write_poll_results(const AddressSpace&, uptr, std::span<const u16>);
+
+// The caller holds one window. Only the final two bytes of each record belong to us.
+inline bool store_poll_results(uptr address, std::span<const u16> events, auto resolve)
+{
+    constexpr usize stride = 8;
+    if (events.empty() || events.size() > (page_size - address % page_size) / stride)
+    {
+        return false;
+    }
+    auto* bytes = resolve(address, events.size() * stride);
+    if (!bytes)
+    {
+        return false;
+    }
+    for (const auto& value : events)
+    {
+        __builtin_memcpy(bytes + stride - sizeof(value), &value, sizeof(value));
+        bytes += stride;
+    }
+    return true;
+}
+#endif
+
 class EntryFp final : private NonCopyable
 {
 public:

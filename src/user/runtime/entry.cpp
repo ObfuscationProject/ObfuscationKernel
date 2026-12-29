@@ -3923,7 +3923,7 @@ struct ReturnBudget
     {
         auto& scheduler = kernel.scheduler();
         if (
-            smp::return_work[0].pending() || !scheduler.run_queue(0).empty() || scheduler.has_peer(0)
+            smp::return_work[0].pending() || !scheduler.limit_turn(0, thread, start, deadline)
             || interrupt::platform_irq_pending() || interrupt::events_posted() || smp::hotplug::pending()
             || sched::kernel_tasks_pending() || display_service_due() || scheduler.job_work_pending()
             || mapped_files_pending() || file_io::poll_pending.load(std::memory_order_acquire)
@@ -3946,7 +3946,6 @@ struct ReturnBudget
         }
 #else
         static_cast<void>(process);
-        static_cast<void>(thread);
 #endif
         {
             const net::ServiceScope net;
@@ -3971,11 +3970,11 @@ struct ReturnBudget
     [[gnu::noinline]] bool secondary(
         Kernel& kernel,
         [[maybe_unused]] const sched::ProcessControlBlock& process,
-        [[maybe_unused]] const sched::ThreadControlBlock& thread,
+        const sched::ThreadControlBlock& thread,
         [[maybe_unused]] bool mask_checked
-    ) const
+    )
     {
-        return !kernel.scheduler().has_peer(cpu) && !interrupt::platform_irq_pending()
+        return kernel.scheduler().limit_turn(cpu, thread, start, deadline) && !interrupt::platform_irq_pending()
 #if defined(OK_STEP_SIGNALS)
                && (mask_checked || !private_signal_maybe_pending(kernel, process, thread))
 #endif
@@ -4117,6 +4116,23 @@ bool empty_wake(u64 pid, uptr output)
     const auto index = futex_address_bucket(FutexKeyDomain::private_address_space, pid, output);
     const FutexBucketTable::Guard guard{futex_buckets, index};
     return !futex_buckets[index].head;
+}
+
+template <lu::Profile Profile>
+bool resident_futex_timeout(const hw::AddressSpace& space, uptr address, lu::Operation op)
+{
+    using Codec = lu::Codec<Profile>;
+    const auto format = Codec::profile.word_bytes == 8 || op == lu::Operation::futex_time64
+                            ? lu::TimeFormat::kernel_timespec
+                            : lu::TimeFormat::legacy_timespec;
+    const auto size = Codec::timespec_size(format);
+    std::array<u8, 16> bytes;
+    if (!hw::copy_from_user(space, bytes.data(), address, size))
+    {
+        return false;
+    }
+    const auto interval = Codec::decode_timespec({bytes.data(), size}, format);
+    return interval && interval.value().seconds >= 0;
 }
 
 bool repeat_clock(const sched::ProcessControlBlock& process, uptr output, bool wide, u64 now)
@@ -4613,8 +4629,21 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
             {
                 output = address;
             }
-            else if (command == 128 && !Bridge::argument<3>(frame))
+            else if (command == 128)
             {
+                // Timeout errors precede EAGAIN. Leave contended timed waits to the bucket path.
+                const auto timeout = static_cast<uptr>(Bridge::argument<3>(frame));
+                if (timeout
+                    && (!process.sole_caller()
+                        || !resident_futex_timeout<profile>(process.resources().native_space, timeout, op)))
+                {
+                    return false;
+                }
+                if (!lease.pool || lease.slot >= futex_waits.size()
+                    || futex_waits[lease.slot].pid.load(std::memory_order_acquire))
+                {
+                    return false;
+                }
                 const auto read = uaccess::with_user_word(
                     process.resources().native_space,
                     address,
@@ -4717,11 +4746,21 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         }
         else if (
             !pin || pin->pipe == sched::invalid_description || pin->unix_endpoint || pin->unix_datagram
-            || pin->unix_write_pipe != sched::invalid_description || pin->pty_endpoint || pin->module_file
-            || locked_device(*pin.get()) || !(name == S::write ? pin->writable : pin->readable)
+            || pin->pty_endpoint || pin->module_file || locked_device(*pin.get())
+            || !(name == S::write ? pin->writable : pin->readable)
         )
         {
             return false;
+        }
+        else if (pin->unix_write_pipe != sched::invalid_description)
+        {
+            if (!linux || !pin->readable || !pin->writable || pin->pipe == pin->unix_write_pipe || !owns_image()
+                || process.departed())
+            {
+                return false;
+            }
+            family = F::unix_socket;
+            pipe = name == S::write ? pin->unix_write_pipe : pin->pipe;
         }
         else
         {
@@ -4797,10 +4836,32 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         return false;
     }
     u64 value = name == S::getpid ? pid : name == S::gettid ? tid : 0;
-    if (family == F::futex && !mismatch && !empty_wake(pid, output))
+    if (family == F::futex && !mismatch)
     {
-        --direct_budget->entries;
-        return false;
+        if (!process.sole_caller())
+        {
+            if (!owns_image() || process.departed())
+            {
+                --direct_budget->entries;
+                return false;
+            }
+            // Private keys need only the pinned pid and the checked address.
+            spill();
+            const FutexWait::Key key{.pid = pid, .address = output};
+            value = wake_futex_key(kernel, key, static_cast<u32>(lu::NativeBridge<profile>::argument<2>(frame)));
+            if (smp::return_work[cpu].pending())
+            {
+                direct_budget->committed = static_cast<i64>(value);
+                direct_budget->committed_family = family;
+                direct_budget->entries = ReturnBudget::max_entries;
+                return false;
+            }
+        }
+        else if (!empty_wake(pid, output))
+        {
+            --direct_budget->entries;
+            return false;
+        }
     }
 #if defined(OK_STEP_SIGNALS) && defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
     if (signal_frame)
@@ -4888,7 +4949,7 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
             return false;
         }
     }
-    if (family == F::pipe)
+    if (family == F::pipe || family == F::unix_socket)
     {
         auto& scheduler = kernel.scheduler();
         const bool writing = name == S::write;
@@ -4903,8 +4964,14 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
             return false;
         }
         const auto bytes = std::span<std::byte>{buffer.data(), size};
-        const auto moved =
-            writing ? scheduler.write_pipe_fragment(pipe, bytes, true) : scheduler.read_pipe(pipe, bytes, true);
+        // Try a whole fragment only. Dispatch owns partial stream writes and waits.
+        const bool stream = family == F::unix_socket;
+        const auto sender = stream && writing
+                                ? sched::UnixPeerCredentials{pid, process.credentials().uid, process.credentials().gid}
+                                : sched::UnixPeerCredentials{};
+        const auto moved = writing  ? scheduler.write_pipe_fragment(pipe, bytes, true, sender)
+                           : stream ? scheduler.try_read_stream_bytes(pipe, bytes)
+                                    : scheduler.read_pipe(pipe, bytes, true);
         if (!moved)
         {
             --direct_budget->entries;
@@ -4918,6 +4985,7 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         if (failed || smp::return_work[cpu].pending())
         {
             direct_budget->committed = failed ? i64{-14} : static_cast<i64>(value);
+            direct_budget->committed_family = family;
             direct_budget->transfer = name;
             direct_budget->entries = ReturnBudget::max_entries;
             return false;
@@ -4946,7 +5014,8 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
                          : lu::NativeBridge<profile>::encode_return(frame, {value, 0})
             ))
         {
-            if (family == F::file_io || family == F::pipe || family == F::poll || family == F::fd || family == F::net)
+            if (family == F::file_io || family == F::pipe || family == F::unix_socket
+                || (family == F::futex && !mismatch) || family == F::poll || family == F::fd || family == F::net)
             {
                 direct_budget->committed_family = family;
                 direct_budget->committed = static_cast<i64>(value);

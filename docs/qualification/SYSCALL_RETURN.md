@@ -1,12 +1,16 @@
 # Bounded syscall return
 
-The second pass uses the joined one-vCPU x86_64 release run at `e414249c`.
-Hosted checks do not measure guest instructions. The module ABI number is
-unchanged. `KernelEntryStackAccounting` and `KernelEntryStackPool` gain an
-activation counter. `SchedulerState` gains an atomic wait-review word,
+The [contested turn](#contested-turns) changes on top of batch 5 preserve
+all exported layouts and module ABI 108. The [instruction estimates](#batch-5-instruction-estimates)
+use the supplied one-vCPU x86_64 comparison. Hosted checks do not measure
+guest instructions.
+
+The earlier second pass used the joined release run at `e414249c`.
+It added an activation counter to `KernelEntryStackAccounting` and
+`KernelEntryStackPool` and an atomic wait-review word to `SchedulerState`,
 affecting the derived scheduler and embedding kernel. The stack state and
-observer enums gain values without changing storage. The hardware frame,
-CPU slot and user interfaces keep their layouts.
+observer enums gained values without changing storage. The hardware frame,
+CPU slot and user interfaces kept their layouts.
 
 ## What crosses a trap
 
@@ -24,10 +28,12 @@ retain the single-trap contract. Every profile shares the same admission.
   scalar calls in one backend invocation. The capture address, active
   epoch, generation, top and both canary edges remain live checks.
   Monotonic time can use the admission sample for a resident output.
-  Private WAKE can return zero when its locked bucket is empty. A private
-  untimed WAIT can reject an atomic mismatch on a resident word. A plain
-  pipe can transfer up to 64 bytes for a sole thread using resident
-  memory. Its normal pipe lock and wake path still apply. Failure before
+  Private WAKE checks its locked bucket and can complete matching waits
+  for siblings on the pinned path. A private WAIT can reject an atomic
+  mismatch on a resident word. For a sole caller this includes a
+  resident relative timeout. A plain pipe can transfer up to 64 bytes
+  for a sole thread using resident memory. Its normal pipe lock and wake
+  path still apply. Failure before
   transfer returns to dispatch for recovery, waiting or SIGPIPE. After
   commit a post or copy failure settles the result once, even on freeze.
   A resident Linux mask update can complete under a nonblocking signal
@@ -55,7 +61,7 @@ retain the single-trap contract. Every profile shares the same admission.
   a second result write. Forced-lock and deferred dispatch keep their
   original boundary. [Network handoff](NETPATH.md) details the ownership
   checks and the conditions for omitting the network post.
-* An occupied turn ends at the first competing eligible thread, work post,
+* An occupied turn ends at the [competition limit](#contested-turns), work post,
   due deadline, missing or backwards time sample, 2 ms fair granule, 32
   consecutive samples without progress or 256 entries. The scheduler
   charges the whole interval once at `put_prev`.
@@ -67,6 +73,147 @@ retain the single-trap contract. Every profile shares the same admission.
   and executable mapping, TLS, flags and stack on the selected backend.
   Repeats count as calls in entry and identity statistics, with one step
   for the whole turn. They do not open extra overlap measurement scopes.
+
+### Contested turns
+
+The minimum for ordinary competition is 125 µs, one sixteenth of the FIFO
+granule. The step folds it into the existing deadline and checks at each
+completed call. CPU 0 still needs only the first queue check. An empty
+one-CPU queue skips both locking and the steal scan. The secondary path
+still checks peer eligibility at each return. No check extends an earlier
+deadline, resets posted work, consumes a probe or changes the queue clock.
+
+At pick the current thread has a lag in virtual ns. A queued peer's lag is
+its position minus that queue's clock. If the local minimum is at least
+125,000 ns below the current lag, decline a repeat immediately. This also
+covers a sleeper that lost a FIFO tie. The 5 ms sleep-credit cap and 2 ms
+pick window are unchanged. A steal brings the victim's lag with it. Queues
+do not compare absolute clocks. New posts, including wake and off-CPU
+publication, always veto a repeat regardless of lag.
+
+| Situation | Previous opportunity to reschedule | Current opportunity |
+| --- | --- | --- |
+| Wake posted during the turn | Next trap, or one committed re-entry if the post lost the final load | Same, including a remote reschedule request for an advertised destination |
+| Local sleeper already queued, behind by at least 125 µs | First trap | First trap, or already picked by normal lag ordering |
+| Smaller lag difference or eligible remote steal | First trap | First trap at or beyond 125 µs from step start, or earlier on any other limit |
+| User computation with no trap | Timer or interrupt, nominal competing PC slice 10 ms | Same timer and interrupt paths |
+
+These are bounds on extra returns. Neither version guarantees a wall-clock
+time to run across long calls, delayed interrupts, higher debt, other
+eligible threads or migration. The existing 256-entry cap still applies.
+The coalescing word stays set after a late post until the next owner reset.
+Changes to priority or process affinity post to running group members too.
+
+`run_queue_tests` models alternating turns on 1, 2, 4 and 8 CPUs, the lag
+threshold on both sides, a periodic sleeper next to computation, migration,
+remote notification, affinity and stealing. The one-second comparison
+uses nice −3, 0 and 3 with 5 µs calls and then a 10 ms compute interval at
+nice 0. `loop_cost_tests` drives actual return decisions for two siblings
+and injects a remote pipe completion at all seven immediate and eighteen
+ordinary handoffs with a competitor already present. On the hosted x86_64
+model, 500 synthetic 1 µs identity calls took four picks, four final
+captures and 524 clock reads. The lone 256-entry case used one capture
+and 261 reads. The largest absolute difference in one second against
+single-call turns was 1,465 µs for three callers and 705 µs with the
+computing thread. These finite-window differences include FIFO ordering
+and the last partial turn.
+
+Run guest icount for the 64 calls per sibling plus the futex exchange.
+Check timer and IPI delivery, wake latency, nice shares, forced locking
+and FP/TLS on hardware.
+
+### Timed private mismatch
+
+The benchmark passes a one-second timespec. A nonzero fourth argument
+formerly forced capture, observer claims, Linux dispatch, timeout setup
+and result publication even for a mismatch. The private return now
+decodes a resident interval before comparing. It checks the lease's wait
+slot and uses the same monotonic source at admission. A valid relative
+interval saturates at the Linux maximum and cannot overflow a fresh
+deadline. Expiry matters only on a match. A match, inaccessible memory,
+invalid interval, pending owner or failed admission still reaches dispatch.
+Timed waits with siblings skip this probe.
+
+`timed_mismatch` checks the generated profiles' available time32 and time64
+layouts, unaligned timespec, bad seconds and nanoseconds, inaccessible last
+byte, misaligned word, saturation, zero timeout with mismatch and matched
+expiry. Check the same cases on guest page boundaries and with concurrent
+word changes, timeout expiry and signals.
+
+### Small UNIX stream transfers
+
+Both halves of `unix1` used to take capture, routing, descriptor binding
+and the ordinary pipe handlers. A Linux socket pair already owns two pipe
+buffers. The sole caller can use the pinned return with the incoming
+buffer for read and the outgoing buffer for write. It checks the live
+image, uses the same sender credentials and attempts only whole writes.
+A short buffer goes to the normal stream path before any write commits.
+Under the pipe lock a read that would release a queued right declines
+before transfer. This keeps provider callbacks in dispatch. Both paths
+use the usual pipe locks, page allocation, writer ranges, I/O accounting
+and wakes. Datagrams and pathname endpoints remain excluded.
+
+`stream_pair` exercises both directions of the syscall boundary, a late
+post, faults, credentials, rights retirement, full and empty buffers,
+partial nonblocking progress, shutdown, EOF and SIGPIPE. Race close,
+shutdown, passing rights, blocking writes and peer wakeups in guests.
+
+### Private futex handoff
+
+A wake with a waiting sibling previously checked for an empty bucket,
+then went through dispatch and locked the same bucket again. The pinned
+multi-threaded return now uses the same keyed wake as dispatch. It
+spills FP before completion. A post commits the count once, including
+when a peer runs on the same CPU. The bucket lock still covers the FIFO
+match and ticket claims. The notification follows unlock. The sole
+caller's empty probe and the shared-key path keep their original rules.
+
+On retirement, check the owner's lease slot first with the full PID,
+TID and object handle. A missing or changed lease keeps the search.
+The owner still retires the origin, releases pins, destroys the record
+and trims empty pages. A blocked WAIT still needs capture, a fresh
+comparison under the bucket lock and a real scheduling boundary.
+
+`futex_handoff` checks two timed waiters, a colliding key, misalignment,
+one bucket acquisition per successful wake, nonpositive signed counts,
+FIFO order, deadline removal and result publication at resume. In guests
+race timeout, signal, requeue, shutdown and an immediate wake before park.
+
+### Poll arrays
+
+The immediate return reads a block of 16 records together and samples
+each counter through its live descriptor. It previously opened a new
+kernel window and walked the page tables for every two-byte result.
+On x86_64 a single-page array now uses one window and one writable leaf
+sample for all results after the usual full range check. Only `revents`
+is written. A shared mapping can change the input fields during the call.
+Split arrays and other backends keep individual result copies. A refused
+leaf goes back to dispatch before any store.
+
+The hosted loop uses 16 separate eventfds and puts the ready counter last.
+Eight calls make 128 probes and 23 output accesses. Seven use one window
+each and the final captured call writes 16 fields individually. A resident
+probe takes no page-pool or description-table lock. The model checks
+stale results, duplicates, invalid and negative descriptors,
+unaligned and split records, write refusal, count limits and waiting.
+Check a writable page, COW, revoked access and concurrent input changes
+in guests. Include `poll1` and `epoll16` as controls.
+
+### Batch 5 instruction estimates
+
+The baseline comes from the supplied one-vCPU x86_64 comparison with
+Linux 6.12. These ranges estimate instructions per benchmark operation
+from that baseline, hosted operation counts and the remaining code paths.
+They need guest icount validation.
+
+| Case | Batch 5 | Linux | Estimate | Basis |
+| --- | ---: | ---: | ---: | --- |
+| `getpid` | 826 | 342 | about 830 | No new clock read, peer scan or lock for the lone caller |
+| `getpid_pair` | 13,487 | 430 | 1,200–1,800 | Retain the sibling checks, amortize picks, captures and a futex exchange over 128 calls |
+| `futex_mismatch` | 6,148 | 1,065 | 1,400–2,100 | One resident timespec copy and one atomic load on top of the pinned return |
+| `unix1` | 17,923 | 4,901 | 4,100–5,500 | Two short pipe transfers, plus sender tracking and stream checks |
+| `futex_roundtrip` | 28,554 | 9,450 | 22,000–26,000 | Save one wake dispatch and the usual index search, retain WAIT, park and resume |
+| `poll16` | 6,867 | 2,329 | 4,000–5,000 | Keep 16 probes. Replace 15 extra output translations with a five-instruction loop per field on x86_64 |
 
 ### Stack ownership
 

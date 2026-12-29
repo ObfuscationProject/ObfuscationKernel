@@ -42,6 +42,16 @@ See the [fault matrix](../qualification/LINUX_PROGRAMS.md#linux-613-interface-ch
 The [bounded return](scheduler.md#bounded-return) applies to both
 personalities and preserves the forced kernel-lock option.
 
+| Calls | Completed return with a runnable peer |
+| --- | --- |
+| `getpid`, `gettid`, other admitted calls | Can keep the current pick up to the 125 µs competition check. A credited peer or a fresh wake can end it earlier. |
+| `sched_yield` | Always returns to the picker. |
+| Linux `getpriority`, `setpriority` | A changed nice value posts work to the running group. Permission and range rules are unchanged. |
+| Linux `futex`, `futex_time64` | Private WAIT can return EAGAIN on a resident mismatch. A sole caller can supply a resident timeout. Its target layout and range are checked first. A match still goes through dispatch. |
+| Linux private FUTEX_WAKE | A caller with siblings can complete the normal bucket wake on the pinned frame. Posted work still ends the turn. |
+| Linux `read`, `write` on an AF_UNIX stream socket pair | A sole caller can transfer up to 64 resident bytes. Partial write handling, rights retirement, waits and SIGPIPE use dispatch. |
+| `poll`, Linux `ppoll` and `ppoll_time64` where available | On x86_64, a resident array on one writable page can receive all `revents` fields in one window. The timeout, signal mask and readiness rules are unchanged. |
+
 The x86_64 SYSCALL stub switches to the owned stack, saves the return
 PC and flags from RCX and R11 and writes the general registers directly
 to the backend frame. It passes the stack capture address to the syscall

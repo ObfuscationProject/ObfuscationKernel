@@ -192,13 +192,13 @@ flag: the queue of an offline CPU refuses pushes.
 
 ### Time fairness
 
-Under contention each trap ends a turn. Plain FIFO would give a computing
-thread a 10 ms quantum for each short call or fault of a peer. The queues
-share CPU time. Each has a virtual clock that advances by the time its CPU
-gives to threads, divided among those waiting; a thread's `fair_lag_ns` grows
+Plain FIFO would give a computing thread a 10 ms quantum for each short
+turn of a peer. The queues share CPU time. Each has a virtual clock that
+advances by the time its CPU gives to threads, divided among those waiting.
+A thread's `fair_lag_ns` grows
 by the time it runs (system calls and device waits inside them included) and
 shrinks while it sleeps. `pop` takes the thread furthest behind; threads within
-`fair_granule_ns` (2 ms) of it run in FIFO order, so short calls alternate. A
+`fair_granule_ns` (2 ms) of it run in FIFO order, so short turns alternate. A
 sleeper is at most `fair_credit_ns` (5 ms) behind the clock when it wakes, and
 no single call puts a thread more than `fair_debt_ns` (250 ms) ahead. New
 threads and forked children start at their creator's lag. An entry's position
@@ -225,10 +225,20 @@ advisory and a racing pick can miss it. File wakeups are independent.
 Each admitted CPU in the unlocked kernel loop can retain the slot, the
 thread pin and the entry-stack activation across completed syscalls. The
 public single step and forced kernel-lock dispatch still yield at the first
-trap. A local competitor or an eligible steal ends the turn. CPU 0 checks
-the queues on admission and uses the work word for subsequent changes.
-Secondaries also check for eligible peers at every return. The next pick
-uses the same policy and the entire interval is charged once at `put_prev`.
+trap. A competing thread already on the queue normally gets a scheduling
+point at the first trap at or after 125 µs from step start. The minimum
+applies only to competition. A local peer behind the running thread by
+at least 125 µs of virtual time ends the turn at the first trap. The
+comparison uses the tree minimum minus the queue clock and the lag at
+pick, under the queue lock. Other CPUs have independent clocks. An eligible
+steal also limits the turn to 125 µs. The next pick uses the same policy
+and `put_prev` charges the entire interval once at the thread's nice value.
+
+CPU 0 checks the queues on admission and uses the work word for subsequent
+changes. Secondaries also check for eligible peers at every return.
+New wake posts always end the turn even inside the minimum. The
+[wait bounds and model](../qualification/SYSCALL_RETURN.md#contested-turns)
+distinguish a scheduling opportunity from actual service.
 
 An ordinary native or Linux call runs through dispatch. A fresh completion
 must encode a result for the same running thread, lease and CPU, with no
@@ -252,9 +262,10 @@ pending signal, wait or work post prevents direct admission. Other deliveries
 use the normal pick path.
 
 The backend itself can complete identity reads, monotonic clock reads,
-empty private Linux futex wakes, untimed private futex mismatches,
-small scalar plain-pipe transfers, immediately ready [local socket
-transfers](network.md), eligible polls and a Linux positioned RAM read
+private Linux futex wakes, private futex mismatches (including a
+resident timeout for a sole caller), small scalar transfers on plain
+pipes and Linux AF_UNIX stream socket pairs, immediately ready
+[local socket transfers](network.md), eligible polls and a Linux positioned RAM read
 of at most one page and one transfer chunk. A sole caller proves absence
 of I/O continuations on first use in that backend invocation. Installing
 one or creating a sibling requires leaving the invocation. A sole caller
@@ -305,7 +316,7 @@ Consumers still inspect each source under its own synchronization.
   A remote entry that CPU 0 can steal also posts to CPU 0 after both the
   queue and off-CPU mirrors are visible. Continuing a stopped process
   posts even if its entries never left their queues. Terminal outbox
-  appends post before the signal drain. Affinity changes, earlier deadlines,
+  appends post before the signal drain. Affinity and priority changes, earlier deadlines,
   signal generation, deferred stops, display lease acquisition, IRQs
   (including a drain restoring pending work), events, timers, ready
   tasks, RCU requests, network updates, wall clock changes, pending storage
@@ -515,7 +526,7 @@ the previous action back to the caller fails.
   and then halts with the flag published. A push to its own queue after the
   fence sees the flag and wakes it.
 - A remote push that sees a user entry or a running advertisement requests
-  rescheduling too. A queued competitor ends the current turn. The owner
+  rescheduling too. A fresh queue post ends the current turn. The owner
   uses normal pick policy at the trap. PC CPUs retry unacknowledged wake
   reasons before waiting or entering user mode. A retry sends the hardware
   interrupt without setting the reason again.

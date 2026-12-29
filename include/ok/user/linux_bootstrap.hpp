@@ -126,9 +126,10 @@ inline i64 linux_priority(
             {
                 failure = -13;
             }
-            else
+            else if (thread.nice != value)
             {
                 thread.nice = static_cast<i8>(value);
+                scheduler.post_group_work(*pin.get());
             }
         }
     }

@@ -1215,6 +1215,7 @@ extern FutexBucketTable futex_buckets;
 }
 
 [[nodiscard]] u32 futex_bucket_of(const FutexWait::Key& key);
+[[nodiscard]] usize wake_futex_key(Kernel& kernel, const FutexWait::Key& key, u32 value);
 
 // One per thread slot. A ready wake retries the saved request, never the guest registers.
 struct LockWait
