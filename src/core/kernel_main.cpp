@@ -17,6 +17,10 @@
 
 #include <string_view>
 
+#if defined(OK_LIBLINUX)
+#include "../domain/boot.hpp"
+#endif
+
 namespace
 {
 
@@ -363,6 +367,16 @@ extern "C" [[noreturn]] void kernel_main()
         ok::arch::discover_terminal_power([](std::string_view text) { platform_write(text); });
         ok::arch::discover_realtime_source([](std::string_view text) { platform_write(text); });
     }
+#if defined(OK_LIBLINUX)
+    // The boot CPU still owns every device. Retire before driver or AP admission.
+    if (status.ok())
+    {
+        ok::smp::bkl_unlock();
+        ok::domain::boot(platform_write);
+        ok::smp::bkl_lock();
+        ok::smp::bkl_mark_work();
+    }
+#endif
     if (status.ok())
     {
         status = ok::ok_kernel_entry(config);

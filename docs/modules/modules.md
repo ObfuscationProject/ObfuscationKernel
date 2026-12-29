@@ -81,7 +81,10 @@ mechanism. ObfuscationOS provides them in `compat/linux/include/obos/linux/abi_s
 and its own compatibility model tests.
 
 The parser does not allocate, relocate, verify signatures or execute module text.
-`Kernel::load_external_kernel_module()` rejects executable ELF images explicitly.
+Native relocatable objects use the [native loader](native-module-loader.md).
+The optional [liblinux domain](liblinux.md) admits its own restricted
+`ET_DYN` image by hash through a separate boot path. Neither path executes
+Linux `.ko` files.
 An optional distribution `KernelExtension` may accept an OKMOD configuration
 package and activate a component already statically linked into the image. The
 kernel has no desktop package names or concrete external module types. The OS
