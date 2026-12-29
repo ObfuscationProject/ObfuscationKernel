@@ -185,6 +185,21 @@ frame can be freed or a conflicting permission granted. Backends refuse writes
 to a copy-on-write page. `ok/user/uaccess.hpp` resolves the page under mm and
 retries, with a final attempt holding mm.
 
+On i386, x86_64, aarch64, arm32, rv32 and rv64, each space tracks the
+directory slots that own leaf pages. The index includes leaves added by
+mapping updates and device faults. Unmapping the last page keeps its leaf
+installed. Retirement visits these slots after translation users have left.
+ARM32 tracks a group of four coarse tables per backing page. On x86_64 each
+new zeroed PDPT receives just the present supervisor slots from boot and
+the new user directory.
+
+Exec and exit validate all exact frame owners before destroying the space.
+Once the table retires, one pass releases the references and records which
+were consumed. Private frames bypass the shared-file lookup. Failed table
+retirement still pins the borrowed directory, and a failed release keeps
+its pending record for retry. The [hosted lifecycle checks](../qualification/NATIVE_COW_FORK.md)
+bound the work for a small pipeline process.
+
 ## Verification
 
 ```sh

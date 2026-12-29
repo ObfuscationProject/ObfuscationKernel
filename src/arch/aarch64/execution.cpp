@@ -1,4 +1,5 @@
 #include "../arm_common/gicv2.hpp"
+#include "../installed_leaves.hpp"
 #include "../tlb_tags.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/code_publication.hpp"
@@ -88,7 +89,7 @@ struct Space
 {
     Table* root{};
     Table* directory{};
-    usize tables{};
+    InstalledLeaves<> tables{};
     detail::TlbSpaceTag tlb{};
 };
 
@@ -303,16 +304,17 @@ Status release_tables(Space& value)
     Status result{};
     if (value.directory)
     {
-        for (usize index = user_begin >> 21; index < 512; ++index)
-        {
-            if (auto& entry = value.directory->entries[index]; (entry & table_or_page) == table_or_page)
+        value.tables.visit(
+            [&](usize index)
             {
-                auto* leaf = reinterpret_cast<Table*>(entry & address_mask);
-                release_table(leaf, result);
-                entry = 0;
-                --value.tables;
+                if (auto& entry = value.directory->entries[index]; (entry & table_or_page) == table_or_page)
+                {
+                    auto* leaf = reinterpret_cast<Table*>(entry & address_mask);
+                    release_table(leaf, result);
+                    entry = 0;
+                }
             }
-        }
+        );
     }
     release_table(value.directory, result);
     release_table(value.root, result);
@@ -367,7 +369,7 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& value, uptr root)
         {
             ++report.address_spaces;
-            report.table_pages += 2 + value.tables;
+            report.table_pages += 2 + value.tables.size();
             if (!value.root || !value.directory || root != reinterpret_cast<uptr>(value.root))
             {
                 report.failure = Status::io_error("native backend has an inconsistent table owner");
@@ -503,7 +505,7 @@ Result<AddressSpace> create_space(MappingView mappings)
                 return fail(table.status());
             }
             directory_entry = reinterpret_cast<uptr>(table.value()) | table_or_page;
-            ++value.tables;
+            value.tables.add((mapping.virtual_address >> 21) & 511);
         }
         reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
             leaf_entry(mapping);
@@ -665,7 +667,7 @@ static void install_table(Space& value, usize index, Table* table)
         reinterpret_cast<uptr>(table) | table_or_page,
         std::memory_order_release
     );
-    ++value.tables;
+    value.tables.add(index);
 }
 
 // Pages that appear, go or change (execution.hpp), in update_tables' order.

@@ -430,20 +430,20 @@ public:
 
     [[nodiscard]] i32 missing_leaf(const FileDescriptorTable& source) const
     {
-        for (usize start = local; start < max_process_fds; start += width)
+        for (auto fd = source.next_open(local); fd >= 0;)
         {
-            if (!entry(start))
+            if (entry(fd))
             {
-                for (auto fd = source.next_open(start); fd >= 0 && static_cast<usize>(fd) < start + width;
-                     fd = source.next_open(fd + 1))
-                {
-                    const auto* open = source.entry(fd)->open;
-                    if (!open || !open->process_local())
-                    {
-                        return fd;
-                    }
-                }
+                const auto next_page = (static_cast<usize>(fd) - local) / width + 1;
+                fd = source.next_open(local + next_page * width);
+                continue;
             }
+            const auto* open = source.entry(fd)->open;
+            if (!open || !open->process_local())
+            {
+                return fd;
+            }
+            fd = source.next_open(fd + 1);
         }
         return -1;
     }
@@ -507,6 +507,7 @@ public:
     }
 
     Status add_area(memory::VmArea area);
+    void merge_neighbours();
     Status clone_from(const MemoryMap& source);
     Status replace_with(memory::VmArea area);
     [[nodiscard]] bool contains(uptr address, usize length) const;

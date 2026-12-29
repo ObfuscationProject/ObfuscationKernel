@@ -7,13 +7,8 @@ inline namespace runtime_detail
 {
 namespace
 {
-// ELF admission reads metadata from a file prefix. The first read covers what
-// admission usually needs and goes to a static buffer, which one load at a
-// time claims (always so while loads hold the kernel lock); a load that finds
-// it claimed by another CPU reads into a kernel-object run of its own. An
-// architecture check that needs more (a section table after debug data, an
-// ABI record after the text) grows the prefix into a run. Runs are released
-// when the load ends.
+// The program table and interpreter path usually fit in the shared buffer.
+// A concurrent loader or a larger ABI record takes a private run instead.
 #ifdef OK_PRIVATE_PPC32_SIGNAL
 // Pinned PPC musl debug files retain section tables after their debug data.
 constexpr usize elf_buffer_bytes = 512 * 1024;
@@ -33,7 +28,7 @@ constinit ElfBuffer elf_buffer{};
 class ElfPrefix final : private NonCopyable
 {
 public:
-    static constexpr usize initial_bytes = elf_buffer_bytes;
+    static constexpr usize initial_bytes = 256;
     static constexpr usize max_bytes = 16 * 1024 * 1024;
     ElfPrefix() = default;
 
@@ -118,6 +113,9 @@ public:
             {
                 return status;
             }
+#ifdef OK_PROCESS_COST_MODEL
+            process_cost.image_bytes += part.size();
+#endif
             size_ += part.size();
         }
         return Status::success();
@@ -134,12 +132,15 @@ private:
     bool buffered_{};
 };
 
-// Whether an image declares dynamic linkage: ET_DYN, or a PT_INTERP or
-// PT_DYNAMIC record in a program table inside the prefix. The private
-// architecture admissions take the role explicitly; the dynamic admission
-// still decides whether the image is usable.
-[[nodiscard]] bool declares_dynamic_linkage(std::span<const std::byte> bytes)
+// Size the reads only. The ELF parsers still admit the resulting prefix.
+Status read_program_headers(ElfPrefix& prefix, fs::Node& node, usize file_bytes, bool interpreter, bool& dynamic)
 {
+    const usize limit = interpreter ? LinuxDynamicExec::max_prefix_bytes : elf_buffer_bytes;
+    const usize bound = file_bytes < limit ? file_bytes : limit;
+    if (auto status = prefix.read(node, bound < ElfPrefix::initial_bytes ? bound : ElfPrefix::initial_bytes); !status)
+    {
+        return status;
+    }
     constexpr bool big = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
     constexpr bool wide = sizeof(uptr) == 8;
     auto read = [&](usize at, usize width)
@@ -147,36 +148,53 @@ private:
         u64 value = 0;
         for (usize i = 0; i < width; ++i)
         {
-            value |= static_cast<u64>(std::to_integer<u8>(bytes[at + i])) << ((big ? width - 1 - i : i) * 8);
+            value |= static_cast<u64>(std::to_integer<u8>(prefix.data()[at + i])) << ((big ? width - 1 - i : i) * 8);
         }
         return value;
     };
-    if (bytes.size() < (wide ? 64u : 52u))
+    if (prefix.size() < (wide ? 64u : 52u) || read(0, 1) != 0x7f || read(1, 1) != 'E' || read(2, 1) != 'L'
+        || read(3, 1) != 'F' || read(4, 1) != (wide ? 2u : 1u) || read(5, 1) != (big ? 2u : 1u))
     {
-        return false;
+        return {};
     }
-    if (read(16, 2) == 3)
-    {
-        return true;
-    }
+    dynamic = read(16, 2) == 3;
     const u64 table = read(wide ? 32 : 28, wide ? 8 : 4), entry = read(wide ? 54 : 42, 2);
     const u64 count = read(wide ? 56 : 44, 2);
-    if (entry < 4 || table > bytes.size() || count > (bytes.size() - table) / entry)
+    if (entry < (wide ? 56u : 32u) || table > bound || count > (bound - table) / entry)
     {
-        return false;
+        return {};
     }
+    if (auto status = prefix.read(node, static_cast<usize>(table + count * entry)); !status)
+    {
+        return status;
+    }
+    usize required = prefix.size();
     for (u64 i = 0; i < count; ++i)
     {
-        if (const u64 type = read(static_cast<usize>(table + i * entry), 4); type == 2 || type == 3)
+        const auto at = static_cast<usize>(table + i * entry);
+        const auto type = read(at, 4);
+        dynamic |= type == 2 || type == 3;
+        if (type == 3 && !interpreter)
         {
-            return true;
+            const auto offset = read(at + (wide ? 8 : 4), wide ? 8 : 4);
+            const auto length = read(at + (wide ? 32 : 16), wide ? 8 : 4);
+            if (length <= LinuxDynamicExec::max_interpreter_bytes && offset <= bound && length <= bound - offset
+                && offset + length <= LinuxDynamicExec::max_prefix_bytes && offset + length > required)
+            {
+                required = static_cast<usize>(offset + length);
+            }
         }
     }
-    return false;
+    return prefix.read(node, required);
 }
 
 // The prefix the configured architecture's admission still needs, if more.
-usize admission_prefix([[maybe_unused]] std::span<const std::byte> bytes, [[maybe_unused]] usize file_bytes)
+usize admission_prefix(
+    [[maybe_unused]] std::span<const std::byte> bytes,
+    [[maybe_unused]] usize file_bytes,
+    [[maybe_unused]] bool dynamic,
+    [[maybe_unused]] bool interpreter
+)
 {
     usize required = 0;
     [[maybe_unused]] auto need = [&](usize bytes_needed)
@@ -186,14 +204,14 @@ usize admission_prefix([[maybe_unused]] std::span<const std::byte> bytes, [[mayb
             required = bytes_needed;
         }
     };
-    [[maybe_unused]] const bool dynamic = declares_dynamic_linkage(bytes);
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
     need(
         ::ok::user::mips64_n64_elf_admission::admit(
             bytes,
             file_bytes,
-            dynamic ? ::ok::user::mips64_n64_elf_admission::Linkage::dynamic_executable
-                    : ::ok::user::mips64_n64_elf_admission::Linkage::static_executable
+            interpreter ? ::ok::user::mips64_n64_elf_admission::Linkage::interpreter
+            : dynamic   ? ::ok::user::mips64_n64_elf_admission::Linkage::dynamic_executable
+                        : ::ok::user::mips64_n64_elf_admission::Linkage::static_executable
         )
             .required_prefix_bytes
     );
@@ -203,14 +221,15 @@ usize admission_prefix([[maybe_unused]] std::span<const std::byte> bytes, [[mayb
         ::ok::user::mips_o32_elf_admission::admit(
             bytes,
             file_bytes,
-            dynamic ? ::ok::user::mips_o32_elf_admission::Linkage::dynamic_executable
-                    : ::ok::user::mips_o32_elf_admission::Linkage::static_executable
+            interpreter ? ::ok::user::mips_o32_elf_admission::Linkage::interpreter
+            : dynamic   ? ::ok::user::mips_o32_elf_admission::Linkage::dynamic_executable
+                        : ::ok::user::mips_o32_elf_admission::Linkage::static_executable
         )
             .required_prefix_bytes
     );
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
-    if (bytes.size() > 7)
+    if (!interpreter && bytes.size() > 7)
     {
         need(
             ppc32_elf_admission::admit(
@@ -227,6 +246,30 @@ usize admission_prefix([[maybe_unused]] std::span<const std::byte> bytes, [[mayb
     }
 #endif
     return required;
+}
+
+Status read_admission(ElfPrefix& prefix, fs::Node& node, usize file_bytes, bool interpreter, bool& dynamic)
+{
+    if (auto status = read_program_headers(prefix, node, file_bytes, interpreter, dynamic); !status)
+    {
+        return status;
+    }
+    // Each grown prefix can expose one further record (section names, then
+    // attributes), so a few rounds cover every bounded admission.
+    for (usize round = 0; round < 4; ++round)
+    {
+        const usize required = admission_prefix(prefix.bytes(), file_bytes, dynamic, interpreter);
+        if (required <= prefix.size() || required > file_bytes
+            || (interpreter && required > LinuxDynamicExec::max_prefix_bytes))
+        {
+            break;
+        }
+        if (auto status = prefix.read(node, required); !status.ok())
+        {
+            return status;
+        }
+    }
+    return {};
 }
 } // namespace
 
@@ -560,7 +603,6 @@ private:
         saved.pages = std::move(pages);
         const auto table = std::exchange(space, {});
         saved.pinned_count = 0;
-        saved.reset(QuarantinedSpace::Ownership::pending);
         // The slot stays claimed by this CPU until the transfer ends.
         publish_quarantine(saved, table, table.root == 0, table.root == 0);
         const auto result = transfer_claimed(saved, table, destroy_table);
@@ -576,6 +618,7 @@ private:
             smp::rcu_checkpoint();
             if (!owned_frame(saved.pages, page))
             {
+                saved.reset(QuarantinedSpace::Ownership::pending);
                 return Status::fault("native image retirement lost an exact owner token");
             }
         }
@@ -591,40 +634,33 @@ private:
                 set_quarantine_state(saved, true, true);
             }
         }
-        if (!retired)
+        if (retired)
         {
-            for (usize index = 0; index < saved.pages.size(); ++index)
+            return retire_validated_pages(saved);
+        }
+        saved.reset(QuarantinedSpace::Ownership::pending);
+        for (usize index = 0; index < saved.pages.size(); ++index)
+        {
+            smp::rcu_checkpoint();
+            const auto* frame = owned_frame(saved.pages, saved.pages[index]);
+            if (!frame)
             {
-                smp::rcu_checkpoint();
-                const auto* frame = owned_frame(saved.pages, saved.pages[index]);
-                if (!frame)
-                {
-                    return Status::fault("native image pin lost exact owner token");
-                }
-                if (auto status = page_pool.pin(*frame); !status)
-                {
-                    return status;
-                }
-                saved.pin_held(index) = true;
-                ++saved.pinned_count;
+                return Status::fault("native image pin lost exact owner token");
             }
-            set_quarantine_state(saved, false, true);
-            if (!destroy_table)
+            if (auto status = page_pool.pin(*frame); !status)
             {
-                return Status::success();
+                return status;
             }
+            saved.pin_held(index) = true;
+            ++saved.pinned_count;
+        }
+        set_quarantine_state(saved, false, true);
+        if (!destroy_table)
+        {
+            return Status::success();
         }
         const auto discharged = discharge_quarantine(saved);
-        if (!retired)
-        {
-            return !result ? result : discharged;
-        }
-        const auto finished = finish_quarantine(saved, false);
-        if (!discharged)
-        {
-            return discharged;
-        }
-        return finished;
+        return !result ? result : discharged;
     }
 
     QuarantinedSpace* saved_{};
@@ -645,6 +681,7 @@ struct Image
         : retirement(std::move(other.retirement))
         , pages(std::move(other.pages))
         , space(std::exchange(other.space, {}))
+        , frames(other.frames)
     {
 #ifdef OK_PRIVATE_PPC32_SIGNAL
         signal_image = other.signal_image;
@@ -692,8 +729,9 @@ struct Image
     Personality personality{Personality::native};
     Pages pages;
     hw::AddressSpace space;
+    ImageFrames frames;
     hw::UserFrame frame;
-    sched::MemoryMap memory;
+    sched::MemoryMap memory{&page_pool};
     uptr program_break{hw::user_begin};
     uptr stack_begin{}, stack_end{};
 };
@@ -789,6 +827,12 @@ Status populate_segment(
         {
             auto parts = std::span{batch}.first(count);
             smp::rcu_checkpoint();
+#ifdef OK_PROCESS_COST_MODEL
+            for (auto part : parts)
+            {
+                process_cost.image_bytes += part.size();
+            }
+#endif
             if (auto status = source.read_image(next, parts); !status)
             {
                 for (auto part : parts)
@@ -811,25 +855,10 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     auto* node = input.reference->node();
     const auto& metadata = input.metadata;
     auto& prefix = input.prefix;
-    if (auto status =
-            prefix.read(*node, metadata.size < ElfPrefix::initial_bytes ? metadata.size : ElfPrefix::initial_bytes);
-        !status.ok())
+    bool dynamic_linkage{};
+    if (auto status = read_admission(prefix, *node, metadata.size, false, dynamic_linkage); !status)
     {
         return status;
-    }
-    // Each grown prefix can expose one further record (section names, then
-    // attributes), so a few rounds cover every bounded admission.
-    for (usize round = 0; round < 4; ++round)
-    {
-        const usize required = admission_prefix(prefix.bytes(), metadata.size);
-        if (required <= prefix.size() || required > metadata.size)
-        {
-            break;
-        }
-        if (auto status = prefix.read(*node, required); !status.ok())
-        {
-            return status;
-        }
     }
     const usize prefix_size = prefix.size();
     std::byte* const image_bytes = prefix.data();
@@ -844,10 +873,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     {
         return Status::invalid_argument("ELF class or byte order does not match the native ABI");
     }
-    [[maybe_unused]] const bool dynamic_linkage = declares_dynamic_linkage({image_bytes, prefix_size});
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
-    // A required prefix beyond the explicit 128 KiB bound is unsupported. The
-    // serialized file read above and ordinary loader still own mapping checks.
     if (!::ok::user::mips64_n64_elf_admission::admit(
             {image_bytes, prefix_size},
             metadata.size,
@@ -1026,7 +1052,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             {
                 image.program_break = end;
             }
-            if (auto status = image.memory.add_area({begin, end - begin, segment.permissions}); !status.ok())
+            if (auto status = image.memory.add_area({begin, end - begin, memory::page_user | flags}); !status.ok())
             {
                 return status;
             }
@@ -1061,14 +1087,19 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         }
         auto* interpreter_node = interpreter.reference->node();
         const auto& interpreter_metadata = interpreter.metadata;
-        const usize interpreter_prefix = interpreter_metadata.size < LinuxDynamicExec::max_prefix_bytes
-                                             ? interpreter_metadata.size
-                                             : LinuxDynamicExec::max_prefix_bytes;
         // The image's own prefix is read no more; its storage (usually the
         // static buffer) takes the interpreter's.
         prefix.release();
         auto& interpreter_bytes = interpreter.prefix;
-        if (auto status = interpreter_bytes.read(*interpreter_node, interpreter_prefix); !status.ok())
+        bool interpreter_dynamic{};
+        if (auto status = read_admission(
+                interpreter_bytes,
+                *interpreter_node,
+                interpreter_metadata.size,
+                true,
+                interpreter_dynamic
+            );
+            !status.ok())
         {
             return fail(
                 status.code() == StatusCode::invalid_argument
@@ -1143,9 +1174,13 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     }
     image.stack_begin = stack_top - stack_size;
     image.stack_end = stack_top;
-    static_cast<void>(image.memory.add_area(
-        {stack_top - stack_size, stack_size, memory::page_user | memory::page_read | memory::page_write}
-    ));
+    if (auto status = image.memory.add_area(
+            {stack_top - stack_size, stack_size, memory::page_user | memory::page_read | memory::page_write}
+        );
+        !status)
+    {
+        return fail(status);
+    }
     // Strings ascend from argv[0] to the last environment string, as on Linux.
     const uptr strings_begin = stack_top - args.string_bytes();
     uptr sp = strings_begin;
@@ -1302,14 +1337,9 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         // before this new page executes on the serialized boot CPU.
     }
 #endif
-    // The areas so far admitted the segments one by one; from here on they are
-    // the directory's.
-    image.memory = sched::MemoryMap{&page_pool};
-    if (auto status = page_memory_map(image.pages, image.memory); !status)
-    {
-        return fail(status);
-    }
-    auto space = create_page_space(image.pages);
+    // All image pages are private. The admitted ranges already describe their final access.
+    image.memory.merge_neighbours();
+    auto space = create_page_space(image.pages, image.personality == Personality::linux ? &image.frames : nullptr);
     if (!space)
     {
         return fail(space.status());
@@ -1464,30 +1494,14 @@ Status install(
     process.set_cpu_affinity_mask(sched::cpu_affinity_any);
     if (image.personality == Personality::linux)
     {
-        uptr first = ~uptr{0}, last = 0;
-        for (const auto& page : image.pages)
-        {
-            if (!owned_frame(image.pages, page))
-            {
-                runtime_failure = Status::fault("Linux image lost frame ownership");
-            }
-            if (page.physical_address < first)
-            {
-                first = page.physical_address;
-            }
-            if (page.physical_address > last)
-            {
-                last = page.physical_address;
-            }
-        }
         emit("\nOK_NATIVE_IMAGE personality=linux source=");
         emit(page_pool.source() == NativePagePool::Source::qualified_firmware ? "firmware" : "linker");
         emit(" pages=");
         emit_number(image.pages.size());
         emit(" physical_first=");
-        emit_hex(first);
+        emit_hex(image.frames.first);
         emit(" physical_last=");
-        emit_hex(last);
+        emit_hex(image.frames.last);
         emit(" owner=retained\n");
     }
     resources.personality = image.personality;
@@ -1857,7 +1871,11 @@ Status resolve_scripts(Kernel& kernel, FixedString<256>& path, Arguments& argume
             return status;
         }
         const auto size = input.metadata.size;
-        if (auto status = input.prefix.read(*input.reference->node(), size < 256 ? size : 256); !status)
+        if (auto status = input.prefix.read(
+                *input.reference->node(),
+                size < ElfPrefix::initial_bytes ? size : ElfPrefix::initial_bytes
+            );
+            !status)
         {
             return status;
         }

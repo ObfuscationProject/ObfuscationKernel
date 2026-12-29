@@ -4,6 +4,7 @@
 // the in-place table update (update_tables) against a model of translation
 // tables: random directory pairs must end as a fresh build would, touch only
 // what differs, and never let an address reach two frames.
+#include "../../src/arch/installed_leaves.hpp"
 #include "ok/arch/execution_spaces.hpp"
 
 #include <cstdio>
@@ -611,8 +612,41 @@ int refusal()
     return 0;
 }
 
+// Empty leaves still belong to the space after unmap. The release walk
+// must visit each installed page once, including a partially built directory.
+template <ok::usize First, ok::usize Count>
+int sparse_leaves()
+{
+    ok::arch::execution::InstalledLeaves<First, Count> installed;
+    std::set<ok::usize> expected;
+    auto matches = [&]
+    {
+        std::vector<ok::usize> visits;
+        installed.visit([&](auto index) { visits.push_back(index); });
+        return visits.size() == installed.size() && visits == std::vector(expected.begin(), expected.end());
+    };
+    CHECK(matches());
+    for (const auto index : {First + Count - 1, First, First + 31, First + 32, First + 31})
+    {
+        installed.add(index);
+        expected.insert(index);
+        CHECK(matches());
+    }
+    for (auto index = First; index < First + Count; ++index)
+    {
+        installed.add(index);
+        expected.insert(index);
+    }
+    CHECK(matches());
+    installed = {};
+    expected.clear();
+    CHECK(matches());
+    return 0;
+}
+
 int main()
 {
+    CHECK((!sparse_leaves<0, 512>() && !sparse_leaves<256, 256>() && !sparse_leaves<64, 192>()));
     if (stable_chunks())
     {
         return 1;

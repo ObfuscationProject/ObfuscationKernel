@@ -6,6 +6,7 @@
 // relock takes the kernel lock that the quiescing caller released, the
 // lease is deactivated, the frozen check skips dispatch and put_prev takes
 // the thread off its CPU. The caller holds the kernel lock as the step does.
+#define OK_PROCESS_COST_MODEL 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_NATIVE_VFS_CONTINUATION_MODEL 1
 #define OK_FRAME_SYSCALL_MODEL 1 // A frame names its syscall: registers[14], arguments from registers[9].
@@ -54,6 +55,13 @@ struct VfsStatContinuationTestAccess
 };
 } // namespace ok::user::native
 
+ok::Status ok::arch::execution::protect(const AddressSpace&, MappingView mappings)
+{
+    ++native::process_cost.protects;
+    native::process_cost.protected_pages += mappings.size();
+    return {};
+}
+
 namespace console
 {
 std::array<char, 4096> text{};
@@ -86,7 +94,7 @@ constexpr smp::CpuId other_cpu = 1;
 constexpr uptr path_address = hw::user_begin + 512;
 
 // A two-segment static native ELF for the configured architecture.
-std::array<std::byte, 4112> elf{};
+std::array<std::byte, 128 * 1024> elf{};
 
 void put(usize offset, u64 value, usize bytes)
 {
@@ -1122,6 +1130,182 @@ void kernel_claimers_are_distinct(Kernel& kernel)
     EXPECT(process(kernel, g.pid).exit_code() == 3);
     EXPECT(kernel.scheduler().reap_orphans());
 }
+
+// A PIE and its interpreter, both with a large non-loadable tail.
+#ifdef OK_ARCH_TARGET_X86_64
+void dynamic_files(Kernel& kernel)
+{
+    static struct Entropy final : driver::EntropySource
+    {
+        Status fill(std::span<std::byte> bytes) override
+        {
+            for (auto& byte : bytes)
+            {
+                byte = std::byte{1};
+            }
+            return {};
+        }
+    } entropy;
+
+    kernel.posix().set_entropy_source(&entropy);
+    static auto main_file = elf;
+    static auto interpreter = elf;
+    put(7, 3, 1);
+    put(16, 3, 2);
+    put(24, 448, 8);
+    put(80, 0, 8);
+    put(136, 4096, 8);
+    auto header = [](usize i, u32 kind, u32 flags, usize at, usize length)
+    {
+        const auto base = 64 + i * 56;
+        put(base, kind, 4);
+        put(base + 4, flags, 4);
+        put(base + 8, at, 8);
+        put(base + 16, at, 8);
+        put(base + 32, length, 8);
+        put(base + 40, length, 8);
+        put(base + 48, 1, 8);
+    };
+    header(2, 2, 4, 416, 16);
+    header(3, 0x6474e551, 6, 0, 0);
+    put(56, 4, 2);
+    // Two adjacent RX ranges in the interpreter must coalesce.
+    put(124, 5, 4);
+    interpreter = elf;
+    put(124, 6, 4);
+    header(4, 6, 4, 64, 6 * 56);
+    header(5, 3, 4, 400, 4);
+    std::memcpy(elf.data() + 400, "/ld", 4);
+    put(56, 6, 2);
+    main_file = elf;
+    elf = {};
+    make_elf();
+    CHECK(kernel.vfs().create_readonly_file("/pie", main_file, 0755));
+    CHECK(kernel.vfs().create_readonly_file("/ld", interpreter, 0755));
+}
+#endif
+
+void lifecycle_cost(Kernel& kernel, bool dynamic)
+{
+    std::memcpy(mock::memory.data() + (path_address - hw::user_begin), dynamic ? "/pie" : "/image", dynamic ? 5 : 7);
+    const auto group = create(kernel);
+    auto& parent = process(kernel, group.pid);
+    constexpr usize old_pages = 18;
+    const usize new_pages = dynamic ? 20 : old_pages;
+    constexpr bool cow = native::copy_on_write_fork;
+    auto measure = [&](const char* operation, sched::ProcessId pid, u64 number, uptr arg)
+    {
+        sched::lookup_counts = {};
+        native::process_cost = {};
+        bool complete{};
+        const auto generation = mock::space_generation;
+        const auto result = call(kernel, pid, pid, number, arg, complete);
+        EXPECT(mock::space_generation - generation == (number == OK_SYS_EXIT_GROUP ? 0u : 1u));
+        auto c = native::process_cost;
+        auto f = sched::lookup_counts;
+        std::printf(
+            "cost model=%s image=%s op=%s slots=%zu leaves=%zu owners=%zu area_pages=%zu "
+            "alias_checks=%zu retirement=%zu zero_bytes=%zu image_bytes=%zu protect=%zu protected=%zu\n",
+            cow ? "cow" : "eager",
+            dynamic ? "dynamic" : "static",
+            operation,
+            f.slots,
+            f.leaves,
+            c.owners,
+            c.areas,
+            c.aliases,
+            c.retirement,
+            c.zero_bytes,
+            c.image_bytes,
+            c.protects,
+            c.protected_pages
+        );
+        const bool fork = number == OK_SYS_FORK;
+        const bool exec = number == OK_SYS_EXECVE;
+        EXPECT(complete == fork);
+        EXPECT(!f.leaves && f.slots <= (fork ? 6u : exec ? 0u : 9u));
+        EXPECT(!c.areas && !c.aliases);
+        EXPECT(c.owners == (fork ? 2 * old_pages : exec ? old_pages + new_pages : new_pages));
+        EXPECT(c.retirement == (fork ? 0 : exec ? old_pages : new_pages));
+        EXPECT(c.zero_bytes == (exec ? 16 * hw::page_size : 0));
+        EXPECT(c.image_bytes == (exec ? (dynamic ? 1056u : 528u) : 0));
+        EXPECT(c.protects == (fork && cow ? 1u : 0u));
+        EXPECT(c.protected_pages == (fork && cow ? 17u : 0u));
+        return result;
+    };
+    const auto child = measure("fork", group.pid, OK_SYS_FORK, 0);
+    EXPECT(child > 0);
+    auto& p = process(kernel, child);
+    const auto verify = [&](usize count)
+    {
+        const auto& r = p.resources();
+        EXPECT(r.native_pages.size() == count);
+        sched::MemoryMap expected{&native::page_pool};
+        EXPECT(native::page_memory_map(r.native_pages, expected));
+        EXPECT(r.memory.area_count() == expected.area_count());
+        for (usize i = 0; i < expected.area_count(); ++i)
+        {
+            const auto& a = *r.memory.area(i);
+            const auto& b = *expected.area(i);
+            EXPECT(a.base == b.base && a.length == b.length && a.permissions == b.permissions);
+        }
+    };
+    verify(old_pages);
+    for (usize i = 0; i < old_pages; ++i)
+    {
+        const auto& before = parent.resources().native_pages[i];
+        const auto& after = p.resources().native_pages[i];
+        EXPECT((before.physical_address == after.physical_address) == cow);
+        EXPECT(before.copy_on_write == (cow && i != 0) && before.copy_on_write == after.copy_on_write);
+        EXPECT(!std::memcmp(
+            reinterpret_cast<void*>(before.physical_address),
+            reinterpret_cast<void*>(after.physical_address),
+            hw::page_size
+        ));
+    }
+    EXPECT(measure("exec", child, OK_SYS_EXECVE, path_address) == 0);
+    verify(new_pages);
+    EXPECT(p.resources().personality == (dynamic ? sched::UserPersonality::linux : sched::UserPersonality::native));
+    if (dynamic)
+    {
+        EXPECT(console::view().find("pages=20 physical_first=") != std::string_view::npos);
+    }
+    EXPECT(measure("exit", child, OK_SYS_EXIT_GROUP, 0) == 0);
+    EXPECT(kernel.posix().wait(group.pid, child));
+    retire(kernel, group.pid);
+}
+
+// A sibling changes the map after the scheduler snapshot but before the page copy.
+void changed_snapshot(Kernel& kernel)
+{
+    const auto group = create(kernel);
+    auto& parent = process(kernel, group.pid).resources();
+    constexpr i32 high = sched::max_process_fds - 1;
+    EXPECT(kernel.posix().activate(group.pid));
+    EXPECT(kernel.posix().duplicate_to(1, high, posix::o_CLOEXEC));
+    native::process_cost.after_snapshot = [](sched::ProcessResources& r)
+    { CHECK(native::native_mmap(r, 0, hw::page_size, 3, posix::map_SHARED | posix::map_ANONYMOUS, ~uptr{0}, 0)); };
+    bool complete{};
+    const auto child = call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete);
+    native::process_cost = {};
+    EXPECT(child > 0 && complete);
+    auto& copy = process(kernel, child).resources();
+    EXPECT(copy.files.contains(high));
+    EXPECT(copy.memory.area_count() == parent.memory.area_count());
+    const auto& shared = parent.native_pages[2];
+    EXPECT(native::page_pool.is_shared(shared.physical_address));
+    EXPECT(copy.native_pages[2].physical_address == shared.physical_address);
+    EXPECT(
+        copy.memory.allows_user_access(shared.virtual_address, hw::page_size, memory::page_write | memory::page_shared)
+    );
+    EXPECT(!copy.native_pages[2].copy_on_write);
+    EXPECT(exec(kernel, child, child, complete) == 0 && !complete);
+    EXPECT(!copy.files.contains(high) && parent.files.contains(high));
+    EXPECT(native::page_pool.reference_count(shared.physical_address) == 1);
+    EXPECT(call(kernel, child, child, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
+    EXPECT(kernel.posix().wait(group.pid, child));
+    retire(kernel, group.pid);
+}
 } // namespace
 
 int main()
@@ -1137,8 +1321,15 @@ int main()
     // The runtime's frozen check (installed when it starts serving threads).
     smp::bkl_frozen_check = native::group_frozen;
     make_elf();
+#ifdef OK_ARCH_TARGET_X86_64
+    dynamic_files(kernel);
+#endif
     CHECK(kernel.vfs().create_readonly_file("/image", elf, 0755));
-    std::memcpy(mock::memory.data() + (path_address - hw::user_begin), "/image", 7);
+#ifdef OK_ARCH_TARGET_X86_64
+    lifecycle_cost(kernel, true);
+#endif
+    lifecycle_cost(kernel, false);
+    changed_snapshot(kernel);
     refused_exec_thaws_sibling(kernel);
     exec_quiesces_sibling(kernel);
     exec_quiesces_leader(kernel);

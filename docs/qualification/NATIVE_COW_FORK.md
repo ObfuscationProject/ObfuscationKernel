@@ -17,7 +17,9 @@ fallback, where fork copies every private page as before.
   `retain_shared` refuses it and shared anonymous or shared-file frames keep
   their existing alias path. After the child's address space exists, the parent
   withholds write from every private writable record whose frame is now shared
-  and re-synchronizes each translation with `execution::remap`.
+  and issues one `execution::protect` over the affected span. Fork skips
+  protection if no parent translation changes. Eager fork copies each
+  private page directly into an unpublished frame, overwriting every byte.
 - Resolution: a write to a withheld page either regains write access in place,
   when the faulting space holds the last reference, or moves the record to a
   private copy of the frame (`MappingPages::replace`) and drops one reference
@@ -64,8 +66,33 @@ SDK 31 receipts: they require an ABI 31 SDK and already reject the
   read-only pages that do not resolve, `mprotect` settling, a failed `remap`
   and teardown reference counts against a record-reading mock backend.
   `test_native_page_pool.py` covers `retain_copy`; `test_native_mapping_pages.py`
-  covers `replace`. Other hosted runners that build the native runtime
-  units define their own flags and so model the eager fallback.
+  covers `replace`.
+- `scripts/test_native_exec_eviction.py --arch x86_64 --output=DIR` runs
+  the hosted lifecycle in COW mode. Use `--eager` and a fresh output
+  directory for the fallback. The parent has three inline descriptors,
+  two private segment pages and sixteen stack pages. Its child executes
+  either a static native image or a Linux PIE with an interpreter, then
+  exits. Each file has 528 loadable bytes and a non-loadable tail up to
+  128 KiB. The x86_64 model uses the real dispatcher and loader with mock
+  translations. Each pair shows the previous count and the count checked
+  today. Timing and hardware shootdowns require a guest.
+
+  | Operation | Exact owner checks | Retirement byte accesses | Image bytes read |
+  | --- | ---: | ---: | ---: |
+  | Fork | 72 → 36 | 0 → 0 | 0 → 0 |
+  | Exec static | 72 → 36 | 108 → 18 | 131,072 → 528 |
+  | Exec dynamic | 96 → 38 | 108 → 18 | 196,608 → 1,056 |
+  | Exit static | 36 → 18 | 144 → 18 | 0 → 0 |
+  | Exit dynamic | 40 → 20 | 160 → 20 | 0 → 0 |
+
+  Fork descriptor slot probes fell from fourteen to six, including a drop
+  from eight leaf probes to zero. Eager fork previously cleared 73,728 bytes
+  before copying. Both modes now skip that clearing. Exec still clears
+  sixteen stack pages. Neither operation
+  reconstructs areas from individual pages. The model also compares
+  intended access against the resulting records, injects a mapping change
+  between the scheduler snapshot and fork copy, and exercises group exit
+  and exec with a sibling on a second model CPU.
 - Native QEMU guests through the paired ObfuscationOS worktree
   (`chore/sdk75-consumer`) with kernel SDKs exported from the default and the
   `--native_cow_fork=n` configurations: `posix-check` runs its existing fork tests and

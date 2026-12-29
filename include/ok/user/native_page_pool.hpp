@@ -334,6 +334,13 @@ public:
         return live(frame, memory::PageKind::native_user);
     }
 
+    [[nodiscard]] bool referenced(const memory::PhysicalFrame& frame) const
+    {
+        const Guard guard(lock_);
+        const auto* descriptor = state(frame, memory::PageKind::native_user);
+        return descriptor && descriptor->references;
+    }
+
     // Independent table/waiter holds are visible only for an exact canonical
     // allocator generation. An address may already name a different owner.
     [[nodiscard]] Result<usize> pin_count(const memory::PhysicalFrame& frame) const
