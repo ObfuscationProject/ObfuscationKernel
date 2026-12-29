@@ -601,4 +601,8 @@ using CurrentKernelLayout = KernelLayout<
     sizeof(posix::PosixService),
     sizeof(net::EthernetInterface)>;
 
+#ifdef OK_KERNEL_FREESTANDING
+[[gnu::used]] inline constexpr auto kernel_layout_agreed = &CurrentKernelLayout::agreed;
+#endif
+
 } // namespace ok

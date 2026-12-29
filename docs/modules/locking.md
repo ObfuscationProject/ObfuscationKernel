@@ -415,8 +415,9 @@ dropped.
 defined and a smaller word elsewhere, so the macro decides the layout of
 exported objects such as `memory::FrameAllocator`. The SDK carries it since
 2026-12-29; the export stops when the library has a macro the SDK lacks.
-Boot glue calls `CurrentKernelLayout::agreed()`: with other sizes than the
-kernel's it does not link.
+Every freestanding unit that includes `kernel.hpp` refers to
+`CurrentKernelLayout::agreed`: with other sizes than the kernel's it does
+not link.
 
 **Module files (GPU plan K2).** `ModuleFileTable` (`module-files.md`) takes
 `module_files` (45) alone, a `RankedSpinLock` on every profile (its layout
