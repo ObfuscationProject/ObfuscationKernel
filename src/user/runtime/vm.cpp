@@ -4101,11 +4101,41 @@ Status store(Pages& pages, uptr address, const void* data, usize count)
 
 namespace
 {
+enum class ForkRetry
+{
+    none,
+    shortage,
+    shared
+};
+
 struct ForkRequest
 {
     uptr stack;
-    bool vfork, freeze{};
+    bool vfork;
+    ForkRetry retry{};
 };
+
+bool fork_stopped(
+    [[maybe_unused]] Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    [[maybe_unused]] sched::ThreadId calling_tid,
+    bool& complete
+)
+{
+    if (jobctl_stop_decided(process))
+    {
+        complete = false;
+        return true;
+    }
+#ifdef OK_PRIVATE_POLL_MASK
+    if (process.resources().personality == Personality::linux)
+    {
+        auto* caller = kernel.scheduler().find_thread(process.pid(), calling_tid);
+        return caller && private_fork_stop(kernel, process, *caller, complete);
+    }
+#endif
+    return false;
+}
 
 i64 fork_attempt(
     Kernel& kernel,
@@ -4168,33 +4198,48 @@ i64 fork_attempt(
         process_cost.after_snapshot(process->resources());
     }
 #endif
+    if (vfork)
+    {
+        if (!runtime_kernel || !process->resources().native_space.root)
+        {
+            rollback();
+            return error(Status::would_block("vfork parent is busy"));
+        }
+        using Outcome = sched::SchedulerState::ClaimOutcome;
+        const bool wait = spawn.retry != ForkRetry::none;
+        const auto outcome = freeze_vfork(kernel.scheduler(), pid, calling_tid, wait);
+        // A group stop could win while the wait released the signal gate.
+        if (wait && fork_stopped(kernel, *process, calling_tid, complete))
+        {
+            if (outcome == Outcome::claimed)
+            {
+                kernel.scheduler().unfreeze(pid, calling_tid);
+            }
+            rollback();
+            complete = false;
+            return 0;
+        }
+        if (outcome == Outcome::claimed)
+        {
+            auto& borrower = child->resources();
+            borrower.vfork_memory = &process->resources().vm();
+            borrower.native_space = borrower.vm().native_space;
+        }
+        else if (outcome != Outcome::busy || spawn.retry == ForkRetry::shortage)
+        {
+            rollback();
+            return error(Status::would_block("vfork parent is in transition"));
+        }
+        child->resources().vfork_claimer = calling_tid;
+    }
     // The copy runs under the parent's mm (its records and translations); a
     // failure leaves it before rollback takes the child's mm.
     bool fatal = false;
     const auto copied = [&]() -> Status
     {
-        if (vfork)
+        if (child->resources().vfork_memory)
         {
-            if (!runtime_kernel || !process->resources().native_space.root)
-            {
-                return Status::would_block("vfork parent is busy");
-            }
-            using Outcome = sched::SchedulerState::ClaimOutcome;
-            const auto outcome = freeze_vfork(kernel.scheduler(), pid, calling_tid, spawn.freeze);
-            if (outcome == Outcome::claimed)
-            {
-                auto& borrower = child->resources();
-                borrower.vfork_memory = &process->resources().vm();
-                borrower.vfork_claimer = calling_tid;
-                borrower.native_space = borrower.vm().native_space;
-                return {};
-            }
-            if (outcome != Outcome::busy || spawn.freeze)
-            {
-                return Status::would_block("vfork parent is in transition");
-            }
-            // A running sibling keeps its CPU. Copy the VM and park only the caller.
-            child->resources().vfork_claimer = calling_tid;
+            return {};
         }
         const ShmGate::Guard mappings(shm_gate);
         if (!mappings.status())
@@ -4232,10 +4277,10 @@ i64 fork_attempt(
             const auto& page = source[first];
             if (page.deferred & hw::PageMapping::demand_shared)
             {
-                if (vfork)
+                if (vfork && spawn.retry != ForkRetry::shared)
                 {
-                    // A short-lived spawn must not commit the lender's cold shared pages.
-                    spawn.freeze = true;
+                    // Prefer borrowing, but a slow sibling can force a final copy.
+                    spawn.retry = ForkRetry::shared;
                     return Status::would_block("vfork requires a shared reservation");
                 }
                 // Establish the common backing before a second owner exists.
@@ -4422,7 +4467,7 @@ i64 fork_attempt(
     {
         if (vfork && copied.code() == StatusCode::no_memory)
         {
-            spawn.freeze = true;
+            spawn.retry = ForkRetry::shortage;
         }
         rollback();
         return error(copied);
@@ -4447,7 +4492,7 @@ i64 fork_attempt(
     {
         if (vfork && areas_copied.code() == StatusCode::no_memory)
         {
-            spawn.freeze = true;
+            spawn.retry = ForkRetry::shortage;
         }
         rollback();
         return error(areas_copied);
@@ -4514,23 +4559,12 @@ i64 fork_process(
     // failure path so that it never outlives this call.
     ForkRequest spawn{linux_bootstrap::take_vfork_stack(), linux_bootstrap::take_vfork_request()};
     // A stop won the signal gate before dispatch. SIGCONT requeues the caller.
-    if (jobctl_stop_decided(*process))
+    if (fork_stopped(kernel, *process, calling_tid, complete))
     {
-        complete = false;
-        return 0;
+        return complete ? -4 : 0; // EINTR without a qualified restart site.
     }
-#ifdef OK_PRIVATE_POLL_MASK
-    if (process->resources().personality == Personality::linux)
-    {
-        if (auto* caller = kernel.scheduler().find_thread(pid, calling_tid);
-            caller && private_fork_stop(kernel, *process, *caller, complete))
-        {
-            return complete ? -4 : 0; // EINTR without a qualified restart site.
-        }
-    }
-#endif
     const auto result = fork_attempt(kernel, pid, process, calling_tid, complete, control, spawn);
-    if (spawn.freeze && runtime_failure)
+    if (spawn.retry != ForkRetry::none && runtime_failure)
     {
         // Rollback has retired the first embryo, including all partial charges.
         return fork_attempt(kernel, pid, process, calling_tid, complete, control, spawn);

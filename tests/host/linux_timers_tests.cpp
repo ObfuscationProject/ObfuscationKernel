@@ -280,8 +280,18 @@ void idle_timers(Kernel& kernel)
         }
         else
         {
-            CHECK(scheduler.activate_thread(g.pid, g.peer));
             const auto slot = scheduler.find(g.pid)->process_slot();
+            // A quiet slice on a secondary needs no boot CPU turn.
+            smp::return_work[0].begin();
+            sched::idle_window.begin();
+            {
+                const smp::ScopedHostedCpu remote{1};
+                const smp::BklGuard owner;
+                native::private_timer_accounted(slot, g.pid);
+            }
+            expect(sched::idle_window.valid() && !smp::return_work[0].pending());
+            sched::idle_window.end();
+            CHECK(scheduler.activate_thread(g.pid, g.peer));
             scheduler.account_user_mode(sched::SchedulerState::UserEntry::begin);
             expect(native::private_timer_review_pending());
             expect(native::private_timer_cpu_deadline(kernel) == 1005 * ms);
@@ -296,17 +306,31 @@ void idle_timers(Kernel& kernel)
             static_cast<void>(scheduler.enter_idle(0));
             smp::return_work[0].begin();
             expect(native::idle());
-            sched::idle_window.begin();
+            if (which == 1)
             {
                 const smp::ScopedHostedCpu remote{1};
+                const smp::BklGuard owner;
                 native::private_timer_accounted(slot, g.pid);
+                expect(pending(kernel, g, signal) && !native::private_timer_review_pending());
             }
-            expect(!sched::idle_window.valid());
-            sched::idle_window.end();
-            smp::return_work[0].begin();
-            expect(!native::idle());
-            // Stop before a pick can deliver the queued signal.
+            else
             {
+                // A contended poster hands off to CPU 0. Other secondaries can sleep.
+                sched::idle_window.begin();
+                {
+                    const smp::BklGuard busy;
+                    const smp::ScopedHostedCpu remote{1};
+                    native::private_timer_accounted(slot, g.pid);
+                    expect(!native::private_timer_review_pending());
+                }
+                expect(!sched::idle_window.valid());
+                sched::idle_window.end();
+                {
+                    const smp::ScopedHostedCpu bystander{2};
+                    expect(!native::private_timer_review_pending());
+                }
+                smp::return_work[0].begin();
+                expect(!native::idle() && !pending(kernel, g, signal));
                 native::StepLock lock;
                 expect(native::housekeeping(kernel, lock, 0, mock::now));
             }

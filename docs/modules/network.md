@@ -358,16 +358,28 @@ Empty automatic rings return to their default size after ten seconds
 idle. Last close also trims empty pinned rings, waiting for ACKs before
 trimming any retained output. Under allocation pressure the table first
 trims empty automatic rings and then reclaims eligible FIN-WAIT-2 orphans.
+When a UID's own growth limit blocks restoration, only its rings are
+trimmed. Further segments can try an allocation immediately. The same
+receiver waits one second before another reclaim sweep unless a ring of
+its UID becomes idle in the meantime.
 Trimming returns the growth charge immediately. The old advertised
 right edge remains valid. An in-order FIN needs no storage. Payload
 that fits the current ring, including any preceding hole, uses it directly.
+Direct loopback tests the planned payload against the receiver's free
+space. Only a transfer that needs more room requires ordinary ingress.
 For a segment extending further into the offered window, TCP tries to
 restore the full ring with reclaim. A quota or allocation failure leads
 to a bounded search for the largest available page multiple that covers
 the arriving bytes. Only the installed ring retains a charge.
 If even the minimum fails, TCP can keep an in-order prefix and ACKs up
 to the first missing byte. Unstored bytes receive no SACK and can be
-retransmitted. Out-of-order ranges prevent trimming. TIME-WAIT needs
+retransmitted. After a failed restore, ACKs offer only the free space
+in the current ring, down to zero when full. Each read that opens another
+wire window unit requests an update until the old credit is backed again.
+The sender can use persist while the reader is paused. Segments already
+in flight remain eligible up to the earlier right edge.
+
+Out-of-order ranges prevent trimming. TIME-WAIT needs
 only the control block for duplicate FINs and the final ACK. A live
 reader after SHUT_WR keeps its unread receive data until the last read
 or close.

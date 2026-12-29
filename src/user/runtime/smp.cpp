@@ -651,12 +651,6 @@ extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
     {
         ok::smp::bkl_unlock();
     }
-#ifdef OK_PRIVATE_POLL_MASK
-    if (private_timer_review_pending())
-    {
-        return true;
-    }
-#endif
     return stepped && !runtime_kernel->scheduler().cpu_idle(cpu);
 }
 

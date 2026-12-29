@@ -1513,6 +1513,73 @@ void busy_vfork(Kernel& kernel, bool replace)
 }
 
 #ifdef OK_ARCH_TARGET_X86_64
+void vfork_shared_retry(Kernel& kernel, bool stop)
+{
+    const auto group = create(kernel);
+    auto& parent = process(kernel, group.pid);
+    auto& vm = parent.resources();
+    auto area = native::native_mmap(vm, 0, hw::page_size, 3, posix::map_ANONYMOUS | posix::map_SHARED, ~uptr{0}, 0);
+    EXPECT(area);
+    const auto reserved = native::page_pool.reserved_count();
+    const auto resident = native::page_pool.user_count();
+    run_elsewhere(kernel, group.pid, group.sibling);
+    std::optional<OtherCpu> cpu;
+    if (stop)
+    {
+        cpu.emplace(
+            kernel,
+            group.pid,
+            group.sibling,
+            false,
+            [](Kernel& k, sched::ProcessId pid)
+            {
+                const native::SignalHold hold;
+                CHECK(k.scheduler().stop_process(pid, OK_SIGSTOP));
+            }
+        );
+    }
+    else
+    {
+        native::process_cost.after_snapshot = [](sched::ProcessResources&) { mock::after_sample_ns = 100'000'000; };
+    }
+    bool complete{};
+    constexpr uptr stack = hw::user_end - 512;
+    const auto child = user::linux_bootstrap::linux_vfork<lu::configured_native_profile()>(
+        kernel,
+        group.pid,
+        stack,
+        [&] { return call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete); }
+    );
+    native::process_cost = {};
+    auto& scheduler = kernel.scheduler();
+    const auto* page = vm.native_pages.view().find(area.value());
+    if (stop)
+    {
+        cpu->join();
+        EXPECT(cpu->frozen_seen() && parent.job_control().stopped);
+        EXPECT(!child && !complete && !scheduler.frozen(group.pid));
+        EXPECT(parent.children().empty() && !parent.leader().vfork_child && page->reservation());
+        EXPECT(native::page_pool.reserved_count() == reserved && native::page_pool.user_count() == resident);
+        scheduler.put_prev(0);
+        EXPECT(scheduler.continue_process(group.pid));
+    }
+    else
+    {
+        EXPECT(child > 0 && complete && !scheduler.frozen(group.pid));
+        auto& copy = process(kernel, child);
+        EXPECT(!copy.resources().vfork_memory && copy.leader().native_frame.sp == stack);
+        EXPECT(!page->reservation() && native::page_pool.is_shared(page->physical_address));
+        EXPECT(copy.resources().native_pages.view().find(area.value())->physical_address == page->physical_address);
+        EXPECT(scheduler.current_tid(other_cpu) == group.sibling);
+        scheduler.put_prev(0);
+        EXPECT(call(kernel, child, child, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
+        EXPECT(kernel.posix().wait(group.pid, child) && !parent.leader().vfork_child);
+        OtherCpu sibling{kernel, group.pid, group.sibling};
+        sibling.join();
+    }
+    retire(kernel, group.pid);
+}
+
 void vfork_pressure(Kernel& kernel, bool shared)
 {
     const auto group = create(kernel);
@@ -1535,9 +1602,9 @@ void vfork_pressure(Kernel& kernel, bool shared)
             [&] { return call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete); }
         );
     };
-    if (shared)
+    if (!shared)
     {
-        // No return from the sibling. Expire the wait and verify the thaw.
+        // A duplicate promise cannot fit, even after a freeze timeout.
         native::process_cost.after_snapshot = [](sched::ProcessResources&) { mock::after_sample_ns = 100'000'000; };
         EXPECT(spawn() < 0 && complete && !kernel.scheduler().frozen(group.pid));
         native::process_cost = {};
@@ -1844,6 +1911,8 @@ int main()
     borrowed_space(kernel, false);
     borrowed_space(kernel, true);
 #ifdef OK_ARCH_TARGET_X86_64
+    vfork_shared_retry(kernel, false);
+    vfork_shared_retry(kernel, true);
     vfork_pressure(kernel, false);
     vfork_pressure(kernel, true);
     cache_pressure(kernel, false);

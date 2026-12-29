@@ -119,13 +119,12 @@ sample. Without a sample those timers contribute no wake target.
 
 Setting a CPU timer interrupts unbounded entries of the owning process.
 On PC profiles user entry limits the next shot to the remaining process
-CPU budget. The end of a charged slice requests one accounting review
-under the signal gate. A pending review vetoes idle on every CPU.
-The first remote request posts return work to CPU 0 and interrupts
-its idle window, kicking it if needed. A secondary with review work
-waits for the kernel lock while serving interrupts. Housekeeping consumes
-the review once. A sleeping process with only armed CPU timers has no
-wall deadline and can remain asleep.
+CPU budget. After a charged slice a secondary reviews the process under
+the signal gate if it holds the kernel lock or can take it immediately.
+Otherwise CPU 0 owns the deferred review. The first remote handoff posts
+return work to CPU 0 and interrupts its idle window, kicking it if needed.
+Only CPU 0 checks the deferred queue before idle. A sleeping process
+with only armed CPU timers has no wall deadline and can remain asleep.
 
 ## Limits
 
