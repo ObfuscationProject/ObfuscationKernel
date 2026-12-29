@@ -15,7 +15,22 @@ struct Alias
 {
     Key self{}, parent{};
     FixedString<256> name{};
-    bool directory{}, unlinked{}, published{}, truncated{};
+    u32 changes{}; // The parent's count of moves and removals before the lookup.
+    u16 slot{};    // Of the open description. A path operation has none.
+    bool directory{}, unlinked{}, opened{}, truncated{};
+
+    void reset()
+    {
+        *this = {.slot = slot};
+    }
+};
+
+// A path operation has no description slot. While it can still report, the
+// service keeps its name current through this list.
+struct PathAlias : Alias
+{
+    PathAlias* next{};
+    bool followed{};
 };
 
 // Header-only mounted metadata operations publish at their final epoch change.
@@ -35,6 +50,7 @@ struct MountedChange
     Key source{}, destination{};
     std::string_view replacement{};
     Key victim{};
+    Alias* opener{}; // The open that creates this file.
 };
 
 using Finish = void (*)(const MountedChange*);

@@ -10,7 +10,7 @@ namespace
 inline constexpr u32 at_REMOVEDIR = 0x0200;
 inline constexpr u32 rename_NOREPLACE = 1;
 
-void attributes(fs::Node& node, fs::notify::Alias alias = {})
+void attributes(fs::Node& node, fs::notify::PathAlias& alias)
 {
     if (!fs::notify::watches.load(std::memory_order_acquire))
     {
@@ -461,7 +461,7 @@ Status PosixService::faccessat(Fd dirfd, std::string_view path, u32 mode, u32 fl
 
 Status PosixService::chmod(std::string_view path, u32 mode)
 {
-    fs::notify::Alias alias;
+    fs::notify::PathName alias;
     auto resolved = resolve_node(at_FDCWD, path, fs::FinalComponent::follow, &alias);
     if (!resolved)
     {
@@ -542,13 +542,15 @@ fs::ModeChangeResult PosixService::change_mode_at(Fd dirfd, std::string_view pat
             auto result = cwd->change_mode(mode, user_credentials());
             if (result.ok())
             {
-                attributes(*cwd);
+                fs::notify::PathName alias;
+                vfs_->name_directory(held.value().start, alias);
+                attributes(*cwd, alias);
             }
             return result;
         }
         path = "/";
     }
-    fs::notify::Alias alias;
+    fs::notify::PathName alias;
     auto resolved = resolve_node(
         dirfd,
         path,
@@ -640,13 +642,15 @@ fs::ModeChangeResult PosixService::change_owner_at(Fd dirfd, std::string_view pa
             auto result = cwd->change_owner(uid, gid, user_credentials());
             if (result.ok())
             {
-                attributes(*cwd);
+                fs::notify::PathName alias;
+                vfs_->name_directory(held.value().start, alias);
+                attributes(*cwd, alias);
             }
             return result;
         }
         path = "/";
     }
-    fs::notify::Alias alias;
+    fs::notify::PathName alias;
     auto resolved = resolve_node(
         dirfd,
         path,
@@ -734,7 +738,7 @@ Status PosixService::utimensat(
         }
         return status;
     }
-    fs::notify::Alias alias;
+    fs::notify::PathName alias;
     auto resolved = resolve_node(
         dirfd,
         path,
@@ -790,7 +794,7 @@ Status PosixService::chown(std::string_view path, u32 uid, u32 gid)
     {
         return Status::denied("only root can chown a filesystem node");
     }
-    fs::notify::Alias alias;
+    fs::notify::PathName alias;
     auto resolved = resolve_node(at_FDCWD, path, fs::FinalComponent::follow, &alias);
     if (!resolved)
     {

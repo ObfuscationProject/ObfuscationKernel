@@ -8983,8 +8983,17 @@ private:
         }
         const Ext4InodeLifetimeKey
             lifetime_key{this, identity_.session_serial, inode, checked_inode.value().generation};
-        const notify::MountedChange
-            notice{notify::MountedChange::Kind::create, {this, parent.inode_}, name, directory_created};
+        if (context.alias)
+        {
+            context.alias->self = {this, inode};
+        }
+        const notify::MountedChange notice{
+            .kind = notify::MountedChange::Kind::create,
+            .parent = {this, parent.inode_},
+            .name = name,
+            .directory = directory_created,
+            .opener = context.alias
+        };
         {
             notify::MountedPublication publication(&notice);
             smp::ScopedSpinLock guard(lock_);

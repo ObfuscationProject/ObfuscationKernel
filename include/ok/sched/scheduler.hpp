@@ -1407,6 +1407,8 @@ public:
     // Finish an open after the pending description has acquired its node.
     Status attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid);
     Status finish_file_description(u16 id, const OpenFileDescription& file);
+    // The empty record of a held, unpublished description's name.
+    fs::notify::Alias* name_description(u16 id);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
     // A failed publication may already have released and recycled the slot.

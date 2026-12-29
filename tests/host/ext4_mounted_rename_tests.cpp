@@ -260,21 +260,27 @@ int main(int argc, char** argv)
     conflict("gone", *sub, "new", {*text, nullptr, {}, {}});
     conflict("text", *sub, "gone", {*text, existing, {}, {}});
 
+    // The open that creates a file is listed together with the entry.
+    n::Alias opener{.parent = n::identify(*next_root, next_root->metadata()), .slot = 4};
+    CHECK(opener.name.assign("direct"));
     excluded(
         *next_mount,
         [&]
         {
-            auto made = next_root->create_child_retained("direct", {NodeType::regular, 0644, 0, 0});
+            auto made = next_root->create_child_checked("direct", {NodeType::regular, 0644, 0, 0}, {.alias = &opener});
             return made ? made.value()->release() : made.status();
         }
     );
     auto direct = next_root->lookup_child_retained("direct");
-    CHECK(direct);
+    CHECK(direct && n::tracked(opener) && opener.self == n::identify(*direct.value(), direct.value()->metadata()));
     const auto self = mark(*direct.value(), n::delete_self);
     CHECK(direct.value()->release());
     excluded(*next_mount, [&] { return next_root->rename("text", *next_root, "renamed"); });
     excluded(*next_mount, [&] { return next_root->rename("renamed", *sub, "moved"); });
+    CHECK(!opener.unlinked);
     excluded(*next_mount, [&] { return next_root->remove("direct", false); });
+    CHECK(opener.unlinked);
+    n::withdraw(opener);
     auto event = [&](i32 wd, u32 mask, std::string_view name = {})
     {
         n::Event expected{wd, mask, 0, name};
