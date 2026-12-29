@@ -698,6 +698,12 @@ public:
         return {threads_.data(), banks_.data(), record_mask_, record_count_};
     }
 
+    // Only the running caller can create the next sibling once it is alone.
+    [[nodiscard]] bool sole_caller() const
+    {
+        return std::has_single_bit(live_mask_.load(std::memory_order_acquire));
+    }
+
     [[nodiscard]] usize live_count() const
     {
         const auto hold = observe_threads();
@@ -799,7 +805,8 @@ public:
 
 private:
     static_assert(max_threads_per_process <= 32);
-    u32 live_mask_{}, record_mask_{};
+    std::atomic<u32> live_mask_{};
+    u32 record_mask_{};
     usize live_count_{}, record_count_{};
 
     void update_slot(const ThreadControlBlock& thread)
@@ -821,7 +828,9 @@ private:
                 --count;
             }
         };
-        update(live_mask_, live_count_, LiveThreadSlot{}(thread.slot_state));
+        auto live = live_mask_.load(std::memory_order_relaxed);
+        update(live, live_count_, LiveThreadSlot{}(thread.slot_state));
+        live_mask_.store(live, std::memory_order_release);
         update(record_mask_, record_count_, RecordedThreadSlot{}(thread.slot_state));
     }
     friend class SchedulerState;
@@ -1403,10 +1412,23 @@ public:
         return description_use_.refused + endpoint_use_.refused + pipe_use_.refused;
     }
 
+    Result<u16> reserve_file_description(bool window_service);
     Result<u16> allocate_description(OpenFileDescription description, bool window_service = false);
     // Finish an open after the pending description has acquired its node.
     Status attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid);
-    Status finish_file_description(u16 id, const OpenFileDescription& file);
+
+    struct FileOpen
+    {
+        fs::Node* node{};
+        fs::notify::Alias* alias{};
+        usize mount_id{};
+        fs::ControlNode control{};
+        FixedString<96> path{};
+        u32 flags{};
+        bool readable{}, writable{}, large_file{};
+    };
+
+    Status finish_file_description(u16 id, const FileOpen& file);
     // The empty record of a held, unpublished description's name.
     fs::notify::Alias* name_description(u16 id);
     // Frees an allocated description that never got a reference.
@@ -1420,11 +1442,33 @@ public:
     Result<DesktopHandle> create_desktop_object(DesktopKind kind, u64 initial = 0, bool semaphore = false);
     void discard_desktop_object(DesktopHandle handle);
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
-    Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
+    void tcp_poll_channel_changed(net::TcpStreamHandle stream, u64 channel);
+    Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data, u64 tcp_channel = 0);
+
+    struct EpollTimer
+    {
+        DesktopHandle handle{};
+        u16 description{invalid_description};
+    };
+
+    [[nodiscard]] EpollTimer epoll_timer(u16 epoll, u32 generation, bool wall) const;
+
     // Copy a batch for inspection.
     Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor = nullptr);
+
+    struct ImmediateEpoll
+    {
+        std::array<u16, 8> counters{};
+        bool timers{};
+    };
+
     // A wait takes delivery order. Inspection cursors keep insertion order.
-    Result<usize> epoll_registrations(u16 epoll, EpollSnapshot& output, EpollCursor* cursor = nullptr);
+    Result<usize> epoll_registrations(
+        u16 epoll,
+        EpollSnapshot& output,
+        EpollCursor* cursor = nullptr,
+        ImmediateEpoll* immediate = nullptr
+    );
     // A caller without a ticket already holds the description.
     [[nodiscard]] std::optional<PollSource> poll_source(u16 id, EpollTicket ticket = {}) const;
     [[nodiscard]] bool epoll_current(EpollTicket ticket) const;
@@ -1700,6 +1744,13 @@ public:
     [[nodiscard]] bool release_unless_last(u16 id);
     Status install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec = false);
     Status close_descriptor(ProcessResources& resources, i32 fd);
+    // A resident backend may decline before removing the slot.
+    [[nodiscard]] std::optional<Status> try_close_descriptor(
+        ProcessResources& resources,
+        i32 fd,
+        bool resident,
+        bool linux
+    );
     // Sample before taking descriptor locks: a sibling can retire on another CPU.
     [[nodiscard]] bool single_threaded(const ProcessControlBlock& process);
     // pin(fd) (spec 3.6): the description slot `fd` of `resources` names, read
@@ -2094,6 +2145,7 @@ public:
     // the bucket holds no match. The caller holds the lock of the condition
     // it made true (today the kernel lock), never a task lock.
     void wake_waiters(ThreadWaitReason reason, u64 key, WakeSource source = WakeSource::thread);
+    void wake_window_file(ModuleFileHandle file);
 
     // The serial of the last wake_waiters call per hashed channel, stored
     // before the channel's waiters are taken. A reader that samples it before
@@ -2897,7 +2949,11 @@ private:
     friend class UnixAccept;
     friend class DescriptorReservation;
     friend class PreparedPtyPair;
-    Result<u16> claim_description_locked(OpenFileDescription description, bool window_service = false);
+    Result<u16> claim_description_locked(
+        const OpenFileDescription& description,
+        bool window_service = false,
+        bool pinned = false
+    );
     Result<u64> next_descriptor_token();
     Status validate_descriptor_reservation(const DescriptorReservation& operation);
     Status cancel_descriptor_reservation(DescriptorReservation& operation);
@@ -3018,23 +3074,24 @@ private:
     RecordLocks record_locks_{};
     DesktopObjects desktop_objects_{}; // Under ofd_table.
 
-    struct PipeWatches
+    struct ChannelWatches
     {
-        EpollRegistration* head{};
+        EpollChannel* head{};
         std::atomic<bool> interested{};
     };
-
-    std::array<PipeWatches, max_process_pipes> pipe_watches_{};
 
     struct EpollWakes
     {
         std::array<u64, max_epoll_objects> keys;
         u32 mask{};
         void add(DesktopHandle handle, OwedWakeBatch& owed);
-        void send(SchedulerState& scheduler);
+        void send(SchedulerState& scheduler, WakeSource source = WakeSource::thread);
     };
 
-    void announce_pipe(u16 pipe, bool readable);
+    void announce_channel(ThreadWaitReason reason, u64 key, WakeSource source);
+    void link_epoll_channel(u16 id, usize side, ThreadWaitReason reason, u64 key);
+    void link_unix_channels(u16 id, const OpenFileDescription& open);
+    void expire_timer(u16 id, TimerfdObject& timer, u64 now, bool setting = false);
     Status release_slow(u16 id);
     void announce_counter(
         u16 description,
@@ -3043,7 +3100,7 @@ private:
         EpollWakes& wakes,
         OwedWakeBatch& owed
     );
-    void watch_epoll(EpollRegistration& node, const OpenFileDescription& open, bool added);
+    void watch_epoll(EpollRegistration& node, const OpenFileDescription& open, bool added, u64 tcp_channel);
     [[nodiscard]] usize epoll_chain(u16 from, bool up, u16 stop);
     static constexpr usize wake_sequence_buckets = 256;
 
@@ -3053,6 +3110,7 @@ private:
         return static_cast<usize>(mixed >> 56) % wake_sequence_buckets;
     }
 
+    std::array<ChannelWatches, wake_sequence_buckets> channel_watches_{};
     std::atomic<u32> wake_serial_{};
     std::array<std::atomic<u32>, wake_sequence_buckets> wake_sequences_{}; // Last serial, lock-free.
     // A description's contribution to its pipes' endpoint counts, under

@@ -89,14 +89,12 @@ struct RcuState
 private:
     // Only the owner advances the counter. A coordinator can set the sample
     // bit between the load and exchange: that exchange still follows its sample.
-    void pass(RcuMode mode, [[maybe_unused]] const char* site)
+    void pass(RcuCpu& cpu, u32 previous, RcuMode mode, [[maybe_unused]] const char* site)
     {
-        auto& cpu = local();
 #if defined(OK_LOCK_DEBUG)
         cpu.last_checkpoint.store(site, std::memory_order_relaxed);
 #endif
-        const u32 next =
-            ((cpu.passes.load(std::memory_order_relaxed) | (RcuCpu::increment - 1)) + 1) | static_cast<u32>(mode);
+        const u32 next = ((previous | (RcuCpu::increment - 1)) + 1) | static_cast<u32>(mode);
         if constexpr (Platform::concurrent)
         {
             cpu.passes.exchange(next, std::memory_order_seq_cst);
@@ -110,9 +108,11 @@ private:
 public:
     void report(const char* site = __builtin_FUNCTION())
     {
-        if (!reading() && active())
+        auto& cpu = local();
+        const auto previous = cpu.passes.load(std::memory_order_relaxed);
+        if (!cpu.nesting.load(std::memory_order_relaxed) && !(previous & RcuCpu::mode_mask))
         {
-            pass(RcuMode::kernel, site);
+            pass(cpu, previous, RcuMode::kernel, site);
         }
     }
 
@@ -129,25 +129,30 @@ public:
 
     bool enter(RcuMode mode, const char* site = __builtin_FUNCTION())
     {
-        if (!outside(RcuCheck::transition, site))
+        auto& cpu = local();
+        if (cpu.nesting.load(std::memory_order_relaxed))
         {
+            violation(RcuCheck::transition, site);
             return false;
         }
-        if (!active() || mode == RcuMode::kernel)
+        const auto previous = cpu.passes.load(std::memory_order_relaxed);
+        if ((previous & RcuCpu::mode_mask) || mode == RcuMode::kernel)
         {
             violation(RcuCheck::context, site);
             return false;
         }
-        pass(mode, site);
+        pass(cpu, previous, mode, site);
         return true;
     }
 
     // A trap can resume before the entry wrapper handles its return or error.
     void resume(const char* site = __builtin_FUNCTION())
     {
-        if (!active())
+        auto& cpu = local();
+        const auto previous = cpu.passes.load(std::memory_order_relaxed);
+        if (previous & RcuCpu::mode_mask)
         {
-            pass(RcuMode::kernel, site);
+            pass(cpu, previous, RcuMode::kernel, site);
         }
     }
 

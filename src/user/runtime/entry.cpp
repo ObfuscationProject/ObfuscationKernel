@@ -4,6 +4,7 @@
 #include "deadline_service.hpp"
 #include "dispatch_policy.hpp"
 #include "file_io.hpp"
+#include "immediate_poll.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
@@ -3843,8 +3844,10 @@ struct ReturnBudget
     u64 previous{start};
     unsigned stalled{};
     std::optional<i64> committed{};
-    smp::FreeSyscall transfer{};
+    smp::FreeSyscall transfer{smp::FreeSyscall::count};
+    smp::KernelFamily committed_family{smp::KernelFamily::pipe};
     Classified classified{};
+    memory::KernelEntryStackPool::RepeatEdges edges{};
 
     bool within(u64 now) const
     {
@@ -4111,13 +4114,13 @@ bool runtime_detail::repeat_immediate(
     uptr output{};
     i32 fd{};
     usize size{};
-    u16 poll_events{};
     bool wide{}, mismatch{};
     if (linux)
     {
         const auto number = lu::NativeBridge<profile>::syscall_number(frame);
         const auto op = lu::LinuxNumbers<profile>::lookup(number);
-        if (dispatch_policy::bkl_required<profile>(op))
+        if (dispatch_policy::bkl_required<profile>(op)
+            && (dispatch_policy::bkl_dispatch_forced || !ImmediatePoll::epoll_number(number)))
         {
             return false;
         }
@@ -4131,48 +4134,19 @@ bool runtime_detail::repeat_immediate(
             family = F::signal;
         }
 #endif
-        else if (op == O::poll)
+        else if (dispatch_policy::linux_family(op) == F::poll || ImmediatePoll::epoll_number(number))
         {
-            using Poll = lu::PollCodec<profile>;
-            const auto call = lu::NativeBridge<profile>::decode_call(frame, 3);
-            if (!call || static_cast<u32>(call.value().arguments[1]) != 1 || static_cast<u32>(call.value().arguments[2])
-                || !process.resources().limits.descriptors() || !kernel.scheduler().single_threaded(process)
-                || owns_call_state(process, thread))
-            {
-                return false;
-            }
-            output = static_cast<uptr>(call.value().arguments[0]);
-            std::array<u8, Poll::record_size> record{};
-            if (!hw::copy_from_user(process.resources().native_space, record.data(), output, record.size()))
-            {
-                return false;
-            }
-            const auto item = Poll::decode(record);
-            // The sole thread owns the fd until return. No provider or wait can run here.
-            auto pin = kernel.scheduler().pin_descriptor(slot.process->resources(), item.fd, false);
-            if (!pin || pin->pipe == sched::invalid_description || pin->node || pin->unix_endpoint || pin->unix_datagram
-                || pin->unix_write_pipe != sched::invalid_description || pin->pty_endpoint || pin->module_file
-                || (pin->flags & posix::o_PATH))
-            {
-                return false;
-            }
-            constexpr auto both = posix::ReadyEvents::readable | posix::ReadyEvents::writable;
-            const auto state = kernel.posix().poll_description<posix::ReadinessPolicy::linux>(pin.id(), both);
-            if (!state)
-            {
-                return false;
-            }
-            const auto events = static_cast<u16>(state.value().events);
-            poll_events = events & (OK_POLLERR | OK_POLLHUP);
-            if (events & OK_POLLIN)
-            {
-                poll_events |= item.events & (OK_POLLIN | Poll::read_normal);
-            }
-            if (events & OK_POLLOUT)
-            {
-                poll_events |= item.events & (OK_POLLOUT | Poll::write_normal);
-            }
             family = F::poll;
+        }
+        else if (op == O::close)
+        {
+            const auto call = lu::NativeBridge<profile>::decode_call(frame, 1);
+            if (!call)
+            {
+                return false;
+            }
+            fd = static_cast<i32>(call.value().arguments[0]);
+            family = F::fd;
         }
         else if (op == O::read || op == O::write)
         {
@@ -4267,6 +4241,15 @@ bool runtime_detail::repeat_immediate(
             family = F::clock;
             output = call.arguments[1];
         }
+        else if (n == syscall::Number::poll)
+        {
+            family = F::poll;
+        }
+        else if (n == syscall::Number::close)
+        {
+            fd = static_cast<i32>(call.arguments[0]);
+            family = F::fd;
+        }
         else if (n == syscall::Number::read || n == syscall::Number::write)
         {
             name = n == syscall::Number::read ? S::read : S::write;
@@ -4283,6 +4266,10 @@ bool runtime_detail::repeat_immediate(
         {
             return false;
         }
+    }
+    if ((family == F::poll || family == F::fd) && (!process.sole_caller() || owns_call_state(process, thread)))
+    {
+        return false;
     }
     constexpr usize small = 64;
     u16 pipe = sched::invalid_description;
@@ -4334,7 +4321,15 @@ bool runtime_detail::repeat_immediate(
     if (!runtime_failure || !started || process.pid() != pid || thread.owner != pid || thread.tid != tid
         || thread.entry_stack != lease || !thread.native_active || thread.syscall_pending
         || thread.state != sched::ProcessState::running || thread.slot_state != sched::ThreadSlotState::live
-        || !entry_stacks.can_repeat(lease, {pid, tid}, cpu, view, trap.kernel_stack_pointer, thread.kernel_stack_top))
+        || !entry_stacks.can_repeat(
+            lease,
+            {pid, tid},
+            cpu,
+            view,
+            trap.kernel_stack_pointer,
+            thread.kernel_stack_top,
+            &direct_budget->edges
+        ))
     {
         direct_budget->entries = ReturnBudget::max_entries;
         return false;
@@ -4364,24 +4359,40 @@ bool runtime_detail::repeat_immediate(
         return false;
     }
     u64 value = name == S::getpid ? pid : name == S::gettid ? tid : 0;
-    if (family == F::poll)
+    if (family == F::poll || family == F::fd)
     {
-#ifdef OK_SERVICE_POINT
-        OK_SERVICE_POINT(descriptions);
-#endif
-        constexpr bool swap = lu::Codec<profile>::profile.big_endian != (std::endian::native == std::endian::big);
-        const u16 result = swap ? std::byteswap(poll_events) : poll_events;
-        if (!hw::copy_to_user(
-                process.resources().native_space,
-                output + offsetof(ok_pollfd, revents),
-                &result,
-                sizeof(result)
-            ))
+        if (family == F::poll)
         {
+            ImmediatePoll poll{kernel, slot.process->resources()};
+            const auto result = poll.run(frame);
+            if (!result)
+            {
+                --direct_budget->entries;
+                return false;
+            }
+            value = *result;
+            poll.finish();
+        }
+        else
+        {
+            const auto closed = kernel.scheduler().try_close_descriptor(slot.process->resources(), fd, true, linux);
+            if (!closed)
+            {
+                --direct_budget->entries;
+                return false;
+            }
+            if (!*closed)
+            {
+                direct_budget->committed = error(*closed);
+            }
+        }
+        if (direct_budget->committed || smp::return_work[cpu].pending())
+        {
+            direct_budget->committed = direct_budget->committed.value_or(static_cast<i64>(value));
+            direct_budget->committed_family = family;
             direct_budget->entries = ReturnBudget::max_entries;
             return false;
         }
-        value = poll_events != 0;
     }
     if (family == F::pipe)
     {
@@ -4454,8 +4465,9 @@ bool runtime_detail::repeat_immediate(
         if (!(mismatch ? linux_bootstrap::complete<profile>(frame, -11)
                        : lu::NativeBridge<profile>::encode_return(frame, {value, 0})))
         {
-            if (family == F::pipe)
+            if (family == F::pipe || family == F::poll || family == F::fd)
             {
+                direct_budget->committed_family = family;
                 direct_budget->committed = static_cast<i64>(value);
                 direct_budget->transfer = name;
             }
@@ -5125,8 +5137,11 @@ user_entry:
         }
         if (budget.committed)
         {
-            smp::count_syscall_family(smp::KernelFamily::pipe, true, false);
-            smp::count_free_syscall(budget.transfer);
+            smp::count_syscall_family(budget.committed_family, true, false);
+            if (budget.transfer != smp::FreeSyscall::count)
+            {
+                smp::count_free_syscall(budget.transfer);
+            }
             if (auto status = set_result(*process, running->native_frame, *budget.committed); !status)
             {
                 fail_runtime(status);

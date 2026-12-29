@@ -73,15 +73,17 @@ Layers:
   acknowledge it in the same pass. Both packets count against the budget.
   Reads can reopen a small window. Local data requests an immediate ACK.
   UDP and TCP publish changed channels under the service gate before
-  returning, including when the link poller is idle. Neither path needs
-  NIC credit. See [local socket calls](../qualification/NETPATH.md).
+  returning, including when the link poller is idle. Epoll uses these
+  same `take_changed` notifications to queue interested registrations.
+  A TCP endpoint change rebinds the watch under the service gate.
+  Neither local path needs NIC credit. See [local socket calls](../qualification/NETPATH.md).
 - UDP reserves the bound address and port within the socket family. A
   wildcard covers every address in that family even while connected.
   Distinct specific addresses can share a port. A port-indexed bitmap
   selects candidates in slot order. Delivery checks the full port and
   chooses the most specific matching local address and peer. Changes in local writability
   wake poll waiters even when the NIC has no transmit credit. Only output
-  watches link the shared transmit-credit channel, including EPOLLWRNORM
+  watches receive shared transmit-credit notifications, including EPOLLWRNORM
   inside an epoll descriptor watched by select or poll. A datagram is
   writable with NIC credit or room in the four-frame backlog. A return
   to writable wakes the channel even if the final flush spent the last

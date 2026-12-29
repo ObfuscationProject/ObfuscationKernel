@@ -39,6 +39,11 @@ public:
         RecordLock request{};
     };
 
+    bool empty() const
+    {
+        return !count_;
+    }
+
     RecordLock conflict(const RecordLock& request) const
     {
         RecordLock result{};

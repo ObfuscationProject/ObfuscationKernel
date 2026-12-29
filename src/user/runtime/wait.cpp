@@ -10,6 +10,43 @@ namespace ok::user::native
 {
 inline namespace runtime_detail
 {
+Result<u64> sample_epoll_timers(sched::SchedulerState& scheduler, u16 instance, u32 generation)
+{
+    u64 deadline{};
+    for (bool wall : {false, true})
+    {
+        // A due head reschedules itself and all its aliases under ofd_table.
+        for (usize i = 0; i < sched::max_timerfd_objects; ++i)
+        {
+            auto head = scheduler.epoll_timer(instance, generation, wall);
+            if (!head.handle)
+            {
+                break;
+            }
+            auto now = timerfd_sample(scheduler, head.description);
+            if (!now)
+            {
+                return now.status();
+            }
+            const auto current = scheduler.timerfd_readiness(head.description, now.value(), head.handle);
+            if (!current)
+            {
+                continue;
+            }
+            const auto next = current.value().next;
+            if (next && (!deadline || next < deadline))
+            {
+                deadline = next;
+            }
+            if (next && scheduler.epoll_timer(instance, generation, wall).handle == head.handle)
+            {
+                break;
+            }
+        }
+    }
+    return deadline;
+}
+
 constinit PollObjects poll_objects{page_pool, sched::max_user_threads};
 WaitTable<PollWaitIndex> poll_waits{};
 
@@ -461,6 +498,7 @@ struct EdgeScan : ChannelWalk
 // channel serves.
 #ifdef OK_TIMERFD_POLL_MODEL
 void (*during_nested_links)(){};
+void (*after_epoll_batch)(){};
 #endif
 void description_channels(
     Kernel& kernel,
@@ -910,12 +948,27 @@ namespace
 {
 Status load_epoll(Kernel& kernel, PollWait& wait, sched::EpollCursor& cursor)
 {
+    if (!cursor.after)
+    {
+        auto deadline = sample_epoll_timers(kernel.scheduler(), wait.epoll_description, cursor.generation);
+        if (!deadline)
+        {
+            return deadline.status();
+        }
+        wait.watch_timer(deadline.value());
+    }
     sched::EpollSnapshot entries{};
     auto listed = kernel.scheduler().epoll_registrations(wait.epoll_description, entries, &cursor);
     if (!listed)
     {
         return listed.status();
     }
+#ifdef OK_TIMERFD_POLL_MODEL
+    if (after_epoll_batch)
+    {
+        std::exchange(after_epoll_batch, nullptr)();
+    }
+#endif
     wait.count = listed.value();
     for (usize i = 0; i < wait.count; ++i)
     {
@@ -1028,8 +1081,8 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
     {
         wait.results.count = 0;
         wait.nested = &wait.results;
+        wait.timer_deadline = 0;
     }
-    wait.timer_deadline = 0;
     if (wait.epoll && !wait.nesting)
     {
         wait.cursor = {.delivery = true};
@@ -1052,21 +1105,6 @@ u16 requested_events(u16 mask, const auto& poll)
         events |= OK_POLLOUT;
     }
     return events;
-}
-
-u16 reported_events(u16 events, u16 requested, const auto& poll, bool epoll)
-{
-    // POLLNVAL alone must not end an epoll scan before a later batch.
-    u16 result = events & (OK_POLLERR | OK_POLLHUP | (epoll ? 0 : OK_POLLNVAL));
-    if (events & OK_POLLIN)
-    {
-        result |= requested & (OK_POLLIN | poll.read_normal);
-    }
-    if (events & OK_POLLOUT)
-    {
-        result |= requested & (OK_POLLOUT | poll.write_normal);
-    }
-    return result;
 }
 
 bool write_revents(const hw::AddressSpace& space, uptr record, u16 value, bool big_endian)
@@ -1373,7 +1411,8 @@ Result<usize> poll_batch(Kernel& kernel, PollWait& wait)
                     device_ready(interrupt::EventSource::network);
                 }
             }
-            entry.revents = static_cast<i16>(reported_events(events, requested, wait, wait.epoll));
+            entry.revents =
+                static_cast<i16>(reported_events(events, requested, wait.read_normal, wait.write_normal, wait.epoll));
         }
         if (wait.select_sets)
         {
@@ -1517,19 +1556,6 @@ Result<u16> nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& t
     return result;
 }
 
-// Linux ep_item_poll reports the requested events plus EPOLLERR and EPOLLHUP;
-// EPOLLRDHUP (0x2000) follows a hangup here (the peer closed its end).
-u32 epoll_events(const PollWait& wait, usize index)
-{
-    const auto revents = static_cast<u16>(wait.fds[index].revents);
-    u32 events = revents & ~u32{OK_POLLNVAL};
-    if ((revents & OK_POLLHUP) && (wait.reports[index].events & 0x2000u))
-    {
-        events |= 0x2000u;
-    }
-    return events;
-}
-
 // The kernel lock serializes a wait's readiness pass and report with other
 // waiters. Commit each record only after its complete copy reached the caller.
 i64 poll_result(Kernel& kernel, const hw::AddressSpace& space, PollWait& wait, usize ready)
@@ -1543,7 +1569,7 @@ i64 poll_result(Kernel& kernel, const hw::AddressSpace& space, PollWait& wait, u
     {
         for (usize i = 0; i < wait.count && written < wait.epoll_capacity; ++i)
         {
-            const auto events = epoll_events(wait, i);
+            const auto events = epoll_mask(wait.fds[i].revents, wait.reports[i].events);
             if (!events)
             {
                 continue;
@@ -1554,12 +1580,12 @@ i64 poll_result(Kernel& kernel, const hw::AddressSpace& space, PollWait& wait, u
                 --ready;
                 continue;
             }
-            std::array<u8, 16> record{};
-            const bool swap = wait.big_endian != (std::endian::native == std::endian::big);
-            const u32 mask = swap ? std::byteswap(events) : events;
-            const u64 data = swap ? std::byteswap(wait.reports[i].data) : wait.reports[i].data;
-            __builtin_memcpy(record.data(), &mask, sizeof(mask));
-            __builtin_memcpy(record.data() + wait.epoll_data_offset, &data, sizeof(data));
+            const auto record = epoll_record(
+                events,
+                wait.reports[i].data,
+                wait.epoll_data_offset,
+                wait.big_endian != (std::endian::native == std::endian::big)
+            );
             if (!uaccess::copy_to_user(
                     space,
                     wait.output + written * wait.epoll_record,
@@ -2121,7 +2147,7 @@ i64 start_child_wait(Kernel& kernel, sched::ProcessId pid, const ChildWaitReques
 } // namespace
 } // namespace runtime_detail
 
-void finish_poll_timeout(const hw::AddressSpace& space, const PollTimeoutOutput& output, u64 now)
+void finish_poll_timeout(const hw::AddressSpace& space, const PollTimeoutOutput& output, u64 now, bool resident)
 {
     if (!output.address || (output.field_bytes != 4 && output.field_bytes != 8))
     {
@@ -2152,6 +2178,11 @@ void finish_poll_timeout(const hw::AddressSpace& space, const PollTimeoutOutput&
     }
     // Linux poll_select_finish ignores timeout copyout failure when there is no
     // signal restart. It must never replace the descriptor operation's result.
+    if (resident)
+    {
+        static_cast<void>(hw::copy_to_user(space, output.address, bytes.data(), output.field_bytes * 2));
+        return;
+    }
     static_cast<void>(uaccess::copy_to_user(space, output.address, bytes.data(), output.field_bytes * 2));
 }
 
@@ -2349,6 +2380,10 @@ static i64 begin_readiness_wait(
         {
             release_poll_targets(kernel, *wait);
             return 0;
+        }
+        if (sets && !pin)
+        {
+            return done(-9);
         }
         // A close and reinstall may have preserved both the fd and the stream.
         if (original && (!pin || !original->matches(pid, wait->fds[i].fd)))
@@ -2553,10 +2588,6 @@ i64 begin_select(Kernel& kernel, sched::ProcessId pid, const SelectRequest& requ
         if (!sets[0].test(fd) && !sets[1].test(fd) && !sets[2].test(fd))
         {
             continue;
-        }
-        if (!kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(fd), true))
-        {
-            return finish(-9);
         }
         if (!descriptors.ensure(kernel.scheduler().file_pages(), count + 1))
         {

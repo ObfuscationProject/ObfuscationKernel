@@ -81,11 +81,12 @@ void walk_cost()
             path_metrics = {};
             auto opened = service->open(path, posix::o_RDONLY);
             assert(opened && path_metrics.ram_metadata == depth + 1);
-            assert(path_metrics.description_retains == 1);
-            assert(path_metrics.admissions == 1 && path_metrics.credentials == 2);
+            assert(!path_metrics.description_retains && path_metrics.description_slots == 1);
+            assert(path_metrics.admissions == 1 && path_metrics.credentials == 1 && path_metrics.walks == 1);
             assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
             assert(service->close(opened.value()));
-            assert(!path_metrics.desktop_purges);
+            assert(!path_metrics.desktop_purges && !path_metrics.retired_copies);
+            assert(path_metrics.notify_checks == 2);
         }
         std::printf("RAM stat/open depth=%zu metadata=%zu per call\n", depth, depth + 1);
     }

@@ -166,12 +166,27 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
     return claim_description_locked(description, window_service);
 }
 
-Result<u16> SchedulerState::claim_description_locked(OpenFileDescription description, bool window_service)
+Result<u16> SchedulerState::reserve_file_description(bool window_service)
+{
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("scheduler shutdown admission is closed");
+    }
+    const OfdTableLock::Guard table(ofd_table_);
+    static constexpr OpenFileDescription empty{};
+    return claim_description_locked(empty, window_service, true);
+}
+
+Result<u16> SchedulerState::claim_description_locked(
+    const OpenFileDescription& description,
+    bool window_service,
+    bool pinned
+)
 {
     smp::check_held(ofd_table_, "SchedulerState::claim_description_locked");
     OK_PATH_COUNT(description_slots);
     const auto uid = caller_uid();
-    auto id = descriptions_.claim(pipe_pages_, window_service || user::is_system_uid(uid), description, uid);
+    auto id = descriptions_.claim(pipe_pages_, window_service || user::is_system_uid(uid), description, uid, pinned);
     if (!id)
     {
         if (id.status().code() != StatusCode::already_exists)
@@ -563,6 +578,7 @@ Status SchedulerState::release_description(u16 id)
             {
                 fs::notify::closed_file(*open, notices);
             }
+            OK_PATH_COUNT(retired_copies);
             retired = *open;
             retired.alias = nullptr;
             last = true;
@@ -713,9 +729,7 @@ Status SchedulerState::release_description(u16 id)
         {
             return;
         }
-        announce_pipe(index, true);
         wake_waiters(ThreadWaitReason::pipe_read, index);
-        announce_pipe(index, false);
         wake_waiters(ThreadWaitReason::pipe_write, index);
         const auto released = finish_pipe_close(index);
         if (result && !released)
@@ -839,11 +853,14 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
                 module = fs::module_file_wait_key(open->module_file);
                 owed.owe(static_cast<u8>(ThreadWaitReason::device_read), module);
             }
-            const auto key = lock_file_key(description, *open);
-            owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wait_key(key));
-            if (record_locks_.close(resources, key))
+            if (!record_locks_.empty())
             {
-                released = record_wait_key(key);
+                const auto key = lock_file_key(description, *open);
+                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wait_key(key));
+                if (record_locks_.close(resources, key))
+                {
+                    released = record_wait_key(key);
+                }
             }
         }
     }
@@ -872,23 +889,67 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
     return release_description(description);
 }
 
-Status SchedulerState::close_descriptor(ProcessResources& resources, i32 fd)
+std::optional<Status> SchedulerState::try_close_descriptor(
+    ProcessResources& resources,
+    i32 fd,
+    bool resident,
+    bool linux
+)
 {
+    fs::Node* node{};
+    std::optional<fs::notify::Batch> notices;
     LastModuleDescriptor closed{};
-    auto* slot = resources.files.entry(fd);
-    u16 description = invalid_description;
+    u16 id{};
     {
         const FilesGuard files(resources.files_lock.lock());
-        if (slot == nullptr || !slot->used)
+        const auto* slot = resources.files.entry(fd);
+        if (!slot || !slot->used)
         {
-            return Status::invalid_argument("bad file descriptor");
+            return linux ? Status::bad_descriptor("bad file descriptor")
+                         : Status::invalid_argument("bad file descriptor");
         }
-        description = slot->description;
-        resources.files.assign(fd, {});
-        closed.removed(*this, resources, fd, description);
+        id = slot->description;
+        const auto* open = slot->open;
+        // A sole RAM reference needs neither provider teardown nor a retired OFD copy.
+        if (open && open->node && open->node->ram_node() && !open->module_file && open->pipe == invalid_description
+            && id >= 3 && !open->desktop && !open->native_udp_handle && !open->native_tcp_handle
+            && !open->native_shared_file && !open->unix_endpoint && !open->pty_endpoint && !open->process_job)
+        {
+            const OfdGuard table(ofd_table_);
+            if (open->references == 1 && record_locks_.empty() && !desktop_objects_.flock_count()
+                && !descriptions_.watches(id))
+            {
+                node = open->node;
+                resources.files.assign(fd, {});
+                if (open->alias)
+                {
+                    fs::notify::closed_file(*open, notices);
+                }
+                descriptions_.retire(id);
+            }
+        }
+        if (!node)
+        {
+            if (resident)
+            {
+                return {};
+            }
+            resources.files.assign(fd, {});
+            closed.removed(*this, resources, fd, id);
+        }
+    }
+    if (node)
+    {
+        notices.reset();
+        return node->release();
     }
     closed.retire(resources);
-    return retire_closed_slot(resources, fd, description);
+    return retire_closed_slot(resources, fd, id);
+}
+
+Status SchedulerState::close_descriptor(ProcessResources& resources, i32 fd)
+{
+    return *try_close_descriptor(resources, fd, false, false);
 }
 
 Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first, i32 last, bool exec)
@@ -1080,14 +1141,15 @@ Status SchedulerState::install_reserved_descriptor(
     {
         return Status::invalid_argument("invalid descriptor reservation");
     }
+    OpenFileDescription* file;
     {
         const OfdGuard table(ofd_table_);
-        const auto* open = open_description(description);
-        if (!open || open->reservation)
+        file = open_description(description);
+        if (!file || file->reservation)
         {
             return Status::busy("canonical description belongs to a prepared operation");
         }
-        if (reference == DescriptorReference::transfer && !open->references)
+        if (reference == DescriptorReference::transfer && !file->references)
         {
             return Status::bad_descriptor("no open description reference to transfer");
         }
@@ -1102,9 +1164,8 @@ Status SchedulerState::install_reserved_descriptor(
     {
         const FilesGuard files(resources.files_lock.lock());
         if (!slot->used && slot->reservation == reserved.token
-            && (!open_description(description)->process_job || has_job_alias(resources.files, description)))
+            && (!file->process_job || has_job_alias(resources.files, description)))
         {
-            auto* file = open_description(description);
             if (file->alias && !file->alias->opened)
             {
                 fs::notify::opened_file(*file, notices);
@@ -1115,7 +1176,7 @@ Status SchedulerState::install_reserved_descriptor(
                     .used = true,
                     .close_on_exec = close_on_exec,
                     .description = description,
-                    .open = open_description(description),
+                    .open = file,
                     .installation = reserved.token
                 }
             );
@@ -1443,14 +1504,12 @@ Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
-    announce_pipe(pipe, true);
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
-    announce_pipe(pipe, false);
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     return {};
 }
 
-Status SchedulerState::finish_file_description(u16 id, const OpenFileDescription& file)
+Status SchedulerState::finish_file_description(u16 id, const FileOpen& file)
 {
     const OfdGuard table(ofd_table_);
     auto* open = open_description(id);
@@ -1465,7 +1524,7 @@ Status SchedulerState::finish_file_description(u16 id, const OpenFileDescription
     open->flags = file.flags;
     open->mount_id = file.mount_id;
     open->control = file.control;
-    open->path = file.path;
+    static_cast<void>(open->path.assign(file.path.view()));
     return {};
 }
 
@@ -1554,7 +1613,6 @@ Result<usize> SchedulerState::pipe_size(u16 pipe, std::optional<u32> requested)
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
         buffer.capacity = capacity;
     }
-    announce_pipe(pipe, false);
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     return capacity;
 }
@@ -1937,7 +1995,6 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         detached = consume_unix_bytes_locked(pipe, count, record);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
-    announce_pipe(pipe, false);
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     if (detached.used)
     {
@@ -2015,7 +2072,6 @@ Result<usize> SchedulerState::write_pipe_fragment(
     }
     // A2: the data is visible under the pipe lock before the channel is woken,
     // and the wake is owed from there (spec 4.10).
-    announce_pipe(pipe, true);
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
     return count;
 }

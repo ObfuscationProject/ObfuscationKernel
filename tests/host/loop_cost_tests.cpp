@@ -95,6 +95,7 @@ usize captures{};
 u64 number{228}; // x86_64 clock_gettime
 void (*post)(){};
 i32 pipe_fd{};
+i32 poll_timeout{};
 bool mismatch{};
 uptr mask_how{1}, mask_out{};
 bool bad_return{};
@@ -121,6 +122,10 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         {
             CHECK(f.registers[14] == 64);
         }
+        if (number == 257 && calls > 1)
+        {
+            CHECK(f.registers[14] == (calls % 2 ? 0u : 4u));
+        }
         f.registers[14] = number;
         f.registers[9] = number == 35 || number == 99 ? info_address : 1;
         f.registers[10] = number == 35 ? 0 : info_address;
@@ -132,12 +137,29 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
             f.registers[11] = 64;
             f.registers[5] = f.registers[7] = f.registers[6] = 0;
         }
-        if (number == 232 || number == 7)
+        if (number == 232 || number == 281 || number == 7 || number == 271)
         {
-            f.registers[9] = number == 232 ? pipe_fd : info_address;
-            f.registers[10] = number == 232 ? info_address : 1;
-            f.registers[11] = number == 232 ? 1 : 0;
-            f.registers[5] = 0;
+            const bool epoll = number == 232 || number == 281;
+            f.registers[9] = epoll ? pipe_fd : info_address;
+            f.registers[10] = epoll ? info_address : 1;
+            f.registers[11] = epoll ? 1 : number == 271 ? info_address + 64 : poll_timeout;
+            f.registers[5] = epoll ? poll_timeout : 0;
+            f.registers[7] = 0;
+            f.registers[6] = 8;
+        }
+        if (number == 23 || number == 270)
+        {
+            f.registers[9] = pipe_fd + 1;
+            f.registers[10] = info_address;
+            f.registers[11] = f.registers[5] = f.registers[6] = 0;
+            f.registers[7] = info_address + 64;
+        }
+        if (number == 257)
+        {
+            f.registers[14] = calls % 2 ? 257 : 3;
+            f.registers[9] = calls % 2 ? -100 : 4;
+            f.registers[10] = info_address;
+            f.registers[11] = f.registers[5] = 0;
         }
         if (number == 202)
         {
@@ -555,7 +577,19 @@ void network_turns(bool direct)
                     const auto listener = ops.open(pid);
                     const auto sender = ops.open(pid);
                     CHECK(listener && sender);
+                    const auto ep = native::desktop_epoll_create(kernel, pid, false);
+                    CHECK(ep >= 0 && native::desktop_epoll_control(kernel, pid, ep, 1, listener.value(), 1, 1) == 0);
+                    const auto scan = [&]
+                    {
+                        sched::EpollSnapshot entries;
+                        sched::EpollCursor cursor{.delivery = true};
+                        const auto id = process.fd_table().entry(ep)->description;
+                        CHECK(kernel.scheduler().epoll_registrations(id, entries, &cursor).value() == 1);
+                        return entries.ticket(0).scan;
+                    };
+                    CHECK(scan());
                     CHECK(ops.bind(pid, listener.value(), {address, 8000}) && ops.listen(pid, listener.value(), 1));
+                    CHECK(!scan() && kernel.posix().close(ep));
                     CHECK(ops.bind(pid, sender.value(), {address, 8001}));
                     CHECK(ops.connect(pid, sender.value(), {address, 8000}, 11, tcp.now()));
                     pump();
@@ -578,6 +612,19 @@ void network_turns(bool direct)
                 CHECK(tcp.active_streams() + udp.active_sockets() == count);
                 CHECK(native::notify_udp_receives(kernel));
                 pump();
+            }
+            i32 watch = -1;
+            if (direct && count == 2)
+            {
+                watch = native::desktop_epoll_create(kernel, pid, false);
+                CHECK(watch >= 0 && native::desktop_epoll_control(kernel, pid, watch, 1, sockets[1], 1, 42) == 0);
+                const auto id = process.fd_table().entry(watch)->description;
+                sched::EpollSnapshot entries;
+                sched::EpollCursor cursor{.delivery = true};
+                CHECK(
+                    kernel.scheduler().epoll_registrations(id, entries, &cursor).value() == 1 && !entries.ticket(0).scan
+                );
+                kernel.scheduler().epoll_finish(id, entries.ticket(0), entries[0].edge, false, false, 0);
             }
             CHECK(kernel.posix().activate(0));
             CHECK(kernel.network_deadline() == ~u64{0});
@@ -624,7 +671,15 @@ void network_turns(bool direct)
             CHECK(native::entry_stacks.accounting().activations - before == (direct ? 1 : 4));
             CHECK(stats.validations == 4 && stats.comparisons == 4 && stats.scans == (stream ? 0u : 2u));
             CHECK(!stats.cleared && !stats.arms && stats.pairs == (stream ? 2u : 0u));
-            CHECK(network <= (direct ? 14u : 21u) && total <= (direct ? 88u : 119u));
+            CHECK(network <= (direct ? 14u : 21u) && total <= (watch >= 0 ? 94u : direct ? 88u : 119u));
+            if (watch >= 0)
+            {
+                const auto id = process.fd_table().entry(watch)->description;
+                sched::EpollSnapshot entries;
+                sched::EpollCursor cursor{.delivery = true};
+                CHECK(kernel.scheduler().epoll_registrations(id, entries, &cursor).value() == 1);
+                CHECK(!entries.ticket(0).scan && entries[0].edge);
+            }
             CHECK(kernel.network_deadline() == ~u64{0});
             release(kernel, pid);
             {
@@ -661,6 +716,18 @@ void polling_costs()
     auto& p = *s.find(pid);
     auto& t = p.leader();
     CHECK(kernel.posix().activate(pid));
+    const auto held = kernel.posix().open("/cost", posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(held && held.value() == 3 && kernel.posix().activate(0));
+    auto* bytes = mock::memory.data() + info_address - hw::user_begin;
+    std::memcpy(bytes, "/cost", 6);
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    number = 257;
+    calls = captures = 0;
+    const auto pages_before = smp::lock_stat_total(smp::LockStat::page_pool, false);
+    measure("open-close", 8, true);
+    CHECK(!t.native_frame.registers[14] && captures == 5 && !t.syscall_pending);
+    CHECK(smp::lock_stat_total(smp::LockStat::page_pool, false) == pages_before);
+    CHECK(kernel.posix().activate(pid) && kernel.posix().close(held.value()));
     auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);
     const auto epfd = native::desktop_epoll_create(kernel, pid, false);
     CHECK(pipe && epfd >= 0 && kernel.posix().activate(0));
@@ -671,6 +738,7 @@ void polling_costs()
     const auto run = [&](const char* name, usize size, usize visits, u64 result)
     {
         calls = captures = services.descriptions = 0;
+        const auto allocations = native::poll_objects.accounting().allocations;
         const auto ofd = smp::lock_stat_total(smp::LockStat::ofd_table, false);
         const auto locks = smp::bkl_cpus[0].acquired.load();
         const auto pages = smp::lock_stat_total(smp::LockStat::page_pool, false);
@@ -687,13 +755,50 @@ void polling_costs()
         );
         std::fflush(stdout);
         CHECK(t.native_frame.registers[14] == result && !t.syscall_pending);
-        CHECK(captures == (number == 7 ? 1u : 8u) && services.descriptions == visits);
+        CHECK(captures == 1 && services.descriptions == visits);
+        CHECK(native::poll_objects.accounting().allocations == allocations);
         return std::array<u64, 3>{delta, pool, smp::bkl_cpus[0].acquired.load() - locks};
     };
     const ok_pollfd poll{pipe.value()[0], OK_POLLIN, 0};
     std::memcpy(mock::memory.data() + info_address - hw::user_begin, &poll, sizeof(poll));
     number = 7;
     run("poll1", 1, 8, 0);
+    std::memset(bytes + 64, 0, 16);
+    number = 271;
+    run("ppoll-idle", 1, 8, 0);
+    CHECK(kernel.posix().activate(pid));
+    const auto set = native::desktop_epoll_create(kernel, pid, false);
+    i32 last{};
+    for (int i = 0; i < 16; ++i)
+    {
+        last = native::desktop_eventfd(kernel, pid, i == 15, false, true, false);
+        CHECK(last >= 0 && native::desktop_epoll_control(kernel, pid, set, 1, last, 1, i) == 0);
+    }
+    CHECK(kernel.posix().activate(0));
+    const ok_pollfd counter{last, OK_POLLIN, 0};
+    std::memcpy(bytes, &counter, sizeof(counter));
+    number = 7;
+    poll_timeout = -1;
+    run("poll-eventfd", 1, 8, 1);
+    number = 271;
+    run("ppoll-ready", 1, 8, 1);
+    pipe_fd = last;
+    const u64 bits = u64{1} << last;
+    std::memcpy(bytes, &bits, sizeof(bits));
+    number = 23;
+    run("select-ready", 1, 8, 1);
+    number = 270;
+    run("pselect-ready", 1, 8, 1);
+    number = 232;
+    pipe_fd = set;
+    const auto counters = run("epoll16", 16, 8, 1);
+    CHECK(counters[0] <= 32 && !counters[1]);
+    u64 data{};
+    std::memcpy(&data, bytes + 4, 8);
+    CHECK(data == 15);
+    number = 281;
+    run("epoll-pwait", 16, 8, 1);
+    poll_timeout = 0;
     number = 232;
     pipe_fd = static_cast<i32>(epfd);
     std::array<u64, 3> idle{}, ready{};

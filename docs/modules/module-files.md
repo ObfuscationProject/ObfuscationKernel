@@ -237,7 +237,10 @@ handle and binds the retained description to dispatch.
 - **The poll audit** (spec 4.10) cannot see a module's commit, so a wait that
   watches a module file is exempt from the exact audit (its channel still
   wakes it; its readiness is re-read on every wake). EPOLLET uses the
-  channel's wake stamp like every watched source.
+  channel's wake stamp for generic module files. The native window service
+  wakes the specific connection after releasing its lock. Its wake can
+  therefore queue the matching epoll watches under `ofd_table`. Generic
+  module wakes retain the existing lock order and scan behavior.
 
 ### Signals
 

@@ -111,44 +111,138 @@ void SchedulerState::EpollWakes::add(DesktopHandle handle, OwedWakeBatch& owed)
     }
 }
 
-void SchedulerState::EpollWakes::send(SchedulerState& scheduler)
+void SchedulerState::EpollWakes::send(SchedulerState& scheduler, WakeSource source)
 {
     while (mask)
     {
         const auto key = keys[lowest_bit(mask)];
         mask &= mask - 1;
-        scheduler.wake_waiters(desktop_wait, key);
+        scheduler.wake_waiters(desktop_wait, key, source);
     }
 }
 
-// Under ofd_table. Publish interest before sampling the pipe under its lock.
-void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescription& open, bool added)
+void SchedulerState::link_epoll_channel(u16 id, usize side, ThreadWaitReason reason, u64 key)
 {
+    auto& link = descriptions_.source(id).channels[side];
+    link.detach();
+    auto& bucket = channel_watches_[wake_sequence_bucket(reason, key)];
+    link = {bucket.head, &bucket.head, key, id, static_cast<u8>(reason)};
+    if (link.next)
+    {
+        link.next->back = &link.next;
+    }
+    bucket.head = &link;
+    bucket.interested.store(true, std::memory_order_release);
+}
+
+void SchedulerState::link_unix_channels(u16 id, const OpenFileDescription& open)
+{
+    if (!descriptions_.watches(id))
+    {
+        return;
+    }
+    if (open.pipe == invalid_description)
+    {
+        link_epoll_channel(id, 0, ThreadWaitReason::pipe_read, unix_listener_wait_key(id));
+        return;
+    }
+    auto outgoing = open.unix_write_pipe;
+    if (open.unix_endpoint && open.unix_datagram)
+    {
+        const auto* peer = datagram_peer(unix_endpoint(id)->destination);
+        outgoing = peer ? peer->pipe : open.pipe;
+    }
+    link_epoll_channel(id, 0, ThreadWaitReason::pipe_read, open.pipe);
+    link_epoll_channel(id, 1, ThreadWaitReason::pipe_write, outgoing);
+}
+
+// Install links before sampling. A provider outside ofd_table gets an initial probe.
+void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescription& open, bool added, u64 tcp_channel)
+{
+    using R = ThreadWaitReason;
+    const auto id = node.entry.description;
     auto& object = *node.owner;
+    if (added)
+    {
+        node.source = &descriptions_.source(id);
+        ++node.source->registrations;
+    }
     bool ready = true;
     if (auto* counter = desktop_objects_.eventfd(open.desktop))
     {
         ready = counter_ready(*counter, node.entry.events);
     }
-    else if (
-        open.pipe < pipes_.size() && !open.node && !open.unix_endpoint && !open.unix_datagram
-        && open.unix_write_pipe == invalid_description
-    )
+    else if (auto* timer = desktop_objects_.timerfd(open.desktop))
     {
+        link_epoll_channel(id, 0, desktop_wait, timerfd_wait_key(open.desktop));
+        object.schedule(node, timer->next, timer->realtime);
+        ready = timer->expirations && (node.entry.events & epoll_read);
+    }
+    else if (open.desktop.kind == DesktopKind::inotify)
+    {
+        link_epoll_channel(id, 0, desktop_wait, inotify_wait_key(open.desktop));
+        ready = (node.entry.events & epoll_read) && fs::notify::available(open.desktop);
+    }
+    else if (open.module_file)
+    {
+        // Other modules may share readiness across separate opens.
         if (added)
         {
-            auto& source = pipe_watches_[open.pipe];
-            node.pipe_next = source.head;
-            if (source.head)
+            const auto device = open.node ? open.node->module_device() : fs::ModuleDevice{};
+            node.scan = device.major != fs::window_major || device.minor != fs::window_minor;
+            if (!node.scan)
             {
-                source.head->pipe_back = &node.pipe_next;
+                link_epoll_channel(id, 0, desktop_wait, fs::module_file_wait_key(open.module_file));
             }
-            node.pipe_back = &source.head;
-            source.head = &node;
-            source.interested.store(true, std::memory_order_release);
+        }
+    }
+    else if (open.pty_endpoint)
+    {
+        link_epoll_channel(id, 0, R::pty_read, pty_wait_key(open.pty_endpoint));
+        link_epoll_channel(id, 1, R::pty_write, pty_wait_key(open.pty_endpoint));
+    }
+    else if (open.native_udp_handle)
+    {
+        link_epoll_channel(id, 0, R::udp_receive, open.native_udp_handle & 0xffu);
+        link_epoll_channel(id, 1, R::udp_receive, ~u64{0});
+    }
+    else if (open.native_tcp_handle && tcp_channel)
+    {
+        if (node.scan)
+        {
+            object.unlink(node);
+            node.scan = false;
+        }
+        link_epoll_channel(id, 0, R::tcp_stream, tcp_channel);
+    }
+    else if (open.unix_endpoint || open.unix_write_pipe != invalid_description)
+    {
+        link_unix_channels(id, open);
+    }
+    else if (open.pipe < pipes_.size())
+    {
+        if (open.readable)
+        {
+            link_epoll_channel(id, 0, R::pipe_read, open.pipe);
+        }
+        if (open.writable)
+        {
+            link_epoll_channel(id, 1, R::pipe_write, open.pipe);
         }
         const auto state = pipe_readiness(open.pipe);
         ready = !state || pipe_ready(state.value(), open, node.entry.events);
+    }
+    else if (open.input_console)
+    {
+        // Console membership belongs to the polling process, not the file.
+        link_epoll_channel(id, 0, R::console_read, 0);
+    }
+    else if (
+        const auto display = open.node ? open.node->display_node() : fs::DisplayNode{};
+        display.kind == fs::DisplayNodeKind::display || display.kind == fs::DisplayNodeKind::input
+    )
+    {
+        link_epoll_channel(id, 0, desktop_wait, (u64{static_cast<u8>(display.kind)} << 8) | display.index);
     }
     else
     {
@@ -166,6 +260,43 @@ void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescript
     {
         object.unlink(node);
     }
+}
+
+// A stream may acquire or drop its endpoint after ADD. The service gate
+// orders the change with both registration and endpoint notifications.
+void SchedulerState::tcp_poll_channel_changed(net::TcpStreamHandle stream, u64 channel)
+{
+    EpollWakes wakes;
+    OwedWakeBatch owed{owed_wakes_};
+    {
+        const OfdGuard table(ofd_table_);
+        const auto id = descriptions_.stream_description(stream);
+        if (id == invalid_description || !descriptions_.watches(id))
+        {
+            return;
+        }
+        if (channel)
+        {
+            link_epoll_channel(id, 0, ThreadWaitReason::tcp_stream, channel);
+        }
+        else
+        {
+            descriptions_.source(id).detach();
+        }
+        for (auto* node = descriptions_.watches(id); node; node = node->reverse)
+        {
+            node->owner->unlink(*node);
+            ++node->modification;
+            node->scan = !channel;
+            node->entry.edge = 0;
+            if (!node->entry.disabled)
+            {
+                node->owner->queue(*node);
+                wakes.add(open_description(node->owner->description)->desktop, owed);
+            }
+        }
+    }
+    wakes.send(*this);
 }
 
 void SchedulerState::announce_counter(
@@ -198,10 +329,17 @@ void SchedulerState::announce_counter(
     }
 }
 
-void SchedulerState::announce_pipe(u16 pipe, bool readable)
+void SchedulerState::wake_window_file(ModuleFileHandle file)
 {
-    auto& source = pipe_watches_[pipe];
-    if (!source.interested.load(std::memory_order_acquire))
+    const auto key = fs::module_file_wait_key(file);
+    announce_channel(desktop_wait, key, WakeSource::thread);
+    wake_waiters(desktop_wait, key);
+}
+
+void SchedulerState::announce_channel(ThreadWaitReason reason, u64 key, WakeSource source)
+{
+    auto& bucket = channel_watches_[wake_sequence_bucket(reason, key)];
+    if (!bucket.interested.load(std::memory_order_acquire))
     {
         return;
     }
@@ -209,33 +347,60 @@ void SchedulerState::announce_pipe(u16 pipe, bool readable)
     OwedWakeBatch owed{owed_wakes_};
     {
         const OfdGuard table(ofd_table_);
-        if (!source.head)
+        if (!bucket.head)
         {
-            source.interested.store(false, std::memory_order_release);
+            bucket.interested.store(false, std::memory_order_release);
             return;
         }
-        const auto state = pipe_readiness(pipe);
-        for (auto* node = source.head; node; node = node->pipe_next)
+        for (auto* link = bucket.head; link; link = link->next)
         {
-            const auto* open = open_description(node->entry.description);
-            if (node->entry.disabled || !(readable ? open->readable : open->writable))
+            if (link->key != key || link->reason != static_cast<u8>(reason))
             {
                 continue;
             }
-            if (state && !pipe_ready(state.value(), *open, node->entry.events))
+            const auto id = link->description;
+            const auto* open = open_description(id);
+            const bool pipe =
+                open->pipe < pipes_.size() && !open->unix_endpoint && open->unix_write_pipe == invalid_description;
+            const bool output =
+                reason == ThreadWaitReason::pty_write || (reason == ThreadWaitReason::udp_receive && key == ~u64{0});
+            for (auto* node = descriptions_.watches(id); node; node = node->reverse)
             {
-                node->owner->unlink(*node);
-                continue;
+                if (node->entry.disabled || node->scan || (output && !(node->entry.events & epoll_write)))
+                {
+                    continue;
+                }
+                if (pipe)
+                {
+                    const auto state = pipe_readiness(open->pipe);
+                    if (state && !pipe_ready(state.value(), *open, node->entry.events))
+                    {
+                        node->owner->unlink(*node);
+                        continue;
+                    }
+                }
+                wakes.add(open_description(node->owner->description)->desktop, owed);
+                // Settings change the deadline. Only expirations advance timer edges.
+                if (open->desktop.kind != DesktopKind::timerfd)
+                {
+                    ++node->entry.edge;
+                    node->owner->queue(*node);
+                }
             }
-            wakes.add(open_description(node->owner->description)->desktop, owed);
-            ++node->entry.edge;
-            node->owner->queue(*node);
         }
     }
-    wakes.send(*this);
+    wakes.send(*this, source);
 }
 
-Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data)
+Status SchedulerState::epoll_control(
+    u16 epoll,
+    u32 operation,
+    u16 target,
+    i32 fd,
+    u32 events,
+    u64 data,
+    u64 tcp_channel
+)
 {
     OwedWakeBatch owed{owed_wakes_};
     u64 key{};
@@ -289,7 +454,7 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
             {
                 return status;
             }
-            watch_epoll(*descriptions_.watches(target), *watched, true);
+            watch_epoll(*descriptions_.watches(target), *watched, true, tcp_channel);
         }
         else if (operation == 3)
         {
@@ -302,7 +467,7 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
             found->entry.disabled = false;
             found->entry.edge = 0;
             ++found->modification;
-            watch_epoll(*found, *watched, false);
+            watch_epoll(*found, *watched, false, tcp_channel);
         }
         else
         {
@@ -367,7 +532,12 @@ EpollSnapshot::~EpollSnapshot()
     drop(epoll_);
 }
 
-Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& output, EpollCursor* cursor)
+Result<usize> SchedulerState::epoll_registrations(
+    u16 epoll,
+    EpollSnapshot& output,
+    EpollCursor* cursor,
+    ImmediateEpoll* immediate
+)
 {
     if (output.owner_ || shutdown_admission_closed_)
     {
@@ -387,6 +557,18 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& outp
     {
         return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
     }
+    // Without another reference no other caller can deliver from this set.
+    if (immediate)
+    {
+        if (!delivery || open->references != 1 || object->scan_list.first != EpollObject::none)
+        {
+            return Status::busy("epoll needs the full provider pass");
+        }
+        if (!immediate->timers && (object->timers[0] != EpollObject::none || object->timers[1] != EpollObject::none))
+        {
+            return Status::would_block("epoll timer sample needed");
+        }
+    }
     output.owner_ = this;
     output.revision_ = object->snapshot();
     if (delivery)
@@ -403,6 +585,17 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& outp
                 static_cast<u8>(open->desktop.slot),
                 object->generation
             };
+            if (immediate)
+            {
+                // The counter and ticket share this lock. Admit the sample together.
+                const auto* target = open_description(node->entry.description);
+                if (const auto* counter = desktop_objects_.eventfd(target->desktop))
+                {
+                    const auto bits = (counter->counter ? epoll_read : 0)
+                                      | (counter->counter < eventfd_counter_max ? epoll_write : 0);
+                    immediate->counters[output.count_] = node->entry.events & bits;
+                }
+            }
             output.entries_[output.count_++] = node->entry;
             // Save the turn and both successors before close or DEL can free this page.
             cursor->after = node->turn;
@@ -548,6 +741,7 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
             if (oneshot)
             {
                 found->entry.disabled = true;
+                object->unschedule(*found);
             }
             if (oneshot || !found->scan)
             {
@@ -583,6 +777,10 @@ void SchedulerState::epoll_finish(u16 epoll, EpollTicket ticket, u64 sampled, bo
     }
     const bool edge = (entry.events & 0x80000000u) && (!node->scan || !(stamp & epoll_edge_valid));
     entry.disabled = entry.events & 0x40000000u;
+    if (entry.disabled)
+    {
+        object->unschedule(*node);
+    }
     if (edge || entry.disabled || partial)
     {
         ++object->retired;
@@ -666,6 +864,63 @@ usize SchedulerState::epoll_chain(u16 from, bool up, u16 stop)
     return max_epoll_nesting + 1;
 }
 
+SchedulerState::EpollTimer SchedulerState::epoll_timer(u16 epoll, u32 generation, bool wall) const
+{
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(epoll);
+    const auto* set = open ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
+    if (set && (!generation || generation == set->generation))
+    {
+        if (auto* node = set->at(set->timers[wall]))
+        {
+            const auto id = node->entry.description;
+            return {open_description(id)->desktop, id};
+        }
+    }
+    return {};
+}
+
+void SchedulerState::expire_timer(u16 id, TimerfdObject& timer, u64 now, bool setting)
+{
+    const bool expired = timer.expire(now);
+    if (!expired && !setting)
+    {
+        return;
+    }
+    // All aliases share the old sort key. Remove them before changing it.
+    for (auto* node = descriptions_.watches(id); node; node = node->reverse)
+    {
+        node->owner->unschedule(*node);
+    }
+    u32 parents{};
+    for (auto* node = descriptions_.watches(id); node; node = node->reverse)
+    {
+        auto& set = *node->owner;
+        set.schedule(*node, timer.next, timer.realtime);
+        if (node->entry.disabled)
+        {
+            continue;
+        }
+        if (expired)
+        {
+            parents |= 1u << open_description(set.description)->desktop.slot;
+            ++node->entry.edge;
+            if (node->entry.events & epoll_read)
+            {
+                set.queue(*node);
+            }
+        }
+        else
+        {
+            set.unlink(*node);
+        }
+    }
+    if (parents)
+    {
+        desktop_objects_.expired(id, parents);
+    }
+}
+
 void SchedulerState::timerfd_clock_changed()
 {
     for (usize i = 0; i < max_timerfd_objects; ++i)
@@ -702,7 +957,7 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(
             return Status::bad_descriptor("descriptor is not a timerfd");
         }
         key = timerfd_wait_key(open->desktop);
-        desktop_objects_.expire(description, *timer, timer->now(sample));
+        expire_timer(description, *timer, timer->now(sample));
         previous = {timer->next ? timer->next - timer->now(sample) : 0, timer->interval};
         owed.owe(static_cast<u8>(desktop_wait), key);
         // Linux timerfd_setup: a new setting drops unread expirations.
@@ -710,7 +965,7 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(
         timer->realtime = realtime && next;
         timer->next = next;
         timer->interval = next ? interval : 0;
-        desktop_objects_.expire(description, *timer, timer->now(sample));
+        expire_timer(description, *timer, timer->now(sample), true);
     }
     wake_waiters(desktop_wait, key);
     return previous;
@@ -725,7 +980,7 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_gettime(u16 descrip
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    desktop_objects_.expire(description, *timer, timer->now(sample));
+    expire_timer(description, *timer, timer->now(sample));
     return TimerSetting{timer->next ? timer->next - timer->now(sample) : 0, timer->interval};
 }
 
@@ -744,7 +999,7 @@ Result<u64> SchedulerState::timerfd_read(
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    desktop_objects_.expire(description, *timer, timer->now(sample));
+    expire_timer(description, *timer, timer->now(sample));
     wake_at = timer->deadline(sample);
     if (!timer->expirations)
     {
@@ -779,7 +1034,7 @@ Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    desktop_objects_.expire(description, *timer, timer->now(sample));
+    expire_timer(description, *timer, timer->now(sample));
     return TimerfdReadiness{timer->expirations != 0, timer->deadline(sample), timer->total};
 }
 

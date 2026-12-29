@@ -3485,11 +3485,9 @@ i64 dispatch(
     }
     if (is(Operation::close))
     {
-        if (!kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(a[0]), true))
-        {
-            return -9;
-        }
-        return shared(syscall::Number::close);
+        const auto status =
+            *kernel.scheduler().try_close_descriptor(process->resources(), static_cast<i32>(a[0]), false, true);
+        return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
     if (is(Operation::fsync))
     {

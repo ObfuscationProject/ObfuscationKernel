@@ -706,6 +706,11 @@ public:
         return current + 1;
     }
 
+    [[nodiscard]] bool ram_node() const
+    {
+        return ram_;
+    }
+
     constexpr Node() = default;
 
 private:
@@ -809,6 +814,11 @@ public:
         auto* node = handle_.node;
         handle_ = {};
         return node ? node->release() : Status::success();
+    }
+
+    [[nodiscard]] Node* take_node()
+    {
+        return std::exchange(handle_, PathHandle{}).node;
     }
 
     PathReference(const PathReference&) = delete;

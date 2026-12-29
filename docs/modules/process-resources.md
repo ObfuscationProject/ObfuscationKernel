@@ -79,9 +79,16 @@ only. The ceiling is 1024. A hosted build may set
 `OK_HOSTED_MAX_PROCESS_FDS` to a value from 64 through 1024 in all units.
 
 Descriptor slots hold a stable pointer and ID in the scheduler's open-file-description pool.
-A bootstrap page holds stdio. Each additional native object frame holds
+Two bootstrap pages cover slots 0 through 7, including stdio. Each additional native object frame holds
 four descriptions, their position locks and their [inotify](inotify.md)
-parent and basename records. The last slot to retire returns the frame.
+parent and basename records and the reverse epoll links. The last slot to retire returns the frame.
+An open reserves a description with its initial pin and prepares the
+basename in its private slot. RAM opens transfer the lookup reference.
+Other providers retain their fallible path cleanup. Publication orders
+truncation and open notices before the descriptor becomes visible. A
+sole RAM reference with no watches or locks can retire in the slot removal
+pass. It publishes the close notice before reuse and releases the node
+after dropping the table locks.
 Of 4096 slots, 64 are reserved for system callers. Their pages are always resident:
 a system caller that finds no frame for an ordinary page takes a reserved slot, so
 ordinary users who hold every object frame cannot refuse it one. Each class has a
@@ -188,8 +195,9 @@ competing collector. Native parents receive no SIGCHLD. See
 `ok/uapi/job_control.h` for the wait flags.
 
 Threads share the process's descriptor table. Separate opens and duplicates
-observe the same level. Each ready poll entry counts once. The first poll
-probe holds descriptor references in local storage. An
+observe the same level. Each ready poll entry counts once. The immediate
+backend may borrow a sole caller's slots. The ordinary first poll probe
+holds descriptor references in local storage. An
 [epoll wait](desktop-abi.md#epoll_wait) holds only its instance and checks
 each registration against its ticket. A ready result
 or immediate timeout publishes no wait, consumes no ticket generation and

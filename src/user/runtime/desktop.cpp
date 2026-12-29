@@ -12,9 +12,7 @@ namespace ok::user::native
 {
 inline namespace runtime_detail
 {
-namespace
-{
-Result<sched::TimerfdTime> timerfd_sample(sched::SchedulerState& scheduler, u16 id, bool require_wall = false)
+Result<sched::TimerfdTime> timerfd_sample(sched::SchedulerState& scheduler, u16 id, bool require_wall)
 {
     if (scheduler.desktop_timer_clock(id) == 0)
     {
@@ -40,6 +38,8 @@ Result<sched::TimerfdTime> timerfd_sample(sched::SchedulerState& scheduler, u16 
     return sched::TimerfdTime{mono.value()};
 }
 
+namespace
+{
 struct DesktopTarget
 {
     u16 id{sched::invalid_description};
@@ -523,7 +523,17 @@ i64 desktop_epoll_control(Kernel& kernel, sched::ProcessId pid, i32 epfd, u32 op
         }
     }
     const u32 accepted = events & ~(0x20000000u | 0x10000000u);
-    const auto status = kernel.scheduler().epoll_control(epoll.id, operation, target.id, fd, accepted, data);
+    const auto status = [&]
+    {
+        if (target.description->native_tcp_handle && operation != 2)
+        {
+            const net::ServiceScope net;
+            const auto channel = kernel.native_tcp_waits().poll_channel(target.description->native_tcp_handle);
+            return kernel.scheduler()
+                .epoll_control(epoll.id, operation, target.id, fd, accepted, data, channel.value_or(0));
+        }
+        return kernel.scheduler().epoll_control(epoll.id, operation, target.id, fd, accepted, data);
+    }();
     if (status.code() == StatusCode::too_many_symlinks)
     {
         return -40;

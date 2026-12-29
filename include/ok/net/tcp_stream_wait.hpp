@@ -39,7 +39,14 @@ public:
             {this,
              [](void* self, const void* resources, i32 fd, u16 description)
              { static_cast<TcpStreamWaits*>(self)->closed(resources, fd, description); },
-             [](void* self, u64 pid) { static_cast<TcpStreamWaits*>(self)->cancel_process(pid); }}
+             [](void* self, u64 pid) { static_cast<TcpStreamWaits*>(self)->cancel_process(pid); },
+             [](void* self, TcpStreamHandle stream, std::optional<tcp::Handle> endpoint)
+             {
+                 static_cast<TcpStreamWaits*>(self)->scheduler_.tcp_poll_channel_changed(
+                     stream,
+                     endpoint ? poll_channel_key(*endpoint) : 0
+                 );
+             }}
         );
         bound_ = bool(status_);
     }
