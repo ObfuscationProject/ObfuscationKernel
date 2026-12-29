@@ -737,7 +737,9 @@ void proc_exit(Kernel& kernel)
         scheduler.claim_transition(child.value(), scheduler.kernel_claimer(0), sched::GroupTransition::exit);
     CHECK(claim.outcome == sched::SchedulerState::ClaimOutcome::claimed);
     std::array<std::byte, 512> data{};
-    CHECK(!service.read(old.value(), data));
+    // The frozen image stays readable until its memory is torn down.
+    auto frozen = service.open(base + "/status", 0);
+    CHECK(frozen && service.read(frozen.value(), data) && service.close(frozen.value()));
     CHECK(scheduler.exit_process(child.value(), 0));
     CHECK(!service.read(old.value(), data) && service.close(old.value()));
     auto zombie = service.open(base + "/status", 0);
