@@ -483,6 +483,80 @@ void stream_copy(Kernel& kernel, bool range, bool socket, int signal)
     retire(kernel, g);
 }
 
+// A pipe source gives up exactly the bytes the stream took, and the caller waits for the end that refused.
+void splice_stream(Kernel& kernel)
+{
+    auto g = create(kernel);
+    auto& service = kernel.posix();
+    const auto pair = service.unix_socketpair(), source = service.pipe(0);
+    CHECK(pair && source);
+    g.fds = pair.value();
+    auto* p = kernel.scheduler().find(g.pid);
+    auto* t = kernel.scheduler().find_thread(g.pid, g.writer);
+    auto& f = t->native_frame;
+    auto& reader = *p->fd_table().entry(source.value()[0])->open;
+    const auto buffered = [&] { return kernel.scheduler().pipe_readiness(reader.pipe).value().buffered; };
+    const auto feed = [&](usize count)
+    {
+        leader(kernel, g);
+        CHECK(
+            service.write(source.value()[1], {mock::memory.data() + (data - hw::user_begin), count}).value() == count
+        );
+    };
+    const auto splice = [&]
+    {
+        frame(kernel, g, false, 0);
+        f.registers[14] = 275;
+        f.registers[9] = source.value()[0];
+        f.registers[10] = 0;
+        f.registers[11] = g.fds[1];
+        f.registers[5] = 0;
+        f.registers[7] = 32;
+        f.registers[6] = 0;
+        step(kernel);
+    };
+    feed(32);
+    splice();
+    complete(kernel, g, 32);
+    expect(!buffered());
+    drain(kernel, g, 32, 0);
+    // An empty pipe: wait for a writer.
+    splice();
+    expect(t->syscall_pending);
+    feed(5);
+    step(kernel);
+    complete(kernel, g, 5);
+    expect(!buffered());
+    drain(kernel, g, 5, 0);
+    // A full target: wait for its reader, even with a nonblocking source.
+    reader.flags |= posix::o_NONBLOCK;
+    filled(kernel, g);
+    feed(32);
+    splice();
+    expect(t->syscall_pending && buffered() == 32);
+    drain(kernel, g, sched::pipe_capacity, 0, false);
+    step(kernel);
+    complete(kernel, g, 32);
+    expect(!buffered());
+    drain(kernel, g, 32, 0);
+    // Room for a part: the rest stays in the pipe.
+    filled(kernel, g, sched::pipe_capacity - 10);
+    feed(32);
+    splice();
+    complete(kernel, g, 10);
+    expect(buffered() == 22);
+    // A nonblocking target answers at once and keeps the source readable.
+    p->fd_table().entry(g.fds[1])->open->flags |= posix::o_NONBLOCK;
+    splice();
+    expect(!t->syscall_pending && result(kernel, g) == -11 && buffered() == 22);
+    leader(kernel, g);
+    std::array<std::byte, 32> rest{};
+    CHECK(service.read(source.value()[0], rest).value() == 22);
+    expect(!std::memcmp(rest.data(), mock::memory.data() + (data - hw::user_begin) + 10, 22));
+    expect(!native::file_request_count());
+    retire(kernel, g);
+}
+
 void unix_send(Kernel& kernel)
 {
     auto g = create(kernel);
@@ -894,6 +968,7 @@ int main()
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     unix_send(kernel);
+    splice_stream(kernel);
     datagram_wait(kernel, true, true);
 #ifdef OK_BLOCKING_WRITE_PRIVATE_TEST
     fifo_open(kernel, false, 1);

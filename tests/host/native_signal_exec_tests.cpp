@@ -641,6 +641,8 @@ int main(int argc, char** argv)
     bytes[7] = std::byte{3};
     CHECK(kernel.vfs().create_readonly_file("/old", bytes));
     CHECK(kernel.vfs().create_readonly_file("/target", bytes));
+    static constexpr std::string_view script = "#!/target\n";
+    CHECK(kernel.vfs().create_readonly_file("/script", std::as_bytes(std::span{script}), 0755));
     native::Arguments args;
     CHECK(args.push_argv("old"));
     auto image = native::load(kernel, "/old", args);
@@ -746,7 +748,7 @@ int main(int argc, char** argv)
         store(old_space, clear, tid, 4);
     }
     CHECK(kernel.scheduler().activate_thread(pid, caller));
-    const char path[] = "/target";
+    const char path[] = "/script";
     CHECK(hw::copy_to_user(old_space, scratch, path, sizeof(path)));
     mock::observed_old = old_space;
     mock::tracked = {head0 + 48, head1 + 48, head2 + 48, clear0, clear1, clear2};
@@ -868,6 +870,8 @@ int main(int argc, char** argv)
     {
         CHECK(native::started && native::runtime_status() && mock::checked_old_destroys == 1 && mock::live() == 1);
         CHECK(process->leader().native_signal_mask == caller_mask);
+        // The interpreter's image runs under the script's name.
+        CHECK(process->command_name() == "script" && process->executable() == "/target");
         CHECK(!native::same_space(old_space, process->resources().native_space));
         CHECK(
             native::entry_stacks.accounting().leased_slots == 1
