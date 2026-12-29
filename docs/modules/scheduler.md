@@ -229,7 +229,9 @@ must encode a result for the same running thread, lease and CPU, with no
 pending wait, deferral or intervening work. It releases gates, pins and
 bindings. The hardware view expires before dispatch. Resuming the retained
 activation issues a new view epoch, invalidating old observations. A shared
-capture checks the canonical frame and ownership once for both observers.
+capture checks the canonical CPU slot, lease and epoch for both observers.
+The final frame is borrowed while both observers have exclusive access.
+Independent observations keep a private image and compare it on claim.
 An unlocked loopback data call can use the result already published
 under its socket pin after local delivery settles the network work.
 The ordinary admission checks still apply. A wait arm posts work even
@@ -238,8 +240,9 @@ Interrupts, ticks, faults, yield, exec, exit, signal return and file slices
 end the turn. Signal delivery, stops and frozen traps keep the full boundary.
 
 The backend itself can complete identity reads, monotonic clock reads,
-empty private Linux futex wakes, untimed private futex mismatches and
-small scalar plain-pipe transfers.
+empty private Linux futex wakes, untimed private futex mismatches,
+small scalar plain-pipe transfers and a zero-timeout Linux `poll` of
+one anonymous pipe by a sole thread with resident input and output.
 The last trap reaches the observers. An inaccessible buffer, a potentially
 blocking operation or a broken pipe goes through normal dispatch. A wake
 from a committed pipe transfer can end a turn without replaying the I/O.

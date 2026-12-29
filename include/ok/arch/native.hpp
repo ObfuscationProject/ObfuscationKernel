@@ -62,6 +62,10 @@ struct NativeInstructions<Architecture::x86_64>
         spin_pause_hint();
     }
 
+#if defined(OK_KERNEL_FREESTANDING) && !defined(OK_ENABLE_TEST_POINTS) && !defined(OK_LOCK_DEBUG)
+    // GS names one CPU throughout a kernel invocation, including after user return.
+    [[gnu::const]]
+#endif
     static u32 cpu_index() noexcept;
 };
 

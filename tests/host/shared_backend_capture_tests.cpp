@@ -42,10 +42,19 @@ void shared_statx()
     CHECK(view);
     const auto before = hosted_entries;
     compared = 0;
-    const auto trap =
-        capture.enter(*origins, *f.adapter, *f.scheduler->find(f.pid), f.thread(), view.value(), *f.scheduler);
+    auto* process = f.scheduler->find(f.pid);
+    auto* thread = &f.thread();
+    lu::ClassifiedCall<P> call{*lu::Codec<P>::syscall_number(lu::Operation::getpid)};
+    CHECK(!capture.enter(*origins, *f.adapter, process, thread, view.value(), *f.scheduler, 1, &call));
+    CHECK(hosted_entries == before && call.is(lu::Operation::getpid));
+    const auto trap = capture.enter(*origins, *f.adapter, process, thread, view.value(), *f.scheduler, 0, &call);
     CHECK(trap && hosted_entries == before + 1);
+    CHECK(call.is(lu::Operation::statx) && !call.restart() && !call.socket_family());
+#if defined(OK_ENABLE_TEST_POINTS) || defined(OK_LOCK_DEBUG)
     CHECK(compared == (sizeof(hw::UserFrame::registers) + sizeof(hw::UserFrame::fp_state)) / (8 * sizeof(uptr)));
+#else
+    CHECK(compared == 0);
+#endif
     CHECK(f.pool.deactivate_entry(f.thread().entry_stack, {f.pid, f.pid}, 0));
     f.thread().syscall_pending = true;
     CHECK(!origins->live(origins->identity(*f.scheduler->find(f.pid), f.thread())));

@@ -306,6 +306,8 @@ void test_dispatch_policy_tables(std::index_sequence<Profiles...>)
     {
         using Lookup = policy::LinuxNumbers<P>;
         using Codec = abi::linux_user::Codec<P>;
+        using Classified = abi::linux_user::ClassifiedCall<P>;
+        using Desktop = abi::linux_user::DesktopCodec<P>;
         static_assert(sizeof(Lookup::operations) == 512);
         for (usize i = 0; i < policy::linux_operation_count; ++i)
         {
@@ -313,6 +315,9 @@ void test_dispatch_policy_tables(std::index_sequence<Profiles...>)
             if (const auto number = Codec::syscall_number(op))
             {
                 const auto decoded = Lookup::lookup(*number);
+                const Classified call{*number};
+                check(call.operation() == decoded && call.is(op));
+                check(!Classified{(u64{1} << 32) | *number}.is(op));
                 check(Codec::syscall_number(decoded) == number && decoded <= op);
                 check(policy::linux_family(decoded) == policy::linux_family(op));
                 check(policy::unlocked_operation<P>(*number).has_value() == policy::linux_unlocked(op));
@@ -320,10 +325,17 @@ void test_dispatch_policy_tables(std::index_sequence<Profiles...>)
             }
         }
         check(Lookup::lookup(~u64{}) == O::count);
+        check(!Classified{~u64{}}.desktop() && !Classified{~u64{}}.socket_family());
+        check(Classified{Desktop::epoll_pwait}.desktop());
+        check(Classified{*Codec::syscall_number(O::read)}.restart());
+        check(!Classified{*Codec::syscall_number(O::getpid)}.restart());
         for (u64 index = 0; index < Lookup::operations.size(); ++index)
         {
             const auto number = Lookup::base + index;
             const auto decoded = Lookup::lookup(number);
+            const Classified call{number};
+            check(call.operation() == decoded && call.socket() == abi::linux_user::tcp_call<P>(number));
+            check(call.batch() == abi::linux_user::batch_numbers<P>.matches(number));
             check(decoded == O::count || Codec::syscall_number(decoded) == number);
         }
     };

@@ -218,7 +218,7 @@ void publication(Kernel& kernel, unsigned kind, bool timed, bool restart, unsign
     const auto object = native::poll_object(group.pid, group.waiter);
     const auto& wait = *native::poll_objects.resolve(object).value();
     const auto frame = thread->native_frame;
-    const auto description = wait.descriptions[0];
+    const auto description = wait.epoll ? wait.epoll_description : wait.descriptions[0];
     expect(kernel.scheduler().open_description(description)->references == 2);
     // Mutated input is never reread. Select must also preserve the supplied set.
     put(output, 0x1234567812345678);
@@ -327,10 +327,21 @@ void stream_signal(Kernel& kernel, unsigned kind, bool timed, bool restart)
         if (kind == 10 || kind == 11)
         {
             const std::array<std::byte, 16384> full{};
-            CHECK(service.write(handle, full).value() == full.size());
-            CHECK(kernel.poll_network());
-            CHECK(service.write(handle, std::span{full}.first(kind == 10 ? full.size() : full.size() - 1)));
-            CHECK(kernel.poll_network());
+            // Keep ACK-driven ring growth from turning the blocked write into an immediate one.
+            CHECK(service.set_buffer(handle, true, full.size()));
+            const usize room = kind == 10 ? 0 : 1;
+            for (usize i = 0; i < 16; ++i)
+            {
+                const auto available = service.readiness(handle).value().writable_bytes;
+                if (available <= room)
+                {
+                    break;
+                }
+                CHECK(available <= full.size());
+                CHECK(service.write(handle, std::span{full}.first(available - room)).value() == available - room);
+                CHECK(kernel.poll_network());
+            }
+            CHECK(service.readiness(handle).value().writable_bytes == room);
         }
     }
     if (timed)

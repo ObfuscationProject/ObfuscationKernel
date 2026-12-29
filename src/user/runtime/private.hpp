@@ -586,7 +586,8 @@ bool repeat_immediate(
     memory::KernelEntryStackHandle lease,
     u64 pid,
     u64 tid,
-    u64& last_trap
+    u64& last_trap,
+    smp::CpuId cpu
 );
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
@@ -848,18 +849,17 @@ struct PollWait
     u64 installation{};
     // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
     bool epoll{};
-    bool epoll_batched{};
+    sched::EpollCursor cursor{};
     u16 epoll_description{sched::invalid_description};
-    u32 epoll_revision{};
     u32 epoll_capacity{};
     u8 epoll_record{}, epoll_data_offset{};
-    bool epoll_more{}; // The ready batch ended before the end of the queue.
 
     struct Report
     {
         u64 data{}, edge{}, stamp_now{};
         u32 events{};
         bool timer{}; // The last readiness pass found an expiry in this entry.
+        sched::EpollTicket ticket{};
     };
 
     sched::FileBuffer<Report, sched::descriptor_ceiling, 8> reports{};
@@ -1436,6 +1436,13 @@ void cancel_poll(Kernel& kernel, sched::ProcessId pid);
 void prune_poll_waits(Kernel& kernel);
 
 Result<usize> poll_ready(Kernel& kernel, PollWait& wait);
+i64 begin_epoll(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    const PollRequest& request,
+    bool& complete,
+    sched::PinnedDescription& pin
+);
 
 bool poll_output(const hw::AddressSpace& space, const PollWait& wait);
 extern "C" int ok_platform_console_poll() __attribute__((weak));
@@ -1804,7 +1811,7 @@ bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, 
 // desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
 // (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
 // instances, whose readiness wait.cpp evaluates from their registrations.
-bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& events);
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopKind kind, u16& events);
 bool desktop_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
