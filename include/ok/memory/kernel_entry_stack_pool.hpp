@@ -470,6 +470,13 @@ public:
 
     // Exec can preflight ownership before escrowing handles across replacement;
     // this never changes healthy backing, lease generation or accounting.
+    // Also a lease whose CPU suspended its entry to dispatch a call.
+    Status validate_detached(KernelEntryStackHandle handle, KernelEntryStackOwner owner)
+    {
+        const Guard guard(lock_);
+        return validate_inactive_locked(handle, owner, true);
+    }
+
     Status validate_inactive(KernelEntryStackHandle handle, KernelEntryStackOwner owner)
     {
         const Guard guard(lock_);
@@ -607,14 +614,14 @@ private:
     }
 
     // The caller holds lock_.
-    Status validate_inactive_locked(KernelEntryStackHandle handle, KernelEntryStackOwner owner)
+    Status validate_inactive_locked(KernelEntryStackHandle handle, KernelEntryStackOwner owner, bool dispatch = false)
     {
         if (auto status = validate(handle, owner); !status)
         {
             return status;
         }
         auto& record = records_[handle.slot];
-        if (record.state != State::reserved)
+        if (record.state != State::reserved && !(dispatch && record.state == State::dispatch))
         {
             return Status::busy("entry stack lease is still active");
         }

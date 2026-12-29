@@ -225,6 +225,12 @@ static void parked(void)
 static void dots(void)
 {
     CHECK(mkdir("sub", 0700) == 0 && mkdir("sub/inner", 0700) == 0);
+    if (chmod("sub", 0700) && errno == EOPNOTSUPP)
+    {
+        puts("SKIP dots: this file system keeps no modes");
+        CHECK(rmdir("sub/inner") == 0 && rmdir("sub") == 0);
+        return;
+    }
     int fd = inotify_init1(IN_NONBLOCK);
     int dir = inotify_add_watch(fd, ".", IN_ATTRIB);
     CHECK(fd >= 0 && dir >= 0);
