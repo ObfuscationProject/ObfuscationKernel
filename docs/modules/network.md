@@ -352,9 +352,10 @@ provider of random 64-bit identifiers. The default is null. Each temporary
 address runs DAD and follows the prefix lifetimes, capped at 24 hours
 preferred and 48 hours valid from creation. The interface tries to replace
 it when its preferred interval ends. Within the appropriate scope, a
-preferred address outranks a deprecated one. Temporary addresses win
-ties, followed by longest matching prefix. A full table retains
-existing addresses.
+preferred address outranks a deprecated one. Then a unique local address
+serves unique local destinations and a global one all others. Temporary
+addresses win ties, followed by the longest matching prefix within the
+first 64 bits. A full table retains existing addresses.
 
 ARP and IPv6 neighbour discovery each keep 16 neighbours. Under pressure
 the least recently used eligible dynamic entry goes first. Permanent,
@@ -586,30 +587,33 @@ and UDP to eth0 or lo. Set TCP device selection before starting the stream.
 An empty name clears the binding. Changing an existing binding requires
 root. SO_RCVTIMEO accepts the target's legacy timeval and time64 forms.
 
-UDP recvmsg can return IP_PKTINFO, IP_TTL, IPV6_PKTINFO and IPV6_HOPLIMIT.
-Enable them with IP_PKTINFO, IP_RECVTTL, IPV6_RECVPKTINFO and
-IPV6_RECVHOPLIMIT. Sendmsg accepts one packet info record and one hop
-count for the destination family, checks the interface against the route
-and checks the requested source locally. Control space is bounded at 128
-bytes. Records use the target word alignment and byte order. A short
-receive buffer sets MSG_CTRUNC.
+UDP recvmsg can return IP_PKTINFO, IP_TTL, IPV6_PKTINFO and
+IPV6_HOPLIMIT. Enable them with IP_PKTINFO, IP_RECVTTL, IPV6_RECVPKTINFO
+and IPV6_RECVHOPLIMIT. Sendmsg accepts one packet info record and one
+hop count for the destination family. A dual-stack socket may name its
+IPv4-mapped source in IPV6_PKTINFO. The kernel checks the interface
+against the route and checks the requested source locally. Control space
+is bounded at 128 bytes. Records use the target word alignment and byte
+order. A short receive buffer sets MSG_CTRUNC.
 
 IP_RECVERR or IPV6_RECVERR enables a four-entry UDP error FIFO, replacing
 the oldest entry on overflow. Poll reports POLLERR. A nonblocking
 recvmsg with MSG_ERRQUEUE returns a target-layout sock_extended_err,
 offender, original destination and up to 64 quoted payload bytes.
-An empty queue returns EAGAIN. Connected UDP retains its ordinary
-one-shot ECONNREFUSED path.
+An empty queue returns EAGAIN. A queued error does not end a blocking
+receive. Only a refusal does, once, on a connected socket or on one that
+enabled the error queue.
 
 Set SO_REUSEPORT before binding. Each overlapping owner must opt in and
 have the same effective UID at socket creation. UDP hashes the source
-address and port among equally specific receivers. A peer keeps the same
-receiver while the eligible group stays unchanged. TCP rotates new SYNs
-among listeners with backlog space in the most specific group. When all
-are full the SYN is dropped for retransmission. Further segments follow
-the connection tuple. An outgoing TCP connection retains port sharing
-after an explicit bind. A port assigned by connect stays exclusive and
-each four-tuple remains unique. There is no BPF selection.
+address and port among equally specific receivers. Broadcasts reach
+every matching socket. A peer keeps the same receiver while the eligible
+group stays unchanged. TCP rotates new SYNs among listeners with backlog
+space in the most specific group. When all are full the SYN is dropped
+for retransmission. Further segments follow the connection tuple. An
+outgoing TCP connection retains port sharing after an explicit bind. A
+port assigned by connect stays exclusive and each four-tuple remains
+unique. There is no BPF selection.
 
 TCP_QUICKACK, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT
 and SO_LINGER return ENOPROTOOPT. No per-socket probe schedule, user

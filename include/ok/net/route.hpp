@@ -63,6 +63,7 @@ class RouteTable final
 
 public:
     static constexpr u8 width = static_cast<u8>(sizeof(Address) * 8);
+    static constexpr usize capacity = Capacity;
     RouteTable() = default;
     RouteTable(const RouteTable&) = delete;
     RouteTable& operator=(const RouteTable&) = delete;

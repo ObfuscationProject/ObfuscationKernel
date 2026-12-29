@@ -29,7 +29,7 @@ namespace ok::net
         ready.events |= requested & posix::ReadyEvents::readable;
     }
     const bool terminal = snapshot.receive.terminal || snapshot.executor.failed;
-    if (terminal || snapshot.receive.error)
+    if (terminal || snapshot.receive.error || snapshot.receive.queued_error)
     {
         ready.events |= posix::ReadyEvents::error;
     }

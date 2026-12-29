@@ -1028,6 +1028,7 @@ Result<NativeUdpFrame> NativeUdpService::queue(
     const bool multicast = destination.multicast();
     const u32 receivers =
         multicast ? (interface_ ? interface_->multicast().receivers(destination, source) : 0) : ~u32{0};
+    const bool every = multicast || (destination.v4() && interface_ && interface_->broadcast(destination.ipv4()));
     NativeUdpFrame delivered{NativeUdpFrameKind::unbound};
     std::array<u8, socket_capacity> candidates;
     usize count{};
@@ -1047,7 +1048,7 @@ Result<NativeUdpFrame> NativeUdpService::queue(
         {
             continue;
         }
-        if (multicast)
+        if (every)
         {
             auto result = enqueue(index, source, destination, udp, false, hops);
             if (!result)
@@ -1188,8 +1189,9 @@ Result<bool> NativeUdpService::icmp_error(
         {
             continue;
         }
-        const bool refusal = socket.associated && error.hard && error.kind == wire::IcmpErrorKind::refused;
         const bool extended = peer.v4() ? socket.options.receive_error : socket.options.receive_error6;
+        const bool refusal =
+            (socket.associated || extended) && error.hard && error.kind == wire::IcmpErrorKind::refused;
         bool learned = false;
         if (interface_ && error.kind == wire::IcmpErrorKind::mtu && error.mtu && error.mtu < limit(socket, peer))
         {
@@ -1281,8 +1283,9 @@ Result<NativeUdpReadiness> NativeUdpService::readiness(u32 handle) const
         socket->count,
         readiness_sequence_.value(),
         readiness_sequence_.terminal(),
-        socket->refused || socket->error_count,
-        local_writable(socket->address)
+        socket->refused,
+        local_writable(socket->address),
+        socket->error_count != 0
     };
 }
 

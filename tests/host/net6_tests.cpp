@@ -430,6 +430,24 @@ void options()
         small.packet(Control::header + 1, opt, &f.nic, dest, 255);
         CHECK(small.truncated && small.used == Control::header + 1);
     }
+    {
+        // A dual-stack server answers from the address its IPv6 record names.
+        const auto mapped = IpAddress{local}.named(Family::ipv6), to = IpAddress{remote}.named(Family::ipv6);
+        Control record{};
+        record.packet(128, {.packet_info6 = true}, &f.nic, local, 64);
+        const auto input = std::span{record.bytes}.first(record.used);
+        IpAddress from{};
+        int hops = -1;
+        CHECK(!Control::parse(input, to, udp, from, hops) && from == mapped.unmapped());
+        CHECK(Control::parse(input, remote, udp, from, hops) == 22);
+        record.bytes[Control::header + 12] ^= 1;
+        CHECK(
+            Control::parse(input, to, udp, from, hops)
+            == *lu::UdpConstants<P>::errno_number(lu::UdpErrno::e_addrnotavail)
+        );
+        record.bytes[Control::header] ^= 1;
+        CHECK(Control::parse(input, to, udp, from, hops) == 22);
+    }
     CHECK(udp.connect(v6, router, 53));
     auto port = udp.binding(v6).value().port;
     CHECK(udp.icmp_error(
@@ -443,13 +461,13 @@ void options()
                  0
     )
               .value());
-    CHECK(udp.path_mtu(v6).value() == 1280 && udp.readiness(v6).value().error);
+    CHECK(udp.path_mtu(v6).value() == 1280 && udp.readiness(v6).value().queued_error);
     Frame out{};
     std::array<std::byte, 1300> payload{};
     CHECK(udp.build_datagram(v6, router, 53, payload, out).status().code() == StatusCode::message_size);
     Control error{};
     error.error(128, udp.pop_error(v6).value());
-    CHECK(!udp.pop_error(v6) && !udp.readiness(v6).value().error);
+    CHECK(!udp.pop_error(v6) && !udp.readiness(v6).value().queued_error);
     CHECK(L::load(error.bytes, Control::header, 4) == *lu::UdpConstants<P>::errno_number(lu::UdpErrno::e_msgsize));
     CHECK(error.bytes[Control::header + 4] == 3 && L::load(error.bytes, Control::header + 8, 4) == 1280);
     CHECK(L::load16(error.bytes, Control::header + 16) == 10);

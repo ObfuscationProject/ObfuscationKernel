@@ -102,7 +102,7 @@ void datagrams()
         CHECK(error && error.value().quoted == 64 && error.value().payload.front() == std::byte{i});
     }
     CHECK(udp.pop_error(h).status().code() == StatusCode::would_block);
-    CHECK(!udp.readiness(h).value().error);
+    CHECK(!udp.readiness(h).value().error && !udp.readiness(h).value().queued_error);
 }
 } // namespace
 
