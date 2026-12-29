@@ -11,6 +11,21 @@ using Handle = sched::DesktopHandle;
 using Lock = smp::FineLock<smp::LockRank::inotify>;
 inline constexpr usize max_instances = 128, max_watches = 8192, max_events = 64;
 inline constexpr usize slots = 256;
+
+// Instances, watches and unread events live in kernel object pages. All of
+// them together may take a quarter of the reserve that user pages never
+// touch, one user half of that, and instances half of a user's share.
+struct Limits
+{
+    usize pages, user_pages, instances;
+};
+
+inline Limits limits(const sched::FilePages* pool)
+{
+    const auto pages = pool ? pool->kernel_reserve_count() / 4 : usize{1024};
+    return {pages, pages / 2, pages / 4 < max_instances ? pages / 4 : max_instances};
+}
+
 inline constexpr u32 overflow = 0x4000;
 
 inline constexpr u32 access = 1, modify = 2, attrib = 4, close_write = 8, close_nowrite = 16, opened = 32,
@@ -130,6 +145,13 @@ struct Record
 {
     Event event{};
     const Batch* pending{};
+    Record* next{};
+};
+
+struct EventPage
+{
+    EventPage* next{};
+    std::array<Record, 14> records{};
 };
 
 struct Waker
@@ -147,26 +169,75 @@ struct Waker
     }
 };
 
+// The first records and the loss marker share the instance's page, so a
+// queue can always say that it lost something. Pages for more records come
+// with the events and go back once the queue is empty.
 struct Instance
 {
-    static constexpr usize width = 14;
-    using Page = std::array<Record, width>;
-    std::array<Page*, (max_events + width) / width> pages{};
     sched::FilePages* pool{};
     Waker waker{};
     Handle handle{};
     u32 uid{};
     WatchPage* marks{};
+    EventPage* extra{};
     u32 count{};
     i32 last{};
+    u32 pages{1};
     bool big{}, reading{}, contended{}, lost{};
-    usize head{}, used{}, visible{}, bytes{};
+    Record *head{}, *tail{}, *hidden{}, *idle{}; // Hidden starts the unpublished part.
+    usize used{}, visible{}, bytes{};
+    Record marker{};
+    std::array<Record, 12> first{};
 
-    Record& at(usize i)
+    Instance()
     {
-        i = (head + i) % (max_events + 1);
-        return (*pages[i / width])[i % width];
+        give(first);
     }
+
+    void give(std::span<Record> records)
+    {
+        for (auto& record : records)
+        {
+            record.next = std::exchange(idle, &record);
+        }
+    }
+
+    void append(Record& record, const Event& event, const Batch* batch)
+    {
+        record = {event, batch};
+        (tail ? tail->next : head) = &record;
+        tail = &record;
+        if (!hidden)
+        {
+            hidden = &record;
+        }
+    }
+
+    // Only a published record can be consumed.
+    void consume()
+    {
+        auto& record = *head;
+        head = record.next;
+        --visible;
+        bytes -= record.event.size();
+        if (&record == &marker)
+        {
+            lost = false;
+        }
+        else
+        {
+            --used;
+            record.next = std::exchange(idle, &record);
+        }
+        if (!head)
+        {
+            tail = nullptr;
+            shrink();
+        }
+    }
+
+    bool grow();
+    void shrink();
 
     void destroy()
     {
@@ -176,8 +247,10 @@ struct Instance
             marks = marks->next;
             sched::release_file_page(pool, page);
         }
-        for (auto* page : pages)
+        while (extra)
         {
+            auto* page = extra;
+            extra = extra->next;
             sched::release_file_page(pool, page);
         }
         sched::release_file_page(pool, this);
@@ -187,10 +260,72 @@ struct Instance
 inline constinit Lock lock{};
 inline constinit std::array<Instance*, slots> instances{};
 inline constinit u32 generation{};
+inline constinit usize charged{}; // Pages of all instances.
+
+inline bool admit(const sched::FilePages* pool, u32 uid)
+{
+    const auto limit = limits(pool);
+    usize own = 0;
+    for (const auto* other : instances)
+    {
+        if (other && other->uid == uid)
+        {
+            own += other->pages;
+        }
+    }
+    return charged < limit.pages && own < limit.user_pages;
+}
+
+template <class Page>
+Page* take_page(Instance& item)
+{
+    if (!admit(item.pool, item.uid))
+    {
+        return nullptr;
+    }
+    OK_PATH_COUNT(notify_pages);
+    auto* page = sched::acquire_file_page<Page>(item.pool);
+    if (page)
+    {
+        ++item.pages;
+        ++charged;
+    }
+    return page;
+}
+
+inline bool Instance::grow()
+{
+    auto* page = take_page<EventPage>(*this);
+    if (page)
+    {
+        page->next = std::exchange(extra, page);
+        give(page->records);
+    }
+    return page;
+}
+
+inline void Instance::shrink()
+{
+    if (!extra)
+    {
+        return;
+    }
+    idle = nullptr;
+    give(first);
+    while (extra)
+    {
+        auto* page = extra;
+        extra = extra->next;
+        sched::release_file_page(pool, page);
+        --pages;
+        --charged;
+    }
+}
 
 // The table has the same slot lifetime as the canonical OFDs. A scan sets
 // the slow bit before borrowing a pointer. Close withdraws the pointer before
-// testing that bit, so the page cannot retire under a scanner.
+// testing that bit, so the page cannot retire under a scanner. An open lists
+// its alias before it can park and says so only once it succeeds.
 struct Slot
 {
     std::atomic<Alias*> alias{};
@@ -201,6 +336,24 @@ inline constinit std::array<Slot, sched::max_open_descriptions> aliases{};
 inline constinit std::atomic<u32> filter{};
 inline constinit std::array<u32, 32> references{};
 inline constinit std::array<std::atomic<u32>, buckets.size()> candidates{};
+inline constinit PathAlias* paths{};
+
+// Moves and removals per parent, several parents to a count. The provider has
+// changed its entry before the count, and the count precedes the search for
+// aliases. A lookup that began at the same count and lists its alias either
+// is found by that search or sees the count move, so its name is not stale
+// unnoticed.
+inline constinit std::array<std::atomic<u32>, 64> changes{};
+
+inline auto& change_count(Key parent)
+{
+    return changes[bucket_index(parent) % changes.size()];
+}
+
+inline bool stale(const Alias& alias)
+{
+    return !alias.name.empty() && change_count(alias.parent).load() != alias.changes;
+}
 
 inline usize hash(Key key)
 {
@@ -238,23 +391,123 @@ inline bool interested(const Alias& alias)
     return watched(alias.self) || watched(alias.parent);
 }
 
+// Lends an alias to a scanner that holds the lock. All operations are
+// sequentially consistent. If slow is still set after the load, no open has
+// reset it since our store, because an open resets it before it lists its
+// alias. The owner of the alias therefore withdraws the pointer after our
+// load and then reads slow as set, and its close waits for the lock. If slow
+// was reset, the slot changed hands in between, and an owner that finds it
+// clear may close and free the page at any time: start again.
+template <class Entry>
+Alias* borrow(Entry& slot)
+{
+    while (slot.alias.load())
+    {
+        slot.slow.store(true);
+        auto* alias = slot.alias.load();
+        if (!alias || slot.slow.load())
+        {
+            return alias;
+        }
+    }
+    return nullptr;
+}
+
 template <class Action>
 void visit_aliases(Action action)
 {
     for (auto& slot : aliases)
     {
-        if (!slot.alias.load())
-        {
-            continue;
-        }
-        slot.slow.store(true);
-        if (auto* alias = slot.alias.load())
+        if (auto* alias = borrow(slot))
         {
             action(*alias);
             slot.slow.store(interested(*alias));
         }
     }
 }
+
+// Shows an open file's name to moves and removals, before the open can park.
+// False if the name was moved or removed during the lookup.
+inline bool track(Alias& alias)
+{
+    auto& slot = aliases[alias.slot];
+    // A move can write the alias as soon as it is listed.
+    const auto self = alias.self, parent = alias.parent;
+    const auto before = alias.changes;
+    const bool named = !alias.name.empty();
+    slot.slow.store(false);
+    slot.alias.store(&alias);
+    OK_PATH_COUNT(notify_checks);
+    if ((filter.load() & (bit(self) | bit(parent))) && (possible(self) || possible(parent)))
+    {
+        OK_PATH_COUNT(notify_locks);
+        const Lock::Guard hold(lock);
+        slot.slow.store(interested(alias));
+    }
+    return !named || change_count(parent).load() == before;
+}
+
+inline bool tracked(const Alias& alias)
+{
+    return aliases[alias.slot].alias.load(std::memory_order_relaxed) == &alias;
+}
+
+// An open that failed or starts again has nothing to report.
+inline void withdraw(const Alias& alias)
+{
+    auto& slot = aliases[alias.slot];
+    if (!tracked(alias))
+    {
+        return;
+    }
+    slot.alias.store(nullptr);
+    if (slot.slow.load())
+    {
+        const Lock::Guard hold(lock); // A scanner may still be using it.
+    }
+}
+
+// False if the name was moved or removed during the lookup.
+inline bool follow(PathAlias& alias)
+{
+    if (alias.name.empty())
+    {
+        return true;
+    }
+    const Lock::Guard hold(lock);
+    if (stale(alias))
+    {
+        return false;
+    }
+    alias.next = std::exchange(paths, &alias);
+    alias.followed = true;
+    return true;
+}
+
+inline void unfollow(PathAlias& alias)
+{
+    if (alias.followed)
+    {
+        const Lock::Guard hold(lock);
+        auto** link = &paths;
+        while (*link != &alias)
+        {
+            link = &(*link)->next;
+        }
+        *link = alias.next;
+        alias.followed = false;
+    }
+}
+
+struct PathName final
+    : PathAlias
+    , private NonCopyable
+{
+    ~PathName()
+    {
+        unfollow(*this);
+    }
+};
 
 inline void interest(Key key, bool adding)
 {
@@ -305,13 +558,17 @@ inline Result<Handle> create(sched::FilePages* pool, Waker waker, u32 uid, bool 
             free = i;
         }
     }
-    if (count >= max_instances)
+    if (count >= limits(pool).instances)
     {
         return Status::process_file_limit("inotify instance quota");
     }
-    if (free == slots || generation == ~u32{0})
+    if (free == slots || generation == ~u32{0} || charged >= limits(pool).pages)
     {
         return Status::system_file_limit("inotify table full");
+    }
+    if (!admit(pool, uid))
+    {
+        return Status::process_file_limit("inotify page quota");
     }
     OK_PATH_COUNT(notify_pages);
     auto* item = sched::acquire_file_page<Instance>(pool);
@@ -319,17 +576,8 @@ inline Result<Handle> create(sched::FilePages* pool, Waker waker, u32 uid, bool 
     {
         return Status::no_memory("inotify instance");
     }
+    ++charged;
     item->pool = pool;
-    for (auto*& page : item->pages)
-    {
-        OK_PATH_COUNT(notify_pages);
-        page = sched::acquire_file_page<Instance::Page>(pool);
-        if (!page)
-        {
-            item->destroy();
-            return Status::no_memory("inotify queue");
-        }
-    }
     item->uid = uid;
     item->big = big;
     item->waker = waker;
@@ -403,8 +651,7 @@ inline Result<i32> add(Handle handle, Key key, const void* vfs, usize mount, u32
     }
     if (!free)
     {
-        OK_PATH_COUNT(notify_pages);
-        auto* page = sched::acquire_file_page<WatchPage>(item->pool);
+        auto* page = take_page<WatchPage>(*item);
         if (!page)
         {
             return Status::no_space("inotify watch storage");
@@ -447,6 +694,7 @@ inline void release(Handle handle)
             visit_aliases([](Alias&) {});
         }
         instances[handle.slot] = nullptr;
+        charged -= item->pages;
     }
     item->waker(handle);
     item->destroy();
@@ -469,22 +717,24 @@ public:
     void stage(Instance& item, const Event& event)
     {
         // A reserved head may already have reached the reader.
-        if (item.used > usize{item.reading} && item.at(item.used - 1).event == event)
+        if (item.tail && !(item.reading && item.tail == item.head) && item.tail->event == event)
         {
             return;
         }
-        if (item.used >= max_events || event.mask == overflow)
+        if (event.mask != overflow && item.used < max_events && (item.idle || item.grow()))
         {
-            if (item.lost)
-            {
-                return;
-            }
-            item.lost = true;
-            item.at(item.used++) = {Event{-1, overflow}, this};
+            auto& record = *item.idle;
+            item.idle = record.next;
+            item.append(record, event, this);
+            ++item.used;
+        }
+        else if (!std::exchange(item.lost, true))
+        {
+            item.append(item.marker, {-1, overflow}, this);
         }
         else
         {
-            item.at(item.used++) = {event, this};
+            return;
         }
         changed_[item.handle.slot / 32] |= 1u << (item.handle.slot % 32);
     }
@@ -579,16 +829,16 @@ public:
                     {
                         continue;
                     }
-                    for (usize i = item->visible; i < item->used; ++i)
+                    for (auto* record = item->hidden; record; record = record->next)
                     {
-                        auto& record = item->at(i);
-                        if (record.pending == this)
+                        if (record->pending == this)
                         {
-                            record.pending = nullptr;
+                            record->pending = nullptr;
                         }
-                        if (!record.pending && i == item->visible)
+                        if (!record->pending && record == item->hidden)
                         {
-                            item->bytes += record.event.size();
+                            item->hidden = record->next;
+                            item->bytes += record->event.size();
                             ++item->visible;
                             waker = item->waker;
                             handle = item->handle;
@@ -619,33 +869,32 @@ inline void deliver(Batch& batch, const Alias& alias, u32 event)
     batch.emit(alias.self, bits);
 }
 
-inline void report(const Alias& alias, u32 event)
+inline void report(PathAlias& alias, u32 event)
 {
     OK_PATH_COUNT(notify_checks);
-    if (filter.load() & (bit(alias.self) | bit(alias.parent)))
+    // A move can write the parent of a followed alias: only the lock reads it.
+    if (alias.followed || (filter.load() & (bit(alias.self) | bit(alias.parent))))
     {
         Batch batch;
         OK_PATH_COUNT(notify_locks);
         const Lock::Guard hold(lock);
+        if (!alias.followed && stale(alias))
+        {
+            alias.name.clear(); // No name is better than a wrong one.
+        }
         deliver(batch, alias, event);
     }
 }
 
 inline void opened_file(sched::OpenFileDescription& open, std::optional<Batch>& batch)
 {
-    auto& slot = aliases[open.slot_id];
     auto& alias = *open.alias;
-    alias.published = true;
-    const auto self = alias.self, parent = alias.parent;
-    const auto mask = bit(self) | bit(parent);
-    slot.slow.store(false);
-    slot.alias.store(&alias);
+    alias.opened = true;
     OK_PATH_COUNT(notify_checks);
-    if ((filter.load() & mask) && (possible(self) || possible(parent)))
+    if (aliases[open.slot_id].slow.load())
     {
         OK_PATH_COUNT(notify_locks);
         const Lock::Guard hold(lock);
-        slot.slow.store(interested(alias));
         batch.emplace();
         if (alias.truncated)
         {
@@ -657,6 +906,11 @@ inline void opened_file(sched::OpenFileDescription& open, std::optional<Batch>& 
 
 inline void closed_file(const sched::OpenFileDescription& open, std::optional<Batch>& batch)
 {
+    if (!open.alias->opened)
+    {
+        withdraw(*open.alias);
+        return;
+    }
     auto& slot = aliases[open.slot_id];
     slot.alias.store(nullptr);
     OK_PATH_COUNT(notify_checks);
@@ -701,7 +955,9 @@ struct Change
     Key source{}, destination{};
     std::string_view replacement{};
     Key victim{};
+    Alias* opener{};
     bool dead{};
+    bool nameless{}; // The victim had one name, which other spellings can match.
     Batch batch{};
 
     bool needed() const
@@ -709,8 +965,18 @@ struct Change
         return kind && (kind != created || watches.load(std::memory_order_acquire));
     }
 
+    // Outside the notification lock, while the new name still cannot change.
+    void announce()
+    {
+        if (opener)
+        {
+            track(*std::exchange(opener, nullptr));
+        }
+    }
+
     void commit()
     {
+        announce();
         if (needed())
         {
             const Lock::Guard hold(lock);
@@ -722,26 +988,35 @@ struct Change
     {
         if (kind == moved_from || kind == deleted)
         {
-            visit_aliases(
-                [&](Alias& alias)
+            change_count(parent).fetch_add(1);
+            if (kind == moved_from)
+            {
+                change_count(destination).fetch_add(1);
+            }
+            const auto rename = [&](Alias& alias)
+            {
+                if (alias.unlinked)
                 {
-                    if (alias.unlinked)
-                    {
-                        return;
-                    }
-                    if (alias.self == victim && alias.parent == (kind == deleted ? parent : destination)
-                        && alias.name.view() == (kind == deleted ? name : replacement))
-                    {
-                        alias.unlinked = true;
-                    }
-                    if (kind == moved_from && alias.self == source && alias.parent == parent
-                        && alias.name.view() == name)
-                    {
-                        alias.parent = destination;
-                        static_cast<void>(alias.name.assign(replacement));
-                    }
+                    return;
                 }
-            );
+                if (alias.self == victim
+                    && (nameless
+                        || (alias.parent == (kind == deleted ? parent : destination)
+                            && alias.name.view() == (kind == deleted ? name : replacement))))
+                {
+                    alias.unlinked = true;
+                }
+                if (kind == moved_from && alias.self == source && alias.parent == parent && alias.name.view() == name)
+                {
+                    alias.parent = destination;
+                    static_cast<void>(alias.name.assign(replacement));
+                }
+            };
+            visit_aliases(rename);
+            for (auto* alias = paths; alias; alias = alias->next)
+            {
+                rename(*alias);
+            }
         }
         const u32 type = directory ? isdir : 0;
         if (kind == moved_from)
@@ -754,7 +1029,7 @@ struct Change
             batch.emit(destination, moved_to | type, replacement, move_cookie);
             if (victim.filesystem)
             {
-                batch.emit(victim, attrib);
+                batch.emit(victim, attrib | type);
             }
             batch.emit(source, move_self);
         }
@@ -807,7 +1082,7 @@ Result<usize> read(Handle handle, usize capacity, Park park, Copy copy)
                 item->contended |= item->reading;
                 return Status::would_block();
             }
-            const auto& event = item->at(0).event;
+            const auto& event = item->head->event;
             length = event.size();
             if (capacity - done < length)
             {
@@ -827,14 +1102,7 @@ Result<usize> read(Handle handle, usize capacity, Park park, Copy copy)
             item->reading = false;
             if (copied)
             {
-                if (item->at(0).event.mask == overflow)
-                {
-                    item->lost = false;
-                }
-                item->head = (item->head + 1) % (max_events + 1);
-                --item->visible;
-                --item->used;
-                item->bytes -= length;
+                item->consume();
             }
             if (std::exchange(item->contended, false) && item->visible)
             {

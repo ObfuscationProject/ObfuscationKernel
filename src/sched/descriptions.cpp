@@ -559,7 +559,7 @@ Status SchedulerState::release_description(u16 id)
         {
             // Consume the exact external edge before a fallible provider callback.
             // A callback cannot resurrect this old OFD or erase a newly reused slot.
-            if (open->alias && open->alias->published)
+            if (open->alias)
             {
                 fs::notify::closed_file(*open, notices);
             }
@@ -1105,7 +1105,7 @@ Status SchedulerState::install_reserved_descriptor(
             && (!open_description(description)->process_job || has_job_alias(resources.files, description)))
         {
             auto* file = open_description(description);
-            if (file->alias && !file->alias->published)
+            if (file->alias && !file->alias->opened)
             {
                 fs::notify::opened_file(*file, notices);
             }
@@ -1466,12 +1466,16 @@ Status SchedulerState::finish_file_description(u16 id, const OpenFileDescription
     open->mount_id = file.mount_id;
     open->control = file.control;
     open->path = file.path;
-    if (file.alias)
-    {
-        open->alias = &descriptions_.alias(id);
-        *open->alias = *file.alias;
-    }
     return {};
+}
+
+fs::notify::Alias* SchedulerState::name_description(u16 id)
+{
+    // The caller's reference keeps the page, and nobody else knows the record.
+    auto* open = open_description(id);
+    open->alias = &descriptions_.alias(id);
+    *open->alias = {.slot = id};
+    return open->alias;
 }
 
 void SchedulerState::discard_description(u16 id)

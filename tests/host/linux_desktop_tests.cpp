@@ -2011,7 +2011,7 @@ int main()
         {
             const auto before = native::page_pool.object_count();
             {
-                PagePressure pressure{2};
+                PagePressure pressure{0};
                 CHECK(linux_call(294, D::nonblock) == -12);
             }
             CHECK(native::page_pool.object_count() == before);

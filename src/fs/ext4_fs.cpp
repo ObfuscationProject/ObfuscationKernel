@@ -285,6 +285,10 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
     std::optional<notify::Lock::Guard> notices;
     const auto prepare = [&]
     {
+        if (succeeded && change)
+        {
+            change->announce();
+        }
         if (succeeded && change && change->needed())
         {
             notices.emplace(notify::lock);
@@ -728,7 +732,20 @@ Result<Node*> Ext4Node::create_child_checked(
 )
 {
     notify::Change change{notify::created, {fs_, ino_}, name, attributes.type == NodeType::directory};
-    return name_operation(change, [&] { return create_active(name, attributes, true, context); }, true);
+    return name_operation(
+        change,
+        [&]
+        {
+            auto created = create_active(name, attributes, true, context);
+            if (created && context.alias)
+            {
+                context.alias->self = {fs_, static_cast<Ext4Node*>(created.value())->ino_};
+                change.opener = context.alias;
+            }
+            return created;
+        },
+        true
+    );
 }
 
 Status Ext4Node::create_symlink(std::string_view name, std::string_view target, u32 uid, u32 gid)

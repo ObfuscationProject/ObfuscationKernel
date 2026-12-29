@@ -1,5 +1,6 @@
 #include "ok/posix/posix.hpp"
 
+#include "../fs/inotify.hpp"
 #include "../fs/path_metrics.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/syscall/syscall.hpp"
@@ -484,7 +485,7 @@ Result<fs::PathReference> PosixService::resolve_node(
     Fd dirfd,
     std::string_view path,
     fs::FinalComponent policy,
-    fs::notify::Alias* alias
+    fs::notify::PathAlias* alias
 )
 {
     auto context = path_context(dirfd, path);
@@ -493,7 +494,23 @@ Result<fs::PathReference> PosixService::resolve_node(
         return context.status();
     }
     context.value().alias = alias;
-    return vfs_->resolve(context.value(), path, policy);
+    for (usize attempt = 0;; ++attempt)
+    {
+        auto resolved = vfs_->resolve(context.value(), path, policy);
+        if (!resolved || !alias || !fs::notify::watches.load(std::memory_order_acquire) || fs::notify::follow(*alias))
+        {
+            return resolved;
+        }
+        alias->reset();
+        if (attempt == 16)
+        {
+            return resolved; // No name rather than a wrong one.
+        }
+        if (auto status = resolved.value().release(); !status)
+        {
+            return status;
+        }
+    }
 }
 
 Status PosixService::copy_descriptor(Fd source, Fd target, u32 flags)

@@ -368,7 +368,7 @@ public:
         // A missing target parks with the retained start until retry or cancellation.
         bool defer_create{};
         std::optional<fs::PathHandle> create_from{};
-        fs::notify::Alias alias{};
+        fs::notify::PathAlias alias{};
     };
 
     Result<Fd> openat_limited(
@@ -486,7 +486,7 @@ public:
         Fd dirfd,
         std::string_view path,
         fs::FinalComponent policy = fs::FinalComponent::follow,
-        fs::notify::Alias* alias = nullptr
+        fs::notify::PathAlias* alias = nullptr
     );
     Status link(std::string_view oldpath, std::string_view newpath);
     Status linkat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags = 0);

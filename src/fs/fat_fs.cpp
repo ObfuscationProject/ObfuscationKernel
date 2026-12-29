@@ -2038,6 +2038,7 @@ Status FatFileSystem::remove(
     change.victim = {this, reinterpret_cast<uptr>(&node)};
     change.directory = node.directory_;
     change.dead = !node.references_;
+    change.nameless = true;
     node.live_ = false;
     if (node.references_)
     {
@@ -2302,6 +2303,15 @@ Result<Node*> FatNode::create_child(std::string_view name, const InitialNodeAttr
 
 Result<Node*> FatNode::create_child_retained(std::string_view name, const InitialNodeAttributes& attributes)
 {
+    return create_child_checked(name, attributes, {});
+}
+
+Result<Node*> FatNode::create_child_checked(
+    std::string_view name,
+    const InitialNodeAttributes& attributes,
+    const ResolveContext& context
+)
+{
     if (!fs_)
     {
         return Status::not_found();
@@ -2330,6 +2340,11 @@ Result<Node*> FatNode::create_child_retained(std::string_view name, const Initia
     if (result)
     {
         ++static_cast<FatNode*>(result.value())->references_;
+        if (context.alias)
+        {
+            context.alias->self = {fs_, reinterpret_cast<uptr>(result.value())};
+            change.opener = context.alias;
+        }
         change.kind = notify::created;
         change.name = name;
         change.parent = {fs_, reinterpret_cast<uptr>(this)};
@@ -2450,14 +2465,23 @@ Result<PathString> FatNode::directory_path(const Node& root) const
     {
         return guard.status;
     }
-    if (&root != &fs_->nodes_[0] || !live_ || !directory_)
+    usize top = 0;
+    while (top < fs_->used_ && &root != &fs_->nodes_[top])
+    {
+        ++top;
+    }
+    if (top == fs_->used_ || !live_ || !directory_)
     {
         return Status::invalid_argument();
     }
     PathString out;
     auto index = static_cast<usize>(this - fs_->nodes_.data());
-    for (usize depth = 0; index; ++depth)
+    for (usize depth = 0; index != top; ++depth)
     {
+        if (!index)
+        {
+            return Status::not_found("directory is outside this root");
+        }
         if (depth == FatFileSystem::max_nodes)
         {
             return corrupt();
