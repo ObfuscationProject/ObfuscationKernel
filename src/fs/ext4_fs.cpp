@@ -90,6 +90,17 @@ Status corrupt()
     return Status::io_error("invalid ext4 metadata");
 }
 
+// A complete search with no match is successful until the gate holder
+// finishes any reclamation owed to concurrent last closes.
+Result<Node*> lookup_result(Result<Node*> result)
+{
+    if (result && !result.value())
+    {
+        return Status::not_found("ext4 directory entry not found");
+    }
+    return result;
+}
+
 bool power_of(u32 value, u32 base)
 {
     while (value > 1 && value % base == 0)
@@ -723,7 +734,7 @@ Result<Node*> Ext4Node::lookup_child(std::string_view name)
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return lookup_active(name, false, true); });
+    return lookup_result(fs_->operation(this, [&] { return lookup_active(name, false, true); }));
 }
 
 Result<Node*> Ext4Node::lookup_child_retained(std::string_view name)
@@ -736,7 +747,7 @@ Result<Node*> Ext4Node::lookup_child_retained(std::string_view name)
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return lookup_active(name, true, false); }, false, true);
+    return lookup_result(fs_->operation(this, [&] { return lookup_active(name, true, false); }, false, true));
 }
 
 template <typename Action>
@@ -1111,7 +1122,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
         batch_started_ns_ = clock_ns_ = 0;
         cache_memory_ = nullptr;
         std::array<std::byte, 1024> super{};
-        if (auto status = device.read_blocks(2, super); !status.ok())
+        if (auto status = io_status(device.read_blocks(2, super)); !status.ok())
         {
             return status;
         }
@@ -1205,7 +1216,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
         }
         if (writable)
         {
-            if (auto status = device.flush(); !status.ok())
+            if (auto status = io_status(device.flush()); !status.ok())
             {
                 return status;
             }
@@ -1814,7 +1825,7 @@ Result<u32> Ext4FileSystem::available_number(bool is_inode, u32 after) const
             return number;
         }
     }
-    return Status::no_memory("ext4 allocation exhausted");
+    return Status::no_space("ext4 allocation exhausted");
 }
 
 Result<u32> Ext4FileSystem::preflight_insert(const Inode& directory, std::string_view name, u32 after)
@@ -2209,7 +2220,7 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
 
 Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino, FileAttributes* times) const
 {
-    if (failed_ && (durable() || maintained()))
+    if (failed_)
     {
         return Status::io_error("ext4 is quarantined");
     }
@@ -2984,7 +2995,7 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
             return base + bit;
         }
     }
-    return Status::no_memory("ext4 allocation exhausted");
+    return Status::no_space("ext4 allocation exhausted");
 }
 
 Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
@@ -3124,7 +3135,24 @@ Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::directory_block(
             failed_ || report_.frozen || checkpoint_.phase != Phase::idle
                 || transaction_slot(physical.value()) < transaction_count_,
             [&] { return read_block(physical.value(), out); },
-            [&]() -> Status { return durable() ? verify_directory_block(ino, directory, logical, out) : Status{}; }
+            [&]() -> Status
+            {
+                if (durable())
+                {
+                    if (auto status = verify_directory_block(ino, directory, logical, out); !status)
+                    {
+                        return status;
+                    }
+                }
+                const bool indexed = r32(directory.data() + 32) & index_flag;
+                if (indexed && logical && ext4_detail::spanning_empty(out.data(), block_size_))
+                {
+                    return {};
+                }
+                const auto end = indexed && !logical ? block_size_ : directory_end();
+                return ext4_detail::valid_directory_records(out.data(), end, ino, inodes_, !logical)
+                           ? Status{} : io_status(corrupt());
+            }
         );
         !status)
     {
@@ -3166,12 +3194,12 @@ Result<Ext4FileSystem::Location> Ext4FileSystem::find(
         return Status::invalid_argument("not a directory");
     }
     const auto size = directory_size(directory);
-    if (size % block_size_)
+    if (!size || size % block_size_ || ((r32(directory.data() + 32) & index_flag) && !dir_index_))
     {
         return io_status(corrupt());
     }
     const bool indexed = durable() && (r32(directory.data() + 32) & index_flag);
-    const auto search = [&](u32 logical) -> Result<Location>
+    const auto search = [&](u32 logical, bool leaf = false) -> Result<Location>
     {
         // Keep the first gap while checking the rest for duplicates.
         Block scratch;
@@ -3184,6 +3212,10 @@ Result<Ext4FileSystem::Location> Ext4FileSystem::find(
         }
         if (info.value().skip)
         {
+            if (leaf && metadata_csum_)
+            {
+                return io_status(corrupt()); // The index selected an internal node as a leaf.
+            }
             return Status::not_found("ext4 directory entry not found");
         }
         Result<Location> found = Status::not_found("ext4 directory entry not found");
@@ -3231,43 +3263,42 @@ Result<Ext4FileSystem::Location> Ext4FileSystem::find(
         }
         return found;
     };
+    u32 searched_leaf = 0;
     if (indexed && name != "." && name != "..")
     {
-        // The hash selects a leaf; equal hashes may continue into the next ones.
-        // htree_leaf reports a following key only when it continues this hash.
+        // Several adjacent leaves can have the same continuation key.
+        // Searching again by that key would jump to the last equal one.
         u32 next_hash = 0;
-        for (u32 steps = 0; steps <= size / block_size_; ++steps)
+        auto leaf = htree_leaf(dir, directory, name, &next_hash);
+        if (!leaf)
         {
-            auto leaf = htree_leaf(dir, directory, name, &next_hash);
-            if (!leaf)
-            {
-                return leaf.status();
-            }
-            auto found = search(leaf.value());
-            if (found || found.status().code() != StatusCode::not_found)
-            {
-                return found;
-            }
-            if (!next_hash)
-            {
-                break;
-            }
+            return leaf.status();
         }
-        return Status::not_found("ext4 directory entry not found");
+        auto found = search(leaf.value(), true);
+        if (found || found.status().code() != StatusCode::not_found || !next_hash)
+        {
+            return found;
+        }
+        // Only a collision miss needs the slower enumeration walk.
+        searched_leaf = leaf.value();
     }
-    for (u32 logical = 0; logical < size / block_size_; ++logical)
+    for (u32 logical = searched_leaf ? 1 : 0; logical < size / block_size_; ++logical)
     {
+        if (searched_leaf && logical == searched_leaf)
+        {
+            continue;
+        }
         auto found = search(logical);
         if (found || found.status().code() != StatusCode::not_found)
         {
             return found;
         }
-        if (indexed)
+        if (indexed && !searched_leaf)
         {
             break; // '.' and '..' live in the htree root.
         }
     }
-    return Status::not_found("ext4 directory entry not found");
+    return name == "." || name == ".." ? io_status(corrupt()) : Status::not_found("ext4 directory entry not found");
 }
 
 Result<u32> Ext4FileSystem::child(u32 dir, const Inode& directory, std::string_view name) const
@@ -3470,7 +3501,7 @@ Status Ext4FileSystem::insert(
             offset += length;
         }
     }
-    return Status::no_memory("ext4 directory full");
+    return Status::no_space("ext4 directory full");
 }
 
 Status Ext4FileSystem::zero_tail(const Inode& node)
@@ -3901,7 +3932,7 @@ Result<Ext4Node*> Ext4FileSystem::node(u32 ino, std::string_view name, bool syst
     {
         if (node.phase_ != Ext4Node::Phase::linked)
         {
-            return Status::not_found("ext4 node is no longer linked");
+            return io_status(corrupt());
         }
         if (retained)
         {
@@ -4007,6 +4038,10 @@ Result<Metadata> Ext4Node::query_metadata_active() const
         return data.status();
     }
     auto metadata = fs_->metadata(data.value());
+    if ((!metadata.link_count && phase_ == Phase::linked) || (metadata.type == NodeType::symlink && !metadata.size))
+    {
+        return fs_->io_status(corrupt());
+    }
     metadata.provider = {ProviderType::ext4, !fs_->writable_};
     if (fs_->maintained())
     {
@@ -4347,7 +4382,8 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, Wr
             }
         }
     }
-    if (fs_->maintained() && !fs_->durable())
+    // Uncounted writes cannot report a partial prefix on capacity failure.
+    if (!fs_->durable() && (fs_->maintained() || !prefix))
     {
         if (auto status = fs_->preflight_write(node, offset, input.size()); !status)
         {
@@ -5018,6 +5054,10 @@ Result<Node*> Ext4Node::lookup_active(std::string_view name, bool retained, bool
     auto found = fs_->child(ino_, data.value(), name);
     if (!found)
     {
+        if (found.status().code() == StatusCode::not_found)
+        {
+            return static_cast<Node*>(nullptr);
+        }
         return found.status();
     }
     if (!found.value() || found.value() > fs_->inodes_)
@@ -5704,7 +5744,7 @@ Result<bool> Ext4FileSystem::empty_directory(u32 dir, const Inode& directory) co
         return Status::not_directory("node is not a directory");
     }
     const auto size = directory_size(directory);
-    if (size % block_size_)
+    if (!size || size % block_size_)
     {
         return io_status(corrupt());
     }
@@ -5743,7 +5783,7 @@ Result<bool> Ext4FileSystem::empty_directory(u32 dir, const Inode& directory) co
 Result<FixedString<name_capacity>> Ext4FileSystem::child_name(u32 dir, const Inode& directory, u32 ino) const
 {
     const auto size = directory_size(directory);
-    if ((r16(directory.data()) & mode_type_mask) != mode_directory || size % block_size_)
+    if ((r16(directory.data()) & mode_type_mask) != mode_directory || !size || size % block_size_)
     {
         return io_status(corrupt());
     }
@@ -5787,7 +5827,8 @@ Result<FixedString<name_capacity>> Ext4FileSystem::child_name(u32 dir, const Ino
             return result;
         }
     }
-    return Status::not_found("directory has no live parent entry");
+    // The caller checked the child's link count and '..' under this gate.
+    return io_status(corrupt());
 }
 
 Result<PathString> Ext4Node::directory_path_active(const Node& root) const
@@ -6650,7 +6691,7 @@ Result<DirectoryListing> Ext4Node::list_active(DirectoryReadIntent intent, usize
     Result<DirectoryListing> listing{std::in_place};
     auto& out = listing.value();
     const auto size = fs_->directory_size(data.value());
-    if (size % fs_->block_size_)
+    if (!size || size % fs_->block_size_)
     {
         return fs_->io_status(corrupt());
     }
