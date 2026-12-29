@@ -12,6 +12,7 @@
 #include "resource_drain.hpp"
 #include "ok/net/service_gate.hpp"
 // clang-format on
+#include "../fs/inotify.hpp"
 #include "../fs/path_metrics.hpp"
 #include "ok/audio/node.hpp"
 
@@ -497,6 +498,15 @@ bool SchedulerState::release_unless_last(u16 id)
 
 Status SchedulerState::release_description(u16 id)
 {
+    if (release_unless_last(id))
+    {
+        return {};
+    }
+    return release_slow(id);
+}
+
+[[gnu::noinline]] Status SchedulerState::release_slow(u16 id)
+{
     // A reference that is not the last one (a pin a free syscall drops) needs
     // only ofd_table; a last release runs its unlocked phase with no
     // scheduler lock: each provider, the PTY table, the socket path and the
@@ -504,6 +514,7 @@ Status SchedulerState::release_description(u16 id)
     // service gate (WP7a).
     // Locked phase: the reference, the endpoint counts and the slot.
     OpenFileDescription retired{};
+    std::optional<fs::notify::Batch> notices;
     bool last{}, collect{};
     u16 pipe = invalid_description, unix_write_pipe = invalid_description;
     // flock keys this release unlocked; their waiters are woken below.
@@ -548,7 +559,12 @@ Status SchedulerState::release_description(u16 id)
         {
             // Consume the exact external edge before a fallible provider callback.
             // A callback cannot resurrect this old OFD or erase a newly reused slot.
+            if (open->alias && open->alias->published)
+            {
+                fs::notify::closed_file(*open, notices);
+            }
             retired = *open;
+            retired.alias = nullptr;
             last = true;
             // Linux drops a released file from every epoll set and releases
             // its flock locks; its own epoll instance or eventfd goes too.
@@ -565,6 +581,7 @@ Status SchedulerState::release_description(u16 id)
             desktop_objects_.release(retired.desktop);
         }
     }
+    notices.reset();
     for (usize index = 0; index < unlocked; ++index)
     {
         wake_waiters(ThreadWaitReason::device_read, flock_wait_key(unlocked_keys[index]));
@@ -572,6 +589,10 @@ Status SchedulerState::release_description(u16 id)
     Status result = Status::success();
     if (last)
     {
+        if (retired.desktop.kind == DesktopKind::inotify)
+        {
+            fs::notify::release(retired.desktop);
+        }
         if (retired.process_job)
         {
             release_job_control(retired.process_job);
@@ -692,7 +713,9 @@ Status SchedulerState::release_description(u16 id)
         {
             return;
         }
+        announce_pipe(index, true);
         wake_waiters(ThreadWaitReason::pipe_read, index);
+        announce_pipe(index, false);
         wake_waiters(ThreadWaitReason::pipe_write, index);
         const auto released = finish_pipe_close(index);
         if (result && !released)
@@ -1051,6 +1074,7 @@ Status SchedulerState::install_reserved_descriptor(
     {
         return Status::denied("scheduler shutdown admission is closed");
     }
+    std::optional<fs::notify::Batch> notices;
     auto* slot = resources.files.entry(reserved.fd);
     if (!reserved || !slot)
     {
@@ -1080,6 +1104,11 @@ Status SchedulerState::install_reserved_descriptor(
         if (!slot->used && slot->reservation == reserved.token
             && (!open_description(description)->process_job || has_job_alias(resources.files, description)))
         {
+            auto* file = open_description(description);
+            if (file->alias && !file->alias->published)
+            {
+                fs::notify::opened_file(*file, notices);
+            }
             resources.files.assign(
                 reserved.fd,
                 FileDescriptor{
@@ -1414,7 +1443,9 @@ Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
+    announce_pipe(pipe, true);
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
+    announce_pipe(pipe, false);
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     return {};
 }
@@ -1435,6 +1466,11 @@ Status SchedulerState::finish_file_description(u16 id, const OpenFileDescription
     open->mount_id = file.mount_id;
     open->control = file.control;
     open->path = file.path;
+    if (file.alias)
+    {
+        open->alias = &descriptions_.alias(id);
+        *open->alias = *file.alias;
+    }
     return {};
 }
 
@@ -1514,6 +1550,7 @@ Result<usize> SchedulerState::pipe_size(u16 pipe, std::optional<u32> requested)
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
         buffer.capacity = capacity;
     }
+    announce_pipe(pipe, false);
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     return capacity;
 }
@@ -1896,6 +1933,7 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         detached = consume_unix_bytes_locked(pipe, count, record);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
+    announce_pipe(pipe, false);
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     if (detached.used)
     {
@@ -1973,6 +2011,7 @@ Result<usize> SchedulerState::write_pipe_fragment(
     }
     // A2: the data is visible under the pipe lock before the channel is woken,
     // and the wake is owed from there (spec 4.10).
+    announce_pipe(pipe, true);
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
     return count;
 }

@@ -223,19 +223,24 @@ inline constinit std::array<FreeCpu, max_cpus> free_cpus{};
 class FreeSyscallScope final
 {
 public:
-    FreeSyscallScope() noexcept
-        : cpu_(current_cpu())
+    explicit FreeSyscallScope(CpuId current = current_cpu(), usize count = max_cpus) noexcept
+        : cpu_(current)
+        , limit_(count < max_cpus ? count : max_cpus)
     {
         if (cpu_ >= max_cpus)
         {
             return;
         }
         spins_ = cpu_modes[cpu_].spins.load(std::memory_order_relaxed);
-        for (CpuId cpu = 0; cpu < max_cpus; ++cpu)
+        for (CpuId cpu = 0; cpu < limit_; ++cpu)
         {
+            if (cpu == cpu_)
+            {
+                continue;
+            }
             done_[cpu] = bkl_cpus[cpu].done.load(std::memory_order_relaxed)
                          + free_cpus[cpu].free_syscalls.load(std::memory_order_relaxed);
-            if (cpu != cpu_ && productive(cpu))
+            if (productive(cpu))
             {
                 ++others_;
             }
@@ -259,7 +264,7 @@ public:
         {
             uptr others = 0;
             bool moved = false;
-            for (CpuId cpu = 0; cpu < max_cpus; ++cpu)
+            for (CpuId cpu = 0; cpu < limit_; ++cpu)
             {
                 if (cpu == cpu_)
                 {
@@ -303,11 +308,11 @@ public:
     }
 
 private:
-    CpuId cpu_;
+    CpuId cpu_, limit_;
     bool retried_{};
     uptr spins_{};
     uptr others_{};
-    std::array<uptr, max_cpus> done_{};
+    std::array<uptr, max_cpus> done_;
 };
 
 namespace detail

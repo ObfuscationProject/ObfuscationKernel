@@ -694,19 +694,18 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
     return true;
 }
 
-u64 module_file_wait_key(const sched::OpenFileDescription& description)
+u64 module_file_wait_key(sched::ModuleFileHandle handle)
 {
-    return description.module_file ? fs::module_file_wait_key(description.module_file) : 0;
+    return handle ? fs::module_file_wait_key(handle) : 0;
 }
 
-bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description_id, u16& events)
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, sched::ModuleFileHandle handle, u16& events)
 {
-    const auto* description = kernel.scheduler().referenced_description(description_id);
-    if (!description || !description->module_file)
+    if (!handle)
     {
         return false;
     }
-    auto file = fs::kernel_module_files.acquire(description->module_file);
+    auto file = fs::kernel_module_files.acquire(handle);
     if (!file)
     {
         events = OK_POLLERR | OK_POLLHUP;

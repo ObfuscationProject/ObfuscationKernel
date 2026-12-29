@@ -12,6 +12,7 @@
 #include "resource_drain.hpp"
 #if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
 #include <cstdlib>
+#include "../fs/inotify.hpp"
 #endif
 #include "../smp/cpu_time.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
@@ -974,7 +975,7 @@ bool SchedulerState::may_queue(const ProcessSlot& slot, const ThreadControlBlock
     {
         return true;
     }
-    return !slot.block().job_.stopped && queue_admits_state(thread);
+    return !thread.vfork_child && !slot.block().job_.stopped && queue_admits_state(thread);
 }
 
 bool SchedulerState::affinity_admits(const ProcessControlBlock& process, smp::CpuId cpu) const
@@ -1759,7 +1760,7 @@ Status SchedulerState::mark_on_cpu(ProcessId pid, ThreadId tid, smp::CpuId cpu)
     {
         return Status::busy("CPU already runs another thread");
     }
-    if (thread->state != ProcessState::runnable || process->state() == ProcessState::zombie
+    if (thread->vfork_child || thread->state != ProcessState::runnable || process->state() == ProcessState::zombie
         || process->state() == ProcessState::exited || process->job_.stopped || !thread_admits(*process, *thread, cpu)
         || (in_table(*process) && task_slot(*process).flagged(RunFlag::frozen)))
     {
@@ -2178,7 +2179,7 @@ Result<ThreadId> SchedulerState::pick_next_thread(ProcessControlBlock& process, 
     for (usize offset = 0; offset < count; ++offset)
     {
         auto& thread = process.thread_slot((start + offset) % count);
-        if (thread.slot_state != ThreadSlotState::live || !thread_admits(process, thread, cpu))
+        if (thread.slot_state != ThreadSlotState::live || thread.vfork_child || !thread_admits(process, thread, cpu))
         {
             continue;
         }
@@ -2213,7 +2214,8 @@ Result<ProcessId> SchedulerState::dispatch_selected(smp::CpuId cpu, Result<Proce
     {
         const auto* thread = find_thread(next.value(), requested);
         const auto* owner = find(next.value());
-        if (!thread || !owner || !thread_admits(*owner, *thread, cpu) || thread_running_on_other_cpu(*thread, cpu)
+        if (!thread || !owner || thread->vfork_child || !thread_admits(*owner, *thread, cpu)
+            || thread_running_on_other_cpu(*thread, cpu)
             || (thread->state != ProcessState::runnable
                 && !(
                     thread->state == ProcessState::running && requested == previous_tid && next.value() == previous_pid
@@ -2656,6 +2658,25 @@ void SchedulerState::release_block(u16 index, ProcessControlBlock* block)
 #if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
 SchedulerState::~SchedulerState()
 {
+    // Hosted fixtures can discard a scheduler with live files.
+    descriptions_.visit(
+        [](const OpenFileDescription& file)
+        {
+            if (file.alias)
+            {
+                const fs::notify::Lock::Guard hold(fs::notify::lock);
+                auto& slot = fs::notify::aliases[file.slot_id];
+                if (slot.alias.load() == file.alias)
+                {
+                    slot.alias.store(nullptr);
+                }
+            }
+            if (file.desktop.kind == DesktopKind::inotify)
+            {
+                fs::notify::release(file.desktop);
+            }
+        }
+    );
     for (auto* ring : pipe_rings_)
     {
         if (ring)
@@ -2980,8 +3001,13 @@ Result<JobStatus> SchedulerState::job_status(ProcessId pid, i32 fd)
 
 JobStatus SchedulerState::job_status(const OpenFileDescription& pinned) const
 {
+    return job_status(pinned.process_job);
+}
+
+JobStatus SchedulerState::job_status(JobId job) const
+{
     const TableHold table{task_table_};
-    return process_jobs_.status(pinned.process_job);
+    return process_jobs_.status(job);
 }
 
 void SchedulerState::close_job_control(JobId id)
@@ -3317,6 +3343,18 @@ Status SchedulerState::publish_fork(ProcessId parent, ProcessId child, const Pin
             if (source->flagged(RunFlag::pending_exit) || source->transition == GroupTransition::exit)
             {
                 return Status::interrupted("fork parent has a pending exit");
+            }
+            const auto& resources = process->resources();
+            if (resources.vfork_claimer && !resources.vfork_memory)
+            {
+                // Arm before publication. A failed publication rolls back through release_vfork.
+                auto* caller = find_thread(parent, resources.vfork_claimer);
+                if (!caller || caller->vfork_child)
+                {
+                    return Status::fault("missing vfork caller");
+                }
+                forget_queued_locked(*source, *caller);
+                caller->vfork_child = static_cast<u32>(child);
             }
         }
         const auto inherited = source->block().process_job_;
@@ -3682,6 +3720,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         thread.wait_registration.cancel();
         request_wait_review(review_owners);
         thread.console_wait_epoch = 0;
+        thread.vfork_child = 0;
         thread.wait_reason = ThreadWaitReason::none;
         thread.wait_key = 0;
         thread.probe = false;

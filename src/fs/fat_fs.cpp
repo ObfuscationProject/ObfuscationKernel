@@ -1,5 +1,7 @@
 #include "ok/fs/fat_fs.hpp"
 
+#include "inotify.hpp"
+
 namespace ok::fs
 {
 namespace
@@ -1972,7 +1974,13 @@ Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, cons
     return static_cast<Node*>(&node);
 }
 
-Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_directory, RemovalCheck* check)
+Status FatFileSystem::remove(
+    FatNode& parent,
+    std::string_view name,
+    bool is_directory,
+    RemovalCheck* check,
+    notify::Change& change
+)
 {
     if (name == "." || name == "..")
     {
@@ -2024,6 +2032,12 @@ Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_dir
             return st;
         }
     }
+    change.kind = notify::deleted;
+    change.name = node.name_.view();
+    change.parent = {this, reinterpret_cast<uptr>(&parent)};
+    change.victim = {this, reinterpret_cast<uptr>(&node)};
+    change.directory = node.directory_;
+    change.dead = !node.references_;
     node.live_ = false;
     if (node.references_)
     {
@@ -2149,6 +2163,7 @@ Status FatNode::retain()
 
 Status FatNode::release()
 {
+    std::optional<notify::Batch> batch;
     if (!fs_)
     {
         return Status::not_found();
@@ -2163,6 +2178,11 @@ Status FatNode::release()
         return Status::invalid_argument();
     }
     --references_;
+    if (!references_ && !live_ && notify::watches.load(std::memory_order_acquire))
+    {
+        const notify::Lock::Guard hold(notify::lock);
+        batch.emplace().emit({fs_, reinterpret_cast<uptr>(this)}, notify::delete_self);
+    }
     if (!references_ && !live_ && first_)
     {
         return fs_->reclaim_orphan(*this);
@@ -2251,6 +2271,7 @@ Result<Node*> FatNode::create_child(std::string_view name, const InitialNodeAttr
     {
         return Status::busy("FAT operation already active");
     }
+    notify::Change change;
     const NameCommit commit;
     if (!commit.status)
     {
@@ -2270,6 +2291,11 @@ Result<Node*> FatNode::create_child(std::string_view name, const InitialNodeAttr
     if (result)
     {
         static_cast<FatNode*>(result.value())->exposed_ = true;
+        change.kind = notify::created;
+        change.name = name;
+        change.parent = {fs_, reinterpret_cast<uptr>(this)};
+        change.directory = attributes.type == NodeType::directory;
+        change.commit();
     }
     return result;
 }
@@ -2284,6 +2310,7 @@ Result<Node*> FatNode::create_child_retained(std::string_view name, const Initia
     {
         return Status::busy("FAT operation already active");
     }
+    notify::Change change;
     const NameCommit commit;
     if (!commit.status)
     {
@@ -2303,6 +2330,11 @@ Result<Node*> FatNode::create_child_retained(std::string_view name, const Initia
     if (result)
     {
         ++static_cast<FatNode*>(result.value())->references_;
+        change.kind = notify::created;
+        change.name = name;
+        change.parent = {fs_, reinterpret_cast<uptr>(this)};
+        change.directory = attributes.type == NodeType::directory;
+        change.commit();
     }
     return result;
 }
@@ -2328,6 +2360,7 @@ Status FatNode::remove_checked(std::string_view name, bool directory, const Reso
     {
         return Status::busy("FAT operation already active");
     }
+    notify::Change change;
     const NameCommit commit;
     if (!commit.status)
     {
@@ -2339,7 +2372,11 @@ Status FatNode::remove_checked(std::string_view name, bool directory, const Reso
         return guard.status;
     }
     const auto before = fs_->write_sequence_;
-    auto result = fs_->remove(*this, name, directory, check);
+    auto result = fs_->remove(*this, name, directory, check, change);
+    if (result && !(check && check->changed))
+    {
+        change.commit();
+    }
     if (!result && fs_->write_sequence_ != before)
     {
         fs_->failed_ = true;

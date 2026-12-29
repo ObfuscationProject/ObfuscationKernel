@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../fs/inotify.hpp"
 #include "../../fs/split_sync.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -359,15 +360,42 @@ inline void publish_write(sched::SchedulerState& scheduler, Request& request)
         const sched::DescriptionPositionGuard position(scheduler.position_lock(open));
         open->offset = sync.offset + sync.accepted;
     }
+    if (sync.accepted)
+    {
+        fs::notify::io(*scheduler.open_description(request.description), fs::notify::modify);
+    }
     request.progress.done += sync.accepted;
 }
 
 inline void release(sched::SchedulerState& scheduler, Request& request)
 {
     unwatch(request);
-    if (request.sync.mount && !request.sync.retry && request.sync.poll(true) && request.sync.length)
+    if (request.sync.mount && !request.sync.retry && request.sync.poll(true))
     {
-        publish_write(scheduler, request);
+        if (request.sync.length)
+        {
+            publish_write(scheduler, request);
+        }
+        else if (request.sync.mutation)
+        {
+            // A cancelled opener can still have committed the truncate.
+            if (request.truncation.node)
+            {
+                fs::notify::report(request.truncation.alias, fs::notify::modify);
+            }
+            else if (request.description != sched::invalid_description)
+            {
+                auto& file = *scheduler.open_description(request.description);
+                if (request.truncation.slot && file.alias)
+                {
+                    fs::notify::report(*file.alias, fs::notify::modify);
+                }
+                else
+                {
+                    fs::notify::io(file, fs::notify::modify);
+                }
+            }
+        }
     }
     if (request.source != sched::invalid_description)
     {
@@ -627,6 +655,10 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         if (!sync.retry && (call.kind == Kind::truncate || call.kind == Kind::ftruncate))
         {
             // The mount completed the shrink. Only descriptor publication remains.
+            if (call.kind == Kind::ftruncate)
+            {
+                fs::notify::io(*scheduler.open_description(request.description), fs::notify::modify);
+            }
             const auto result =
                 call.kind == Kind::truncate ? kernel.posix().publish_truncate(pending) : Result<posix::Fd>{0};
             release(scheduler, request);

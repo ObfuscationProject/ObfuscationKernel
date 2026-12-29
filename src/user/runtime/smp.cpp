@@ -144,11 +144,10 @@ bool any_step_active()
 }
 
 #if defined(OK_PC_USER_TIMER)
-static void prepare_user_timer(Kernel& kernel)
+static void prepare_user_timer(Kernel& kernel, smp::CpuId cpu)
 {
     using arch::x86::Shot;
     auto& scheduler = kernel.scheduler();
-    const auto cpu = smp::current_cpu();
     auto& timer = arch::x86::pc_timer();
     timer.managed = true;
     if (timer.retained.live && smp::return_work[cpu].try_user())
@@ -174,7 +173,7 @@ static void prepare_user_timer(Kernel& kernel)
     {
         shot.limit = Shot::slice;
     }
-    arch::x86::pc_timer().user = shot;
+    timer.user = shot;
 }
 #endif
 
@@ -243,7 +242,7 @@ Result<hw::Trap> enter_unlocked(
         OK_RETURN_POINT(account);
 #endif
 #if defined(OK_PC_USER_TIMER)
-        prepare_user_timer(*runtime_kernel);
+        prepare_user_timer(*runtime_kernel, cpu);
 #endif
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(space);
@@ -273,7 +272,7 @@ Result<hw::Trap> enter_unlocked(
         smp::return_work[cpu].leave_user();
 #endif
         if (!held && trap
-            && repeat_immediate(*runtime_kernel, slot, frame, trap.value(), view, lease, pid, tid, last_trap))
+            && repeat_immediate(*runtime_kernel, slot, frame, trap.value(), view, lease, pid, tid, last_trap, cpu))
         {
             continue;
         }

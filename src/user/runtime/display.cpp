@@ -572,7 +572,11 @@ bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description_i
     {
         return false;
     }
-    const auto node = description->node->display_node();
+    return display_poll_events(pid, description->node->display_node(), requested, events);
+}
+
+bool display_poll_events(sched::ProcessId pid, fs::DisplayNode node, u16 requested, u16& events)
+{
     if (node.kind == fs::DisplayNodeKind::none)
     {
         return false;

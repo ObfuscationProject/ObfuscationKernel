@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 
 SOURCES = ("tests/host/ext4_mounted_rename_tests.cpp", "src/fs/vfs.cpp", "src/fs/ext4_recovery.cpp",
+           "src/memory/memory.cpp",
            "tests/host/ext4_realtime_model.cpp")
 
 

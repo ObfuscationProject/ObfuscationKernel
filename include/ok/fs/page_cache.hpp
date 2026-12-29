@@ -24,16 +24,17 @@ struct PageCacheAccounting
 // on: it never reads or writes the backing store itself. A page is created
 // zeroed and not uptodate; the filesystem fills it and marks it uptodate, a
 // writer marks it dirty, write-back walks next_dirty() and marks it clean.
-// Pinned pages are never evicted, truncated or released. Single serialized
-// caller, like the allocators it uses.
-class FilePageCache final : private NonCopyable
+// Pinned pages are never evicted, truncated or released. A concurrent
+// provider holds off reclaim while it uses a cache. Serialized models
+// must pin an entry to keep it across another allocation.
+class FilePageCache final : private memory::FrameAllocator::Cache
 {
 public:
     FilePageCache() = default;
     ~FilePageCache();
 
     // Binds the allocators; the page account limits the cache's frames.
-    Status bind(memory::MemoryManager& memory, memory::ChargeAccount& pages);
+    Status bind(memory::MemoryManager& memory, memory::ChargeAccount& pages, const bool* provider_busy = nullptr);
 
     [[nodiscard]] bool bound() const
     {

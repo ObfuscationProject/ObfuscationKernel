@@ -452,13 +452,13 @@ void idle_deadlines(Kernel& kernel, Link& extension)
     mock::now = kernel.network_deadline() - 1;
     CHECK(udp.close(socket.value()) && udp.changes_pending());
     smp::return_work[0].begin();
-    native::ReturnBudget changed{mock::now, ~u64{0}};
+    native::ReturnBudget changed{mock::now, ~u64{0}, smp::current_cpu(), 1, mock::now};
     expect(!changed.available(kernel, owner, owner.leader()));
     CHECK(native::notify_udp_receives(kernel));
     smp::return_work[0].begin();
-    native::ReturnBudget turn{mock::now, ~u64{0}};
+    native::ReturnBudget turn{mock::now, ~u64{0}, smp::current_cpu(), 1, mock::now};
     expect(turn.available(kernel, owner, owner.leader()));
-    ++mock::now;
+    turn.sample = ++mock::now;
     expect(!turn.available(kernel, owner, owner.leader()));
     retire(kernel, group);
     CHECK(kernel.poll_network());
@@ -506,7 +506,7 @@ void driven_backlog(Kernel& kernel, Link& extension)
     const auto retry = kernel.network_deadline();
     expect(kernel.transmit_backlog().pending == 1 && retry > mock::now && retry <= mock::now + 10'000'000);
     smp::return_work[0].begin();
-    native::ReturnBudget stalled{mock::now, ~u64{0}};
+    native::ReturnBudget stalled{mock::now, ~u64{0}, smp::current_cpu(), 1, mock::now};
     expect(stalled.available(kernel, owner, owner.leader()));
     expect(stalled.deadline == retry);
 
@@ -515,7 +515,7 @@ void driven_backlog(Kernel& kernel, Link& extension)
     expect(extension.reaps == 3 && extension.receives == 2 && !kernel.transmit_backlog().pending);
     expect(kernel.network_deadline() == ~u64{0});
     smp::return_work[0].begin();
-    native::ReturnBudget drained{mock::now, ~u64{0}};
+    native::ReturnBudget drained{mock::now, ~u64{0}, smp::current_cpu(), 1, mock::now};
     expect(drained.available(kernel, owner, owner.leader()));
     retire(kernel, group);
 }

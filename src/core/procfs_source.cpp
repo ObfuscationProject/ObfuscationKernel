@@ -158,7 +158,7 @@ bool describe(void* context, u64 pid, fs::ProcProcess& out)
                 }
                 if (!lender)
                 {
-                    return false;
+                    return true;
                 }
             }
         }
@@ -168,17 +168,17 @@ bool describe(void* context, u64 pid, fs::ProcProcess& out)
             return true;
         }
     }
-    // Never nest mm gates. The loan may have ended since the snapshot.
+    // Never nest mm gates. Keep the child snapshot without counts if the loan ended.
     const auto owner = scheduler.pin(lender);
     if (!owner)
     {
-        return false;
+        return true;
     }
     const sched::AddressSpaceGate::Hold mm{owner->resources().mm};
     const auto& live = owner->resources().native_space;
     if (live.root != borrowed.root || live.slot != borrowed.slot || live.generation != borrowed.generation)
     {
-        return false;
+        return true;
     }
     count_pages(owner->resources(), out);
     return true;

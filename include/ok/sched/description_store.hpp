@@ -13,13 +13,15 @@ using DescriptionPositionLock = smp::RankedSpinLock<smp::LockRank::ofd_position>
 class DescriptionStore final : private NonCopyable
 {
     static constexpr u16 none = invalid_description;
-    static constexpr usize width = 8;
+    static constexpr usize width = 4;
+    static constexpr u32 all_free = (1u << width) - 1;
     static constexpr usize ordinary = max_open_descriptions - system_open_descriptions;
     static_assert(ordinary % width == 0 && system_open_descriptions % width == 0 && max_open_descriptions < none);
 
     struct Page
     {
         std::array<OpenFileDescription, width> records{};
+        std::array<fs::notify::Alias, width> aliases{};
         std::array<DescriptionPositionLock, width> positions{};
         std::array<u32, width> owners{};
         std::array<u16, width> provider_next{};
@@ -28,7 +30,7 @@ class DescriptionStore final : private NonCopyable
         u32 marked{};
         FilePages* pool{};
         u16 previous{none}, next{none};
-        u32 free{0xff};
+        u32 free{all_free};
     };
 
     struct List
@@ -79,7 +81,7 @@ public:
     {
         providers_.fill(none);
         pages_[0] = &boot_;
-        boot_.free = 0xf8;
+        boot_.free = all_free & ~7u;
         for (u16 i = 1; i < pages_.size(); ++i)
         {
             next_[i] = (i + 1u == ordinary / width || i + 1u == pages_.size()) ? none : i + 1;
@@ -278,6 +280,11 @@ public:
         return id;
     }
 
+    auto& alias(u16 id)
+    {
+        return pages_[id / width]->aliases[id % width];
+    }
+
     auto& watches(u16 id)
     {
         return pages_[id / width]->watches[id % width];
@@ -317,7 +324,7 @@ public:
             list.partial = index;
         }
         page.free |= 1u << (id % width);
-        if (page.free == 0xff && id < ordinary)
+        if (page.free == all_free && id < ordinary)
         {
             unlink(list, page);
             pages_[index] = nullptr;

@@ -796,23 +796,24 @@ void check_demand_ranges()
     auto touch = [&] { return native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()); };
     CHECK(!touch());
     CHECK(native::native_mprotect(r, at, step, 3));
-    // A separate allocator user can consume physical RAM after admission.
+    // Even an unrelated owner exhausting RAM cannot take deferred backing.
     static std::array<memory::PhysicalFrame, native::hosted_page_count> held;
     usize n = 0;
     while (auto frame = native::native_frames.allocate())
     {
         held[n++] = frame.value();
     }
-    CHECK(n && !touch() && native::runtime_failure && pool.reserved_count() == count);
+    CHECK(n && native::native_frames.free_frames() == count && !pool.reserve_user(1));
+    mock::fail_update = true;
+    CHECK(!touch() && !mock::page(r.native_space, at));
+    CHECK(pool.user_count() == 2 && pool.reserved_count() == count && !native::native_frames.allocate());
+    mock::fail_update = false;
+    CHECK(touch() && !touch());
+    CHECK(!native::native_frames.allocate() && native::runtime_failure);
     while (n)
     {
         CHECK(native::native_frames.release(held[--n]));
     }
-    mock::fail_update = true;
-    CHECK(!touch() && !mock::page(r.native_space, at));
-    CHECK(pool.user_count() == 2 && pool.reserved_count() == count);
-    mock::fail_update = false;
-    CHECK(touch() && !touch());
     CHECK(mock::changed == native::fault_batch && pool.user_count() == 2 + native::fault_batch);
     auto* bytes = reinterpret_cast<const u8*>(mock::page(r.native_space, at)->physical_address);
     for (usize i = 0; i < step; ++i)
@@ -2657,6 +2658,15 @@ void check_copy_on_write_fork()
 
     // The child's write copies; the shared and read-only pages do not resolve.
     std::array<ForkOwner, 2> owners{{{&parent}, {&child}}};
+    const auto spare = native::page_pool.user_capacity_count() - native::page_pool.charged();
+    CHECK(native::page_pool.reserve_user(spare));
+    CHECK(
+        native::resolve_owner_write(owners, child.native_space, private_page.value(), native::page_pool).status().code()
+        == StatusCode::no_memory
+    );
+    CHECK(child_record->copy_on_write && child_record->physical_address == parent_record->physical_address);
+    CHECK(native::page_pool.reference_count(child_record->physical_address) == 2);
+    CHECK(native::page_pool.cancel_user(spare));
     auto resolved =
         native::resolve_owner_write(owners, child.native_space, private_page.value() + 9, native::page_pool);
     CHECK(resolved && resolved.value() && mock::used_frames() == frames + 1);

@@ -142,11 +142,15 @@ Status run_storage_housekeeping(u64 now_ns)
 
 FilePageCache::~FilePageCache()
 {
+    if (entries_)
+    {
+        memory_->frames().unregister_cache(*this);
+    }
     // Best effort: pinned or dirty pages stay owned rather than freed under a user.
     static_cast<void>(clear());
 }
 
-Status FilePageCache::bind(memory::MemoryManager& memory, memory::ChargeAccount& pages)
+Status FilePageCache::bind(memory::MemoryManager& memory, memory::ChargeAccount& pages, const bool* provider_busy)
 {
     if (memory_ != nullptr)
     {
@@ -158,6 +162,12 @@ Status FilePageCache::bind(memory::MemoryManager& memory, memory::ChargeAccount&
     }
     memory_ = &memory;
     pages_ = &pages;
+    busy = provider_busy;
+    evict = [](Cache& cache) -> usize
+    {
+        auto result = static_cast<FilePageCache&>(cache).evict_clean();
+        return result ? result.value() : 0;
+    };
     return Status::success();
 }
 
@@ -230,6 +240,10 @@ Status FilePageCache::grow(memory::AllocationContext context)
             return status;
         }
     }
+    if (!entries_)
+    {
+        memory_->frames().register_cache(*this);
+    }
     entries_ = entries;
     capacity_ = capacity;
     return Status::success();
@@ -249,11 +263,8 @@ Result<memory::PhysicalFrame> FilePageCache::obtain(u64 index, memory::Allocatio
         }
     }
     auto& frames = memory_->frames();
-    if (context != memory::AllocationContext::atomic && frames.free_frames() <= memory_->objects().reserve_frames())
-    {
-        return Status::no_memory("frame reserve is held for atomic allocations");
-    }
-    auto frame = frames.allocate(*pages_);
+    const auto reserve = context == memory::AllocationContext::atomic ? 0 : memory_->objects().reserve_frames();
+    auto frame = frames.allocate(*pages_, reserve);
     if (!frame)
     {
         return frame.status();
@@ -394,21 +405,25 @@ Result<usize> FilePageCache::evict_clean()
     {
         return Status::not_initialized("page cache is not bound");
     }
-    usize evicted = 0;
-    for (usize at = count_; at-- != 0;)
+    // Compact once. Reclaim can run under an allocator's lock.
+    usize retained = 0;
+    Status status{};
+    for (usize at = 0; at < count_; ++at)
     {
         const auto* descriptor = memory_->frames().descriptor(entries_[at].frame);
-        if (!descriptor || descriptor->pins || (descriptor->flags & dirty_flag))
+        if (status && descriptor && !descriptor->pins && !(descriptor->flags & dirty_flag))
         {
-            continue;
+            status = memory_->frames().release(entries_[at].frame, *pages_);
+            if (status)
+            {
+                continue;
+            }
         }
-        if (auto status = remove_at(at); !status.ok())
-        {
-            return status;
-        }
-        ++evicted;
+        entries_[retained++] = entries_[at];
     }
-    return evicted;
+    const usize evicted = count_ - retained;
+    count_ = retained;
+    return status ? Result<usize>{evicted} : Result<usize>{status};
 }
 
 Status FilePageCache::truncate(u64 first)
@@ -462,6 +477,7 @@ Status FilePageCache::clear()
         {
             return status;
         }
+        memory_->frames().unregister_cache(*this);
         entries_ = nullptr;
         capacity_ = 0;
     }

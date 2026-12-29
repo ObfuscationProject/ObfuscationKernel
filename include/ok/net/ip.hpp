@@ -562,6 +562,9 @@ inline Result<usize> build_tcp(
     {
         return Status::invalid_argument("TCP input aliases output");
     }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(cleared, ip + header);
+#endif
     Family::header(output, source, destination, protocol_tcp, length - ip, ttl, identification);
     bulk::fill(output.data() + ip, 0, header);
     be16(output, ip, fields.source_port);

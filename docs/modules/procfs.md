@@ -30,8 +30,11 @@ without a terminating NUL. Following it preserves the remaining path.
 The kernel's own records (idle, drivers, modules) are listed in state I,
 as idle kernel threads without memory; `ps` shows their names in brackets.
 Fields the kernel has no value for are zero (page faults, the
-controlling terminal). `VmSize` and `VmRSS` are equal, since native mappings
-are eager; a page shared after a fork counts in both processes.
+controlling terminal). `VmSize` includes deferred pages. `VmRSS` counts
+resident mappings, including a shared page in each process that maps it.
+For a vfork borrower the reader releases the child's mm gate before
+checking the lender's root, slot and generation. If the loan ends between
+holds, that read keeps the child's identity and reports zero page counts.
 
 `/proc/stat` reports `btime` in whole Unix seconds. The kernel samples
 realtime and uptime together and subtracts uptime before rounding down.

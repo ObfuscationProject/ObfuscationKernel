@@ -32,6 +32,9 @@ i64 desktop_epoll_wait(
     EpollOutput layout,
     bool& complete
 );
+i64 inotify_init(Kernel& kernel, u32 uid, bool big, bool close_on_exec, bool nonblocking);
+i64 inotify_watch(Kernel& kernel, i32 fd, uptr path, u32 mask, bool remove);
+usize inotify_bytes(u16 slot, u32 generation);
 i64 desktop_eventfd(
     Kernel& kernel,
     sched::ProcessId pid,

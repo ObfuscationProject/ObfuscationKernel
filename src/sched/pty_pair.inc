@@ -174,8 +174,13 @@ Result<private_pty::Readiness> SchedulerState::pty_description_readiness(u16 id)
     {
         return Status::bad_descriptor("description is not a retained raw PTY");
     }
+    return pty_readiness(open->pty_endpoint);
+}
+
+Result<private_pty::Readiness> SchedulerState::pty_readiness(private_pty::Handle endpoint) const
+{
     const TtyLock::Guard tty(tty_lock_);
-    return pty_transport_.readiness(open->pty_endpoint);
+    return pty_transport_.readiness(endpoint);
 }
 
 void SchedulerState::owe_pty(OwedWakeBatch& owed, private_pty::Handle endpoint, u8 wakes)

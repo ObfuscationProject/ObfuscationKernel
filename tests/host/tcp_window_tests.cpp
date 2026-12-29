@@ -808,6 +808,71 @@ void memory_reclaim()
     CHECK(table.local_reserved({left.address, static_cast<u16>(left.port + 1)}).value());
 }
 
+// A direct exchange may not put bytes behind credit whose ring was returned.
+void local_restore()
+{
+    CountedStorage storage;
+    Table table{{99}};
+    CHECK(table.attach_storage(storage));
+    constexpr IpAddress address{127, 0, 0, 1};
+    auto source = [](Endpoint, Endpoint) -> Result<u32> { return iss; };
+    u64 now = 1;
+    const auto pump = [&] { CHECK(table.loopback(now, source)); };
+    const auto listener = table.listen({address, 8000}, 1, 42);
+    const auto sender = table.connect({address, 8001}, {address, 8000}, irs, now, 42);
+    CHECK(listener && sender);
+    pump();
+    const auto accepted = table.accept(listener.value());
+    CHECK(accepted);
+    const auto receiver = accepted.value();
+    const auto state = [&] { return table.state(receiver).value().transport; };
+    const auto data = pattern(Table::send_bytes);
+    std::array<std::byte, 2 * Table::send_bytes> output{};
+    const auto exchange = [&]
+    {
+        CHECK(table.write(sender.value(), data).value() == data.size());
+        // Slow start may need several rounds.
+        for (usize got = 0, round = 0; got < data.size(); ++round)
+        {
+            CHECK(round < 8);
+            pump();
+            const auto part = table.read(receiver, std::span{output}.subspan(got));
+            got += part ? part.value() : 0;
+        }
+        CHECK(std::equal(data.begin(), data.end(), output.begin()));
+        pump();
+    };
+    for (usize i = 0; i < 64 && state().receive_capacity < 65536; ++i)
+    {
+        ++now;
+        exchange();
+    }
+    const auto grown = state().receive_capacity;
+    CHECK(grown >= 65536);
+    // Use restarts the idle period of both ends.
+    for (usize i = 0; i < 3; ++i)
+    {
+        now += Table::buffer_idle_ms / 2;
+        exchange();
+        CHECK(state().receive_capacity >= grown);
+    }
+    table.take_changed([](Handle) {});
+    CHECK(table.next_deadline() == now + Table::buffer_idle_ms);
+    now += Table::buffer_idle_ms;
+    CHECK(table.tick(now));
+    CHECK(state().receive_capacity == Table::receive_bytes);
+    // Two sends exceed the small ring, but not the credit offered before.
+    for (usize i = 0; i < 2; ++i)
+    {
+        CHECK(table.write(sender.value(), data).value() == data.size());
+        pump();
+    }
+    CHECK(state().receive_buffered == 2 * data.size() && state().receive_capacity >= 2 * data.size());
+    CHECK(table.read(receiver, output).value() == output.size());
+    CHECK(std::equal(data.begin(), data.end(), output.begin()));
+    CHECK(std::equal(data.begin(), data.end(), output.begin() + data.size()));
+}
+
 void wrapped_copy()
 {
     Connection<600, 600, 536> c;
@@ -2127,6 +2192,7 @@ int main()
     minimum_mss();
     half_open();
     idle_buffers();
+    local_restore();
     time_wait_reader();
     growth_reserve();
     memory_reclaim();

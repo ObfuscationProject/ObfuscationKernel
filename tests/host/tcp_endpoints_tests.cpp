@@ -1,5 +1,6 @@
 #include <ok/net/tcp_executor.hpp>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -123,6 +124,70 @@ Handle establish(T& table, Iss& iss, u32 own = 100, u32 other = 200, u64 start =
 }
 
 using Small = EndpointTable<4, 2, 2, 32, 32, 16>;
+
+void independent_deadlines()
+{
+    EndpointTable<6, 2, 2, 128, 128, 16> table{{21}};
+    Iss iss;
+    const auto drain = [&] { return table.take_changed([](Handle) {}); };
+    const auto first = table.connect(local, peer, 100, 1).value();
+    drain();
+    check(table.next_deadline(20) == 20, "only Ethernet work waits for transmit credit");
+    take(table, 1);
+    const auto early = table.state(first).value().transport.retransmit_deadline;
+    const auto second = table.connect({local.address, 32002}, peer, 200, 2).value();
+    take(table, 2);
+    const auto late = table.state(second).value().transport.retransmit_deadline;
+    drain();
+    check(early && early < late && table.next_deadline(~u64{0}) == early, "earliest of two independent timers");
+    constexpr Endpoint server{{127, 0, 0, 1}, 8000};
+    const auto listener = table.listen(server, 1).value();
+    const auto client = table.connect({server.address, 8001}, server, 300, 3).value();
+    drain();
+    check(table.next_deadline(~u64{0}) == 0, "local output bypasses blocked Ethernet");
+    check(bool(table.loopback(3, iss)), "local handshake next to Ethernet");
+    const auto child = table.accept(listener).value();
+    drain();
+    std::array<std::byte, 16> payload{};
+    payload.back() = std::byte{71};
+    check(table.write(client, payload).value() == payload.size() && bool(table.loopback(4, iss)), "local full MSS");
+    const auto sent = table.state(client).value().transport;
+    check(
+        !sent.flight && sent.send_next == sent.send_unacknowledged && !sent.send_buffered,
+        "full MSS acknowledged within the same local pass"
+    );
+    check(drain() == 2 && table.next_deadline() == early, "no delayed ACK or local retry obscures Ethernet timer");
+    std::array<std::byte, 16> received{};
+    check(table.read(child, received).value() == payload.size() && payload == received, "local stream integrity");
+    for (usize n = 0; n < 10; ++n)
+    {
+        payload[0] = std::byte{static_cast<u8>(n)};
+        check(
+            table.write(client, Bytes{payload}.first(15)).value() == 15 && bool(table.loopback(4, iss)),
+            "local segment across ring wrap"
+        );
+        check(
+            !table.state(client).value().transport.flight && table.read(child, received).value() == 15
+                && std::equal(payload.begin(), payload.begin() + 15, received.begin()),
+            "wrapped data acknowledged in order"
+        );
+    }
+    check(
+        bool(table.loopback(4, iss)) && bool(table.abort(first, 5)) && bool(table.release(first, 5)),
+        "remove minimum"
+    );
+    drain();
+    check(table.next_deadline() == late, "removal exposes next timer");
+    const auto replacement = table.connect(local, peer, 400, 6).value();
+    check(replacement != first && !table.state(first), "reused slot has a fresh generation");
+    take(table, 6);
+    drain();
+    check(bool(table.tick(early)) && table.next_deadline() == late, "old generation cannot expire new timer");
+    check(bool(table.tick(late)), "expire one retry");
+    auto retry = take(table, late);
+    check(retry.parsed().fields.sequence == 200, "only remaining due SYN retransmits");
+    none(table, late);
+}
 
 void handle_and_packet_lifecycle()
 {
@@ -680,6 +745,7 @@ void ownership_stress()
 
 int main()
 {
+    independent_deadlines();
     handle_and_packet_lifecycle();
     passive_queues();
     listener_close_selected_child();

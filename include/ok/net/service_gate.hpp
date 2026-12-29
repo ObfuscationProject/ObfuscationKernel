@@ -81,6 +81,13 @@ public:
         return service_gate.owned_by_current_cpu();
     }
 
+    // The caller delivered all local edges under the gate and did not
+    // advance a deadline. Never clear a post already made by another source.
+    void settled() noexcept
+    {
+        access_ = Access::inspect;
+    }
+
     ~ServiceScope()
     {
         if (entered_)

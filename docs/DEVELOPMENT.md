@@ -36,20 +36,21 @@ a supplied physical memory map. Reservations override usable RAM declarations.
 
 `FrameAllocator` metadata (range table, free bitmap, one `PageDescriptor` per
 frame) is sized from the supplied map and lives in caller-owned storage; at boot
-it is carved from discovered RAM. It has no blocking, reclaim or interrupt/SMP
-synchronization; calls require a single serialized boot/model context.
+it is carved from discovered RAM. The frame lock protects physical ownership
+and outstanding user promises. Pressure can reclaim clean, unpinned file
+pages outside that lock without issuing I/O.
 `ChargeAccount` charges are per owner with an explicit limit; a charge failure
 is distinct from exhaustion. Ownership handles carry the allocator identity and
 a generation; callers must retire all mappings, references and I/O pins before
 release. Bookkeeping does not prove those external lifetimes have ended. The
 allocator must outlive its handles and cannot be copied or moved.
-Reinitialization requires all frames to be released.
+Reinitialization requires all frames and promises to be released.
 
 Boot RAM and reservations are discovered on every profile and the frame
 metadata is carved from them. `SlabAllocator` is the kernel object allocator
 under this contract: owned by the `MemoryManager`, charged per page and per
 owner, with `boot`/`kernel`/`atomic` contexts and an atomic frame reserve, and
-returning empty pages to the frame allocator. Still required: blocking and
+returning empty pages to the frame allocator. Further work includes blocking
 reclaim, an OOM policy beyond fallible failure, and synchronized
 reference/TLB/DMA retirement for IRQ and SMP callers.
 
