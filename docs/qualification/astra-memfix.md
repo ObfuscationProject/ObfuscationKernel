@@ -19,8 +19,10 @@ cases a second CPU needs the address-space gate to release a busy cache.
 Both mmap and a private write fault must give up the gate and retry.
 For vfork with a busy sibling the model checks a 32 MiB private promise
 and an 8 MiB untouched shared mapping. It checks the borrowing retry,
-unchanged page counts, thaw after exec and timeout recovery when the
-sibling stays on its CPU.
+unchanged page counts and thaw after exec. A sibling that stays on its
+CPU forces a bounded refusal for the private promise. With one untouched
+shared page the timeout instead produces a copy with the same physical
+backing. A stop during the wait leaves no child and releases the freeze.
 
 The sample holds eight two-thread images, each with a cold 4 MiB
 anonymous mapping.

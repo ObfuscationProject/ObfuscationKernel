@@ -1736,13 +1736,6 @@ private:
             {
                 return false;
             }
-            if constexpr (dynamic)
-            {
-                if (slot.core->honored_ > slot.core->rx_.size() - slot.core->rx_size_)
-                {
-                    return false; // Ordinary ingress restores the ring behind the advertised credit first.
-                }
-            }
             const auto& core = *slot.core;
             return core.state_ == State::established && core.next_token_ != never && !core.write_shutdown_
                    && !core.reset_pending_ && !core.pending_syn_ && !core.rtx_.active && !core.recovery_
@@ -1758,7 +1751,7 @@ private:
         typename Core::Plan data{};
         if (rx.tx_size_ || tx.peer_ != rx.local_ || rx.peer_ != tx.local_ || tx.snd_nxt_ != rx.rcv_nxt_
             || rx.snd_nxt_ != tx.rcv_nxt_ || !tx.send_next(data) || data.kind != Core::Kind::data || data.offset
-            || data.payload > rx.acceptable_window())
+            || data.payload > rx.acceptable_window() || data.payload > rx.rx_.size() - rx.rx_size_)
         {
             return false;
         }
@@ -1778,7 +1771,7 @@ private:
             {
                 return status;
             }
-            // Credit beyond a dynamic ring was excluded above.
+            // Only a payload that fits can bypass ordinary restoration.
             auto result = to.ingress(
                 from.local_.address,
                 to.local_.address,
@@ -1984,6 +1977,7 @@ private:
         }
         // One extra entry covers a replacement before orphan eviction.
         free->uid = uid;
+        free->idle_growth = false;
         return *free;
     }
 
@@ -2125,7 +2119,7 @@ private:
     requires dynamic
     {
         const auto& core = *slot.core;
-        const auto update = [now](u64& at, bool empty)
+        const auto update = [now, &slot](u64& at, bool empty)
         {
             if (!empty)
             {
@@ -2134,6 +2128,7 @@ private:
             else if (!at)
             {
                 at = deadline(now, buffer_idle_ms);
+                slot.owner->idle_growth = true;
             }
         };
         update(slot.trim_send, !core.tx_size_ && !slot.sizes.send && core.tx_.size() > SendBytes);
@@ -2252,7 +2247,7 @@ private:
     }
 
     template <class Attempt>
-    Status with_reclaim(u32 uid, usize bytes, Attempt attempt, const ConnectionSlot* restoring = nullptr)
+    Status with_reclaim(u32 uid, usize bytes, Attempt attempt, ConnectionSlot* restoring = nullptr)
     requires dynamic
     {
         auto result = attempt();
@@ -2260,15 +2255,36 @@ private:
         {
             return result;
         }
+        bool local_growth = false;
+        if (restoring)
+        {
+            auto& owner = *restoring->owner;
+            local_growth = bytes > buffers_.growth_room(owner.bytes, owner.growth);
+            // Always try the allocation. Repeat the sweep only after a pause or a newly idle sibling.
+            if (now_ < restoring->retry_receive && !owner.idle_growth)
+            {
+                return result;
+            }
+            restoring->retry_receive = deadline(now_, 1000);
+        }
         bool shrunk = false;
         for (usize i = 0; i < Connections; ++i)
         {
+#ifdef OK_NET_POINT
+            OK_NET_POINT(scans, 1);
+#endif
             auto& slot = connections_[i];
-            if (&slot != restoring && slot.used && (slot.trim_send || slot.trim_receive) && !selected(i))
+            if (&slot != restoring && slot.used && (!local_growth || slot.uid == uid)
+                && (slot.trim_send || slot.trim_receive) && !selected(i))
             {
                 shrunk |= trim(slot, now_, true);
                 schedule(i);
             }
+        }
+        if (restoring)
+        {
+            // A failed trim rearmed its own deadline during the sweep.
+            restoring->owner->idle_growth = false;
         }
         if (shrunk)
         {

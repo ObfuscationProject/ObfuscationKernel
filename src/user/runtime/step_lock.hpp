@@ -107,7 +107,7 @@ private:
 };
 
 // One CPU's turn at the housekeeping sweeps (spec 4.10): the kernel lock
-// first (`wait` for CPU 0 or an accounting review), then the
+// first (`wait` for CPU 0), then the
 // try-only housekeeping token, so the token's holder always holds the lock
 // and one CPU at a time sweeps. False when either is busy: the sweeps are
 // skipped and CPU 0's next pass runs them.

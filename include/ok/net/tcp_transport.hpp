@@ -592,7 +592,7 @@ private:
     void request_window_update()
     {
         if (!eof_ && state_ != State::closed && window() > advertised_
-            && (!can_delay_ack() || window() >= advertised_ + (rx_.size() + 1) / 2))
+            && (backed_window_ || !can_delay_ack() || window() >= advertised_ + (rx_.size() + 1) / 2))
         {
             pending_ack_ = true;
         }
@@ -877,6 +877,8 @@ private:
             const usize needed = rx_size_ + min(end, acceptable_window());
             if (needed > rx_.size() && !ensure(needed))
             {
+                // Stop offering unbacked space, but still accept the old flight.
+                backed_window_ = true;
                 pending_ack_ = true;
                 if (after(f.sequence, rcv_nxt_) || rx_size_ == rx_.size())
                 {
@@ -1171,6 +1173,10 @@ private:
             {
                 honored_ = advertised_;
             }
+            if (backed_window_ && honored_ <= rx_.size() - rx_size_)
+            {
+                backed_window_ = false;
+            }
         }
         if (sent.kind == Kind::probe)
         {
@@ -1449,7 +1455,7 @@ private:
         // Keep the right edge fixed until the receiver can offer a useful increment.
         const usize free = rx_.size() - rx_size_;
         const usize threshold = min(local_mss_, (rx_.size() + 1) / 2);
-        const auto credit = free >= honored_ + threshold ? free : honored_;
+        const auto credit = backed_window_ || free >= honored_ + threshold ? free : honored_;
         const auto units = min(credit >> receive_shift_, 65535);
         return static_cast<u32>(units) << receive_shift_;
     }
@@ -2294,7 +2300,7 @@ private:
         route_ = {};
         advertised_ = honored_ = 0;
         score_.clear();
-        scaled_ = sack_ = sack_recovery_ = false;
+        scaled_ = sack_ = sack_recovery_ = backed_window_ = false;
         peer_shift_ = receive_shift_ = 0;
         max_window_ = 65535;
         receive_consumed_ = 0;
@@ -2349,7 +2355,7 @@ private:
     std::optional<u32> correction_{};
     u32 advertised_{}, honored_{}, max_window_{65535};
     u8 offer_shift_{local_shift}, receive_shift_{}, peer_shift_{};
-    bool scaled_{}, sack_{}, sack_recovery_{};
+    bool scaled_{}, sack_{}, sack_recovery_{}, backed_window_{};
     Scoreboard score_{};
     u64 receive_consumed_{};
     u64 rtt_sent_at_{}, ack_deadline_{};

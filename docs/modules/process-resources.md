@@ -30,9 +30,16 @@ a deferred shared anonymous page, the kernel rolls back the embryo and
 retries once as a borrower. It freezes the group before kicking siblings
 so a preempted sibling cannot run again during the wait. The caller drops
 the kernel and signal locks and serves interrupts for up to 50 ms, with
-an iteration bound for a stopped clock. A timeout thaws the group and
-returns EAGAIN. The retry preserves the requested child stack and leaves
-untouched shared mappings cold.
+an iteration bound for a stopped clock. After retaking the locks the
+caller checks again for a decided stop or a queued default stop. A stop
+thaws the group and discards the unpublished child, leaving the call
+incomplete. The retry preserves the requested child stack.
+
+A successful loan leaves untouched shared mappings cold. A timeout
+thaws the group. If a shortage forced the retry, it returns EAGAIN.
+If the retry was to avoid populating shared pages, the caller makes
+one final copy with common backing for those pages. That copy can still
+fail with ENOMEM.
 
 A copied vfork child parks only its caller and has a separate address
 space. Writes to private memory, including a stack variable used by a C

@@ -983,9 +983,15 @@ bool private_timer_call(
 
 bool private_timer_review_pending()
 {
-    const auto* current = runtime_kernel ? runtime_kernel->scheduler().cpu_slot(smp::current_cpu()).process : nullptr;
-    return review_pending.load(std::memory_order_acquire)
-           || (current && cpu_armed[current->process_slot()].load(std::memory_order_acquire));
+    const auto cpu = smp::current_cpu();
+    const auto* current = runtime_kernel ? runtime_kernel->scheduler().cpu_slot(cpu).process : nullptr;
+    return (!cpu && review_pending.load(std::memory_order_acquire))
+           || (current && private_timer_armed(current->process_slot()));
+}
+
+bool private_timer_armed(usize slot)
+{
+    return cpu_armed[slot].load(std::memory_order_acquire);
 }
 
 u64 private_timer_cpu_deadline(Kernel& kernel)
@@ -1016,18 +1022,26 @@ u64 private_timer_cpu_deadline(Kernel& kernel)
     return next;
 }
 
-// Housekeeping runs after put_prev has folded the last slice into process time.
+// put_prev has folded the last slice into process time. Only CPU 0 owns deferred reviews.
 void private_timer_accounted(usize slot, sched::ProcessId pid)
 {
-    if (cpu_armed[slot].load(std::memory_order_acquire))
+    const SignalHold hold;
+    auto& timers = process_timers[slot];
+    if (!cpu_armed[slot].load(std::memory_order_relaxed) || timers.pid != pid)
     {
-        const SignalHold hold;
-        if (cpu_armed[slot].load(std::memory_order_relaxed) && process_timers[slot].pid == pid)
+        return;
+    }
+    timers.accounted = true;
+    if (smp::current_cpu() && smp::kernel_lock.owned_by_current_cpu() && runtime_kernel)
+    {
+        if (const auto now = arch::monotonic_nanoseconds())
         {
-            process_timers[slot].accounted = true;
-            request_timer_review(slot, true);
+            request_timer_review(slot, false);
+            static_cast<void>(service_timers(*runtime_kernel, timers, now.value()));
+            return;
         }
     }
+    request_timer_review(slot, true);
 }
 
 void private_timer_unignore(sched::ProcessId pid, u32 signal)
@@ -1135,12 +1149,15 @@ void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slo
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     sched::TaskBits<sched::max_processes> pending;
-    for (auto slot : timer_reviews.indices())
+    if (!smp::current_cpu())
     {
-        pending.set(slot, true);
-        timer_reviews.set(slot, false);
+        for (auto slot : timer_reviews.indices())
+        {
+            pending.set(slot, true);
+            timer_reviews.set(slot, false);
+        }
+        review_pending.store(false, std::memory_order_release);
     }
-    review_pending.store(false, std::memory_order_release);
     if (const auto* current = kernel.scheduler().cpu_slot(smp::current_cpu()).process;
         current && cpu_armed[current->process_slot()].load(std::memory_order_acquire))
     {

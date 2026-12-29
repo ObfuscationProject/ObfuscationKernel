@@ -1,3 +1,6 @@
+#include "net_cost.hpp"
+
+// The counters must be visible when the transport templates are defined.
 #include <ok/net/tcp_endpoints.hpp>
 #include "tcp_test_storage.hpp"
 
@@ -774,7 +777,16 @@ void partial_restore()
     CHECK(storage.calls - calls <= 11);
     CHECK(state().receive_capacity == storage.largest && state().out_of_order == 1000);
     CHECK(push(65535, 1).dropped && state().out_of_order == 1000);
-    CHECK(transmit(table).fields.acknowledgment == seq + 1000);
+    const auto limited = transmit(table).fields;
+    CHECK(limited.acknowledgment == seq + 1000 && limited.window == (storage.largest - 1000) / 16);
+    std::vector<std::byte> output(data.size());
+    for (usize offset : {0u, 64u})
+    {
+        CHECK(table.read(h, std::span{output}.subspan(offset, 64)).value() == 64);
+        const auto update = transmit(table).fields;
+        CHECK(update.acknowledgment == seq + 1000 && update.window == limited.window + (offset + 64) / 16);
+    }
+    // The smaller advertisement cannot disqualify data sent against the old window.
     storage.largest = buffer_limit;
     CHECK(!push(65535, 1).dropped);
     for (u32 at = 1000; at < 65535; at += 1000)
@@ -784,8 +796,30 @@ void partial_restore()
             CHECK(!push(at, std::min(1000u, 65535 - at)).dropped);
         }
     }
-    std::vector<std::byte> output(data.size());
-    CHECK(table.read(h, output).value() == data.size() && output == data);
+    CHECK(table.read(h, std::span{output}.subspan(128)).value() == data.size() - 128 && output == data);
+}
+
+// Unread data keeps this user's growth busy across a pressure sweep.
+Handle active_download(Table& table, u16 port, u32 uid)
+{
+    const auto active = download(table, port, buffer_limit, uid);
+    const auto seq = table.state(active).value().transport.receive_next;
+    const auto data = pattern(1);
+    Packet p;
+    p.length = build_tcp(
+                   p.bytes,
+                   right.address.ipv4(),
+                   left.address.ipv4(),
+                   1,
+                   64,
+                   {right.port, port, seq, iss + 1, tcp_ack, 60000},
+                   {},
+                   data
+    )
+                   .value();
+    CHECK(!deliver(table, p).dropped);
+    CHECK(transmit(table).fields.acknowledgment == seq + 1);
+    return active;
 }
 
 void growth_owners()
@@ -799,30 +833,18 @@ void growth_owners()
     CHECK(table.state(first).value().transport.receive_capacity == Table::receive_bytes);
     CHECK(table.state(second).value().transport.receive_capacity == Table::receive_bytes);
     const auto third = download(table, left.port + 2, buffer_limit, 9);
-    const auto active = download(table, left.port + 3, buffer_limit);
+    const auto active = active_download(table, left.port + 3, 7);
     const auto state = [&] { return table.state(first).value().transport; };
     const auto data = pattern(1);
     const u32 seq = state().receive_next;
     // A busy receiver of the same UID leaves just 16 KiB of growth.
-    Packet p;
-    const auto other = table.state(active).value().transport.receive_next;
-    p.length = build_tcp(
-                   p.bytes,
-                   right.address.ipv4(),
-                   left.address.ipv4(),
-                   1,
-                   64,
-                   {right.port, left.port + 3, other, iss + 1, tcp_ack, 60000},
-                   {},
-                   data
-    )
-                   .value();
-    CHECK(!deliver(table, p).dropped);
-    CHECK(transmit(table).fields.acknowledgment == other + 1);
     const auto far = peer({0, 0, seq + 32768, iss + 1, tcp_ack, 60000}, data);
     CHECK(deliver(table, far).dropped && !state().out_of_order);
     CHECK(transmit(table).fields.acknowledgment == seq);
-    CHECK(table.state(third).value().transport.receive_capacity == Table::receive_bytes);
+    CHECK(table.state(third).value().transport.receive_capacity == buffer_limit);
+    net_cost::counts.scans = 0;
+    CHECK(deliver(table, far).dropped && net_cost::counts.scans < Table::connection_slots);
+    CHECK(transmit(table).fields.acknowledgment == seq);
     CHECK(!deliver(table, peer({0, 0, seq + 32767, iss + 1, tcp_ack, 60000}, data)).dropped);
     CHECK(state().out_of_order == 1 && state().receive_capacity == 32768);
     CHECK(!table.set_buffer(first, false, 32768));
@@ -906,8 +928,8 @@ void memory_reclaim()
     CHECK(table.local_reserved({left.address, static_cast<u16>(left.port + 1)}).value());
 }
 
-// A direct exchange may not put bytes behind credit whose ring was returned.
-void local_restore()
+// Only the part of the old window still backed can take the direct path.
+void local_restore(std::optional<u64> pause = {})
 {
     CountedStorage storage;
     Table table{{99}};
@@ -940,13 +962,13 @@ void local_restore()
         CHECK(std::equal(data.begin(), data.end(), output.begin()));
         pump();
     };
-    for (usize i = 0; i < 64 && state().receive_capacity < 65536; ++i)
+    for (usize i = 0; i < 64 && state().receive_capacity < 131072; ++i)
     {
         ++now;
         exchange();
     }
     const auto grown = state().receive_capacity;
-    CHECK(grown >= 65536);
+    CHECK(grown >= 131072);
     // Use restarts the idle period of both ends.
     for (usize i = 0; i < 3; ++i)
     {
@@ -959,6 +981,47 @@ void local_restore()
     now += Table::buffer_idle_ms;
     CHECK(table.tick(now));
     CHECK(state().receive_capacity == Table::receive_bytes);
+    if (pause)
+    {
+        active_download(table, left.port, 42);
+        const auto response = pattern(200000);
+        const auto resume = now + *pause;
+        usize sent{}, got{};
+        while (got < response.size())
+        {
+            CHECK(now < resume + 100 && table.tick(now));
+            if (sent < response.size())
+            {
+                auto n = table.write(sender.value(), Bytes{response}.subspan(sent));
+                sent += n ? n.value() : 0;
+            }
+            pump();
+            CHECK(table.state(sender.value()).value().transport.state == State::established);
+            if (*pause && now == resume)
+            {
+                CHECK(!state().receive_window && !table.state(sender.value()).value().transport.peer_window);
+            }
+            if (now >= resume)
+            {
+                while (state().receive_buffered)
+                {
+                    const auto n = table.read(receiver, std::span{output}.first(4096));
+                    CHECK(n && n.value() && got + n.value() <= response.size());
+                    CHECK(std::equal(output.begin(), output.begin() + n.value(), response.begin() + got));
+                    got += n.value();
+                }
+            }
+            pump();
+            now += now < resume ? std::min<u64>(resume - now, 100) : 1;
+        }
+        return;
+    }
+    const auto small = Bytes{data}.first(100);
+    net_cost::counts.pairs = 0;
+    CHECK(table.write(sender.value(), small).value() == small.size());
+    pump();
+    CHECK(net_cost::counts.pairs == 1 && table.read(receiver, output).value() == small.size());
+    pump();
     // Two sends exceed the small ring, but not the credit offered before.
     const auto offered = [&] { return table.state(sender.value()).value().transport.congestion_window; };
     const auto window = offered();
@@ -2298,6 +2361,9 @@ int main()
     growth_owners();
     idle_buffers();
     local_restore();
+    local_restore(0);
+    local_restore(1000);
+    local_restore(200000);
     time_wait_reader();
     growth_reserve();
     memory_reclaim();

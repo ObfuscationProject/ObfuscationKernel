@@ -2474,7 +2474,7 @@ void service_job_signals(Kernel& kernel)
 // Housekeeping (spec 4.10): pending process work and the global
 // wait tables, run by one CPU at a time (the try-only housekeeping token)
 // under the kernel lock, which their tables still need. CPU 0 runs them on
-// every pass. A secondary waits only for timer work with no wake deadline.
+// every pass. A secondary only tries for due deadlines or job work.
 bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
 {
     auto& scheduler = kernel.scheduler();
@@ -2484,15 +2484,11 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         const SignalHold signals;
         scheduler.expire_wait_deadlines(now);
     }
-    bool wait = cpu == 0;
-#if defined(OK_STEP_SIGNALS)
-    wait = wait || private_timer_review_pending();
-#endif
-    if (!wait && scheduler.earliest_deadline() > now && !scheduler.job_work_pending())
+    if (cpu && scheduler.earliest_deadline() > now && !scheduler.job_work_pending())
     {
         return true;
     }
-    const HousekeepingTurn turn{lock, wait};
+    const HousekeepingTurn turn{lock, cpu == 0};
     if (!turn)
     {
         return true;
@@ -4686,7 +4682,14 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
         retained.end();
         static_cast<void>(kernel.posix().activate(0));
 #if defined(OK_STEP_SIGNALS)
-        private_timer_accounted(timer_slot, chosen.pid);
+        if (private_timer_armed(timer_slot))
+        {
+            if (cpu && !signal_gate.owned_by_current_cpu())
+            {
+                static_cast<void>(lock.try_take());
+            }
+            private_timer_accounted(timer_slot, chosen.pid);
+        }
 #endif
     };
     if (resume_needs_lock(kernel, *picked, *process, *running) && lock.take_for(chosen.pid))

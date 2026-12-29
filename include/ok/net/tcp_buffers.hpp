@@ -67,6 +67,7 @@ private:
 struct BufferOwner
 {
     u32 uid{};
+    bool idle_growth{};
     memory::ChargeAccount bytes{4 * buffer_limit};
     memory::ChargeAccount growth{buffer_limit};
 };
@@ -88,15 +89,16 @@ public:
         return bytes > total_.limit() - total_.used();
     }
 
+    static usize growth_room(const memory::ChargeAccount& base, const memory::ChargeAccount& extra)
+    {
+        const usize free = base.limit() - base.used();
+        const usize limit = free < extra.limit() ? free : extra.limit();
+        return limit > extra.used() ? limit - extra.used() : 0;
+    }
+
     usize growth_room(const BufferOwner& owner) const
     {
-        const auto room = [](const auto& base, const auto& extra)
-        {
-            const usize free = base.limit() - base.used();
-            const usize limit = free < extra.limit() ? free : extra.limit();
-            return limit > extra.used() ? limit - extra.used() : 0;
-        };
-        const auto local = room(owner.bytes, owner.growth), global = room(total_, growth_);
+        const auto local = growth_room(owner.bytes, owner.growth), global = growth_room(total_, growth_);
         return local < global ? local : global;
     }
 

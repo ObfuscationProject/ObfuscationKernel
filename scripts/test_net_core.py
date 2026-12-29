@@ -35,7 +35,7 @@ TESTS = ('net_ip_tests', 'net_neighbour_route_tests', 'net_interface_tests', 'tc
 # Kernel sources a hosted test links besides its own file.
 SOURCES = {'net_udp_tests': ('src/net/native_udp.cpp',), 'net_interface_config_tests': ('src/net/native_udp.cpp',)}
 # Kernel headers outside include/ a hosted test reads (copied, not compiled).
-HEADERS = ('tests/host/tcp_test_storage.hpp', 'src/user/tcp_socketcall.hpp', 'src/user/tcp_timeout.hpp', 'src/user/tcp_transfer.hpp')
+HEADERS = ('tests/host/net_cost.hpp', 'tests/host/tcp_test_storage.hpp', 'src/user/tcp_socketcall.hpp', 'src/user/tcp_timeout.hpp', 'src/user/tcp_transfer.hpp')
 sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 def main():

@@ -65,9 +65,18 @@ up its oldest eligible FIN-WAIT-2 orphan. The model checks that a failed
 restore leaves the far edge of the previous offer unacknowledged and a
 retransmission completes the original stream. Additional cases cover
 allocation-free data and FIN, partial restoration with a retained hole,
-reuse of idle growth charges and competition between UIDs. TIME-WAIT still answers
-duplicate FINs after returning the rings. An open reader can drain the
-bytes preceding FIN.
+reuse of idle growth charges and competition between UIDs. A UID blocked
+by its own growth cap leaves another UID's idle ring intact. The test
+counts visits on a repeat refusal and direct loopback transfers after trim.
+
+With another connection holding the same UID's growth budget, the
+loopback model verifies 200,000 bytes with an immediate reader and after
+pauses of one and 200 seconds. It checks zero-window persist and allows
+less than 100 ms of model time to finish after reads resume. Separate
+packet checks verify updates on two successive 64-byte reads and delivery
+of bytes sent under the previous offer. TIME-WAIT still answers duplicate
+FINs after returning the rings. An open reader can drain the bytes
+preceding FIN.
 
 ### Transport checks
 
