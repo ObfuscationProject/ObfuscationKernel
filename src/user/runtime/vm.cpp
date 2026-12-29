@@ -681,7 +681,13 @@ auto retry_after_reclaim(sched::ProcessResources& caller, auto attempt)
     return result;
 }
 
-Result<bool> fault_once(sched::ProcessResources& caller, const hw::Trap& trap, u32 translations, bool* file)
+Result<bool> fault_once(
+    sched::ProcessResources& caller,
+    const hw::Trap& trap,
+    u32 translations,
+    bool* file,
+    bool pinned = false
+)
 {
     auto& resources = caller.vm();
     if (!smp::check_class_wait(__func__))
@@ -702,11 +708,35 @@ Result<bool> fault_once(sched::ProcessResources& caller, const hw::Trap& trap, u
 #ifdef OK_MEMORY_PRESSURE
     if (resources.unfunded == address)
     {
+        if (pinned)
+        {
+            return false;
+        }
         resources.unfunded = 0;
     }
 #endif
     const auto index = record_at(pages, address);
     const auto* page = index < pages.size() && pages[index].virtual_address == address ? &pages[index] : nullptr;
+    if (pinned)
+    {
+        // Only an ordinary private data access can finish in the backend.
+        // Leave stack growth, revocation, sampling and providers to dispatch.
+        if (!page || page->attribute || page->shm || page->image || page->aged || page->sampled_access)
+        {
+            return false;
+        }
+        // The inherited initial stack predates mmap. Its COW token
+        // goes through the same private-frame inspection as anonymous data.
+        const bool write =
+            trap.error_code == 7 && !page->deferred && page->copy_on_write && page->flags == hw::page_read;
+        const bool missing = page->private_anonymous && (trap.error_code == 4 || trap.error_code == 6)
+                             && (page->deferred & ~7) == Mapping::demand_zero && (page->deferred & hw::page_read)
+                             && (trap.error_code == 4 || (page->deferred & hw::page_write));
+        if (!write && !missing)
+        {
+            return false;
+        }
+    }
     // Module areas never overlap native records. Revocation needs the provider
     // gate before mm, so drop mm and revalidate there.
     if (file && (!page || (page->shm & shm_revoked)))
@@ -781,7 +811,7 @@ Result<bool> fault_once(sched::ProcessResources& caller, const hw::Trap& trap, u
     // or still withheld while another thread resolved it. Holding mm, that
     // writer is done; the access repeats if the page is accessible now. (A fault the change did not cause faults again,
     // and with no further change it is not resumed twice.)
-    if (resources.mm.translation_sequence.load(std::memory_order_relaxed) == translations)
+    if (pinned || resources.mm.translation_sequence.load(std::memory_order_relaxed) == translations)
     {
         return false;
     }
@@ -4219,6 +4249,74 @@ i64 sysv_detach(sched::ProcessResources& caller, uptr address)
     }
     return 0;
 }
+
+#if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
+// The backend closed the user window and spilled FP. Only the pinned
+// caller can change this directory's membership. File faults, reclaim,
+// stack expansion and a refused update need the regular fault path.
+bool RepeatContext::repeat_private_fault(const hw::Trap& trap)
+{
+    auto& resources = slot.process->resources();
+    if (resources.vfork_memory)
+    {
+        return false;
+    }
+    auto result = fault_once(resources, trap, 0, nullptr, true);
+    // A fatal retirement failure may follow a committed remap. Leave
+    // through the outer capture without trying to resolve that fault again.
+    return !runtime_failure || (result && result.value());
+}
+
+// No fixed replacement, module callback or device access on a pinned
+// return. Keep all admission, charging and publication in the VM calls.
+std::optional<i64> RepeatContext::repeat_mapping(lu::Operation op)
+{
+    using O = lu::Operation;
+    auto& process = *slot.process;
+    auto& resources = process.resources();
+    const auto a = hw::syscall(frame).arguments;
+    if (resources.vfork_memory || !a[1] || a[1] > small_reservation * hw::page_size || a[1] % hw::page_size)
+    {
+        return {};
+    }
+    if (op == O::mmap)
+    {
+        const auto flags = linux_bootstrap::mmap_flags<lu::configured_native_profile()>(a[3]);
+        if (a[0] || a[5] || flags != (posix::map_PRIVATE | posix::map_ANONYMOUS))
+        {
+            return {};
+        }
+        const bool privileged = !process.credential_word(sched::ProcessControlBlock::CredentialWord::euid);
+        auto mapped = native_mmap(resources, 0, a[1], a[2], flags, ~uptr{0}, 0, nullptr, 0, {}, true, {}, privileged);
+        return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
+    }
+    if (!valid_native_range(a[0], a[1]) || (op == O::mprotect && a[2] != 1 && a[2] != 3))
+    {
+        return {};
+    }
+    {
+        const sched::AddressSpaceGate::Hold hold(resources.mm);
+        const auto& pages = resources.native_pages;
+        const auto first = record_at(pages, a[0]);
+        const usize count = a[1] / hw::page_size;
+        if (count > pages.size() - first)
+        {
+            return {};
+        }
+        for (usize i = 0; i < count; ++i)
+        {
+            const auto& page = pages[first + i];
+            const bool anonymous = page.private_anonymous && !page.shm;
+            const bool named = op == O::munmap && count == 1 && page.shm == (shm_named | shm_shared);
+            if (page.virtual_address != a[0] + i * hw::page_size || (!anonymous && !named) || page.image)
+            {
+                return {};
+            }
+        }
+    }
+    return error(op == O::munmap ? native_munmap(resources, a[0], a[1]) : native_mprotect(resources, a[0], a[1], a[2]));
+}
+#endif
 
 Status native_munmap(sched::ProcessResources& caller, uptr address, usize length)
 {

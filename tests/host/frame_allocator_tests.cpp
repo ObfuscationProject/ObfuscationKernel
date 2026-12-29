@@ -208,6 +208,20 @@ void local_frame_reuse()
     memory::FrameAllocator frames;
     const memory::MemoryRegion region{0x100000, count * 4096, memory::RegionType::usable};
     CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    {
+        memory::ChargeAccount account;
+        CHECK(account.set_limit(32));
+        frames.run_charges = frames.run_ranges = 0;
+        const auto run = frames.allocate_contiguous(20, account, 4096);
+        CHECK(run && frames.run_charges == 1 && account.used() == 20 && frames.free_frames() == count - 20);
+        for (usize i = 0; i < 20; ++i)
+        {
+            auto token = frames.handle_at(run.value().index + i);
+            CHECK(token && token.value().generation == run.value().generation + i);
+        }
+        CHECK(frames.release_contiguous(run.value(), 20, account) && frames.run_ranges == 1);
+        CHECK(!account.used() && frames.free_frames() == count && !frames.live(run.value()));
+    }
     std::array<memory::PhysicalFrame, 8> old{};
     for (auto& frame : old)
     {

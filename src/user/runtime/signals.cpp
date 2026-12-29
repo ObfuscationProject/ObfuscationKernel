@@ -1016,6 +1016,27 @@ PrivateSignalQueue* private_signal_queue(const sched::ThreadControlBlock& thread
     return &queue;
 }
 
+Status retire_signal_stack(sched::ThreadControlBlock& thread)
+{
+    if (!thread.entry_stack.pool)
+    {
+        return validate_entry_stack(entry_stacks, thread);
+    }
+    const auto lease = thread.entry_stack;
+    auto status = entry_stacks.release_with(
+        lease,
+        {thread.owner, thread.tid},
+        &thread.kernel_stack_top,
+        [&] { private_signal_thread_retire(thread.owner, thread.tid, lease); }
+    );
+    if (status)
+    {
+        thread.entry_stack = {};
+        thread.kernel_stack_top = 0;
+    }
+    return status;
+}
+
 void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, memory::KernelEntryStackHandle lease)
 {
     const SignalHold hold;
@@ -1041,7 +1062,7 @@ struct SignalDequeue
 {
     PrivateSignalView& queue;
     sched::ProcessId pid;
-    const sched::PendingSignalInfo* fault{};
+    const sched::PendingSignalInfo* immediate{};
 
     struct Delivery
     {
@@ -1057,10 +1078,10 @@ struct SignalDequeue
 
     bool peek(const sched::SignalMask& blocked, Delivery& out) const
     {
-        // A trap belongs to this frame, ahead of any queued signal.
-        if (fault)
+        // A synchronous trap or a sole unblocked self-send belongs to this frame.
+        if (immediate)
         {
-            out.info = *fault;
+            out.info = *immediate;
             return true;
         }
         if (!queue.peek(blocked, out.ticket))
@@ -1080,7 +1101,7 @@ struct SignalDequeue
 
     bool consume(const Delivery& selected)
     {
-        return fault || consume_signal(pid, queue, selected.ticket, selected.ticket.from_shared, &selected.info);
+        return immediate || consume_signal(pid, queue, selected.ticket, selected.ticket.from_shared, &selected.info);
     }
 };
 
@@ -1436,24 +1457,24 @@ static bool deliver_pending(
     hw::UserFrame& frame,
     PrivateSignalActions* owner,
     PrivateSignalView queue,
-    const sched::PendingSignalInfo* fault = nullptr
+    const sched::PendingSignalInfo* immediate = nullptr
 )
 {
     auto* actions = &owner->table;
-    SignalDequeue dequeue{queue, process.pid(), fault};
-    if (fault)
+    SignalDequeue dequeue{queue, process.pid(), immediate};
+    if (immediate)
     {
-        const auto* action = actions->find(fault->signal);
-        if (!action || thread.native_signal_mask.contains(fault->signal)
+        const auto* action = actions->find(immediate->signal);
+        if (!action || thread.native_signal_mask.contains(immediate->signal)
             || action->handler == sched::SignalAction::ignored_handler)
         {
-            signal_delivery_exit(kernel, process.pid(), static_cast<u8>(fault->signal), defer_exit);
+            signal_delivery_exit(kernel, process.pid(), static_cast<u8>(immediate->signal), defer_exit);
             return false;
         }
     }
     for (;;)
     {
-        if (!fault && process.pid() == sched::user_init_pid)
+        if (!immediate && process.pid() == sched::user_init_pid)
         {
             // Linux get_signal drops init's SIG_DFL fatal signals at dequeue.
             PrivateSignalView::Delivery next;
@@ -4078,8 +4099,7 @@ void private_signal_frame_fault(Kernel& kernel, sched::ProcessId pid)
     signal_delivery_exit(kernel, pid, 11, smp::in_kernel_free());
 }
 
-// Only the running leader can receive this occurrence. Queue and dequeue
-// under one signal hold, with no remote recipient or wait to notify.
+// Only the running leader can receive this occurrence, under one signal hold.
 static bool self_handler(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -4119,11 +4139,15 @@ static bool self_handler(
         static_cast<u32>(process.pid()),
         process.credential_word(sched::ProcessControlBlock::CredentialWord::uid)
     };
-    if (state->shared.enqueue(info) != PrivateProcessQueue::Enqueue::queued)
+    // The pinned owner has no pending work or wait and the signal gate
+    // excludes other senders through frame publication. Keep queue semantics
+    // for realtime signals and SIGALRM (a dequeue can settle ITIMER_REAL).
+    const bool immediate = backend && signal < 32 && signal != 14 && info.valid(numbers.max);
+    if (!immediate && state->shared.enqueue(info) != PrivateProcessQueue::Enqueue::queued)
     {
         return false;
     }
-    // No retry after enqueue. The saved context must contain kill's result.
+    // The saved context must contain kill's result.
     thread.syscall_pending = false;
     thread.console_wait_epoch = 0;
     if (const auto status = backend ? encode_result(process, *backend, 0) : set_result(process, thread.native_frame, 0);
@@ -4137,7 +4161,22 @@ static bool self_handler(
 #ifdef OK_SERVICE_POINT
         OK_SERVICE_POINT(pinned_signals);
 #endif
-        frame_ready = deliver_pending(kernel, process, thread, true, *backend, state, {directed, &state->shared});
+#ifdef OK_SERVICE_POINT
+        if (immediate)
+        {
+            OK_SERVICE_POINT(unqueued_signals);
+        }
+#endif
+        frame_ready = deliver_pending(
+            kernel,
+            process,
+            thread,
+            true,
+            *backend,
+            state,
+            {directed, &state->shared},
+            immediate ? &info : nullptr
+        );
     }
     else
     {

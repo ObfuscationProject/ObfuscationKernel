@@ -78,9 +78,6 @@ Status retire_native_thread(
     {
         return status;
     }
-#ifdef OK_PRIVATE_POLL_MASK
-    const auto signal_lease = thread.entry_stack;
-#endif
     if (auto status = syscall_origins.retire_checked(thread); !status)
     {
         return status;
@@ -107,13 +104,10 @@ Status retire_native_thread(
     private_ppc_revoke(thread);
 #endif
 #ifdef OK_PRIVATE_POLL_MASK
-    if (auto status = validate_entry_stack(entry_stacks, thread); !status)
-    {
-        return status;
-    }
-    private_signal_thread_retire(thread.owner, thread.tid, signal_lease);
-#endif
+    return retire_signal_stack(thread);
+#else
     return retire_entry_stack(entry_stacks, thread);
+#endif
 }
 
 Status prepare_native_thread(sched::ThreadControlBlock& thread)

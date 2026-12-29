@@ -13,6 +13,7 @@
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "root_tables.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -48,9 +49,7 @@ struct alignas(page_size) Table
 // window it maps, all from table storage.
 struct Space
 {
-    Table* pml4{};
-    Table* pdpt{};
-    Table* directory{};
+    x86_tables::RootTables<Table> roots{};
     InstalledLeaves<> tables{};
     detail::TlbSpaceTag tlb{};
 };
@@ -313,7 +312,7 @@ Space* storage(const AddressSpace& space)
 // The leaf word of a user page whose directory entry exists, else nullptr.
 u64* leaf_word(const Space& value, uptr address)
 {
-    const auto directory_entry = load_directory_entry(value.directory->entries[(address >> 21) & 511]);
+    const auto directory_entry = load_directory_entry(value.roots.directory->entries[(address >> 21) & 511]);
     if ((directory_entry & (present | user)) != (present | user))
     {
         return nullptr;
@@ -404,12 +403,12 @@ void release_table(Table*& table, Status& result)
 Status release_tables(Space& value)
 {
     Status result{};
-    if (value.directory)
+    if (value.roots.directory)
     {
         value.tables.visit(
             [&](usize index)
             {
-                auto& entry = value.directory->entries[index];
+                auto& entry = value.roots.directory->entries[index];
                 if (entry & present)
                 {
                     auto* leaf = reinterpret_cast<Table*>(entry & address_mask);
@@ -419,9 +418,7 @@ Status release_tables(Space& value)
             }
         );
     }
-    release_table(value.directory, result);
-    release_table(value.pdpt, result);
-    release_table(value.pml4, result);
+    value.roots.release(result, release_table);
     return result;
 }
 
@@ -516,7 +513,8 @@ OwnershipReport ownership_report() noexcept
         {
             ++report.address_spaces;
             report.table_pages += 3 + value.tables.size();
-            if (!value.pml4 || !value.pdpt || !value.directory || root != reinterpret_cast<uptr>(value.pml4))
+            if (!value.roots.pml4 || !value.roots.pdpt || !value.roots.directory
+                || root != reinterpret_cast<uptr>(value.roots.pml4))
             {
                 report.failure = Status::io_error("native backend has an inconsistent table owner");
             }
@@ -649,21 +647,16 @@ Result<AddressSpace> create_space(MappingView mappings)
         static_cast<void>(spaces.release(value));
         return status;
     };
-    for (Table** table : {&value.pml4, &value.pdpt, &value.directory})
+    if (auto status = value.roots.acquire(allocate_table); !status)
     {
-        auto allocated = allocate_table();
-        if (!allocated)
-        {
-            return fail(allocated.status());
-        }
-        *table = allocated.value();
+        return fail(status);
     }
-    value.pml4->entries[0] = reinterpret_cast<uptr>(value.pdpt) | present | writable | user;
-    kernel_slots.visit([&](usize i) { value.pdpt->entries[i] = kernel_pdpt[i]; });
-    value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present | writable | user;
+    value.roots.pml4->entries[0] = reinterpret_cast<uptr>(value.roots.pdpt) | present | writable | user;
+    kernel_slots.visit([&](usize i) { value.roots.pdpt->entries[i] = kernel_pdpt[i]; });
+    value.roots.pdpt->entries[1] = reinterpret_cast<uptr>(value.roots.directory) | present | writable | user;
     auto open = [&](usize index) -> Result<u64*>
     {
-        auto& directory_entry = value.directory->entries[index];
+        auto& directory_entry = value.roots.directory->entries[index];
         if ((directory_entry & present) == 0)
         {
             auto table = allocate_table();
@@ -682,7 +675,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     {
         const SpacesGuard guard(spaces_lock);
-        spaces.publish(*entry.value(), reinterpret_cast<uptr>(value.pml4));
+        spaces.publish(*entry.value(), reinterpret_cast<uptr>(value.roots.pml4));
     }
     return spaces.handle(*entry.value());
 }
@@ -828,7 +821,7 @@ Status protect(const AddressSpace& space, MappingView mappings)
 static void install_table(Space& value, usize index, Table* table)
 {
     const SpacesGuard guard(spaces_lock);
-    std::atomic_ref<u64>{value.directory->entries[index]}.store(
+    std::atomic_ref<u64>{value.roots.directory->entries[index]}.store(
         reinterpret_cast<uptr>(table) | present | writable | user,
         std::memory_order_release
     );

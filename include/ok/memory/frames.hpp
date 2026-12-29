@@ -95,6 +95,9 @@ enum class PageKind : u8
 class FrameAllocator final : private NonCopyable
 {
 public:
+#ifdef OK_HOSTED_LOCK_MODEL
+    static inline thread_local usize run_charges{}, run_ranges{};
+#endif
     struct FrameRange
     {
         uptr base{0};

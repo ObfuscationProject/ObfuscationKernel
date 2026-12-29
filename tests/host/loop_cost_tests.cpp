@@ -33,8 +33,8 @@ bool copy_callback();
 
 struct
 {
-    unsigned pinned_signals{}, scalar{}, paths{}, path_words{}, ram_reads{}, ram_writes{}, tty{}, udp{}, display{},
-        storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
+    unsigned pinned_signals{}, unqueued_signals{}, mapping_pins{}, scalar{}, paths{}, path_words{}, ram_reads{},
+        ram_writes{}, tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
 } services;
 } // namespace
 
@@ -45,6 +45,7 @@ struct
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_FRAME_SYSCALL_MODEL 1
+#define OK_NATIVE_MODEL_MEMORY_BYTES (17 * 4096)
 #include "../../src/arch/tlb_tags.hpp"
 #include "../../src/core/shutdown_commit.hpp"
 #include "../../src/smp/cpu_time.hpp"
@@ -711,7 +712,7 @@ void self_signals()
         action(kernel, pid, handler, native::X86SignalDelivery::restart);
         t.native_frame.fp_state[160] = 0x58;
         bad_return = corrupt;
-        calls = captures = services.pinned_signals = services.signal_scans = 0;
+        calls = captures = services.unqueued_signals = services.pinned_signals = services.signal_scans = 0;
         const auto before = native::entry_stacks.accounting().activations;
         const auto outputs = mock::outputs;
         const auto expected = corrupt ? 2u : 8u;
@@ -720,7 +721,7 @@ void self_signals()
         CHECK(captures == 1 && !services.signal_scans && mock::outputs - outputs == expected);
         CHECK(native::entry_stacks.accounting().activations - before == 1);
         CHECK(net_cost::counts.signal_frames == expected - 1);
-        CHECK(services.pinned_signals == expected / 2);
+        CHECK(services.pinned_signals == expected / 2 && services.unqueued_signals == expected / 2);
         CHECK(kernel.scheduler().exit_pending(pid) == corrupt);
         if (!corrupt)
         {
@@ -987,6 +988,148 @@ void network_turns(bool direct)
     }
 }
 
+void dirty_turns()
+{
+    const auto pid = create(kernel);
+    auto& r = kernel.scheduler().find(pid)->resources();
+    auto& pages = r.native_pages;
+    const auto charged = native::page_pool.charged();
+    // Model the two owners after fork with the parent asleep in wait.
+    std::array<memory::PhysicalFrame, 16> parent;
+    for (usize i = 0; i < parent.size(); ++i)
+    {
+        CHECK(native::allocate(pages, hw::user_begin + (i + 1) * hw::page_size, 3));
+        parent[i] = *pages.frame(i + 1);
+        native::settle_access(pages[i + 1], 3, false);
+    }
+    CHECK(native::page_pool.fork_private(parent).value() == parent.size());
+    CHECK(native::page_memory_map(pages, r.memory));
+    const auto faults = native::entry_total(&native::EntryCpu::faults);
+    const auto copies = native::copy_on_write_stats.copied.load();
+    const auto before = r.mm.translation_sequence.load();
+    mock::entry_trap = {hw::TrapKind::page_fault, 14, 7, pages[1].virtual_address};
+    mock::owned_hook = [](hw::AddressSpace&, hw::UserFrame&, const hw::KernelEntryStackView&)
+    {
+        return_point(Point::hardware);
+        mock::now += cost;
+        const auto& live = kernel.scheduler().cpu_slot(0).process->resources().native_pages;
+        if (calls)
+        {
+            CHECK(live[calls].flags == 3 && !live[calls].copy_on_write);
+        }
+        CHECK(++calls <= 16 && live[calls].flags == 1 && live[calls].copy_on_write);
+        mock::entry_trap.fault_address += hw::page_size;
+    };
+    calls = captures = 0;
+    cost = quantum / 2;
+    measure("fork-dirty16-faults", 16, true);
+    cost = quantum;
+    CHECK(captures == 1 && calls == 16 && native::entry_total(&native::EntryCpu::faults) == faults + 16);
+    CHECK(native::copy_on_write_stats.copied.load() == copies + 16 && r.mm.translation_sequence.load() == before + 16);
+    for (usize i = 0; i < parent.size(); ++i)
+    {
+        CHECK(pages[i + 1].flags == 3 && pages[i + 1].physical_address != parent[i].address);
+        CHECK(native::page_pool.reference_count(parent[i].address) == 1);
+        CHECK(native::page_pool.release_reference(parent[i]));
+    }
+    CHECK(native::page_pool.charged() == charged + 16);
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    mock::owned_hook = trap;
+    release(kernel, pid);
+}
+
+void stack_turns()
+{
+    const auto pid = create(kernel);
+    auto& resources = kernel.scheduler().find(pid)->resources();
+    CHECK(native::page_memory_map(resources.native_pages, resources.memory));
+    const auto charged = native::page_pool.charged();
+    const auto faults = native::entry_total(&native::EntryCpu::faults);
+    static uptr base;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    mock::owned_hook = [](hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
+    {
+        return_point(Point::hardware);
+        mock::now += cost;
+        auto& pages = kernel.scheduler().cpu_slot(0).process->resources().native_pages;
+        constexpr auto page = hw::page_size;
+        switch (calls++ % 4)
+        {
+            case 0:
+                CHECK(pages.size() == 1 && (calls == 1 || !f.registers[14]));
+                f.registers[14] = 9;
+                f.registers[9] = f.registers[11] = f.registers[6] = 0;
+                f.registers[10] = 35 * page;
+                f.registers[5] = 0x22;
+                f.registers[7] = ~uptr{};
+                break;
+            case 1:
+                base = f.registers[14];
+                CHECK(pages.size() == 36 && pages[1].virtual_address == base);
+                f.registers[14] = 10;
+                f.registers[9] = base + 2 * page;
+                f.registers[10] = 33 * page;
+                f.registers[11] = 3;
+                mock::entry_trap = {hw::TrapKind::page_fault, 14, 6, base + 35 * page - 8};
+                break;
+            case 2:
+                CHECK(!f.registers[14] && pages[2].deferred == hw::PageMapping::demand_zero);
+                CHECK(pages[35].deferred == (hw::PageMapping::demand_zero | 3));
+                mock::entry_trap = {hw::TrapKind::syscall, 256};
+                break;
+            case 3:
+                CHECK(pages[34].reservation() && pages[35].flags == 3 && pages[35].physical_address);
+                f.registers[14] = 11;
+                f.registers[9] = base;
+                f.registers[10] = 35 * page;
+                break;
+        }
+    };
+    calls = captures = 0;
+    measure("stack-map-protect-touch-unmap", 8, true);
+    CHECK(captures == 1 && calls == 8 && resources.native_pages.size() == 1);
+    CHECK(native::page_pool.charged() == charged && native::entry_total(&native::EntryCpu::faults) == faults + 2);
+    mock::owned_hook = [](hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
+    {
+        return_point(Point::hardware);
+        mock::now += cost;
+        auto& pages = kernel.scheduler().cpu_slot(0).process->resources().native_pages;
+        f.registers[10] = 16 * hw::page_size;
+        if (++calls % 2)
+        {
+            CHECK(pages.size() == 1 && (calls == 1 || !f.registers[14]));
+            f.registers[14] = 9;
+            f.registers[9] = f.registers[6] = 0;
+            f.registers[11] = 3;
+            f.registers[5] = 0x22;
+            f.registers[7] = ~uptr{};
+        }
+        else
+        {
+            CHECK(pages.size() == 17 && pages[1].reservation() && pages[16].reservation());
+            CHECK(pages[1].virtual_address == f.registers[14]);
+            f.registers[9] = f.registers[14];
+            f.registers[14] = 11;
+        }
+    };
+    calls = captures = 0;
+    measure("map-unmap16", 8, true);
+    CHECK(captures == 1 && calls == 8 && resources.native_pages.size() == 1);
+    CHECK(native::page_pool.charged() == charged && native::entry_total(&native::EntryCpu::faults) == faults + 2);
+    // A refused backend edit must expose the errno once and refund the
+    // promises without publishing a range or advancing its generation.
+    const auto generation = resources.mm.translation_sequence.load();
+    mock::fail_update = true;
+    calls = captures = 0;
+    measure("map-refused", 1, true);
+    mock::fail_update = false;
+    CHECK(captures == 1 && calls == 1 && resources.native_pages.size() == 1);
+    CHECK(static_cast<i64>(kernel.scheduler().find(pid)->leader().native_frame.registers[14]) == -12);
+    CHECK(native::page_pool.charged() == charged && resources.mm.translation_sequence.load() == generation);
+    mock::owned_hook = trap;
+    release(kernel, pid);
+}
+
 void page_transfers()
 {
     const auto pid = create(kernel);
@@ -1057,6 +1200,43 @@ void page_transfers()
     CHECK(io.syscr == after.syscr + 8 && io.syscw == after.syscw + 8);
     CHECK(io.rchar == after.rchar + 8 * expected.size() && io.wchar == after.wchar + 8 * expected.size());
     CHECK(!native::file_io::owners && !native::file_io::requests[process.thread_index(thread)].caller.tid);
+    // Four locked file lookups interleaved with three pinned unmaps
+    // and the final captured unmap. Observe the stores through pread.
+    auto& r = process.resources();
+    CHECK(native::page_memory_map(r.native_pages, r.memory));
+    const auto charged = native::page_pool.charged();
+    mock::owned_hook = [](hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
+    {
+        return_point(Point::hardware);
+        mock::now += cost;
+        auto& pages = kernel.scheduler().cpu_slot(0).process->resources().native_pages;
+        f.pc = site + 2;
+        f.registers[10] = hw::page_size;
+        if (++calls % 2)
+        {
+            CHECK(pages.size() == 1 && (calls == 1 || !f.registers[14]));
+            f.registers[14] = 9;
+            f.registers[9] = f.registers[6] = 0;
+            f.registers[11] = 3;
+            f.registers[5] = 1;
+            f.registers[7] = 3;
+        }
+        else
+        {
+            CHECK(pages.size() == 2);
+            const auto& page = pages[1];
+            CHECK(page.virtual_address == f.registers[14] && page.flags == 3 && page.shm && page.physical_address);
+            ++reinterpret_cast<u8*>(page.physical_address)[hw::page_size - 1];
+            f.registers[9] = page.virtual_address;
+            f.registers[14] = 11;
+        }
+    };
+    calls = captures = services.mapping_pins = 0;
+    measure("file-map-touch", 8, true);
+    CHECK(captures == 5 && calls == 8 && services.mapping_pins == 4);
+    CHECK(r.native_pages.size() == 1 && native::page_pool.charged() == charged);
+    expected.back() = std::byte(std::to_integer<u8>(expected.back()) + 4);
+    mock::owned_hook = trap;
     // A fault in the second leaf preserves the original tail and file position.
     constexpr auto prefix = hw::page_size - info_address % hw::page_size;
     mock::forbidden = info_address + prefix;
@@ -2341,6 +2521,8 @@ int main(int argc, char** argv)
         self_signals();
         socket_admission();
         polling_costs();
+        dirty_turns();
+        stack_turns();
         page_transfers();
         bounds();
         interrupt_return();
