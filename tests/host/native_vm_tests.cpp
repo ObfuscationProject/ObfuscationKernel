@@ -145,6 +145,27 @@ usize used_frames()
 }
 } // namespace mock
 
+// Nothing in this model reclaims a busy cache, so its bounded wait only links.
+namespace ok::arch
+{
+Result<u64> monotonic_nanoseconds()
+{
+    return u64{1};
+}
+} // namespace ok::arch
+
+namespace ok::interrupt
+{
+void serve_local_interrupts()
+{
+}
+
+void lock_kernel_serving_interrupts()
+{
+    smp::kernel_lock.lock();
+}
+} // namespace ok::interrupt
+
 namespace ok::arch::execution
 {
 Result<AddressSpace> create_space(MappingView mappings)
