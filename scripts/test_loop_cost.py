@@ -11,6 +11,7 @@ import tempfile
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cxx', default=os.environ.get('CXX', 'g++'))
+    parser.add_argument('--smp', action='store_true', help='use the hosted task and queue spin locks')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     sources = [root / 'tests/host/loop_cost_tests.cpp']
@@ -26,9 +27,13 @@ def main():
         subprocess.run([*shlex.split(args.cxx), '-std=c++23', '-O1', '-Wall', '-Wextra',
                         '-Wpedantic', '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections',
                         '-Wl,--gc-sections', '-DOK_ARCH_TARGET_X86_64', '-DOK_LOCK_DEBUG',
+                        *(['-DOK_HOSTED_LOCK_MODEL'] if args.smp else []),
                         '-I', root / 'include', '-include', root / 'tests/host/net_cost.hpp', *sources, '-o', binary], check=True)
-        subprocess.run([binary, 'single'], check=True)
-        subprocess.run([binary], check=True)
+        if args.smp:
+            subprocess.run([binary, 'signals'], check=True)
+        else:
+            subprocess.run([binary, 'single'], check=True)
+            subprocess.run([binary], check=True)
 
 
 if __name__ == '__main__':

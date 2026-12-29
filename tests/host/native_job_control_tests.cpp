@@ -1228,8 +1228,25 @@ void owed(Kernel& kernel)
     handle(kernel, pid, 1);
     handle(kernel, pid, 20);
     handle(kernel, pid, 2);
-    // Several owed signals all drain in one pass.
+    // The owner can win the race with the housekeeping cursor. A repeated
+    // post while it was uninterruptible must not create a second occurrence.
     auto ticket = park(kernel, pid);
+    auto& process = *kernel.scheduler().find(pid);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        const smp::ScopedHostedCpu remote{1};
+        expect(native::send_kernel_process_signal(kernel, pid, OK_SIGHUP) == native::KernelSignalSend::owed);
+    }
+    expect(native::private_jobctl_owed(process.process_slot()) && !shared(pid).pending_mask().contains(1));
+    native::private_jobctl_retry(kernel, process);
+    expect(native::private_jobctl_owed(process.process_slot()) && !process.leader().probe);
+    unpark(kernel, pid, ticket);
+    native::private_jobctl_retry(kernel, process);
+    expect(!native::private_jobctl_owed(process.process_slot()) && shared(pid).pending_mask().contains(1));
+    drain(pid);
+    expect(!native::private_jobctl_service(kernel) && !shared(pid).pending_mask().contains(1));
+    // Several owed signals all drain in one pass.
+    ticket = park(kernel, pid);
     expect(native::send_kernel_process_signal(kernel, pid, OK_SIGHUP) == native::KernelSignalSend::owed);
     expect(native::send_kernel_process_signal(kernel, pid, OK_SIGINT) == native::KernelSignalSend::owed);
     unpark(kernel, pid, ticket);
@@ -1289,7 +1306,6 @@ void owed(Kernel& kernel)
     unpark(kernel, pid, ticket);
     expect(!native::private_jobctl_service(kernel) && !shared(pid).pending_mask().contains(1));
     // The exec hook: a same-personality exec keeps it (Linux shared pending)...
-    auto& process = *kernel.scheduler().find(pid);
     ticket = park(kernel, pid);
     expect(native::send_kernel_process_signal(kernel, pid, OK_SIGHUP) == native::KernelSignalSend::owed);
     native::private_jobctl_exec(kernel, process, sched::UserPersonality::linux);

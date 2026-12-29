@@ -11,7 +11,7 @@
 // PTY slaves follow as 1 + slot. A terminal owns its termios, window, N_TTY
 // line discipline, session association and a signal outbox. Scheduler code
 // cannot call the runtime's signal senders, so it queues terminal signals in
-// the outbox. Unlocked calls leave the drain to housekeeping.
+// the outbox. The runtime drains after the last pin drops and before selection.
 namespace ok::sched
 {
 using ProcessId = u64;

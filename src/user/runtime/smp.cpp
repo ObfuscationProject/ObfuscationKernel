@@ -250,6 +250,26 @@ Result<hw::Trap> enter_unlocked(
         OK_RETURN_POINT(space);
 #endif
         smp::begin_user(space.root, cpu);
+        // The completed frame is authoritative, including an immediate
+        // repeat. Never redispatch its syscall when a post wins admission.
+        if (sched::terminal_outbox_pending.load(std::memory_order_acquire)
+            || signal_return[cpu].load(std::memory_order_seq_cst))
+        {
+            smp::end_user(cpu);
+#if defined(OK_PC_USER_TIMER)
+            smp::return_work[cpu].leave_user(cpu);
+#endif
+#ifdef OK_GPR_ENTRY
+            fp.spill();
+#endif
+            record_return_time(cpu, scheduler.account_user_mode(Entry::refused, last_trap));
+            if (held)
+            {
+                interrupt::lock_kernel_serving_interrupts();
+                smp::bkl_mark_work();
+            }
+            return Status::would_block("signal before user entry");
+        }
         // SMP trap handlers resume before servicing interrupts. Refusals
         // and the other backends still need the wrapper to close the window.
 #ifdef OK_RETURN_POINT

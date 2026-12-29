@@ -199,11 +199,12 @@ i64 dispatch(
     switch (kind)
     {
         case Argument::scalar:
-            // TIOCSCTTY takes an int; the TCFLSH selector is the whole word
+            // TIOCSCTTY takes an int; the TCFLSH or TCXONC selector is the whole word
             // (Linux __tty_perform_flush), so high bits make it invalid.
-            request.scalar = *operation == Operation::flush && address > 0xffffffffULL
-                                 ? -1
-                                 : std::bit_cast<i32>(static_cast<u32>(address));
+            request.scalar =
+                (*operation == Operation::flush || *operation == Operation::flow) && address > 0xffffffffULL
+                    ? -1
+                    : std::bit_cast<i32>(static_cast<u32>(address));
             break;
         case Argument::int_in:
         {

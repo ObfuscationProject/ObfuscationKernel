@@ -205,7 +205,7 @@ private:
         // Generation survives freeing a slot. Every open counts one canonical OFD.
         std::uint64_t generation{}, revision{};
         std::uint16_t master_opens{}, slave_opens{};
-        bool used{}, locked{}, slave_seen{}, multiplexed{};
+        bool used{}, locked{}, slave_seen{}, multiplexed{}, master_stopped{}, slave_stopped{};
     };
 
     std::array<Pair, PairCapacity> pairs_{};
@@ -304,7 +304,7 @@ private:
         pair.slave.ldisc.hangup();
         pair.slave.session = pair.slave.foreground = 0;
         pair.slave.hung_up = false;
-        pair.used = pair.locked = false;
+        pair.used = pair.locked = pair.master_stopped = pair.slave_stopped = false;
     }
 
     // What a read of `count` bytes may take now; an empty plan is EOF.
@@ -741,7 +741,65 @@ public:
         return write(master, text);
     }
 
+    [[nodiscard]] Result<Change> flow(Handle handle, std::int32_t action)
+    {
+        auto* pair = resolve(handle);
+        if (!pair)
+        {
+            return Status::bad_descriptor("invalid PTY endpoint");
+        }
+        if (action < 0 || action > 3)
+        {
+            return Status::invalid_argument("TCXONC action");
+        }
+        const bool master = handle.side == Side::master;
+        if (!master && !pair->master_opens)
+        {
+            return Status::io_error("PTY peer retired");
+        }
+        if (action < 2)
+        {
+            // An IXON start character cannot undo TCOOFF.
+            auto& stopped = master ? pair->master_stopped : pair->slave_stopped;
+            stopped = action == 0;
+            if (!master && !stopped)
+            {
+                pair->slave.ldisc.resume_output();
+            }
+            advance_revision(*pair);
+            return observe(handle.slot, *pair, true, stopped ? 0 : master ? wake_master_write : wake_slave_write);
+        }
+        // Control bytes bypass output processing and the writer's own stop.
+        const auto slot = action == 2 ? tty::Cc::stop : tty::Cc::start;
+        const std::byte value{master ? tty::linux_std_termios()[slot] : pair->slave.termios[slot]};
+        if (value == std::byte{})
+        {
+            return observe(handle.slot, *pair, false);
+        }
+        if (master)
+        {
+            const auto sent = write_data(handle, {&value, 1}, true);
+            if (!sent)
+            {
+                return sent.status();
+            }
+            return sent.value().change;
+        }
+        if (!pair->master_input.write({&value, 1}))
+        {
+            return Status::would_block("PTY control queue is full");
+        }
+        advance_revision(*pair);
+        return observe(handle.slot, *pair, true, wake_master_read);
+    }
+
     [[nodiscard]] Result<Transfer> write(Handle handle, std::span<const std::byte> input)
+    {
+        return write_data(handle, input, false);
+    }
+
+private:
+    [[nodiscard]] Result<Transfer> write_data(Handle handle, std::span<const std::byte> input, bool control)
     {
         auto* pair = resolve(handle);
         if (!pair)
@@ -762,6 +820,10 @@ public:
             if (!pair->multiplexed && !pair->slave_opens)
             {
                 return Status::io_error("raw PTY slave was closed");
+            }
+            if (pair->master_stopped && !control)
+            {
+                return Status::would_block("PTY master output suspended");
             }
             std::size_t consumed = 0;
             bool readable = false, flush_peer_output = false, start_output = false;
@@ -817,7 +879,7 @@ public:
         }
         // n_tty_write: pending echo leaves first; output stopped by IXON waits.
         static_cast<void>(flush_echo(*pair));
-        if (terminal.ldisc.echo_pending() || terminal.ldisc.output_stopped()
+        if (terminal.ldisc.echo_pending() || pair->slave_stopped || terminal.ldisc.output_stopped()
             || pair->master_input.size == QueueCapacity)
         {
             return Status::would_block("raw PTY queue is empty or full");
@@ -856,6 +918,7 @@ public:
 
     // TCFLSH: `input` discards what this endpoint reads, `output` what it wrote
     // that its peer has not read yet.
+public:
     [[nodiscard]] Result<Change> flush(Handle handle, bool input, bool output)
     {
         auto* pair = resolve(handle);
@@ -922,7 +985,7 @@ public:
             // A raw pair's master polls IN after its slave closed (the v1 raw
             // contract); a ptmx master only HUP, as Linux n_tty_poll.
             result.readable = pair->master_input.size || (!pair->multiplexed && slave_closed(*pair));
-            result.writable = (pair->multiplexed || pair->slave_opens) && room;
+            result.writable = (pair->multiplexed || pair->slave_opens) && room && !pair->master_stopped;
             result.hangup = slave_closed(*pair);
             result.write_error = !pair->multiplexed && !pair->slave_opens;
             return result;
@@ -934,7 +997,7 @@ public:
         // A hung-up ptmx slave polls IN|OUT|ERR|HUP; a raw one never OUT.
         result.writable = terminal.hung_up
                           || (!gone && result.outgoing_available && !terminal.ldisc.echo_pending()
-                              && !terminal.ldisc.output_stopped());
+                              && !pair->slave_stopped && !terminal.ldisc.output_stopped());
         result.hangup = result.error = result.write_error = gone;
         return result;
     }
@@ -958,14 +1021,14 @@ public:
             {
                 return true;
             }
-            return terminal.ldisc.room(terminal.termios)
+            return !pair->master_stopped && terminal.ldisc.room(terminal.termios)
                    && (terminal.outbox_room() || !terminal.ldisc.signal_character(terminal.termios, value));
         }
         if (!pair->master_opens)
         {
             return true;
         }
-        if (terminal.ldisc.echo_pending() || terminal.ldisc.output_stopped())
+        if (terminal.ldisc.echo_pending() || pair->slave_stopped || terminal.ldisc.output_stopped())
         {
             return false;
         }

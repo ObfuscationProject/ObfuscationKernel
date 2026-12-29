@@ -47,7 +47,8 @@ constexpr std::array<u32, ops> generic_requests{
     0x5422,
     0x541b,
     0x80045430,
-    0x40045431
+    0x40045431,
+    0x540a
 };
 constexpr std::array<u32, ops> mips_requests{
     0x5480,
@@ -65,7 +66,8 @@ constexpr std::array<u32, ops> mips_requests{
     0x5471,
     0x467f,
     0x40045430,
-    0x80045431
+    0x80045431,
+    0x5406
 };
 constexpr std::array<u32, ops> ppc_requests{
     0x540e,
@@ -83,7 +85,8 @@ constexpr std::array<u32, ops> ppc_requests{
     0x5422,
     0x4004667f,
     0x40045430,
-    0x80045431
+    0x80045431,
+    0x2000741e
 };
 // Native requests are the generic column on every profile.
 constexpr std::array<u32, 12> native_requests{
@@ -201,7 +204,7 @@ bool profile(std::set<std::array<u8, 5>>& layouts)
     {
         CHECK(Tty::number(static_cast<T>(index)) == Codec<P>::profile.console_ioctls[index]);
     }
-    // Requests outside the table (TCXONC, TCGETS2, TIOCPKT, TIOCSTI, TIOCGPTPEER, TIOCOUTQ ...) are not terminal
+    // Requests outside the table (TCGETS2, TIOCPKT, TIOCSTI, TIOCGPTPEER, TIOCOUTQ ...) are not terminal
     // requests.
     for (const u32 unknown :
          {0x540aU,
@@ -238,8 +241,9 @@ bool profile(std::set<std::array<u8, 5>>& layouts)
         && Tty::argument_bytes(T::set_pty_lock) == 4 && Tty::argument_bytes(T::set_foreground) == 4
     );
     CHECK(
-        Tty::argument_bytes(T::flush) == 0 && Tty::argument_bytes(T::drain_break) == 0
-        && Tty::argument_bytes(T::detach) == 0 && Tty::argument_bytes(T::acquire) == 0
+        Tty::argument_bytes(T::flow) == 0 && Tty::argument_bytes(T::flush) == 0
+        && Tty::argument_bytes(T::drain_break) == 0 && Tty::argument_bytes(T::detach) == 0
+        && Tty::argument_bytes(T::acquire) == 0
     );
     CHECK(terminal_argument(T::flush) == TerminalArgument::scalar && Tty::scalar_argument(0xffffffff00000002ULL) == 2);
     CHECK(terminal_argument(T::detach) == TerminalArgument::none);

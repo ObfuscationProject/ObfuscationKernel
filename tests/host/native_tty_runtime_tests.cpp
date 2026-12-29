@@ -410,6 +410,30 @@ i64 fd_ioctl(Kernel& kernel, u64 pid, i32 fd, u64 request, uptr argument = 0)
     return pty_call(kernel, pid, N::ioctl, {static_cast<uptr>(fd), static_cast<uptr>(request), argument});
 }
 
+i64 linux_ioctl(Kernel& kernel, u64 pid, i32 fd, u64 request, uptr argument)
+{
+    activate(kernel, pid, pid);
+    auto& personality = kernel.scheduler().find(pid)->resources().personality;
+    const auto saved = personality;
+    personality = sched::UserPersonality::linux;
+    hw::UserFrame frame{};
+    frame.registers[14] = 16;
+    frame.registers[9] = fd;
+    frame.registers[10] = request;
+    frame.registers[11] = argument;
+    bool complete = true;
+    const auto result = user::linux_bootstrap::dispatch<lu::Profile::x86_64>(
+        kernel,
+        pid,
+        frame,
+        complete,
+        [&](hw::Syscall call, bool& done) { return native::dispatch(kernel, pid, call, done); }
+    );
+    expect(complete);
+    personality = saved;
+    return result;
+}
+
 std::array<i32, 2> raw_pair(Kernel& kernel, u64 pid)
 {
     expect(pty_call(kernel, pid, N::pty_pair, {argument_at, 0}) == 0);
@@ -509,6 +533,24 @@ PtySession pty_session(Kernel& kernel, const Session& s, std::array<i32, 2>& fds
     expect(pty_call(kernel, p.shell, N::close, {static_cast<uptr>(other[1])}) == 0);
     p.job = fork(kernel, p.shell);
     scheduler.find(p.job)->leader().native_active = true;
+    std::memcpy(user(argument_at), &s.init, 4);
+    expect(linux_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == -1);
+    const i32 absent = 999999;
+    std::memcpy(user(argument_at), &absent, 4);
+    expect(linux_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == -3);
+    std::memcpy(user(argument_at), &p.job, 4);
+    expect(fd_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == -3);
+    expect(linux_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == 0);
+    expect(
+        linux_ioctl(kernel, p.shell, fds[1], OK_TIOCGPGRP, argument_at) == 0
+        && int_at(argument_at) == static_cast<i32>(p.job)
+    );
+    expect(scheduler.find(p.job)->process_group_id() == p.shell);
+    // Taking the foreground back is now a background operation.
+    disposition(kernel, p.shell, OK_SIGTTOU, OK_SIG_IGN);
+    std::memcpy(user(argument_at), &p.shell, 4);
+    expect(linux_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == 0);
+    disposition(kernel, p.shell, OK_SIGTTOU, OK_SIG_DFL);
     expect(native_call(kernel, p.shell, N::setpgid, {p.job, p.job}) == 0);
     scheduler.find(p.job)->resources().personality = sched::UserPersonality::linux;
     for (const u32 signal : {u32{OK_SIGINT}, u32{OK_SIGWINCH}})
@@ -699,6 +741,17 @@ bool raw_vmin_drain(Kernel& kernel, const PtySession& p)
     expect(pty_call(kernel, p.shell, N::pty_pair, {argument_at, posix::o_NONBLOCK}) == 0);
     std::array<i32, 2> fds{};
     std::memcpy(fds.data(), user(argument_at), sizeof(fds));
+    for (usize side : {0u, 1u})
+    {
+        const auto fd = fds[side];
+        const auto flow = [&](uptr selector) { return linux_ioctl(kernel, p.shell, fd, 0x540a, selector); };
+        expect(flow(4) == -22 && flow(1ULL << 32) == -22);
+        expect(flow(0) == 0 && !pty_poll(kernel, p.shell, fd, OK_POLLOUT));
+        expect(pty_write(kernel, p.shell, fd, "s") == -11);
+        expect(flow(2) == 0 && flow(3) == 0 && pty_read(kernel, p.shell, fds[1 - side]) == "\x13\x11");
+        expect(flow(1) == 0 && pty_poll(kernel, p.shell, fd, OK_POLLOUT) == OK_POLLOUT);
+        expect(pty_write(kernel, p.shell, fd, "r") == 1 && pty_read(kernel, p.shell, fds[1 - side]) == "r");
+    }
     auto termios = tty::raw_pair_termios();
     termios[tty::Cc::min] = 4;
     std::array<u8, 36> bytes{};

@@ -1102,9 +1102,10 @@ i64 linux_clock_record(
 {
     using Codec = lu::Codec<Profile>;
     const auto& a = call.arguments;
-    // No suspend accounting or frequency slewing. Coarse reads may use full precision.
+    // No suspend accounting, frequency slewing or configured TAI offset.
+    // Coarse reads may use full precision.
     const auto clock = static_cast<u32>(a[0]);
-    const auto identity = clock == 5 ? 0u : clock == 4 || clock == 6 || clock == 7 ? 1u : clock;
+    const auto identity = clock == 5 || clock == 11 ? 0u : clock == 4 || clock == 6 || clock == 7 ? 1u : clock;
     if (identity > 1)
     {
         return -22;

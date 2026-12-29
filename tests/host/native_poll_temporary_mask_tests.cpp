@@ -486,6 +486,53 @@ void blocks_until_normal_return(Kernel& kernel, bool select)
     retire(kernel, g);
 }
 
+void continued_ppoll(Kernel& kernel, bool signal_first, bool stop)
+{
+    auto g = create(kernel);
+    auto pipes = kernel.posix().pipe(posix::o_NONBLOCK);
+    CHECK(pipes);
+    auto* t = kernel.scheduler().find_thread(g.pid, g.waiter);
+    t->native_signal_mask = old_mask();
+    caught(kernel, g);
+    invoke(kernel, g, pipes.value()[0], false, false);
+    expect(t->syscall_pending && t->native_signal_mask.words == temporary_mask().words);
+    const auto ticket = t->wait_registration.ticket();
+    leader(kernel, g);
+    if (stop)
+    {
+        CHECK(kernel.scheduler().stop_process(g.pid, 19));
+    }
+    if (signal_first)
+    {
+        enqueue(kernel, g);
+    }
+    const std::array<std::byte, 1> byte{std::byte{'R'}};
+    CHECK(kernel.posix().write(pipes.value()[1], byte));
+    if (!signal_first)
+    {
+        enqueue(kernel, g);
+    }
+    expect(kernel.scheduler().continue_process(g.pid) == stop);
+    mock::entry_trap = {hw::TrapKind::timer};
+    expect(native::step(kernel));
+    expect(!t->syscall_pending && !native::poll_signal_masks.find(*t));
+    expect(!kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::ready));
+    if (stop)
+    {
+        const auto frame = t->native_frame;
+        expect(frame.pc == handler && saved_mask(frame) == old_mask().words[0]);
+        expect(get(frame.sp + native::X86SignalFrame::context_offset + 104) == static_cast<u64>(-4));
+        expect(!get(output + 6, 2));
+        sigreturn(kernel, g, frame);
+        expect(t->native_signal_mask.words == old_mask().words);
+    }
+    else
+    {
+        expect(get(output + 6, 2) == OK_POLLIN && t->native_frame.registers[14] == 1);
+    }
+    retire(kernel, g);
+}
+
 void nested_wait(Kernel& kernel)
 {
     auto g = create(kernel);
@@ -688,6 +735,11 @@ int main()
         stop_keeps_temporary_mask(kernel, select);
     }
     interruption(kernel, false, false, true);
+    for (bool signal_first : {false, true})
+    {
+        continued_ppoll(kernel, signal_first, true);
+        continued_ppoll(kernel, signal_first, false);
+    }
     nested_wait(kernel);
     interrupted_fault(kernel);
     ignored_after_completion(kernel);

@@ -618,8 +618,10 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
     {
         return false;
     }
+    const bool exclusive = process.resources().personality == Personality::linux && (a[3] & linux_map_fixed_noreplace);
+    const auto mode = exclusive ? (a[3] & ~linux_map_fixed_noreplace) | posix::map_FIXED : a[3];
     // Private (copy-on-write) mappings of module objects are refused.
-    if (!(a[3] & posix::map_SHARED) || (a[3] & ~uptr(posix::map_SHARED | posix::map_FIXED)) || !a[1]
+    if (!(mode & posix::map_SHARED) || (mode & ~uptr(posix::map_SHARED | posix::map_FIXED)) || !a[1]
         || (a[5] & (hw::page_size - 1)) || a[1] > hw::user_end - hw::user_begin)
     {
         result = -OK_EINVAL;
@@ -657,7 +659,7 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
     }
     const usize size = (a[1] + hw::page_size - 1) & ~uptr{hw::page_size - 1};
     const auto call = module_call(kernel, process, *target.get());
-    const ModuleMapRequest request{a[5], size, static_cast<u32>(protection), static_cast<u32>(a[3])};
+    const ModuleMapRequest request{a[5], size, static_cast<u32>(protection), static_cast<u32>(mode)};
     ModuleMapping mapping{};
     {
         const DriverCallWindow unlocked;
@@ -681,7 +683,8 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         flags,
         mapping.read_only,
         call.euid,
-        mapping.service_picture
+        mapping.service_picture,
+        exclusive
     );
     if (!placed)
     {

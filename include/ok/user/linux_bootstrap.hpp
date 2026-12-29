@@ -38,6 +38,7 @@
 #include "ok/user/linux_record_lock.hpp"
 #include "ok/user/linux_robust.hpp"
 #include "ok/user/linux_route_dump.hpp"
+#include "ok/user/linux_scheduling.hpp"
 #include "ok/user/native_child_wait.hpp"
 #include "ok/user/native_futex.hpp"
 #include "ok/user/native_owned_stat_request.hpp"
@@ -69,6 +70,108 @@ namespace lu = abi::linux_user;
 namespace hw = arch::execution;
 
 using uaccess::copy_pathname;
+
+// Zero is invalid. The internal flags always use the native numbering.
+template <lu::Profile Profile>
+[[nodiscard]] constexpr uptr mmap_flags(u64 flags)
+{
+    constexpr bool mips = Profile == lu::Profile::mips || Profile == lu::Profile::mips64;
+    constexpr bool ppc = Profile == lu::Profile::ppc;
+    constexpr u64 anonymous = mips ? 0x800 : 0x20;
+    constexpr u64 fixed = 0x10, noreserve = mips ? 0x400 : ppc ? 0x40 : 0x4000;
+    constexpr u64 populate = mips ? 0x10000 : 0x8000, nonblock = mips ? 0x20000 : 0x10000;
+    constexpr u64 locked = mips ? 0x8000 : ppc ? 0x80 : 0x2000;
+    constexpr u64 stack = mips ? 0x40000 : 0x20000;
+    constexpr u64 legacy = mips ? 0x6000 : 0x1800; // DENYWRITE and EXECUTABLE
+    constexpr u64 noreplace = native::linux_map_fixed_noreplace;
+    const auto type = flags & 3;
+    // Only the initial stack has a growth owner and a guard gap.
+    if ((type != 1 && type != 2)
+        || (flags & ~(3 | anonymous | fixed | noreserve | populate | nonblock | locked | stack | legacy | noreplace)))
+    {
+        return 0;
+    }
+    return (type == 1 ? OK_MAP_SHARED : OK_MAP_PRIVATE) | (flags & anonymous ? OK_MAP_ANONYMOUS : 0)
+           | (flags & fixed ? OK_MAP_FIXED : 0) | (flags & noreplace) | (flags & locked ? native::linux_map_locked : 0)
+           | ((flags & (populate | nonblock)) == populate ? OK_MAP_POPULATE : 0);
+}
+
+inline bool cpu_clock(u32 clock)
+{
+    return clock == 2 || clock == 3 || (clock >> 31);
+}
+
+// Negative clock IDs encode the complemented target above three selector bits.
+inline std::optional<u64> cpu_time(
+    sched::SchedulerState& scheduler,
+    sched::ProcessId pid,
+    u32 clock,
+    bool sleep = false
+)
+{
+    const bool named = clock >> 31;
+    const u32 which = named ? clock & 3 : 2;
+    if (which == 3)
+    {
+        return {};
+    }
+    const bool thread = named ? clock & 4 : clock == 3;
+    const auto id = named ? ~clock >> 3 : 0;
+    if (thread)
+    {
+        const auto* current = scheduler.current_thread();
+        if (!current || (sleep && (!id || id == current->tid)))
+        {
+            return {};
+        }
+        return scheduler.cpu_clock_ns(pid, id ? id : current->tid, which == 1);
+    }
+    return scheduler.cpu_clock_ns(id ? id : pid, 0, which == 1);
+}
+
+// A CPU clock may stand still, and an absolute TAI deadline follows wall
+// clock adjustments. Monotonic expiry only requests another sample.
+inline u64 clock_review(u64 now, u64 remaining)
+{
+    const u64 delay = remaining < 1000000 ? 1000000 : remaining > 10000000 ? 10000000 : remaining;
+    return now < lu::ktime_maximum - delay ? now + delay : lu::ktime_maximum;
+}
+
+inline std::optional<u64> sleep_sample(sched::SchedulerState& scheduler, sched::ProcessId pid, u32 clock)
+{
+    if (clock != 11)
+    {
+        return cpu_time(scheduler, pid, clock, true);
+    }
+    const auto wall = time::public_clock(0);
+    if (!wall)
+    {
+        return {};
+    }
+    return wall.value().seconds < 0
+               ? 0
+               : lu::linux_sleep_deadline(0, {wall.value().seconds, wall.value().nanoseconds}, true);
+}
+
+// Only the captured frame identifies the clock. Never reread the request.
+inline u32 review_clock(const hw::UserFrame& frame)
+{
+    const auto call = lu::ConfiguredNativeBridge::decode_call(frame, 2);
+    if (call)
+    {
+        const auto op = lu::ClassifiedCall<lu::configured_native_profile()>{call.value().number}.operation();
+        if (op == lu::Operation::clock_nanosleep || op == lu::Operation::clock_nanosleep_time32
+            || op == lu::Operation::clock_nanosleep_time64)
+        {
+            const u32 clock = static_cast<u32>(call.value().arguments[0]);
+            if (cpu_clock(clock) || (clock == 11 && (call.value().arguments[1] & 1)))
+            {
+                return clock;
+            }
+        }
+    }
+    return 1;
+}
 
 inline i64 linux_priority(
     Kernel& kernel,
@@ -812,23 +915,41 @@ i64 dispatch(
     const bool direct_message = number == Messages::numbers.sendmsg || number == Messages::numbers.recvmsg;
     const bool legacy_socketcall = Sockets::numbers.legacy_socketcall && number == Sockets::numbers.legacy_socketcall;
     const auto is = [&](Operation operation) __attribute__((always_inline)) { return classified.is(operation); };
-#ifdef OK_MEMORY_PRESSURE
-    // munlock immediately follows mlock on each supported ABI.
-    constexpr std::array<u32, static_cast<usize>(lu::Profile::count)>
-        lock_numbers{150, 149, 228, 150, 228, 228, 228, 4154, 5146, 150};
-    constexpr auto lock_number = lock_numbers[static_cast<usize>(Profile)];
-    if (number == lock_number || number == lock_number + 1)
+    if (classified.operation() >= Operation::sched_getscheduler && classified.operation() <= Operation::sched_setattr)
     {
-        const auto arguments = Bridge::decode_call(frame, 2);
+        return scheduling<Profile>(kernel, *process, space, classified.operation(), frame);
+    }
+    if (classified.operation() >= Operation::mlock && classified.operation() <= Operation::munlockall)
+    {
+        const auto arguments = Bridge::decode_call(frame, 3);
         if (!arguments)
         {
             return -14;
         }
         const auto& a = arguments.value().arguments;
-        auto status = native::native_mlock(process->resources(), a[0], a[1], number == lock_number);
+        const bool privileged = process->credential_word(sched::ProcessControlBlock::CredentialWord::euid) == 0;
+        Status status{};
+        if (is(Operation::mlockall) || is(Operation::munlockall))
+        {
+            constexpr u32 unit = Profile == lu::Profile::ppc ? 0x2000 : 1;
+            const u32 flags = is(Operation::mlockall) ? static_cast<u32>(a[0]) : 0;
+            if (is(Operation::mlockall) && (!(flags & (3 * unit)) || (flags & ~(7 * unit))))
+            {
+                return -22;
+            }
+            status = native::native_mlockall(process->resources(), flags / unit, privileged);
+        }
+        else
+        {
+            const u32 flags = is(Operation::mlock2) ? static_cast<u32>(a[2]) : 0;
+            if (flags & ~1u)
+            {
+                return -22;
+            }
+            status = native::native_mlock(process->resources(), a[0], a[1], !is(Operation::munlock), privileged, flags);
+        }
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
-#endif
     if (is(Operation::poll) || is(Operation::ppoll) || is(Operation::ppoll_time64))
     {
         auto decoded = Bridge::decode_call_copying_stack(
@@ -2844,9 +2965,12 @@ i64 dispatch(
         const bool clock_sleep = !(is(Operation::nanosleep) || is(Operation::nanosleep_time32));
         const i32 clock = clock_sleep ? static_cast<i32>(static_cast<u32>(a[0])) : 1;
         const bool absolute = clock_sleep && (static_cast<u32>(a[1]) & 1U);
-        // Relative realtime sleep measures elapsed time. Absolute realtime
-        // timers require a separate wall-clock adjustment and wake contract.
-        if (clock != 1 && (clock != 0 || absolute))
+        if (clock == 4 || clock == 5 || clock == 6)
+        {
+            return -95;
+        }
+        const bool review = cpu_clock(clock) || (clock == 11 && absolute);
+        if (!review && clock != 1 && clock != 7 && clock != 11 && (clock != 0 || absolute))
         {
             return -22;
         }
@@ -2869,9 +2993,19 @@ i64 dispatch(
         {
             return -syscall::ErrnoMapper::errno_for(now.status());
         }
-        const auto deadline = lu::linux_sleep_deadline(now.value(), request.value(), absolute);
+        const auto sample = review ? sleep_sample(kernel.scheduler(), pid, clock) : std::optional<u64>{now.value()};
+        if (!sample)
+        {
+            return clock == 11 ? -5 : -22;
+        }
+        const auto deadline = lu::linux_sleep_deadline(*sample, request.value(), absolute);
+        std::optional<u64> probe;
+        if (review && deadline > *sample)
+        {
+            probe = clock_review(now.value(), deadline - *sample);
+        }
         const posix::ClockTime target{static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
-        auto status = native::begin_sleep(kernel, pid, now.value(), target, true, complete);
+        auto status = native::begin_sleep(kernel, pid, *sample, target, true, complete, probe);
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
     if (is(Operation::pipe) || is(Operation::pipe2))
@@ -3789,25 +3923,12 @@ i64 dispatch(
     }
     if (is(Operation::mmap) || is(Operation::mmap2))
     {
-        constexpr u64 anonymous = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x800 : 0x20;
-        constexpr u64 fixed = 0x10;
-        constexpr u64 noreserve = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x400
-                                  : Profile == lu::Profile::ppc                                  ? 0x40
-                                                                                                 : 0x4000;
-        constexpr u64 populate = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x10000 : 0x8000;
-        constexpr bool mips = Profile == lu::Profile::mips || Profile == lu::Profile::mips64;
-        constexpr u64 stack = mips ? 0x40000 : 0x20000;
-        constexpr u64 legacy = mips ? 0x6000 : 0x1800; // DENYWRITE and EXECUTABLE
-        constexpr u64 noreplace = native::linux_map_fixed_noreplace;
-        const bool anonymous_mapping = (a[3] & anonymous) != 0;
-        const u64 mapping_type = a[3] & 3;
-        if ((mapping_type != 1 && mapping_type != 2)
-            || (a[3] & ~(fixed | noreserve | populate | stack | legacy | noreplace))
-                   != (mapping_type | (anonymous_mapping ? anonymous : 0))
-            || (!is(Operation::mmap2) && a[5] % hw::page_size))
+        const auto flags = mmap_flags<Profile>(a[3]);
+        if (!flags || (!is(Operation::mmap2) && a[5] % hw::page_size))
         {
             return -22;
         }
+        const bool anonymous_mapping = flags & OK_MAP_ANONYMOUS;
         u64 byte_offset = anonymous_mapping ? 0 : a[5];
         if (is(Operation::mmap2))
         {
@@ -3826,19 +3947,10 @@ i64 dispatch(
         {
             call.arguments[i] = static_cast<uptr>(a[i]);
         }
-        call.arguments[3] = (mapping_type == 1 ? OK_MAP_SHARED : OK_MAP_PRIVATE)
-                            | (anonymous_mapping ? OK_MAP_ANONYMOUS : 0) | ((a[3] & fixed) ? OK_MAP_FIXED : 0);
+        call.arguments[3] = flags;
         if (anonymous_mapping)
         {
             call.arguments[4] = ~uptr{0};
-        }
-        if (a[3] & noreplace)
-        {
-            call.arguments[3] |= noreplace;
-        }
-        if (a[3] & populate)
-        {
-            call.arguments[3] |= OK_MAP_POPULATE;
         }
         call.arguments[5] = static_cast<uptr>(byte_offset);
         return native(call, complete);
@@ -3877,28 +3989,21 @@ i64 dispatch(
         || (is(Operation::clock_getres) || is(Operation::clock_getres_time32)) || is(Operation::clock_getres_time64))
     {
         const u32 clock = static_cast<u32>(a[0]);
-        if (clock == 2 || clock == 3)
+        if (cpu_clock(clock))
         {
+            const auto sample = cpu_time(kernel.scheduler(), pid, clock);
+            if (!sample)
+            {
+                return -22;
+            }
             const bool resolution =
                 is(Operation::clock_getres) || is(Operation::clock_getres_time32) || is(Operation::clock_getres_time64);
             if (resolution && !a[1])
             {
                 return 0;
             }
-            u64 ns{};
-            if (resolution)
-            {
-                ns = arch::clock_resolution_ns();
-            }
-            else if (clock == 2)
-            {
-                ns = kernel.scheduler().process_cpu_ns(*process);
-            }
-            else
-            {
-                const auto usage = kernel.scheduler().cpu_usage(*process, 1);
-                ns = usage.user + usage.system;
-            }
+            // PROF and VIRT report a tick, SCHED reports nanoseconds.
+            const u64 ns = resolution ? ((clock >> 31) && (clock & 3) < 2 ? 10000000 : 1) : *sample;
             const auto format = is(Operation::clock_gettime64) || is(Operation::clock_getres_time64)
                                     ? lu::TimeFormat::kernel_timespec
                                     : lu::TimeFormat::legacy_timespec;

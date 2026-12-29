@@ -34,7 +34,7 @@ and the [proc manual](https://man7.org/linux/man-pages/man5/proc.5.html).
 | `PID/task/TID/` | Live threads, with stat, status, comm, statm and cmdline. Pid is the TID and Tgid is the PID |
 | `PID/io` | Character and call counts, observed block bytes and cancelled dirty bytes |
 | `PID/cwd`, `PID/exe`, `PID/root` | Recorded working directory, executed file and the single namespace root |
-| `PID/fd/N`, `PID/fdinfo/N` | Descriptor link and description details. The devfs link `/dev/fd` uses `/proc/self/fd` |
+| `PID/fd/N`, `PID/fdinfo/N` | Descriptor link and description details. The devfs link `/dev/fd` uses `/proc/self/fd`. The links `/dev/stdin`, `/dev/stdout` and `/dev/stderr` select entries 0, 1 and 2 |
 | `PID/wchan` | The single character 0 |
 | `cpuinfo` | Online processor numbers and the architecture name |
 | `sys/kernel/pid_max` | Exclusive task number limit |

@@ -327,6 +327,24 @@ bool mounted()
     std::array<std::byte, 16> link{};
     auto length = f->posix.readlinkat(-100, "/dev/fd", link);
     CHECK(length && std::string_view(reinterpret_cast<const char*>(link.data()), length.value()) == "/proc/self/fd");
+    constexpr std::string_view paths[]{"/dev/stdin", "/dev/stdout", "/dev/stderr"};
+    for (usize i = 0; i < 3; ++i)
+    {
+        auto read = f->posix.readlinkat(-100, paths[i], link);
+        CHECK(
+            read && read.value() == 15
+            && std::string_view(reinterpret_cast<const char*>(link.data()), 14) == "/proc/self/fd/"
+        );
+        CHECK(link[14] == static_cast<std::byte>('0' + i));
+        const auto& entry = listing.value().entries[fs::DeviceFileSystem::root_entry_count - 3 + i];
+        CHECK(
+            entry.name.view() == paths[i].substr(5) && entry.metadata.type == fs::NodeType::symlink
+            && entry.metadata.size == 15
+        );
+        auto* node = f->devfs.root().lookup(entry.name.view());
+        CHECK(node && node->write(0, {}).code() == StatusCode::denied);
+        CHECK(!f->vfs.stat(paths[i]));
+    }
     CHECK(f->vfs.stat("/dev").value().link_count == 4 && f->vfs.stat("/dev/pts").value().link_count == 2);
     const auto dev_path = f->vfs.directory_path(f->devfs.root());
     const auto pts_path = f->vfs.directory_path(*f->devfs.root().lookup("pts"));

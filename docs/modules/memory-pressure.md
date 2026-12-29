@@ -55,8 +55,8 @@ and [pressure stall information](https://docs.kernel.org/accounting/psi.html).
 
 ## What runs in this slice
 
-`xmake f --memory_pressure=y` enables the experimental path, including
-the Linux private-anonymous mlock and munlock calls. It defaults to off
+`xmake f --memory_pressure=y` enables the experimental scanner and
+compression path. It defaults to off
 on every profile. The records and proc files have the same layout in
 both configurations. Without the option, allocations still use the old
 clean eviction policy and no scanner can take a page or choose a victim.
@@ -143,10 +143,10 @@ Fork retains immutable blocks, and each child restore gets private bytes.
 A vfork borrower uses the lender's mm. The existing range transactions
 preserve IDs across mprotect and moving mremap. DONTNEED replaces packed
 data with a new zero promise. Munmap, exec, exit and failed fork cleanup
-use the same post-retirement release path. A successful mlock populates
-the private range before marking it. Locked pages cannot be discarded,
-a locked tail grows resident and fork clears child locks. This is a
-subset without mlockall, MAP_LOCKED or a separate RLIMIT_MEMLOCK policy.
+use the same post-retirement release path. [Memory locking](memory.md#memory-locking)
+works with the scanner enabled or disabled. Locking restores packed
+pages and sampled permissions before committing. Locked pages are
+ineligible for sampling, compression, zero reclaim and discard.
 
 ### Victim and observations
 

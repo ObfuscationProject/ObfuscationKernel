@@ -170,6 +170,16 @@ even while a sibling still holds a file claim. A sibling performing
 `EINTR`. The gate is released before user entry and before resuming a
 still-pending syscall that may poll a module.
 
+Signal generation publishes the occurrence under the signal gate. Each
+task-locked wait snapshot orders it against registration and pick. An
+interruptible ticket gets a probe, including while its owner is arming it.
+The owner checks pending signals at park and preserves a concurrent probe.
+A later pick sees the queue. CPUs already running the group get a return
+veto and a remote kick. Only a new pick clears the veto. It applies even
+after a repeated call committed its result, up to the user entry check.
+An owed kernel signal for an uninterruptible wait gets another attempt
+on selection. Only the recipient consumes a delivery ticket.
+
 Both service domains use the ticket order of `SharedGate`. A pending
 exclusive request blocks new fast readers. A local holder never upgrades
 in place. A timer access that needs the signal queues leaves both locks

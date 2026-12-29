@@ -1751,6 +1751,7 @@ Status install(
     // Every fallible origin and signal preparation has completed while the
     // staged image still owns records borrowed by its backend. Transfer only
     // now; block addresses do not change when the directory moves.
+    resources.lock_future = {};
     resources.native_pages = std::move(image.pages);
     image.space = {};
     image.retirement.cancel();

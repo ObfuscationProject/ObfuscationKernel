@@ -662,6 +662,25 @@ void procfs_idle(Kernel& kernel)
     );
     CHECK(service.close(dir.value()) && service.close(file.value()));
     CHECK(!service.readlinkat(posix::at_FDCWD, "/dev/fd/" + name, link));
+    constexpr std::string_view aliases[]{"/dev/stdin", "/dev/stdout", "/dev/stderr"};
+    for (int i = 0; i < 3; ++i)
+    {
+        const auto saved = service.duplicate(i, 10);
+        auto source = service.open("/dev/null", posix::o_RDWR);
+        CHECK(source);
+        if (source.value() != i)
+        {
+            CHECK(service.duplicate_to(source.value(), i) && service.close(source.value()));
+        }
+        const auto reopened = service.open(aliases[i], posix::o_RDWR);
+        CHECK(reopened && service.fstat(reopened.value()).value().attributes.inode == 3);
+        CHECK(service.close(reopened.value()) && service.close(i));
+        CHECK(service.open(aliases[i], posix::o_RDONLY).status().code() == StatusCode::not_found);
+        if (saved)
+        {
+            CHECK(service.duplicate_to(saved.value(), i) && service.close(saved.value()));
+        }
+    }
     // A directory whose name does not fit must not shorten the file's path.
     const auto deep = "/" + std::string(100, 'd');
     CHECK(kernel.vfs().create(deep, fs::NodeType::directory));
@@ -946,7 +965,7 @@ void proc_watch(Kernel& kernel, const arch::CpuContext& context)
     }
 }
 
-int main()
+int main(int argc, char** argv)
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
@@ -961,6 +980,11 @@ int main()
     kernel.scheduler().set_accounting_clock([]() noexcept { return mock::uptime; });
     CHECK(made && kernel.posix().activate(made.value()));
     procfs_idle(kernel);
+    if (argc == 2 && std::string_view{argv[1]} == "--standard-streams")
+    {
+        std::puts("PASS hosted devfs and procfs standard descriptor links");
+        return 0;
+    }
     proc_exit(kernel);
     CHECK(kernel.posix().set_identity(0x12345678, 0x76543210));
     auto pid = made.value();

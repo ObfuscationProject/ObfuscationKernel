@@ -25,6 +25,15 @@ struct PendingSignalInfo
     u64 value{};
     constexpr bool operator==(const PendingSignalInfo&) const = default;
 
+    // User records with other codes keep their code and errno in the
+    // two timer words. They must never match a kernel timer or child.
+    static constexpr i32 supplied = -2147483647 - 1;
+
+    [[nodiscard]] constexpr bool queued_value() const
+    {
+        return code == -1 || code == supplied;
+    }
+
     // SI_TIMER; MIPS numbers it -3 and keeps -2 for SI_ASYNCIO.
     [[nodiscard]] static constexpr i32 timer_code(u32 maximum_signal) noexcept
     {
@@ -40,6 +49,10 @@ struct PendingSignalInfo
         if (code == timer_code(maximum_signal))
         {
             return !sender_pid && !sender_uid && !child_status && timer >= 0 && overrun >= 0;
+        }
+        if (code == supplied)
+        {
+            return !child_status;
         }
         if (code == -1)
         {
@@ -143,7 +156,7 @@ public:
 
     [[nodiscard]] constexpr Enqueue enqueue_value(PendingSignalInfo info)
     {
-        return info.code == -1 && info.valid(MaximumSignal) ? enqueue_checked(info) : Enqueue::invalid;
+        return info.queued_value() && info.valid(MaximumSignal) ? enqueue_checked(info) : Enqueue::invalid;
     }
 
     // Kernel callers only; no user-supplied siginfo or sender fields enter here.
@@ -388,9 +401,8 @@ public:
 
     // Whether a signal may be queued, read without the queue's serialization
     // (the native step's hint, which takes the kernel lock to deliver): one
-    // relaxed load per word on the 64-bit profiles that run several CPUs. A
-    // stale answer only delays a signal queued meanwhile to the owner's next
-    // kernel entry, or takes the lock for nothing.
+    // relaxed load per word on the 64-bit profiles that run several CPUs.
+    // Generation also probes the ticket and posts to the running owner.
     [[nodiscard]] bool maybe_pending() const noexcept
     {
         return relaxed(normal_mask_.words[0]) != 0 || relaxed(realtime_count_) != 0;
