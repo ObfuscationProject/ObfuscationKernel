@@ -1,17 +1,15 @@
 # Exclusive block sessions
 
-Storage plan section 6 requires explicit ownership and truthful synchronous
-completion before a journalled mount. The existing scratch probes supply these
-conditions locally; this slice makes their request admission, stale-handle and
-error retirement rules a reusable Kernel service. It does not enable a mount or
-replace the old sector cache with a transaction cache.
+`BlockSessions` in `include/ok/block/sessions.hpp` controls access to
+registered devices. The [ext4 transaction owner](ext4-owned-transaction.md)
+uses a session to bound I/O and exclude other registered users.
 
 One authoritative `BlockSessions<Capacity>` service owns registration/publication
 for its devices. The boot/device owner registers each raw device once, supplies a
 stable nonzero identity, retains its storage, and stops publishing raw aliases.
 Duplicate device pointers or identities reject, including quarantined entries.
 Independent service instances and pre-existing raw aliases are outside the
-enforcement boundary; geometry cannot discover them. Future caches and mounts
+enforcement boundary; geometry cannot discover them. Participating caches and mounts
 must obtain this service's views rather than retain an independent raw writer.
 
 The service reserves fixed caller-owned metadata for a bounded number of devices;
@@ -83,13 +81,6 @@ attempt is counted before callbacks and successful completion is credited only
 after the original guarded authority remains exact. Pure finite-width policies
 use checked `capacity <= limit - used` arithmetic without changing a Session.
 
-This source-only accounting successor changes native C++ report/result and
-embedded service layouts on 32-bit profiles. Export requires a separately
-coordinated native module ABI revision, matching exporter/OS validator changes,
-and rebuilt architecture/mode/compiler SDK artifacts. Existing ABI51 artifacts
-must not be mixed with these headers. No export or installation is qualified by
-the hosted accounting model.
-
 Each accepted write marks pending durability. Successful
 flush clears that pending state only after all preceding admitted requests have
 completed; concurrent new requests reject rather than queue behind a flush.
@@ -117,15 +108,12 @@ Registration reserves its identity/slot under the metadata lock before querying
 geometry outside the lock. Concurrent duplicate first admission and duplicates
 of owned/in-flight/quarantined devices reject without any raw virtual call.
 
-The native consumer runs the reviewed ext4 writer and recovery through an SDK
-session view and checks alias/bounds/readonly/quarantine rejection.
-The ext4 format, metadata whitelist and mount rejection remain unchanged. Old
-sector-cache tests remain with their original implementation; no unaware generic
-writeback cache is inserted beneath the journal.
+See [metadata buffers](metadata-buffers.md) for transaction pins and
+[the mounted move](ext4-regular-move-mounted.md) for one VFS path.
 
 Hosted tests exercise lifecycle, stale generations, capacity, every transfer and
 flush error, reentrant admission/retirement, geometry changes and concurrent
 request exclusion with real host threads. All-ten freestanding compilation and
 native QEMU device consumption are separate evidence from host concurrency.
-Physical DMA fencing, cancellation, IRQ/SMP device operation, shared-storage MMP,
-canonical transaction buffers and mount integration remain later prerequisites.
+The hosted tests cannot establish physical DMA fencing, cancellation
+or IRQ delivery.

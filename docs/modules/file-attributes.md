@@ -2,9 +2,8 @@
 
 `fs::FileAttributes` extends checked native service metadata with an explicit
 validity mask. An unavailable field has no asserted value. It is not a successful
-zero inode, device or epoch. SDK/module ABI14 carries the new C++ return layout;
-the native UAPI0.4.0 `ok_stat` record and its copyout size remain unchanged through
-an explicit field projection. Linux wire layouts are selected by the stat codec.
+zero inode, device or epoch. The native service projects fields into
+`ok_stat` from the public UAPI. Linux wire layouts are selected by the stat codec.
 
 Every VFS assigns nonzero monotonically allocated RAM inode numbers, including
 archive-backed RAM nodes. Hard links, renames and retained unlinked nodes keep the
@@ -34,9 +33,9 @@ and preserves negative epochs, actual epoch zero and dates beyond 2038. Device
 identity is attached by checked VFS/POSIX composition, not fabricated by a Node.
 
 The default writable ext4 policy does not maintain timestamps; its times are unavailable
-from mount time, including before the first mutation. SDK20 adds an explicit
-opt-in [maintained policy](../qualification/MAINTAINED_EXT4_TIMESTAMPS.md), qualified by separate
-event/fault, native/musl and Linux interoperability gates. RAM nodes, `/dev/shm` included, keep
+from mount time, including before the first mutation. Set the [maintained policy](../qualification/MAINTAINED_EXT4_TIMESTAMPS.md)
+explicitly. See `Ext4TimestampPolicy` in `include/ok/fs/ext4/layout.hpp`.
+RAM nodes, `/dev/shm` included, keep
 [maintained times](filesystem.md#ram-timestamps). Archive-v1 nodes leave times unavailable. Anonymous pipes have their own provider. Both endpoints
 share a FIFO inode, creator credentials, one link and zero size and blocks.
 Their statx mask excludes timestamps. Since WT2.2 a terminal description (the boot stdio console included)
@@ -58,10 +57,8 @@ codec boundary checks for all ten profiles. `scripts/test_ext4_attributes.py`
 compares raw inode integer oracles and debugfs output on 1/2/4 KiB images with both
 inode widths, checks read-only image hashes and writable timestamp unavailability,
 and runs offline fsck. Kernel debug tests check codec/registry behavior and all four
-native stat-table projection boundaries. The separate OS
-`tools/jbd2/test_file_attributes.py` consumes an exact exported SDK and boots actual
-Virtio-backed probes. Native service dup/fork checks are distinct from user-mode
-Linux/musl calls, native SMP and physical hardware claims.
+native stat-table projection boundaries. Run user-mode stat calls through the paired OS
+separately from native service tests.
 
 A VFS path or an open VFS file reports STATX_MNT_ID even when a caller
 requests only basic statistics. The statx result contains the

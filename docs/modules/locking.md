@@ -72,7 +72,7 @@ ticket operations for a module without the kernel's startup define.
 | Rank | Lock | Class | Instances | Protects |
 | --- | --- | --- | --- | --- |
 | 10 | `big_kernel` | B | 1 | The BKL paths listed below |
-| 12 | `signal` | B (shared gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
+| 12 | `signal` | B (shared gate) | 1 | Signal actions, queues, masks, altstacks, signal waits, poll masks, owed kernel signals and POSIX queue transfers |
 | 13 | `timer_owner` | B (gate) | per process slot | Interval and POSIX timer state on the CPU using the row |
 | 13 | `net_service` | B (shared gate) | 1 | UDP and TCP services, their waits, the link poller, delayed NIC IRQ binding and the interface configuration (WP7a; net-config) |
 | 14 | `socket` | B (gate) | per UDP receiver or TCP pair | Queue ownership or both transport rings while copying |
@@ -110,13 +110,13 @@ ticket operations for a module without the kernel's startup define.
 | 49 | `module_rcu` | A | 1 | Kernel and module [RCU](rcu.md) membership, grace periods and callback lists |
 | 50 | `wait_hash` | A | 64 buckets, one link allocator and one lock per entry stack slot | Bucket links; page free lists of the links; pipe continuation publication. The three kinds are separate holds that never overlap. The per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
-| 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
+| 52 | `task` | A | per process slot | The PCB's dynamic state and up to 32 TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
 | 53 | `timer_index` | A | 1 | Changes to wall timer and review membership |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
 | 54 | `deadline` | A | 1 | Thread deadlines and the expiry cursor |
 | 55 | `timer_queue` | A | one per slot partition | Process deadlines and that partition's published minimum |
 | 55 | `module_tasks` | A | 2 | Kernel task states, registry and run queue. A separate lock covers work queues and module submission counts. |
-| 56 | `run_queue` | A | per CPU | Queue ring, closed flag, count mirror |
+| 56 | `run_queue` | A | per CPU | Active tree, virtual clock, handoff hint, closed flag and count mirror |
 | 57 | `module_timers` | A | 1 | Native module one-shot timers (a deadline-ordered list) |
 | 58 | `ipi` | A | | Reserved |
 | 60 | `entry_stack` | A | 1 | Kernel entry-stack lease records |
@@ -704,8 +704,8 @@ the old scope. Runtime steps remain active throughout shutdown admission.
 
 The native step (pick, signal delivery, user entry, capture, write-back,
 `put_prev`) runs without the BKL on every CPU, CPU 0's userland step included.
-So does every syscall whose `bkl_required` row is `unlocked`
-(`src/user/runtime/dispatch_policy.hpp`). The BKL is taken on these paths:
+An unlocked row in `src/user/runtime/dispatch_policy.hpp` still needs
+run-time admission. See `route_linux` and `route_native` in `entry.cpp`. The BKL is taken on these paths:
 
 1. **Boot and CPU configuration.** Boot until `secondary_admission` is set,
    `configure_cpus` and `start_secondary_cpus`.
@@ -755,7 +755,12 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - setpgid, setsid, the credential setters, getresuid and getresgid.
    - reboot, the module calls, the mount calls and `clock_settime`, which
      also re-arms realtime timers.
-   - Every other row not listed as unlocked (family `other`).
+   - System V IPC, POSIX queue calls, memory locking and the Linux
+     scheduler attribute, policy and parameter calls. These use the
+     default locked row. A sleeping caller leaves the dispatch step.
+   - Route netlink transfers use the locked network path. A direct
+     socket call can have no generated operation row. The runtime
+     checks its socket kind before choosing the handler.
 8. **Bail-outs.** An unlocked row is sent to the lock by a runtime check when
    its handler is not lock-safe for this call:
    - scalar or vectored I/O through a node without `concurrent_io()`.

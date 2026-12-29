@@ -1,8 +1,7 @@
 # Kernel Modules
 
-`ok::ModuleManager` owns the kernel module graph. The current module layer is a
-freestanding management and ABI-validation surface for built-in modules and
-future loadable modules.
+`ok::ModuleManager` owns the kernel module graph. See the [native loader](native-module-loader.md) for relocatable objects
+and [module files](module-files.md) for the lifetime of open devices.
 
 ## Manifest Contract
 
@@ -21,20 +20,18 @@ Each module exposes a `ModuleManifest` with:
 
 The current contract is module ABI 108 with public UAPI 0.24.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
-the OS consumer rejects a mismatched generation before linking. Rebuild native
+the OS consumer must check the generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
 cannot be reused. The native C++ ABI generation, the public user-space UAPI
 version and the manifest schema are three separate contracts. The generation
 history is recorded at the end of this document.
 
-The pending [process jobs](process-jobs.md) batch adds
+The [process jobs](process-jobs.md) contract includes
 `native_process_jobs_profile` to the SDK manifest and
 `ok/user/native_process_jobs_profile.hpp` to the SDK. The exporter checks
 64 jobs, depth one, eight deliveries per pass and 1,024 process slots
 against the scheduler headers. The OS consumer must validate this profile
-separately from POSIX job control. The scheduler, PCB and open description
-changes share the batch version bump at merge. Rebuild the paired OS
-consumer against that SDK.
+separately from POSIX job control.
 
 The manager rejects unsupported ABI versions, duplicate module names, dependency
 cycles, missing required dependencies, missing required services, duplicate
@@ -43,8 +40,7 @@ cover the requested execution/threading model.
 
 ## Device completion and IRQ polling
 
-The pending IRQ changes leave the module ABI number at 107 for this
-worktree. Rebuild modules against the matching SDK. The import table adds
+The import table includes
 three functions in `ok::interrupt` from `ok/interrupt/platform.hpp`.
 
 - `signal_event(EventSequence&)` advances a sequence and kicks every
@@ -179,18 +175,20 @@ restart to the console and `/tmp/kernel.log`.
 
 `ModuleImageLoader` parses two metadata formats:
 
-- `OKMOD`, a text metadata format used by tests for future native modules;
+- `OKMOD`, a text metadata format used for configuration packages;
 - Linux ELF `.ko` metadata, including `.modinfo`, exported/imported symbols,
   relocation counts, init/exit section presence, signatures, and architecture.
 
 `ModuleSymbolRegistry` stores exported kernel symbols and resolves module
 imports. Linux driver requirement baselines, symbol coverage tracking and structure
 layout snapshots belong to the OS compatibility layer, not this kernel module
-mechanism. ObfuscationOS provides them in `compat/linux/include/obos/linux/abi_snapshot.hpp`
-and its own compatibility model tests.
+mechanism.
 
-The parser does not allocate, relocate, verify signatures or execute module text.
-`Kernel::load_external_kernel_module()` rejects executable ELF images explicitly.
+The parser does not apply relocations or verify signatures.
+`Kernel::load_external_kernel_module` in `src/core/kernel.cpp` checks for
+ELF first. It calls `NativeModuleLoader::load_file` for a native ET_REL
+object with an `.ok_module` descriptor. Linux .ko files without that
+descriptor are unsupported. Other files go to `ModuleImageLoader`.
 An optional distribution `KernelExtension` may accept an OKMOD configuration
 package and activate a component already statically linked into the image. The
 kernel has no desktop package names or concrete external module types. The OS
@@ -231,23 +229,72 @@ relocatable objects placed, relocated and initialized at run time, with
 dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
-## Pending storage changes
+## SDK consumers
 
-The [block I/O slice](../qualification/ASTRA_4_BLOCKIO.md) changes the
-`BlockDevice` and `Node` virtual tables, block session storage, and
-ext4 and FAT provider layouts. Include these in the coordinated ABI
-change at merge. Rebuild every consumer against the matching SDK.
+[Block I/O](../qualification/ASTRA_4_BLOCKIO.md) affects the
+`BlockDevice` and `Node` virtual tables, block sessions and provider
+layouts. The [window service](window-service.md) uses version 3 and
+56-byte events. Rebuild both providers and consumers with the matching SDK.
 
-## Pending window service changes
+## ABI history
 
-The window UAPI has one version, 3, with 56-byte events. Rebuild every
-endpoint, including the compositor. The service, desktop and window
-layouts change. Kernel window opens use `module_call_window_service`
-and `SchedulerState::allocate_description` gains a service argument.
-`ModuleMapping::service_picture` identifies the protected mapping.
-Include these exported header changes in the batch's single ABI bump
-at merge and export a fresh SDK per profile and mode.
-## Playback in ABI103
+The entries below describe changes at each generation. Version checks
+and capacity values in older entries belong to that generation.
+
+ABI 108 adds tagged block queues (`driver::BlockQueue`, `block::Batch`), PCI
+functions claimed by a module with their BARs, DMA memory and MSI-X lines
+(`driver/pci.hpp`), interrupt waits against an event sequence with bounded
+polling, IPv6 address and route state in `InterfaceConfig`, FAT and ISO media,
+batched page faults, reservation credits per processor and optional compressed
+memory. The IRQ router, `Kernel`, `FrameAllocator`, `MemoryManager`,
+`SchedulerState`, `ProcessResources`, `IdleWindow`, `FilePageCache`,
+`Ext4FileSystem`, the socket services and the process information types change
+layout. Storage drivers sample the line before they probe readiness.
+`net::NativeUdpTransmitState` gains `carrier`, true by default. The public
+UAPI stays 0.24.0.
+
+The joined headers also cover [System V IPC](sysv-ipc.md), [message
+queues](mqueue.md), route netlink, [process jobs](process-jobs.md),
+time-sharing attributes and memory locks. Check the lock table for
+`sysv` and `mqueue`. Linux call paths include pidfds, clone3, splice,
+queued signals and the scheduler queries. `Node::allocate_range` affects
+derived file providers.
+
+ABI 107 adds inotify, promised memory, address spaces lent to a vfork child,
+growing TCP windows, epoll ready lists and kernel entry stacks of constant
+cost. `Kernel`, `FrameAllocator`, `MemoryManager`, `SchedulerState`,
+`ThreadControlBlock`, `ProcessResources`, `OpenFileDescription`,
+`EpollObject`, the entry stack pool, `FilePageCache`, `Ext4Node`,
+`Ext4FileSystem`, `tcp::EndpointTable` and its buffers, `NativeUdpService`,
+`IdleWindow` and the lock ranks change layout; file system nodes gain
+`read_chunk`. UAPI 0.24.0 adds `OK_MAP_POPULATE`.
+
+ABI 106 adds named pipes, paths of up to 4096 bytes, vectored and synchronous
+file calls and shared mappings of files in RAM. Saved paths live in
+`core/path.hpp` and refer to a page pool. `VirtualFileSystem`, `ProcFileSystem`, `DeviceFileSystem`,
+`FileDescriptorTable`, `ProcessResources`, `DesktopObjects`, `SchedulerState`
+and the shared file and native stat request types change layout. The public UAPI
+stays 0.23.0.
+
+ABI 105 raises `max_process_fds`, `posix::max_open_files` and
+`max_epoll_entries` from 64 to 1024 and `max_memory_areas` from 128 to 4096.
+`MemoryMap` keeps 24 areas in place and the others in pages; it moves and no
+longer copies, so take a copy with `clone_from`. A `ThreadControlBlock` carries
+the thread's name. `FileDescriptorTable`, `ProcessResources`, `EpollObject`,
+`ThreadControlBlock` and `SchedulerState` change layout. The public UAPI stays
+0.23.0.
+
+ABI 104 raises `max_threads_per_process` from 8 to 32. A process block holds the
+first eight TCBs; `ProcessControlBlock::thread_slot` reaches the banks that come
+with the ninth, seventeenth and twenty-fifth thread, so a TCB array is no longer
+contiguous. `max_user_threads` (8192, one per entry stack) bounds the per-thread
+object pools. `max_process_pipes`, `max_unix_endpoints` and
+`unix_pathname_endpoint_capacity` grow from 128 to 512 and a pipe's first page
+leaves the static table. Processes carry supplementary groups, which
+`fs::Credentials` refers to. `native_job_control_waitid_profiles` (10) replaces
+`native_job_control_waitid_rv32_only`. The public UAPI stays 0.23.0.
+
+### Playback in ABI103
 
 The [audio service](audio.md) adds `ModuleDeviceClass::audio`, the
 `ok.audio.playback.v1` driver interface, an interrupt event source and
@@ -261,7 +308,7 @@ The
 [integration checklist](../qualification/AUDIO_PLAYBACK.md) lists the
 matching declarations and consumer checks.
 
-## Window service changes in ABI103
+### Window service changes in ABI103
 
 - `ok/display/device.hpp` adds protected nonvirtual `InputDevice::report_loss()`
   and a private flag. Drivers publish `ok.input.device.v2` and fill
@@ -277,7 +324,7 @@ matching declarations and consumer checks.
   scene capture from copy completion. Each serial tracks delivery, completion
   and black substitutes.
 
-## ABI history
+### Earlier generations
 
 ABI103 combines playback, typed IRQ and shutdown interfaces, the window service and the changes to waits, shared memory,
 file calls, the name cache, program start and RCU. The layouts of
@@ -287,8 +334,7 @@ ext4 checkpoint state and durable report, plus the lock ranks for
 mapped files, providers and console writes.
 UAPI 0.23.0 adds `OK_SYS_CHILD_EVENTS`
 (1036, version 1) alongside the window requests through `GET_TITLE`.
-The OS must require ABI105 and UAPI 0.23.0 and rebuild modules with the matching
-SDK. The TCP profile has 192 streams, 160 connections, 32 listeners, a
+The TCP profile has 192 streams, 160 connections, 32 listeners, a
 backlog of 64 and 16 KiB each for send and receive. The manifest schema
 stays at 1.
 
@@ -629,7 +675,7 @@ main with display-input); UAPI stays 0.17.0 (no UAPI header changes):
   `ok/user/native_ppc32_elf_admission.hpp` gain `Linkage` and a defaulted
   `admit` parameter; `ok/arch/ppc/signal.hpp`'s
   `Ppc32ImageAdmission::inspect` passes it.
-- Later in the same generation (the branch is unmerged): `DynamicExec`
+- Later in the same generation: `DynamicExec`
   admits an ET_EXEC main program without `PT_PHDR` (non-PIE C++ programs
   over musl) and a zero-fill-only `PT_TLS` whose offset is not congruent with
   its address; the PPC admission accepts the struct-return attribute
@@ -666,8 +712,7 @@ storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87
   smp-scaling's `cpu_hotplug`): a blocking display or input read, linked on
   the channel keyed by its node, which `SchedulerState::channel_reason` now
   lists; polls of display and input nodes watch the same channel.
-- Later in the same generation (the branch is unmerged, so the number is not
-  bumped again): `Seat` gains the service pass, `revoke`,
+- Later in the same generation: `Seat` gains the service pass, `revoke`,
   `take_revocation`, `revoked`, the readiness queries and
   `next_display_deadline`, plus the rescue chord constants;
   `OK_INPUT_MAX_DEVICES` and `fs::input_node_capacity` grow from 4 to 8
@@ -838,9 +883,7 @@ record or number changes):
 
 Every exported marker, the exporter's validators and manifest, the
 compile-time assertions and the SDK contract tests move to 84, refuse 83 and
-85, and keep refusing the older values they listed. Kernel
-`feat/smp-scaling` (WP6-WP7b, unmerged) also planned ABI 84; whichever of the
-two merges second restacks onto 85; smp-scaling did (ABI85 above).
+85, and keep refusing the older values they listed. The scaling changes followed in ABI85.
 
 ABI83 (`net-socket-options`, a WT2.3 follow-up) changes exported declarations
 against ABI82 (`git diff fd8abee.. -- include/`); UAPI stays 0.17.0 and only
@@ -1164,9 +1207,8 @@ pathname resolution and changes physical-frame ownership/accounting layouts.
 ABI 9 added fallible VFS metadata and child-lookup virtual slots; ABI 8 supplied
 owned boot-register capture. ABI 10 added retained large-file descriptor state
 and atomic CLOEXEC duplication. ABI 11 changed the exported Linux ProfileData
-layout for pipe/seek; ABI 12 added sleep and ABI 13 added poll/open. Current
-ABI 14 adds positional/select operations, select wait outputs and qualified
-filesystem attribute records. The native UAPI remains0.4.0 through checked,
+layout for pipe/seek; ABI 12 added sleep and ABI 13 added poll/open. ABI 14 added positional/select operations, select wait outputs and qualified
+filesystem attribute records. The native UAPI remained 0.4.0 through checked,
 deterministic field projection. Rebuild native extensions against
 the matching SDK; older generations cannot be reused. SDK manifests carry the
 same ABI generation, and the OS rejects a mismatched generation before linking.
@@ -1175,8 +1217,8 @@ version and the SDK manifest schema.
 
 The private ABI57 successor adds the AF_UNIX outbound buffer to the canonical
 open-file description while preserving TCP ownership. Exported module, ext4,
-UDP and TCP markers and the SDK manifest must all declare57; the exporter
-and OS consumer reject stale56 and future generations. Its public UAPI is
+UDP and TCP markers and the SDK manifest must all declare 57; the exporter
+and OS consumer reject stale 56 and future generations. Its public UAPI is
 0.7.0 and manifest schema1. Rebuild every native extension from the exact
 architecture/mode/compiler SDK. Prior executed ABI generations remain
 historical evidence, and metadata checks do not qualify runtime code loading.
@@ -1187,49 +1229,3 @@ The private ABI61 successor reserves matching module and SDK markers for bounded
 legacy ext4 writes on checksum-v3 media with an optional revoke bit. Actual
 active revoke records remain refused. Linux UAPI remains 0.7.0; this source
 change does not qualify target execution or persistent Notes durability.
-
-ABI 104 raises `max_threads_per_process` from 8 to 32. A process block holds the
-first eight TCBs; `ProcessControlBlock::thread_slot` reaches the banks that come
-with the ninth, seventeenth and twenty-fifth thread, so a TCB array is no longer
-contiguous. `max_user_threads` (8192, one per entry stack) bounds the per-thread
-object pools. `max_process_pipes`, `max_unix_endpoints` and
-`unix_pathname_endpoint_capacity` grow from 128 to 512 and a pipe's first page
-leaves the static table. Processes carry supplementary groups, which
-`fs::Credentials` refers to. `native_job_control_waitid_profiles` (10) replaces
-`native_job_control_waitid_rv32_only`. The public UAPI stays 0.23.0.
-
-ABI 105 raises `max_process_fds`, `posix::max_open_files` and
-`max_epoll_entries` from 64 to 1024 and `max_memory_areas` from 128 to 4096.
-`MemoryMap` keeps 24 areas in place and the others in pages; it moves and no
-longer copies, so take a copy with `clone_from`. A `ThreadControlBlock` carries
-the thread's name. `FileDescriptorTable`, `ProcessResources`, `EpollObject`,
-`ThreadControlBlock` and `SchedulerState` change layout. The public UAPI stays
-0.23.0.
-
-ABI 106 adds named pipes, paths of up to 4096 bytes, vectored and synchronous
-file calls and shared mappings of files in RAM. Saved paths live in
-`core/path.hpp` and refer to a page pool. `Vfs`, `ProcFs`, `DevFs`,
-`FileDescriptorTable`, `ProcessResources`, `DesktopObjects`, `SchedulerState`
-and the shared file and native stat request types change layout. The public UAPI
-stays 0.23.0.
-
-ABI 107 adds inotify, promised memory, address spaces lent to a vfork child,
-growing TCP windows, epoll ready lists and kernel entry stacks of constant
-cost. `Kernel`, `FrameAllocator`, `MemoryManager`, `SchedulerState`,
-`ThreadControlBlock`, `ProcessResources`, `OpenFileDescription`,
-`EpollObject`, the entry stack pool, `FilePageCache`, `Ext4Node`,
-`Ext4FileSystem`, `tcp::EndpointTable` and its buffers, `NativeUdpService`,
-`IdleWindow` and the lock ranks change layout; file system nodes gain
-`read_chunk`. UAPI 0.24.0 adds `OK_MAP_POPULATE`.
-
-ABI 108 adds tagged block queues (`driver::BlockQueue`, `block::Batch`), PCI
-functions claimed by a module with their BARs, DMA memory and MSI-X lines
-(`driver/pci.hpp`), interrupt waits against an event sequence with bounded
-polling, IPv6 address and route state in `InterfaceConfig`, FAT and ISO media,
-batched page faults, reservation credits per processor and optional compressed
-memory. The IRQ router, `Kernel`, `FrameAllocator`, `MemoryManager`,
-`SchedulerState`, `ProcessResources`, `IdleWindow`, `FilePageCache`,
-`Ext4FileSystem`, the socket services and the process information types change
-layout. Storage drivers sample the line before they probe readiness.
-`net::NativeUdpTransmitState` gains `carrier`, true by default. The public
-UAPI stays 0.24.0.

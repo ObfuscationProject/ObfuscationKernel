@@ -315,18 +315,15 @@ belongs to the kernel rescue console).
   process cleanup with failed flush and deactivation, checks that
   retries leave CPU 0 idle, passes a stale step time to housekeeping and
   parks an error-only poll across a faulting revocation read.
-- QEMU guests (scope=hardware, emulated devices): ObfuscationOS
-  `scripts/test_display_input.py` runs `seatprobe` through the OS driver
-  modules and checks QMP screendumps and QMP key input; per-profile device
-  coverage is in ObfuscationOS `docs/DRIVER_MODULES.md`.
+- In an OS guest, use the driver modules to present a frame, inspect
+  the scanout and inject input. The models do not check device delivery.
 
 ## Who may open the nodes
 
 Every seat node is root:root 0600 when it appears. The lease decides which of
 the processes with an open seat0 presents and reads input; it is not an access
 check, because a program that may open the nodes can take a lease that is
-free. Before this rule the nodes were 0666, so any user's program could take
-the screen or read the keyboard while no compositor held the lease.
+free.
 
 `chown` and `chmod` (path and descriptor forms) set the owner, group and mode
 of each node for an effective root and give EPERM to everyone else, the
@@ -337,7 +334,7 @@ the next boot, and does not touch descriptors that are already open: taking a
 node back does not end a lease, the holder's `RELEASE`, its exit or the
 rescue chord does.
 
-## Not yet
+## Limits
 
 - Hardware vblank; zero-copy scanout of a dumb buffer (present copies into
   the driver framebuffer).
@@ -348,8 +345,8 @@ rescue chord does.
 
 Linux personality access (`desktop-abi.md`): a Linux `ioctl` on a display,
 input or seat node takes the native route; `read`, `mmap`/`mmap2` and `poll`
-of these nodes share the native paths for both personalities, so a static
-musl program (the OS compositor) holds the lease itself.
+of these nodes share the native paths for both personalities, so a Linux
+program can hold the lease itself.
 - The kernel's model drivers in `src/driver` (`VirtioGpuPciDisplayDriver`,
   the PS/2 and USB HID models) still provide the debug suite's `gpu`, `usb`
   and `input` coverage fields; they never drove hardware and are not

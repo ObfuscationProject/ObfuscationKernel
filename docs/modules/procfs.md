@@ -266,6 +266,5 @@ A slice without a start timestamp contributes no time.
   hosted mappings and task lock contention.
 - `xmake test`: `verify_procfs` in `tests/kernel/roadmap/unix_vfs_tests.cpp`
   reads the running kernel through the provider on each profile.
-- ObfuscationOS `scripts/test_desktop_clipboard.py`: the task manager on
-  the guest and, with `--procps`, BusyBox `ps`, `top`, `free`, `uptime` and
-  `pidof` on it.
+- For guest coverage check the OS task manager and tools such as
+  `ps`, `top`, `free` and `uptime` against the live provider.

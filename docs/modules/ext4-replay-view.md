@@ -5,8 +5,7 @@ over a filesystem-block reader. `Ext4ReplayPreview` in `ok/fs/ext4/txn.hpp` bind
 an actual device through `Ext4RecoveryBinding`, plans committed JBD2 actions with
 revoke filtering, and provides a final read-only overlay. This is inspection: it
 does not write home blocks, flush, clear recovery flags, advance the journal tail,
-publish a VFS mount or grant replay execution. Existing ext4 mount admission
-remains unchanged.
+publish a VFS mount or grant replay execution.
 
 ## Lifetime and access
 
@@ -76,12 +75,3 @@ machine/class/endianness for all ten architecture profiles. An explicit
 `--linux-dirty-image` adds the separately qualified actual Linux transaction.
 Hosted byte-array faults are models, and cross-object compilation is not CPU
 execution. All writes and flushes are rejected and counted in those models.
-
-The OS owns `tools/jbd2/test_preview.py` and its native external-driver probe. It
-requires an exact exported SDK, admitted Linux fixture and explicit toolchain;
-it never compiles Kernel sources. It boots private readonly Virtio disks for
-metadata-preview, checksum-valid mapping rejection and corrupt-payload rejection,
-records complete positive markers, checks whole-disk immutability, and revalidates
-its frozen SDK. Native QEMU execution does not establish physical power-loss
-behavior. Read-only preview remains separate from recovery, read-only mounting,
-writable mounting, journal writing and recovery completion.

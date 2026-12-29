@@ -48,7 +48,8 @@ numbers fixed per node and fixed epoch timestamps. Attributes report a size of
 - UP profiles show `0` for `possible`, `present` and `online`, `cpu0/`
   without `online`, and nothing to write.
 
-`concurrent_io()` is false, so free file I/O never serves these files: their calls go to the kernel lock.
+Generic file I/O checks `concurrent_io()`. The CPU control write has
+a dedicated runtime route that can run without the kernel lock.
 `truncate` succeeds without effect (a shell's `>` truncates first). `create`,
 `create_child` and `create_symlink` on a directory return `denied`; `chmod` and
 `chown` return `permission`.
@@ -125,9 +126,8 @@ its next owner at once; the service frees the spare and counts it
 new request on a slot whose earlier result was never consumed replaces it.
 
 `smp::hotplug_service_pass()` (`src/smp/hotplug.cpp`) runs on CPU 0 after
-`ok_step_userland()` in the kernel loop. It runs outside the
-`smp_hotplug_test` block, holding the kernel lock that `stop_secondary_cpu`
-and `restart_secondary_cpu` require. One pass:
+`ok_step_userland()` in the kernel loop. An idle pass returns immediately. For work it releases the
+kernel lock if held, calls `service.pass` and reacquires the lock on return.
 
 1. Recovers wedged CPUs (below).
 2. CS1, under `hotplug_request`: takes the armed record with the lowest
@@ -136,11 +136,11 @@ and `restart_secondary_cpu` require. One pass:
    be blocked with reason `cpu_hotplug`, and its registration must be
    pending. Otherwise the record is freed and counted `orphaned`.
 4. Holding no record lock: checks the CPU's state again, then stops or
-   restarts it. Both release the kernel lock while they wait.
+   restarts it. The hotplug turn serializes stops and restarts.
 5. CS3, under `hotplug_request`: stores the result if the record is still
    running with the same generation. An abandoned record (the spare) is
    freed instead.
-   Then it completes the writer's wait, holding only the kernel lock.
+   Then it completes the writer's wait through the scheduler.
 
 CPU 0 is never a target: `hotplug_request` refuses CPU 0 and the caller's own
 CPU. It holds no record while it serves and serves its interrupts while it
@@ -251,8 +251,7 @@ The native personality uses the x86_64 numbers 203, 204 and 309 in
 writer) if a live process's process mask has no other online CPU. Then it
 clears the CPU's bit and moves every entry queued there. A thread mask never
 refuses: such a thread's affinity breaks when it is placed again.
-`online_cpu` sets the bit again. Both run under the hotplug turn and the
-kernel lock.
+`online_cpu` sets the bit again. The hotplug turn serializes these changes.
 
 ### The ticks
 
@@ -314,13 +313,10 @@ where `cpu` is the lowest CPU the thread was confined to.
 ## Latencies and limits
 
 - No rate limit; root only, as on Linux.
-- A stop can occupy CPU 0 for up to 2 s.
-- An x86 restart holds the kernel lock across INIT and the TSC handshake;
-  on a loaded TCG host that handshake can take 9 to 18 s and still fail
-  (`tsc-loose`).
+- `src/smp/bringup.cpp` gives individual stop and startup waits 2 s
+  and an IPI reply 500 ms. These limits do not bound a whole write.
+  An x86 restart also performs INIT and a TSC handshake.
 - Device lines are not moved back onto a restarted CPU.
-- Everything here runs under the kernel lock (smp-scaling WP1): the route,
-  the service, completion and wakeup.
 
 ## Tests
 
@@ -345,5 +341,5 @@ where `cpu` is the lowest CPU the thread was confined to.
   (queued, blocked or running on the CPU that leaves), the ring, the process
   mask precheck and the tick restriction.
 
-All five are model scope. Guest evidence comes from ObfuscationOS:
-`scripts/test_cpu_sysfs.py` and `scripts/test_smp_stress.py --user-hotplug`.
+These are models. Check guest file access, offline and restart with
+the paired OS. Observe the CPU mask, thread placement and IPI response.

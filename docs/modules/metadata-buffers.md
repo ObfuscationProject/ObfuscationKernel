@@ -2,14 +2,10 @@
 
 ## Scope and baseline
 
-This header-only mechanism builds on the exclusive block-session service without
-changing existing driver layouts or vtables. It does not open modern ext4 mounts,
-perform home writeback, or provide a production allocator.
-
-Plan grounding: STORAGE_EXT4 sections 3 and 6 require fallible reservations,
-canonical identity, transaction pins, generations and private versions before
-writeback. A boot/caller-provisioned bounded arena is permitted as an early path;
-production reclaimable allocation remains an independent prerequisite.
+`MetadataBuffers` in `include/ok/fs/ext4/txn.hpp` keeps canonical
+and private versions over [exclusive block sessions](block-sessions.md).
+The [ext4 owner](ext4-owned-transaction.md) coordinates publication
+and checkpoint with the journal.
 
 ## Ownership and identity
 
@@ -64,9 +60,7 @@ transaction owns those slots; read pins may then be dropped without eviction.
 Canonical readers continue to see the old immutable version. Updates/readback
 copy bytes through checked methods; no mutable reference escapes. Abort/destructor
 discards only private versions and releases transaction pins without device I/O.
-There is intentionally no caller-asserted commit, publication or checkpoint API;
-future integration must consume real journal durability evidence. This is a
-reservation/private-version dependency slice, not a complete journal cache.
+Private publication requires the transaction owner.
 
 A device read error or explicit integrity abort fails the owner, quarantines the
 session and rejects new operations/reuse. Existing backing is retained. Read pin
@@ -76,16 +70,11 @@ is distinct from filesystem clean/checkpointed state.
 
 ## Qualification boundary
 
-Hosted ASan/UBSan tests: duplicate hits, exact block bytes, clean eviction,
+Hosted cases cover duplicate hits, exact block bytes, clean eviction,
 stale/foreign/closed pins, all-participant transaction preflight, canonical/private
 separation, transaction pin pressure, abort/destructor rollback, readonly views,
 1/2/4 KiB blocks over supported sector geometry, large offsets, capacity errors
 before I/O, geometry/error quarantine, real-thread in-flight exclusion and
-reentrant no-lock device callbacks. Preserve existing session tests.
-
-Native SDK-only QEMU probes: read validated ext4 metadata from private disks,
-exercise shared pins, private edits and discard, prove disk bytes unchanged,
-reject alias ownership, and inject completed-read errors to check no reuse/I/O.
-Use all ten architecture profiles and fresh standalone Kernel boots. Hosted
-threads do not establish native SMP; injected completed-operation errors do not
-establish DMA cancellation or physical power-loss behavior.
+reentrant no-lock device callbacks.
+Check device behavior separately. A completed-operation error does
+not establish DMA cancellation or physical power-loss behavior.

@@ -21,18 +21,15 @@ foreign ISA at runtime.
 `BasicScheduler<Policy>` similarly calls a concrete policy satisfying the
 `SchedulerPolicy` concept. The default `Scheduler` alias uses `RoundRobinPolicy`.
 The shared `SchedulerState` implementation owns control blocks and accounting;
-the policy is stored by value, so copying a scheduler does not leave its policy
-pointer referring into the original object.
+the policy is stored by value. The scheduler cannot be copied.
 
 Runtime registration remains appropriate for loadable modules, device drivers,
 and their interrupt callbacks. This refactor does not erase those boundaries or
 turn every object into a template.
 
-The refactor changes dispatch and ownership, not implementation maturity.
-`hardware_thread_count()` is still profile metadata, user contexts still describe
-model state, and the scheduling mechanism does not execute a context switch.
-No IDT setup, AP startup, MMU mapping, privilege transition, or preemption is
-added by these templates.
+`hardware_thread_count()` is profile metadata. See [SMP](smp.md) for
+discovery and startup. The [native runtime](user-mode.md) enters user
+mode after [the scheduler](scheduler.md) selects a thread.
 
 Run `python3 scripts/test_static_dispatch.py` for the host checks. It compiles and
 runs the same tests under each profile macro, with two different scheduling
@@ -40,8 +37,5 @@ policies and two recording architecture instantiations. The tests check all ten
 profiles at compile time and reject a foreign process target before mutation.
 Real target compilation and QEMU boot tests remain separate validation layers.
 
-The next process refactor should merge `ProcessManager`'s `Process/Thread` and
-the scheduler's `ProcessControlBlock/ThreadControlBlock` into one owned resource
-model. A process should own credentials, descriptors and its address space;
-threads should own execution context and enter run queues by stable identity.
-That work should precede connecting fork/exec to real address-space switching.
+`ProcessManager` refers to the scheduler. `Process` and `Thread` alias
+its [control blocks](process-resources.md).

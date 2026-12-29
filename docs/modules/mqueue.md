@@ -16,7 +16,24 @@ ones pinned by a waiter, keep the old queue alive.
 | mq_timedsend_time64, mq_timedreceive_time64 | Kernel timespec on all five 32-bit profiles, including rv32 |
 | mq_notify | A 64-byte sigevent with a target-width value word |
 
-The generated profile table selects each operation. O32 takes the fifth
+The [generated numbers](../../include/ok/abi/linux_profile_data.hpp)
+select the operation. The following entries are in syscall order for
+open, unlink, timed send, timed receive, notify and getsetattr.
+
+| Profile | Six ordinary numbers | time64 send and receive |
+| --- | --- | --- |
+| i386 | 277–282 | 418, 419 |
+| x86_64 | 240–245 | — |
+| aarch64, rv64, loongarch64 | 180–185 | — |
+| arm32 | 274–279 | 418, 419 |
+| rv32 | 180, 181, —, —, 184, 185 | 418, 419 |
+| mips | 4271–4276 | 4418, 4419 |
+| mips64 | 5230–5235 | — |
+| ppc | 262–267 | 418, 419 |
+
+`queue_call` in [mqueue.cpp](../../src/user/runtime/mqueue.cpp) uses
+[QueueCodec](../../src/user/runtime/mqueue_abi.hpp). An empty name
+returns ENOENT. A slash, `.` or `..` returns EACCES. O32 takes the fifth
 argument from the caller's stack. Message priorities run from 0 through
 32767. The queue keeps equal priorities in arrival order. The receive
 buffer must cover the configured message size even for a zero-byte
@@ -84,8 +101,14 @@ uses kernel page costs and can differ from Linux's byte charge for
 headers and priority nodes. The queue and message ceilings also apply
 to root. The scheduler's final resource drain removes unused names.
 
-The signal gate serializes operations and waiter retirement. The queue
-lock protects the namespace, page accounting, close cancellation and
+The signal gate serializes operations and waiter retirement. The `mqueue`
+lock (rank 41) protects the namespace, page accounting, close cancellation and
 metadata snapshots. Copies, signal generation and wakeups run outside
 the queue lock. There is no mountable mqueue filesystem or /dev/mqueue
 directory. Queue operations use the dedicated namespace.
+
+## Checks
+
+`scripts/test_linux_mqueue.py` builds the hosted layout and queue
+models. Check a real libc helper, signal delivery and close races in
+a guest. The [route socket](network.md#route-netlink) handles the cookie.

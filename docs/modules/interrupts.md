@@ -28,7 +28,7 @@ profile's `PlatformIrqChip`, selected at compile time: the 8259A pair (i386),
 the I/O APIC with the 8259A pair as fallback (x86_64), GICv2 (arm32, aarch64), the PLIC (rv64, rv32), EIOINTC with PCH-PIC
 (loongarch64), Malta's 8259 pair behind the GT-64120 (mips, mips64) and the
 MPIC (ppc). Trap paths run a bounded top half per line: acknowledge, mask,
-mark pending, end of interrupt. Bottom halves run the bound handlers (up to
+mark pending, end of interrupt. The router has 256 line slots. Bottom halves run the bound handlers (up to
 four per line) and unmask the line; the kernel loop drains them and waits for
 an interrupt when no thread is runnable and no device event is left to serve.
 `TrapKind::interrupt` reports a device line that preempted user code.
@@ -44,9 +44,10 @@ masked at its function so its peers can keep receiving interrupts.
 Bus-zero drivers read the pin and line registers through `ok/arch/pci_config.hpp`.
 This includes the LoongArch rescue input devices. Their bottom halves
 acknowledge INTx by reading the Virtio ISR in device MMIO.
-The native runtime initializes its backend (the trap vectors) and starts the
-service before it mounts the root, so the root's disk and the entropy source
-complete through their lines from the first request.
+The native runtime calls `hw::initialize` and `interrupt::start_platform_irqs`
+before mounting the archive and selecting the root. Failure to start the
+controller emits `OK_IRQ_FAIL`. Boot continues with device polling.
+See `src/user/runtime/entry.cpp`.
 
 At an elapsed [file slice](scheduler.md#file-syscall-continuations) the
 runtime returns through the step guards even if the router has no pending
@@ -350,7 +351,8 @@ a fresh sample and the signal queues handle notification. See
 [progress guarantees](../qualification/CPU_TIMERS.md).
 
 Housekeeping samples monotonic time again after device service, immediately
-before expiring the heap. Process timers use that sample. A finite
+before checking the thread deadline tree and partitioned process
+timer queues. Process timers use that sample. A finite
 `rt_sigtimedwait` samples once under the kernel lock and signal gate at
 resume, after any CPU that expired its key. A matching pending signal
 still takes precedence over timeout. CPU 0 checks again

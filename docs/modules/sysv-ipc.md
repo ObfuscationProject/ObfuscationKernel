@@ -13,6 +13,44 @@ UID zero supplies the project's privileged override. There are no
 independent Linux capability sets or IPC namespaces. The STAT commands
 require read access except for the indexed STAT_ANY forms.
 
+## Linux call paths
+
+[linux_bootstrap.hpp](../../include/ok/user/linux_bootstrap.hpp) first
+checks for a saved wait. New calls use the profile's
+[SysvWire](../../include/ok/abi/linux_sysv.hpp) and
+[sysv_call](../../src/user/runtime/sysv.hpp). Control requests go to
+[sysv_control.hpp](../../include/ok/ipc/sysv_control.hpp).
+The general lock covers dispatch. `sysv` has rank 40.
+
+All ten profiles have direct shmget, shmat, shmdt, shmctl, semget,
+semctl, msgget, msgsnd, msgrcv and msgctl numbers. A dash below means
+no direct number in [the profile table](../../include/ok/abi/linux_profile_data.hpp).
+
+| Profile | ipc | semop | semtimedop | semtimedop_time64 |
+| --- | --- | --- | --- | --- |
+| i386, ppc | 117 | — | — | 420 |
+| x86_64 | — | 65 | 220 | — |
+| arm32 | — | 298 | 312 | 420 |
+| aarch64, rv64, loongarch64 | — | 193 | 192 | — |
+| rv32 | — | 193 | — | 420 |
+| mips | 4117 | — | — | 4420 |
+| mips64 | — | 5063 | 5214 | — |
+
+`SysvWire::size` selects the following control record sizes in bytes.
+See `src/user/runtime/sysv.hpp` for input validation and copyout.
+
+| Profile | Shared memory | Semaphores | Messages |
+| --- | ---: | ---: | ---: |
+| i386, arm32, rv32 | 84 | 64 | 88 |
+| mips | 72 | 56 | 88 |
+| ppc | 96 | 80 | 104 |
+| x86_64 | 112 | 104 | 120 |
+| aarch64, rv64, loongarch64, mips64 | 112 | 88 | 120 |
+
+For `ipc`, selectors 1–4 cover semaphores, 11–14 cover messages
+and 21–24 cover shared memory. The multiplexer rearranges arguments.
+In particular, legacy shmat writes the address through a result pointer.
+
 ## Storage and waits
 
 The constants in `include/ok/ipc/sysv.hpp` bound all three tables.
@@ -38,7 +76,7 @@ come and go. All divisions round down.
 
 - One segment can use up to U/4 pages, capped at 32,768 pages (128 MiB).
   The cap bounds the attachment masks to 4 KiB each. A pool with 128 MiB
-  of user capacity admits a 32 MiB frame.
+  of user capacity admits a 32 MiB segment.
 - The creator's real UID can hold U/3 pages across processes and
   segments, including those awaiting last detach. IPC_SET changes
   permissions and ownership independently of this charge.
@@ -52,8 +90,8 @@ from the native pool. The shared file index uses kernel object pages.
 A segment larger than shmmax fails with EINVAL. Table or UID exhaustion
 returns ENOSPC. Insufficient backing or metadata returns ENOMEM.
 SHM_NORESERVE does not waive the charge. Each shmat consumes address
-space under RLIMIT_AS and follows the ordinary future memory locking
-policy. Fork copies cold records without promising the same pages again.
+space under RLIMIT_AS. A process with MCL_FUTURE also applies
+its [locking policy](memory.md#memory-locking). Fork copies cold records without promising the same pages again.
 
 First access exchanges a promise for a zeroed canonical file frame.
 Each mapping installs its own alias. Failed translation publication
@@ -70,7 +108,8 @@ There is no swap backing.
 Up to 32 calls can wait across the tables. A state change retries the
 oldest satisfiable request first. The scheduler ticket must still be
 live before a vector or transfer commits. Removal wakes blocked calls
-with EIDRM. A caught signal returns EINTR even with SA_RESTART. A
+with EIDRM. A normal receive removes the selected message before copyout. A bad
+output address can therefore lose that message. A caught signal returns EINTR even with SA_RESTART. A
 relative semtimedop timeout returns EAGAIN. Exhausting bounded request,
 message or undo storage returns ENOMEM.
 
@@ -82,12 +121,12 @@ the configured limits and current objects.
 ## Verification
 
 The object and layout models use `scripts/test_linux_sysv.py`.
-The pipe adapter fixture exercises the ten trap layouts and the module
+`tests/host/linux_sysv_calls.hpp` in the pipe adapter fixture exercises the ten trap layouts and the module
 file signal fixture steps waits, signal races, removal, undo and shared
 page lifetime. The procfs fixture checks the directories and limits.
 
 In each guest run the os-test basic sys_shm, sys_sem and sys_msg cases.
-Check ipcs and ipcrm across UIDs, data sharing after fork and exec,
+Check ipcs and ipcrm across UIDs, sharing on fork, detach on exec,
 removal while blocked, interrupted timed operations and memory pressure.
 Verify old ipc calls on i386, MIPS O32 and PPC, and timestamps beyond
 2038 on 32-bit guests. Hosted fixtures do not execute guest code.

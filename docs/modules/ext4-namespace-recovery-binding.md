@@ -1,7 +1,8 @@
-# Private namespace cold recovery admission
+# Namespace cold recovery admission
 
-`Ext4NamespaceRecoveryAdmission` is a one-shot, read-only admission object for
-the bounded SDK49 namespace journal profile. Its caller must own an exclusive,
+`Ext4NamespaceRecoveryAdmission` aliases `Ext4NamespaceRecoveryBinding` in
+`include/ok/fs/ext4/recovery.hpp`. It checks the bounded namespace journal
+once and is read-only. Its caller must own an exclusive,
 stable device session and exclude other writers and caches for the object's
 lifetime. It accepts partition-relative bounds when passed a `BlockSessions`
 session. It does not write, flush, mount, checkpoint, or authorize orphan reclaim.
@@ -36,7 +37,4 @@ The hosted session test publishes a private journal, admits all 32 mixed-home
 states for replacement and unlink, checks 512-byte overlay halves, exercises
 real `BlockSessions` partition origins, and rejects damaged heads, descriptors,
 payloads, homes, UUIDs, journal mappings, bounds and read errors without any
-write or FLUSH. The one-shot qualification script also runs ASan/UBSan and
-compiles objects for all ten Kernel architecture profiles. This is a hosted
-model and freestanding compile result, not QEMU, hardware, mounted integration
-or M0–M12 acceptance.
+write or FLUSH. See `tests/host/ext4_namespace_recovery_binding_tests.cpp`.

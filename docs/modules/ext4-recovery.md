@@ -1,9 +1,8 @@
 # Runtime ext4 journal binding
 
-`Ext4RecoveryBinding` reads an explicitly owned device extent and derives the
+`Ext4RecoveryBinding` in `include/ok/fs/ext4/journal.hpp` reads an explicitly owned device extent and derives the
 internal journal mapping, filesystem UUID and structural metadata domain. It
-performs no writes, flushes, allocation, replay or mount publication. The existing
-`Ext4FileSystem::mount` feature gate is unchanged.
+performs no writes, flushes, allocation, replay or mount publication.
 
 The caller supplies a `BlockDevice` and `Ext4RecoveryBounds` in 512-byte device
 sectors. Subtraction-form range checks preserve a full u64 partition origin.
@@ -42,8 +41,8 @@ SMP exclusion or cache-coherence mechanism.
 - The existing synchronous JBD2 checksum-v3 codec validates the journal UUID,
   format and error state. JBD2 block size and length must match the inode-derived
   mapping. A filesystem without `needs_recovery` may not have a nonempty log.
-  `needs_recovery` plus a valid empty log remains inspectable for a future
-  restartable completion path.
+  `needs_recovery` plus a valid empty log can enter the empty-log path in
+  [recovery completion](ext4-completion.md).
 
 The owned output contains at most 128 metadata ranges. A consumer instantiating
 `ReplayExecutor` must choose a sufficient `DomainCapacity`; its default of 32
@@ -55,7 +54,7 @@ capacity are independent and each failure remains explicit.
 These facts are not a full allocation fsck or a mount/replay capability. The
 structural domain excludes directory data and external extent-tree blocks; it
 does not prove that user-file extents never alias the journal. JBD2 payload CRCs
-alone do not establish ext4 semantic validity. A later recovery owner must
+alone do not establish ext4 semantic validity. The recovery owner must
 validate the final replay view, including unchanged/admitted geometry and journal
 ownership, before widening runtime access, clearing recovery state or publishing
 a VFS root. Journal-tail advancement, orphan cleanup and transaction writers
