@@ -960,16 +960,15 @@ void task_observation(Kernel& kernel)
         );
     }
     serialized([&] { CHECK(p.state() == sched::ProcessState::running); });
-    // The sibling check precedes the refusal to change kernel credentials.
+    // A native change checks for siblings before it refuses kernel credentials.
     const auto keep = [](auto, std::span<const u8>) { return Status::success(); };
     const auto linux_ids = user::linux_credentials::select<lu::Profile::x86_64>(117);
     const auto native_ids = user::native_credentials::select(syscall::Number::setresuid);
     CHECK(linux_ids && native_ids);
     std::array<u64, 6> unchanged{};
     unchanged.fill(~u64{0});
-    serialized(
-        [&] { CHECK(user::linux_credentials::dispatch<lu::Profile::x86_64>(p, *linux_ids, unchanged, keep) == -1); }
-    );
+    // Its caller has frozen the siblings (linux_credentials::freeze).
+    CHECK(user::linux_credentials::dispatch<lu::Profile::x86_64>(p, *linux_ids, unchanged, keep) == -1);
     serialized([&] { CHECK(user::native_credentials::dispatch(p, *native_ids, unchanged, keep) == -1); });
     const auto observes = [](smp::LockStat stat, auto work)
     {

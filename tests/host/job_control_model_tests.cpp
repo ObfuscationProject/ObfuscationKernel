@@ -182,7 +182,9 @@ void profile()
         const bool terminal = signal == n.hup || signal == n.interrupt || signal == n.quit || signal == n.tstp
                               || signal == n.ttin || signal == n.ttou || signal == n.cont || signal == n.window;
         CHECK(Info::kernel_terminal_signal(signal) == terminal);
-        CHECK(Info::template frame_valid<>(kernel) == (terminal || signal == 14));
+        // The kernel also sends SIGALRM, SIGVTALRM and SIGPROF, for the interval timers.
+        const bool timer = signal == 14 || signal == (mips ? 28u : 26u) || signal == (mips ? 29u : 27u);
+        CHECK(Info::template frame_valid<>(kernel) == (terminal || timer));
     }
     for (u32 signal : {n.stop, n.tstp, n.ttin, n.ttou, n.cont, n.max})
     {

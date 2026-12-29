@@ -54,7 +54,7 @@ def transform(case, original):
             raise ValueError('the sender case no longer sets its system call where expected')
         source = source.replace(raw, raw.replace('200', '62'))
     if case == 'pipe_blocking_write':
-        begin = source.index('void capture_identity_signal(')
+        begin = source.index('void interrupt_wait(')
         source = source[:begin] + shared_calls(source[begin:])
     elif case == 'poll_signal':
         # The kernel sends SIGPIPE to the writing thread, whoever sends the other signals.

@@ -1774,7 +1774,8 @@ void capacity(const Bytes& prepared, const std::filesystem::path& output)
     }
     Fixture exhausted(prepared);
     bool full = false;
-    for (unsigned index = 0; index < 130; ++index)
+    // Without an allocator the cache is its 128 entries and the reserve of 32.
+    for (unsigned index = 0; index <= 160; ++index)
     {
         context = "node-cache preflight " + std::to_string(index);
         const auto before = exhausted.disk.bytes;
