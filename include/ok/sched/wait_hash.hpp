@@ -140,7 +140,7 @@ public:
             entry = {key, ++list.sequence, ticket, &entry, nullptr, reason, true, true};
             *channel = &entry;
         }
-        ++list.claims;
+        list.claims.store(list.claims.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         list.lock.unlock();
         return true;
     }
@@ -154,7 +154,7 @@ public:
         {
             detach(list, entry);
         }
-        --list.claims;
+        list.claims.store(list.claims.load(std::memory_order_relaxed) - 1, std::memory_order_release);
         list.lock.unlock();
         return linked;
     }
@@ -197,6 +197,13 @@ public:
     {
         u16 next{};
         return release(index, next);
+    }
+
+    // A1 links under the condition lock. A3 links before rechecking it.
+    // Detached claims and hash collisions only cause an extra locked probe.
+    [[nodiscard]] bool interested(u8 reason, u64 key) const
+    {
+        return buckets_[bucket_of(reason, key)].claims.load(std::memory_order_acquire) != 0;
     }
 
     // A2: detaches up to wake_batch entries of the channel and copies their
@@ -264,7 +271,7 @@ public:
         for (auto& list : buckets_)
         {
             list.lock.lock();
-            count += list.claims;
+            count += list.claims.load(std::memory_order_relaxed);
             list.lock.unlock();
         }
         return count;
@@ -289,7 +296,7 @@ private:
         mutable Lock lock{};
         u64 sequence{};
         WaitHashEntry* head{};
-        usize claims{};
+        std::atomic<usize> claims{};
     };
 
     static constexpr usize page_entries = FilePages::page_size / sizeof(Entry);

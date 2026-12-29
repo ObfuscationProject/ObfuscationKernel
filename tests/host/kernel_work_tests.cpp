@@ -3,8 +3,14 @@
 // sample, the free-work evidence and the free-call retry request. Threads
 // stand in for CPUs through ScopedHostedCpu; no syscall, user process or
 // interrupt executes. Built with OK_LOCK_DEBUG and without it.
+#include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
+
+static unsigned stores;
+#define OK_CPU_TIME_STORE() ++::stores
+#include "smp/cpu_time.hpp"
+#undef OK_CPU_TIME_STORE
 
 #include <atomic>
 #include <cstdio>
@@ -227,6 +233,41 @@ void check_free_evidence()
     );
 }
 
+void check_entry_work()
+{
+    using Mode = smp::CpuTime::Mode;
+    smp::CpuTime clock;
+    stores = 0;
+    clock.transition(Mode::system, [] { return 100; });
+    expect(stores == 1, "offline transition touched a time counter");
+    clock.transition(Mode::user, [] { return 110; });
+    clock.transition(Mode::system, [] { return 145; });
+    expect(stores == 5, "transition rewrote unrelated time counters");
+    const auto sample = clock.sample([] { return 150; });
+    expect(sample.user == 35 && sample.system == 15 && !sample.idle, "entry time mischarged");
+
+    const smp::ScopedHostedCpu local(3);
+    auto& record = smp::cpu_record(3);
+    const auto windows = smp::evidence_cpus[3].kernel_windows.load();
+    const auto generation = record.user_generation.load();
+    const auto entries = record.user_entries.load();
+    smp::begin_user(42, 3);
+    expect(record.user_generation == generation + 1 && record.user_root == 42, "user root not published");
+    smp::end_user(3);
+    expect(
+        record.user_generation == generation + 2 && !record.user_root && record.user_entries == entries + 1,
+        "user window count"
+    );
+    {
+        const smp::KernelWindow outer{42};
+        const smp::KernelWindow inner{43};
+        expect(record.kernel_window_depth == 2 && !record.kernel_root && smp::in_kernel_window(), "nested walk");
+    }
+    expect(
+        !smp::in_kernel_window() && smp::evidence_cpus[3].kernel_windows == windows + 1,
+        "nested walk republished the window"
+    );
+}
 } // namespace
 
 int main()
@@ -236,6 +277,7 @@ int main()
     check_bkl_and_free_mode();
     check_locked_retry();
     check_free_evidence();
+    check_entry_work();
     if constexpr (smp::lock_debug_enabled)
     {
         u64 violations = 0;

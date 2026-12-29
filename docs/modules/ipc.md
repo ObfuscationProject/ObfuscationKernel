@@ -56,6 +56,10 @@ when a pipe grows, and consecutive pages need not be physically adjacent.
 User copies use a bounded scratch buffer so a fault cannot leave an
 unpublished write in the ring or hold the queue lock across copyout.
 Rights, credentials and record boundaries advance with the committed bytes.
+With no queued records, stream reads skip the boundary and offset scans.
+Each paged buffer counts live extension pages under the pipe lock. Draining
+the base page alone resets the head without searching the extension array.
+For a parked peer, the scheduler can [hand off the next pick](scheduler.md).
 
 A blocked pipe or UNIX stream transfer retains the open description and
 copied vector layout in the owner's entry stack slot. A wake retries the

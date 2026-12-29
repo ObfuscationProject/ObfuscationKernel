@@ -63,8 +63,8 @@ Layers:
   accepts on the addressed alias. An unbound client uses `127.0.0.1` and
   a free ephemeral port. A UDP sender gathers directly into a spare slot.
   Local delivery exchanges its index with a free queue slot. A destructive
-  Linux receive detaches the head by exchanging it with the spare before
-  publishing bytes. Reentrant sends cannot overwrite that view. Peeks
+  Linux receive with fallible recovery detaches the head by exchanging it
+  with the spare before publishing bytes. Reentrant sends cannot overwrite that view. Peeks
   and nested transfers use private scratch. Native receives retain the
   head until successful publication. NIC ingress copies borrowed bytes.
   TCP runs the ordinary handshake, data, reset and FIN state machines
@@ -77,6 +77,16 @@ Layers:
   same `take_changed` notifications to queue interested registrations.
   A TCP endpoint change rebinds the watch under the service gate.
   Neither local path needs NIC credit. See [local socket calls](../qualification/NETPATH.md).
+- During a [bounded return](scheduler.md#bounded-return), a sole Linux
+  caller can transfer resident data on an established local TCP stream
+  or an already bound UDP socket under the service gate. This covers
+  plain sends and receives without flags or a source-address result.
+  UDP send accepts a connected peer or an IPv4 destination. A resident
+  receive checks the output, copies the head and consumes it in the same
+  hold, without a recovery callback. TCP uses the endpoint rings and
+  pumps loopback before releasing the gate. A missing page, wait,
+  outstanding TCP deadline or unsupported argument goes through capture.
+  After a commit the return path publishes the result exactly once.
 - UDP reserves the bound address and port within the socket family. A
   wildcard covers every address in that family even while connected.
   Distinct specific addresses can share a port. A port-indexed bitmap

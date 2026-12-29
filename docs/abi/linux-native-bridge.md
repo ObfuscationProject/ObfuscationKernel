@@ -17,6 +17,9 @@ as the other. Thirty-two-bit register words are canonicalized to their low
 - `syscall_number(frame)` reads and masks only the saved number register.
   On x86 the frame slots are 7 (i386) and 14 (x86_64). Result encoding
   needs only the result fields and the previous PowerPC condition bits.
+- `argument<Index>(frame)` reads one canonical register word after the
+  caller matches the direct syscall number. The index is zero-based and
+  limited to four register arguments on O32 and six elsewhere.
 - `snapshot(frame)` copies saved integer state into `RegisterFile`. It accounts
   for architectural stack pointers stored separately, ignores private non-GPR
   slots, and extracts PowerPC CR from its actual saved byte location.

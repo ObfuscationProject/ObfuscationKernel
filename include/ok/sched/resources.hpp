@@ -979,6 +979,7 @@ struct PipeBuffer
     u64 inode{};
     u32 uid{}, gid{};
     bool paged{};
+    u8 extra_pages{};
     std::array<uptr, max_pipe_capacity / pipe_capacity - 1> pages{};
     // The first page. It belongs to the slot (SchedulerState::pipe_rings_).
     std::byte* data{};

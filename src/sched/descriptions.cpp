@@ -1335,10 +1335,9 @@ bool SchedulerState::pipe_has_endpoint(u16 pipe, bool writable) const
     }
     const bool counted = (writable ? pipes_[pipe].writers : pipes_[pipe].readers) != 0;
     // Even locked teardown can run beside changes to the description table.
-    const bool scan_valid = ofd_table_.owned_by_current_cpu();
     if constexpr (smp::lock_debug_enabled)
     {
-        if (scan_valid && pipes_[pipe].used && pipe_endpoint_audit(pipe, writable) != counted)
+        if (ofd_table_.owned_by_current_cpu() && pipes_[pipe].used && pipe_endpoint_audit(pipe, writable) != counted)
         {
             smp::count_check(smp::KernelCheck::audit_repairs, "pipe endpoint count differs from the table");
             return !counted;
@@ -1636,6 +1635,7 @@ Status SchedulerState::prepare_pipe_pages(PipeBuffer& buffer, usize count)
                 return frame.status();
             }
             buffer.pages[page - 1] = frame.value();
+            ++buffer.extra_pages;
         }
         offset += pipe_capacity - index % pipe_capacity;
     }
@@ -1652,6 +1652,13 @@ void SchedulerState::trim_pipe_pages(PipeBuffer& buffer)
     {
         buffer.head = 0;
     }
+    if (!buffer.extra_pages)
+    {
+        return;
+    }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(page_scans, 1);
+#endif
     for (usize i = 0; i < buffer.pages.size(); ++i)
     {
         auto& address = buffer.pages[i];
@@ -1671,6 +1678,7 @@ void SchedulerState::trim_pipe_pages(PipeBuffer& buffer)
             static_cast<void>(pipe_pages_->quarantine_object_run(address, 1));
         }
         address = 0;
+        --buffer.extra_pages;
     }
 }
 

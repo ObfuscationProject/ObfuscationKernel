@@ -2,6 +2,7 @@
 // Private to the native runtime units (src/user/runtime.cpp and src/user/runtime/).
 // The runtime is one serialized boot-CPU owner; every declaration here has
 // exactly one definition in one unit, and all state is constant-initialized.
+#include "../../arch/entry_fp.hpp"
 #include "../native_lifecycle.hpp"
 #include "../signals/private_signal_scheduler_relocation.hpp"
 #include "futex_buckets.hpp"
@@ -577,18 +578,44 @@ bool run_step(Kernel& kernel, bool direct);
 void end_user_timer();
 bool return_window_open(smp::CpuId cpu, u64 now);
 void record_return_time(smp::CpuId cpu, u64 now);
-bool repeat_immediate(
-    Kernel& kernel,
-    const sched::CpuSlot& slot,
-    hw::UserFrame& frame,
-    const hw::Trap& trap,
-    const hw::KernelEntryStackView& view,
-    memory::KernelEntryStackHandle lease,
-    u64 pid,
-    u64 tid,
-    u64& last_trap,
-    smp::CpuId cpu
-);
+
+struct RepeatContext
+{
+    Kernel& kernel;
+    const sched::CpuSlot& slot;
+    const hw::AddressSpace& entered;
+    hw::UserFrame& frame;
+    const hw::KernelEntryStackView& view;
+    memory::KernelEntryStackHandle lease;
+    u64 pid, tid;
+    smp::CpuId cpu;
+    bool checked_io{};
+#ifdef OK_GPR_ENTRY
+    hw::EntryFp* fp{};
+#endif
+
+    void spill()
+    {
+#ifdef OK_GPR_ENTRY
+        fp->spill();
+#endif
+    }
+
+    // The last sibling may have replaced the image before leaving.
+    bool owns_image() const
+    {
+        const auto& live = slot.process->resources().native_space;
+        return !slot.thread->wait_registration.active() && !slot.thread->syscall_deferred && live.root == entered.root
+               && live.slot == entered.slot && live.generation == entered.generation;
+    }
+
+    std::optional<i64> repeat_socket(lu::TcpCall operation, u16 description);
+#if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
+    std::optional<bool> repeat_signal_frame(lu::Operation op);
+#endif
+    bool repeat_immediate(const hw::Trap& trap, u64& last_trap);
+};
+
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
@@ -1170,6 +1197,14 @@ extern FutexIndexTable futex_waits;
 // The 64 futex hash buckets (spec 4.5): FineLock<futex_bucket> each.
 using FutexBucketTable = FutexBuckets<FutexWait, smp::FineLock<smp::LockRank::futex_bucket>>;
 extern FutexBucketTable futex_buckets;
+
+[[nodiscard]] inline u32 futex_address_bucket(FutexKeyDomain domain, sched::ProcessId pid, uptr address)
+{
+    // Fold all the compared bits, including high addresses on LP64.
+    const u64 key = (static_cast<u64>(pid) * 0x9e3779b9U) ^ static_cast<u64>(address);
+    return FutexBucketTable::index_of(static_cast<u32>(key ^ (key >> 32)) + static_cast<u32>(domain));
+}
+
 [[nodiscard]] u32 futex_bucket_of(const FutexWait::Key& key);
 
 // One per thread slot. A ready wake retries the saved request, never the guest registers.
@@ -2236,7 +2271,8 @@ bool private_signal_deliver(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    bool defer_exit = false
+    bool defer_exit = false,
+    hw::UserFrame* backend = nullptr
 );
 bool private_sleep_signal_ready(
     Kernel& kernel,

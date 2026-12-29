@@ -13,6 +13,15 @@ encoder directly. CPU clocks keep their scheduler accounting path.
 The [bounded return](scheduler.md#bounded-return) applies to both
 personalities and preserves the forced kernel-lock option.
 
+The x86_64 SYSCALL stub switches to the owned stack, saves the return
+PC and flags from RCX and R11 and writes the general registers directly
+to the backend frame. It passes the stack capture address to the syscall
+trap handler. Exceptions and IRQs keep their vector and error frames.
+Both paths resume RCU before kernel service. Re-entry still validates
+the user mapping, stack pointer, TLS bases and flags and uses IRETQ.
+Direct Linux calls read only the required register words. O32 arguments
+beyond the fourth still need the checked stack decoder.
+
 The public downstream header is `include/ok/uapi/syscall.h`. It is C-compatible
 and freezes the 0.1.x syscall numbers, errno values, file flags, memory flags,
 and simple native ABI structs used by the Linux-style dispatcher. Kernel C++

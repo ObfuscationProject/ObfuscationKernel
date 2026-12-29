@@ -1066,6 +1066,30 @@ bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
     return true;
 }
 
+// Read the entire short value before writing, including for overlapping aliases.
+static inline void move_user_bytes(u8* out, const u8* in, usize length)
+{
+    if (length == sizeof(uptr))
+    {
+        bulk::store_word(out, bulk::load_word(in));
+    }
+    else if (length == 2 * sizeof(uptr))
+    {
+        const auto low = bulk::load_word(in);
+        const auto high = bulk::load_word(in + sizeof(uptr));
+        bulk::store_word(out, low);
+        bulk::store_word(out + sizeof(uptr), high);
+    }
+    else if (length == 1)
+    {
+        *out = *in;
+    }
+    else
+    {
+        bulk::move(out, in, length);
+    }
+}
+
 Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size)
 {
     const smp::KernelWindow window(space.root);
@@ -1085,7 +1109,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         {
             return Status::fault("user source page changed during the copy");
         }
-        bulk::move(out, in, length);
+        move_user_bytes(out, in, length);
         out += length;
         source += length;
         size -= length;
@@ -1112,7 +1136,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         {
             return Status::fault("user destination page changed during the copy");
         }
-        bulk::move(out, in, length);
+        move_user_bytes(out, in, length);
         in += length;
         destination += length;
         size -= length;
@@ -1191,7 +1215,8 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     cpu.executing = true;
     const bool routed = !boot || interrupt::platform_irqs_started();
     const arch::x86::EntryPicMasks masks{routed, inb, outb};
-    pc_timer().arm(pc_timer().user, false, !stack_top);
+    auto& timer = arch::x86::timers[cpu.logical];
+    timer.arm(timer.user, false, !stack_top, static_cast<smp::CpuId>(cpu.logical));
     write_msr(0xc0000100, frame.fs_base);
     write_msr(0xc0000102, frame.gs_base); // GS_BASE after the swapgs to user mode.
     // Untagged, each CR3 load flushes every non-global translation. With
@@ -1211,9 +1236,9 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_cr3(tagged ? old_root | cr3_keep : old_root);
     // Module code published while this CPU ran user code (SYSCALL does not serialize).
     arch::synchronize_published_code();
-    if (!stack_top || !pc_timer().managed || cpu.last_trap.kind != TrapKind::syscall)
+    if (!stack_top || !timer.managed || cpu.last_trap.kind != TrapKind::syscall)
     {
-        pc_timer().cancel();
+        timer.cancel();
     }
     masks.restore(outb);
     cpu.executing = false;
@@ -1249,6 +1274,12 @@ Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEn
         return Status::fault("privileged capture escaped the owned kernel stack");
     }
     return result;
+}
+
+extern "C" void ok_x86_execution_syscall(uptr capture)
+{
+    ok::smp::rcu_resume();
+    this_cpu().last_trap = {TrapKind::syscall, 256, 0, 0, capture};
 }
 
 extern "C" void ok_x86_execution_trap(const SavedTrap* saved)

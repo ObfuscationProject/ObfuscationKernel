@@ -581,8 +581,13 @@ waits. Secondaries step only once the runtime admitted them, each through
 releases the lock around its userland step (`step_from_kernel_loop`). The
 unlocked step on each admitted CPU can [retain the slot](scheduler.md#bounded-return)
 for a bounded run of completed calls. Each user entry opens and closes its
-own user window. The [CPU time counters](procfs.md) change mode at the
-boundaries of a backend invocation. On a secondary, returning from WFI or
+own user window. Only the local CPU advances its generation and entry
+count. It publishes the root before the odd generation, fences before
+validation and closes with a release store. Nested kernel walks count
+depth in the same CPU record. The [CPU time counters](procfs.md) change
+mode at the boundaries of a backend invocation. The sequence protects
+the transition timestamp and the one elapsed counter being charged.
+On a secondary, returning from WFI or
 taking a kernel interrupt ends idle before local timer or IPI work.
 The guarded close on return from the backend also covers spurious wakes.
 

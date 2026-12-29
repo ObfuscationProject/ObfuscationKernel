@@ -32,21 +32,21 @@ public:
     }
 
     // A prior post keeps a bounded slice. A later one interrupts this entry.
-    bool try_user()
+    bool try_user(CpuId cpu = current_cpu())
     {
         if constexpr (concurrent_locks)
         {
             u32 clear = 0;
-            return word_.compare_exchange_strong(clear, running + current_cpu(), std::memory_order_seq_cst);
+            return word_.compare_exchange_strong(clear, running + cpu, std::memory_order_seq_cst);
         }
         return !pending();
     }
 
-    void leave_user()
+    void leave_user(CpuId cpu = current_cpu())
     {
         if constexpr (concurrent_locks)
         {
-            u32 expected = running + current_cpu();
+            u32 expected = running + cpu;
             word_.compare_exchange_strong(expected, 0, std::memory_order_seq_cst);
         }
     }

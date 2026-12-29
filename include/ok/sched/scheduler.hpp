@@ -2855,7 +2855,7 @@ private:
     // queued already or may not run; returns the CPU it was pushed to, or
     // no_cpu. Wake that CPU with notify_cpu after the unlock. `requeue`
     // places an entry again (offline, affinity) whatever its process kind.
-    smp::CpuId enqueue_locked(ProcessSlot& slot, ThreadControlBlock& thread, bool requeue = false);
+    smp::CpuId enqueue_locked(ProcessSlot& slot, ThreadControlBlock& thread, bool requeue = false, bool ipc = false);
     [[nodiscard]] smp::CpuId select_from(const ThreadControlBlock& thread, u32 allowed) const;
     // Pops every entry of `cpu`'s queue and places the live ones again.
     void drain_queue(smp::CpuId cpu);

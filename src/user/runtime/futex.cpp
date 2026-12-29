@@ -61,7 +61,11 @@ constinit FutexBucketTable futex_buckets{};
 // A digest of exactly the fields same_futex_key compares.
 u32 futex_bucket_of(const FutexWait::Key& key)
 {
-    u32 digest = static_cast<u32>(key.domain) | (key.shared ? 0x100U : 0U);
+    if (!key.shared)
+    {
+        return futex_address_bucket(key.domain, key.pid, key.address);
+    }
+    u32 digest = static_cast<u32>(key.domain) | 0x100U;
     const auto mix = [&digest](u64 value)
     {
         for (unsigned half = 0; half < 2; ++half, value >>= 32)
@@ -69,18 +73,10 @@ u32 futex_bucket_of(const FutexWait::Key& key)
             digest ^= static_cast<u32>(value) + 0x9e3779b9U + (digest << 6) + (digest >> 2);
         }
     };
-    if (key.shared)
-    {
-        mix(reinterpret_cast<uptr>(key.frame.owner));
-        mix(static_cast<u64>(key.frame.index));
-        mix(static_cast<u64>(key.frame.generation));
-        mix(static_cast<u64>(key.word_offset));
-    }
-    else
-    {
-        mix(static_cast<u64>(key.pid));
-        mix(static_cast<u64>(key.address));
-    }
+    mix(reinterpret_cast<uptr>(key.frame.owner));
+    mix(static_cast<u64>(key.frame.index));
+    mix(static_cast<u64>(key.frame.generation));
+    mix(static_cast<u64>(key.word_offset));
     return FutexBucketTable::index_of(digest);
 }
 

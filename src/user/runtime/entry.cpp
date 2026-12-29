@@ -3959,13 +3959,8 @@ bool repeat_mask(
 {
     constexpr auto profile = lu::configured_native_profile();
     using Codec = SignalMaskCodec<profile>;
-    const auto call = lu::NativeBridge<profile>::decode_call(frame, 4);
-    if (!call)
-    {
-        return false;
-    }
-    const auto& a = call.value().arguments;
-    const auto output = static_cast<uptr>(a[2]);
+    using Bridge = lu::NativeBridge<profile>;
+    const auto output = static_cast<uptr>(Bridge::argument<2>(frame));
     // A cross-page write could partially overwrite an aliased input before recovery.
     if (output && hw::page_size - output % hw::page_size < Codec::bytes)
     {
@@ -3975,10 +3970,10 @@ bool repeat_mask(
     auto next = thread.native_signal_mask;
     if (update_signal_mask<profile>(
             next,
-            static_cast<i32>(a[0]),
-            a[1],
+            static_cast<i32>(Bridge::argument<0>(frame)),
+            Bridge::argument<1>(frame),
             0,
-            a[3],
+            Bridge::argument<3>(frame),
             [&](u64 address, std::span<std::byte> bytes)
             { return hw::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
             [](u64, std::span<const std::byte>) { return false; }
@@ -4082,18 +4077,7 @@ void runtime_detail::record_return_time(smp::CpuId cpu, u64 now)
     }
 }
 
-bool runtime_detail::repeat_immediate(
-    Kernel& kernel,
-    const sched::CpuSlot& slot,
-    hw::UserFrame& frame,
-    const hw::Trap& trap,
-    const hw::KernelEntryStackView& view,
-    memory::KernelEntryStackHandle lease,
-    u64 pid,
-    u64 tid,
-    u64& last_trap,
-    smp::CpuId cpu
-)
+bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& last_trap)
 {
     constexpr auto profile = lu::configured_native_profile();
     using O = lu::Operation;
@@ -4115,16 +4099,32 @@ bool runtime_detail::repeat_immediate(
     i32 fd{};
     usize size{};
     bool wide{}, mismatch{};
+    lu::TcpCall socket{};
+    bool signal_frame{};
+#if defined(OK_STEP_SIGNALS) && defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
+    O signal_op{};
+#endif
     if (linux)
     {
-        const auto number = lu::NativeBridge<profile>::syscall_number(frame);
+        using Bridge = lu::NativeBridge<profile>;
+        const auto number = Bridge::syscall_number(frame);
         const auto op = lu::LinuxNumbers<profile>::lookup(number);
-        if (dispatch_policy::bkl_required<profile>(op)
-            && (dispatch_policy::bkl_dispatch_forced || !ImmediatePoll::epoll_number(number)))
+        if (dispatch_policy::bkl_dispatch_forced)
         {
             return false;
         }
-        if (op == O::getpid || op == O::gettid)
+        if (op == O::count && profile != lu::Profile::mips
+            && (number == lu::tcp_sendto_numbers[static_cast<usize>(profile)]
+                || number == lu::tcp_recvfrom_numbers[static_cast<usize>(profile)]))
+        {
+            socket = lu::tcp_call<profile>(static_cast<u32>(number));
+            family = F::net;
+        }
+        else if (dispatch_policy::bkl_required<profile>(op) && !ImmediatePoll::epoll_number(number))
+        {
+            return false;
+        }
+        else if (op == O::getpid || op == O::gettid)
         {
             name = op == O::getpid ? S::getpid : S::gettid;
         }
@@ -4133,6 +4133,14 @@ bool runtime_detail::repeat_immediate(
         {
             family = F::signal;
         }
+#if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
+        else if (op == O::rt_sigreturn || (op == O::kill && static_cast<u32>(Bridge::argument<0>(frame)) == pid))
+        {
+            signal_frame = true;
+            signal_op = op;
+            family = F::signal;
+        }
+#endif
 #endif
         else if (dispatch_policy::linux_family(op) == F::poll || ImmediatePoll::epoll_number(number))
         {
@@ -4140,63 +4148,41 @@ bool runtime_detail::repeat_immediate(
         }
         else if (op == O::close)
         {
-            const auto call = lu::NativeBridge<profile>::decode_call(frame, 1);
-            if (!call)
-            {
-                return false;
-            }
-            fd = static_cast<i32>(call.value().arguments[0]);
+            fd = static_cast<i32>(Bridge::argument<0>(frame));
             family = F::fd;
         }
         else if (op == O::read || op == O::write)
         {
-            const auto call = lu::NativeBridge<profile>::decode_call(frame, 3);
-            if (!call)
-            {
-                return false;
-            }
             name = op == O::read ? S::read : S::write;
             family = F::pipe;
-            fd = static_cast<i32>(call.value().arguments[0]);
-            output = static_cast<uptr>(call.value().arguments[1]);
-            size = static_cast<usize>(call.value().arguments[2]);
+            fd = static_cast<i32>(Bridge::argument<0>(frame));
+            output = static_cast<uptr>(Bridge::argument<1>(frame));
+            size = static_cast<usize>(Bridge::argument<2>(frame));
         }
         else if (op == O::clock_gettime || op == O::clock_gettime32 || op == O::clock_gettime64)
         {
-            const auto call = lu::NativeBridge<profile>::decode_call(frame, 2);
-            if (!call || static_cast<u32>(call.value().arguments[0]) != 1)
+            if (static_cast<u32>(Bridge::argument<0>(frame)) != 1)
             {
                 return false;
             }
-            output = static_cast<uptr>(call.value().arguments[1]);
+            output = static_cast<uptr>(Bridge::argument<1>(frame));
             wide = op == O::clock_gettime64;
             name = S::clock_gettime;
             family = F::clock;
         }
         else if (op == O::futex || op == O::futex_time64)
         {
-            const auto call = lu::NativeBridge<profile>::decode_call(frame, 4);
-            if (!call)
-            {
-                return false;
-            }
-            const auto& a = call.value().arguments;
-            const auto address = static_cast<uptr>(a[0]);
+            const auto address = static_cast<uptr>(Bridge::argument<0>(frame));
+            const auto command = static_cast<u32>(Bridge::argument<1>(frame));
             if (address % sizeof(u32) || address > hw::user_end - sizeof(u32))
             {
                 return false;
             }
-            if (static_cast<u32>(a[1]) == 129)
+            if (command == 129)
             {
-                // The empty bucket under its lock is the WAKE linearization point.
-                const auto index = futex_bucket_of({FutexKeyDomain::private_address_space, pid, address});
-                const FutexBucketTable::Guard guard{futex_buckets, index};
-                if (futex_buckets[index].head)
-                {
-                    return false;
-                }
+                output = address;
             }
-            else if (static_cast<u32>(a[1]) == 128 && !a[3])
+            else if (command == 128 && !Bridge::argument<3>(frame))
             {
                 const auto read = uaccess::with_user_word(
                     process.resources().native_space,
@@ -4208,7 +4194,7 @@ bool runtime_detail::repeat_immediate(
                                        FutexWordAccess<futex_word_hardware_atomic>::load(&word),
                                        lu::Codec<profile>::profile.big_endian
                                    )
-                                   != static_cast<u32>(a[2]);
+                                   != static_cast<u32>(Bridge::argument<2>(frame));
                     }
                 );
                 if (read != uaccess::WordResult::done || !mismatch)
@@ -4267,28 +4253,48 @@ bool runtime_detail::repeat_immediate(
             return false;
         }
     }
-    if ((family == F::poll || family == F::fd) && (!process.sole_caller() || owns_call_state(process, thread)))
+    if (!checked_io && (family == F::pipe || family == F::poll || family == F::fd || family == F::net))
     {
-        return false;
+        // Only this caller can create a sibling or install a continuation.
+        // Both require leaving this backend invocation.
+#ifdef OK_NET_POINT
+        OK_NET_POINT(owner_checks, 1);
+#endif
+        if (!process.sole_caller() || owns_call_state(process, thread))
+        {
+            return false;
+        }
+        checked_io = true;
     }
     constexpr usize small = 64;
     u16 pipe = sched::invalid_description;
+    u16 description = sched::invalid_description;
     if (family == F::pipe)
     {
-        if (!size || size > small || !kernel.scheduler().single_threaded(process))
+        if (!size || size > small)
         {
             return false;
         }
         // With no sibling the fd cannot close during the pinned turn.
         auto pin = kernel.scheduler().pin_descriptor(slot.process->resources(), fd, false);
-        if (!pin || pin->pipe == sched::invalid_description || pin->unix_endpoint || pin->unix_datagram
+        if (linux && pin && pin->native_tcp_handle)
+        {
+            description = pin.id();
+            socket = name == S::write ? lu::TcpCall::write : lu::TcpCall::read;
+            family = F::net;
+        }
+        else if (
+            !pin || pin->pipe == sched::invalid_description || pin->unix_endpoint || pin->unix_datagram
             || pin->unix_write_pipe != sched::invalid_description || pin->pty_endpoint || pin->module_file
             || locked_device(*pin.get()) || !(name == S::write ? pin->writable : pin->readable)
-            || owns_call_state(process, thread))
+        )
         {
             return false;
         }
-        pipe = pin->pipe;
+        else
+        {
+            pipe = pin->pipe;
+        }
     }
     // Validate intermediate hardware observations on the backend copy. Only
     // the last trap can authorize delivery against the canonical frame.
@@ -4335,7 +4341,7 @@ bool runtime_detail::repeat_immediate(
         return false;
     }
 #if defined(OK_STEP_SIGNALS)
-    if (family == F::signal)
+    if (family == F::signal && !signal_frame)
     {
         // A serving wait could clobber a resident user FP bank.
         if (!signal_gate.try_enter())
@@ -4359,6 +4365,61 @@ bool runtime_detail::repeat_immediate(
         return false;
     }
     u64 value = name == S::getpid ? pid : name == S::gettid ? tid : 0;
+    if (family == F::futex && !mismatch)
+    {
+        // Only the admitted WAKE takes the bucket. An empty list under the lock
+        // is its linearization point even when a WAIT races publication.
+        const auto index = futex_address_bucket(FutexKeyDomain::private_address_space, pid, output);
+        const FutexBucketTable::Guard guard{futex_buckets, index};
+        if (futex_buckets[index].head)
+        {
+            --direct_budget->entries;
+            return false;
+        }
+    }
+#if defined(OK_STEP_SIGNALS) && defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
+    if (signal_frame)
+    {
+        spill();
+        const SignalHold signals;
+        const auto ready = repeat_signal_frame(signal_op);
+        if (!ready)
+        {
+            --direct_budget->entries;
+            return false;
+        }
+        if (!*ready)
+        {
+            // A failed handler copy has already committed the fatal signal.
+            direct_budget->committed = 0;
+            direct_budget->committed_family = family;
+            direct_budget->entries = ReturnBudget::max_entries;
+            return false;
+        }
+#ifdef OK_NET_POINT
+        OK_NET_POINT(signal_frames, 1);
+#endif
+    }
+#endif
+    if (family == F::net)
+    {
+        spill();
+        const auto moved = repeat_socket(socket, description);
+        if (!moved)
+        {
+            --direct_budget->entries;
+            return false;
+        }
+        if (*moved < 0 || smp::return_work[cpu].pending())
+        {
+            direct_budget->committed = *moved;
+            direct_budget->committed_family = family;
+            direct_budget->transfer = name;
+            direct_budget->entries = ReturnBudget::max_entries;
+            return false;
+        }
+        value = static_cast<u64>(*moved);
+    }
     if (family == F::poll || family == F::fd)
     {
         if (family == F::poll)
@@ -4462,10 +4523,13 @@ bool runtime_detail::repeat_immediate(
     }
     if (linux)
     {
-        if (!(mismatch ? linux_bootstrap::complete<profile>(frame, -11)
-                       : lu::NativeBridge<profile>::encode_return(frame, {value, 0})))
+        if (!signal_frame
+            && !(
+                mismatch ? linux_bootstrap::complete<profile>(frame, -11)
+                         : lu::NativeBridge<profile>::encode_return(frame, {value, 0})
+            ))
         {
-            if (family == F::pipe || family == F::poll || family == F::fd)
+            if (family == F::pipe || family == F::poll || family == F::fd || family == F::net)
             {
                 direct_budget->committed_family = family;
                 direct_budget->committed = static_cast<i64>(value);
@@ -5142,7 +5206,11 @@ user_entry:
             {
                 smp::count_free_syscall(budget.transfer);
             }
-            if (auto status = set_result(*process, running->native_frame, *budget.committed); !status)
+            // Only UDP can commit an error in the local transport path. It is already target-numbered.
+            const auto status = budget.committed_family == smp::KernelFamily::net && *budget.committed < 0
+                                    ? set_linux_udp_result(*process, running->native_frame, *budget.committed)
+                                    : set_result(*process, running->native_frame, *budget.committed);
+            if (!status)
             {
                 fail_runtime(status);
             }

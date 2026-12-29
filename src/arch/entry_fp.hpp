@@ -26,12 +26,17 @@ public:
         return enter_batched(space, frame_, view, std::exchange(first_, false) ? nullptr : &resident_);
     }
 
-    ~EntryFp()
+    void spill()
     {
-        if (resident_)
+        if (std::exchange(resident_, 0))
         {
             ok_spill_user_fp(&frame_);
         }
+    }
+
+    ~EntryFp()
+    {
+        spill();
     }
 
 private:

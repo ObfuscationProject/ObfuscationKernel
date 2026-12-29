@@ -88,6 +88,14 @@ Keys colliding_keys()
 // Reclaiming the last page must leave both inline and partial pages usable.
 void hash_resident_slots()
 {
+    SmallHash shared;
+    const auto keys = colliding_keys<SmallHash>();
+    CHECK(!shared.interested(pipe_read, keys.first));
+    const auto slot = shared.insert(pipe_read, keys.first, ticket(7));
+    CHECK(slot != none && shared.interested(pipe_read, keys.collides) && !shared.interested(pipe_read, keys.apart));
+    std::array<WaitHashTicket, SmallHash::wake_batch> batch{};
+    CHECK(shared.take(pipe_read, keys.first, batch).count == 1 && shared.interested(pipe_read, keys.first));
+    CHECK(!shared.release(slot) && !shared.interested(pipe_read, keys.first));
     FilePages unavailable;
     using Lock = smp::RankedSpinLock<smp::LockRank::wait_hash>;
     constexpr usize block = WaitHash<4, 1024, Lock>::block_size();

@@ -849,7 +849,7 @@ smp::CpuId SchedulerState::select_from(const ThreadControlBlock& thread, u32 all
     return best != no_cpu ? best : 0;
 }
 
-smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock& thread, bool requeue)
+smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock& thread, bool requeue, bool ipc)
 {
     auto& process = slot.block();
     if (thread.queued_cpu != no_cpu || shutdown_admission_closed_)
@@ -882,7 +882,8 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
     for (;;)
     {
         const auto cpu = select_from(thread, allowed);
-        if (run_queues_.get(cpu).push(thread.queue_node, handle, thread.fair_lag_ns, refill))
+        const bool handoff = ipc && cpu == smp::current_cpu() && cpu_slots_[cpu].occupied();
+        if (run_queues_.get(cpu).push(thread.queue_node, handle, thread.fair_lag_ns, refill, handoff))
         {
             set_queued_locked(slot, thread, cpu);
             if (cpu != 0 && (allowed & 1) && thread.on_cpu == no_cpu)
@@ -1325,7 +1326,7 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
         if (budget != 0)
         {
             --budget;
-            handle = own.pop(&lag, served, preferred);
+            handle = own.pop(&lag, served, preferred, std::exchange(cpu_slots_[cpu].parked, false));
             if (!handle)
             {
                 budget = 0;
@@ -1442,14 +1443,15 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
 
 u64 SchedulerState::account_user_mode(UserEntry entry, u64 last_trap)
 {
-    const auto& current = cpu_slots_[smp::current_cpu()];
+    const auto id = smp::current_cpu();
+    const auto& current = cpu_slots_[id];
     if (!current.thread || !current.process)
     {
         return 0;
     }
     // Leave task-lock contention outside the measured stretch.
     using Mode = smp::CpuTime::Mode;
-    auto& cpu = smp::cpu_time[smp::current_cpu()];
+    auto& cpu = smp::cpu_time[id];
     const auto clock = [this] { return accounting_now(); };
     const auto now = entry == UserEntry::begin ? 0 : cpu.transition(Mode::system, clock);
     TaskHold hold{task_slot(*current.process)};
@@ -1827,6 +1829,7 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
 {
     smp::require_outside_reader(smp::RcuCheck::transition, __func__);
     auto& current = cpu_slots_[cpu];
+    current.parked = false;
     auto* process = current.process;
     auto* thread = current.thread;
     const auto tid = current.tid;
@@ -1881,6 +1884,7 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
             if (placed == no_cpu)
             {
                 thread->fair_slept_ns = now;
+                current.parked = thread->state == ProcessState::blocked && thread->wait_registration.active();
             }
             const bool peer = placed != no_cpu && placed != 0 && thread_admits(*process, *thread, 0);
             // A steal requires both the queue entry and the off-CPU mirror.
@@ -4982,7 +4986,12 @@ SchedulerState::WaitClaim SchedulerState::claim_wait(
         // A parked waiter is queued now; an armed one by its put_prev.
         if (thread->on_cpu == no_cpu)
         {
-            placed = enqueue_locked(*slot, *thread);
+            using R = ThreadWaitReason;
+            const auto reason = thread->completed_reason;
+            const bool ipc = completion == WaitCompletion::ready && source == WakeSource::thread
+                             && (reason == R::pipe_read || reason == R::pipe_write || reason == R::tcp_stream
+                                 || reason == R::udp_receive);
+            placed = enqueue_locked(*slot, *thread, false, ipc);
         }
     }
     if (placed < smp::max_cpus)
@@ -5037,6 +5046,11 @@ void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource s
         serial = wake_serial_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
     wake_sequences_[wake_sequence_bucket(reason, key)].store(serial, std::memory_order_release);
+    if ((reason == R::pipe_read || reason == R::pipe_write || reason == R::udp_receive || reason == R::tcp_stream)
+        && !wait_channels_.interested(static_cast<u8>(reason), key))
+    {
+        return;
+    }
     std::array<WaitHashTicket, WaitChannels::wake_batch> batch{};
     u64 cutoff{};
     for (;;)

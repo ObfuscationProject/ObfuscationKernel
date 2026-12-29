@@ -98,6 +98,20 @@ void check_ist(uptr vector, uptr cs)
 
 int main()
 {
+    for (usize width : {1u, 8u, 16u, 17u})
+    {
+        for (usize offset : {0u, 1u, 3u})
+        {
+            u8 data[32], expected[32];
+            for (usize i = 0; i < sizeof(data); ++i)
+            {
+                data[i] = expected[i] = static_cast<u8>(i);
+            }
+            std::memmove(expected + offset, expected + 1, width);
+            arch::execution::move_user_bytes(data + offset, data + 1, width);
+            assert(std::memcmp(data, expected, sizeof(data)) == 0);
+        }
+    }
     for (uptr vector = 0; vector < 32; ++vector)
     {
         check_fault(vector);

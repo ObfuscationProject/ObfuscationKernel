@@ -1054,6 +1054,47 @@ struct TimeModel
     }
 };
 
+void test_ipc_handoff()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    for (auto reason :
+         {ThreadWaitReason::pipe_read,
+          ThreadWaitReason::pipe_write,
+          ThreadWaitReason::tcp_stream,
+          ThreadWaitReason::udp_receive})
+    {
+        for (bool park : {true, false})
+        {
+            TimeModel model(1);
+            const auto work = [] { return TimeModel::Turn{us, 0}; };
+            const auto reader = model.add(work).pid;
+            const auto writer = model.add(work).pid;
+            const auto other = model.add(work).pid;
+            auto& s = model.scheduler;
+            CHECK(s.pick(0)->ref.pid == reader);
+            const auto wait = s.register_current_wait(reason, 7);
+            CHECK(wait);
+            s.put_prev(0);
+            CHECK(s.pick(0)->ref.pid == writer);
+            CHECK(s.complete_wait(wait.value(), WaitCompletion::ready));
+            CHECK(!park || s.register_current_wait(ThreadWaitReason::pipe_read, 8));
+            s.put_prev(0);
+            CHECK(s.pick(0)->ref.pid == (park ? reader : other));
+            s.put_prev(0);
+        }
+    }
+    ActiveRunQueue<4, SchedulerQueueLock> queue;
+    std::array<RunTree::Node, 3> nodes{};
+    CHECK(queue.push(nodes[0], {0, 1}) && queue.push(nodes[1], {1, 2}, fair_granule_ns + 1, false, true));
+    CHECK(queue.pop(nullptr, 0, 0, true)->tid == 1);
+    CHECK(queue.remove(nodes[1], {1, 2}));
+    CHECK(queue.push(nodes[0], {0, 1}) && queue.push(nodes[1], {1, 2}, 0, false, true));
+    CHECK(queue.pop(nullptr, 0, 0, true)->tid == 2);
+    CHECK(queue.push(nodes[2], {2, 3}, 0, false, true));
+    CHECK(queue.pop(nullptr, 0, 0, true)->tid == 1);
+    CHECK(queue.pop()->tid == 3 && queue.empty());
+}
+
 void test_refill_turn()
 {
     const smp::ScopedHostedCpu cpu{0};
@@ -1297,6 +1338,7 @@ int main()
 {
     active_model();
     test_queue_fifo_overflow_and_removal();
+    test_ipc_handoff();
     test_online_mask();
     test_placement();
     test_stealing();

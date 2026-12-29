@@ -55,6 +55,7 @@ struct alignas(64) CpuRecord
     std::atomic<uptr> local_ticks{};
     std::atomic<uptr> user_entries{};
     std::atomic<uptr> shootdowns{};
+    u32 kernel_window_depth{}; // Only the owner nests walks.
 };
 
 struct BringupReport
@@ -76,8 +77,6 @@ inline constinit std::atomic<u32> online{1};
 // these CPUs, whose counters stay meaningful while one is parked.
 inline constinit std::atomic<u32> started{1};
 inline constinit std::atomic<usize> discovered{1};
-// Kernel windows this CPU has open (only its own CPU touches its entry).
-inline constinit std::array<u32, max_cpus> kernel_window_depth{};
 // Bring-up installs the architecture's IPI sender; until then, and in hosted
 // models, nothing is sent.
 inline constinit void (*ipi_sender)(CpuId cpu, u64 hardware_id) noexcept {};
@@ -271,36 +270,36 @@ inline void local_tick() noexcept
 // kernel translation. User translations may stay cached past the window
 // (ASIDs, PCIDs): the backend revalidates them at the CPU's next entry into
 // that space.
-inline void begin_user(uptr root) noexcept
+inline void begin_user(uptr root, CpuId cpu = current_cpu()) noexcept
 {
     require_outside_reader(RcuCheck::transition, "begin_user");
-    auto& record = cpu_record(current_cpu());
+    auto& record = cpu_record(cpu);
     record.user_root.store(root, std::memory_order_relaxed);
-    record.user_generation.fetch_add(1, std::memory_order_acq_rel);
-    record.user_entries.fetch_add(1, std::memory_order_relaxed);
+    // Only this CPU advances its window. Publish the root before the odd generation.
+    record.user_generation.store(record.user_generation.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    detail::owner_add(record.user_entries);
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
-inline void end_user() noexcept
+inline void end_user(CpuId cpu = current_cpu()) noexcept
 {
-    auto& record = cpu_record(current_cpu());
+    auto& record = cpu_record(cpu);
     record.user_root.store(0, std::memory_order_relaxed);
-    record.user_generation.fetch_add(1, std::memory_order_release);
+    record.user_generation.store(record.user_generation.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 }
 
 // A kernel window around a walk of `root`'s user translations. Windows nest
 // on one CPU; the outermost opens and closes the shared record, and a nested
 // window on another root widens it to every root. Only this CPU writes its
 // record, with loads and stores.
-inline void begin_kernel_window(uptr root) noexcept
+inline void begin_kernel_window(uptr root, CpuId cpu = current_cpu()) noexcept
 {
-    const auto cpu = current_cpu();
     if (cpu >= max_cpus)
     {
         return;
     }
     auto& record = cpu_record(cpu);
-    auto& depth = detail::kernel_window_depth[cpu];
+    auto& depth = record.kernel_window_depth;
     if (depth++ != 0)
     {
         // Widened before this window validates anything, with the same fence
@@ -322,14 +321,13 @@ inline void begin_kernel_window(uptr root) noexcept
     detail::owner_add(evidence_cpus[cpu].kernel_windows);
 }
 
-inline void end_kernel_window() noexcept
+inline void end_kernel_window(CpuId cpu = current_cpu()) noexcept
 {
-    const auto cpu = current_cpu();
-    if (cpu >= max_cpus || detail::kernel_window_depth[cpu] == 0)
+    if (cpu >= max_cpus || cpu_record(cpu).kernel_window_depth == 0)
     {
         return;
     }
-    if (--detail::kernel_window_depth[cpu] != 0)
+    if (--cpu_record(cpu).kernel_window_depth != 0)
     {
         return;
     }
@@ -344,7 +342,7 @@ inline void end_kernel_window() noexcept
 [[nodiscard]] inline bool in_kernel_window() noexcept
 {
     const auto cpu = current_cpu();
-    return cpu < max_cpus && detail::kernel_window_depth[cpu] != 0;
+    return cpu < max_cpus && cpu_record(cpu).kernel_window_depth != 0;
 }
 
 class KernelWindow final
@@ -352,16 +350,19 @@ class KernelWindow final
 public:
     explicit KernelWindow(uptr root) noexcept
     {
-        begin_kernel_window(root);
+        begin_kernel_window(root, cpu_);
     }
 
     ~KernelWindow()
     {
-        end_kernel_window();
+        end_kernel_window(cpu_);
     }
 
     KernelWindow(const KernelWindow&) = delete;
     KernelWindow& operator=(const KernelWindow&) = delete;
+
+private:
+    const CpuId cpu_{current_cpu()};
 };
 
 // Before a translation under `root` changes or its tables are freed, after

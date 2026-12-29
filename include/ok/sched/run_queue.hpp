@@ -408,7 +408,7 @@ public:
 
     // `preferred`: a later pop that names the entry's thread takes it first
     // among the entries within the fair granule.
-    Status push(Node& node, Entry ref, i64 lag = 0, bool preferred = false)
+    Status push(Node& node, Entry ref, i64 lag = 0, bool preferred = false, bool handoff = false)
     {
         const typename Lock::Guard guard(lock_);
         if (closed_.load(std::memory_order_relaxed))
@@ -423,6 +423,10 @@ public:
         if (preferred)
         {
             preferred_ = &node;
+        }
+        if (handoff && !handoff_)
+        {
+            handoff_ = &node;
         }
         count_.store(tree_.size(), std::memory_order_relaxed);
         return {};
@@ -440,7 +444,7 @@ public:
         return true;
     }
 
-    std::optional<Entry> pop(i64* lag = nullptr, u64 served = 0, u32 preferred_tid = 0)
+    std::optional<Entry> pop(i64* lag = nullptr, u64 served = 0, u32 preferred_tid = 0, bool parked = false)
     {
         const typename Lock::Guard guard(lock_);
         if (served > served_)
@@ -455,10 +459,22 @@ public:
             return {};
         }
         const auto limit = tree_.root()->minimum + fair_granule_ns;
-        auto* node = tree_.first(limit);
+        auto* peer = handoff_;
+        handoff_ = nullptr;
+        Node* node{};
         if (preferred_tid && preferred_ && preferred_->value.tid == preferred_tid && preferred_->key <= limit)
         {
             node = preferred_;
+        }
+        // Only the very next pick may take the peer. Bound FIFO bypass even on a stalled clock.
+        else if (parked && peer && !bypassed_ && peer->key <= limit)
+        {
+            node = peer;
+        }
+        bypassed_ = node && node == peer && tree_.size() > 1;
+        if (!node)
+        {
+            node = tree_.first(limit);
         }
         if (node->key > clock_)
         {
@@ -557,6 +573,10 @@ public:
 private:
     void forget(const Node& node)
     {
+        if (handoff_ == &node)
+        {
+            handoff_ = nullptr;
+        }
         if (preferred_ == &node)
         {
             preferred_ = nullptr;
@@ -578,9 +598,11 @@ private:
 
     RunTree tree_{};
     Node* preferred_{};
+    Node* handoff_{};
     mutable Lock lock_{};
     std::atomic<usize> count_{};
     std::atomic<bool> closed_{};
+    bool bypassed_{};
     i64 clock_{};
     u64 served_{};
 };
