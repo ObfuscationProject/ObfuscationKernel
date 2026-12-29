@@ -1,4 +1,5 @@
 // Actual runtime object-backed waits with observed hosted mapping/copy backends.
+#define OK_CLOCK_MODEL_SAMPLE
 #include "native_runtime_units.hpp"
 
 #include <cstdio>

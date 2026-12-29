@@ -89,7 +89,7 @@ void profile()
         CHECK(surrounded == before);
     }
     {
-        // SI_KERNEL frames: ITIMER_REAL SIGALRM plus the terminal and orphan
+        // SI_KERNEL frames: the three interval timers plus the terminal and orphan
         // signals in this profile's numbering; FPE only where admitted.
         constexpr const auto& n = user::job::linux_numbering<P>;
         for (u32 signal = 1; signal <= maximum; ++signal)
@@ -97,8 +97,10 @@ void profile()
             const bool terminal = signal == n.hup || signal == n.interrupt || signal == n.quit || signal == n.tstp
                                   || signal == n.ttin || signal == n.ttou || signal == n.cont || signal == n.window;
             const sched::PendingSignalInfo info{signal, 128, 0, 0};
-            CHECK(Codec::template frame_valid<>(info) == (signal == 14 || terminal));
-            CHECK(Codec::template frame_valid<true>(info) == (signal == 8 || signal == 14 || terminal));
+            constexpr bool mips = P == Profile::mips || P == Profile::mips64;
+            const bool timer = signal == 14 || signal == (mips ? 28u : 26u) || signal == (mips ? 29u : 27u);
+            CHECK(Codec::template frame_valid<>(info) == (timer || terminal));
+            CHECK(Codec::template frame_valid<true>(info) == (signal == 8 || timer || terminal));
         }
     }
     for (sched::PendingSignalInfo info :
