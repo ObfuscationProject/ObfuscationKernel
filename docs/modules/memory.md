@@ -176,12 +176,19 @@ a placement and quota recheck under mm.
 
 Read-only segments of immutable linked archive files and their read-only
 private file mappings use a weak cache keyed by archive address and the
-portion of the page backed by file bytes. Each miss reads just that portion
-and zeroes any padding. A hit takes a generation-checked reference while
-holding the cache lock. The cache owns no extra frames and a private write
-always copies away from it. The loader still reads the ELF admission prefix.
-Mutable files, including durable ext4 files, retain eager snapshots. A pin
-on a writable cache page does not guarantee immutable executable bytes.
+portion of the page backed by file bytes. The loader borrows the immutable
+archive prefix for ELF admission. Linux exec reuses the segment list checked
+by the static or dynamic inspector. Exec backs the main and interpreter
+entry pages, initialized TLS templates and top of the stack before creating
+the space. Whole BSS pages can stay cold. A fault can install up to 16
+contiguous pages of one area with one table update. The window can extend
+backward by up to eight cache hits. On a miss, the first four pages from the
+fault forward may need a copy. All other neighbours require hits. Each copy
+zeroes padding and each hit acquires a generation-checked reference under
+the cache lock. A failed update returns each reference or restores its
+reservation before a single-page retry on memory pressure. The cache owns
+no extra frames and a private write always copies away from it. Mutable
+files, including durable ext4 files, retain eager file-byte snapshots.
 
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
@@ -205,11 +212,13 @@ ARM32 tracks a group of four coarse tables per backing page. On x86_64 each
 new zeroed PDPT receives just the present supervisor slots from boot and
 the new user directory.
 
-Exec and exit validate all exact frame owners before destroying the space.
-Once the table retires, one pass releases the references and records which
-were consumed. Private frames bypass the shared-file lookup. Failed table
-retirement still pins the borrowed directory, and a failed release keeps
-its pending record for retry. The [hosted lifecycle checks](../qualification/NATIVE_COW_FORK.md)
+Exec and exit validate exact frame tokens in runs of up to 64 before
+destroying the space. After the table drains, ordinary references retire
+in bounded runs under the pool lock. File aliases follow their provider's
+release protocol. A failed discharge records the consumed prefix and the
+owners still pending for retry. Failed table retirement still pins the
+borrowed directory. Unmap uses the same release path for its validated
+slice after the backend accepts the change. The [hosted lifecycle checks](../qualification/NATIVE_COW_FORK.md)
 bound the work for a small pipeline process.
 
 ## Verification

@@ -82,40 +82,73 @@ inline Status share_private_page(
     return status;
 }
 
-// After the child space exists, withhold write access from every parent record
-// whose private frame is now shared, then re-synchronize the records from the
-// first to the last one changed with one protect (one quiesce, the parent's
-// mm held). A failed protect leaves a writable translation of a shared frame,
-// so the caller must stop the runtime.
+// Collect sparse changes while building the child. Large sets fall back
+// to the parent's contiguous directory, still with a single quiesce.
+struct ForkWrites
+{
+    static constexpr usize capacity = 32;
+    usize indices[capacity];
+    usize count{};
+
+    void add(usize index)
+    {
+        if (count < capacity)
+        {
+            indices[count] = index;
+        }
+        ++count;
+    }
+};
+
+// The child table exists but is not runnable. Failure leaves a writable
+// translation of a shared frame, so the caller must stop the runtime.
 inline Status withhold_shared_writes(
     MappingPages& pages,
     const arch::execution::AddressSpace& space,
     const NativePagePool& pool,
-    const MappingPages* inherited = nullptr
+    const MappingPages* inherited = nullptr,
+    const ForkWrites* writes = nullptr
 )
 {
+    using namespace arch::execution;
     usize first = pages.size(), last = 0, withheld = 0;
-    for (usize index = 0; index < pages.size(); ++index)
+    const bool sparse = writes && writes->count <= ForkWrites::capacity;
+    const auto limit = sparse ? writes->count : pages.size();
+    for (usize i = 0; i < limit; ++i)
     {
+        const auto index = sparse ? writes->indices[i] : i;
         auto& page = pages[index];
-        if (!(page.flags & arch::execution::page_write)
-            || (inherited ? !(*inherited)[index].copy_on_write : exclusive_frame(pool, page.physical_address)))
+        if (!sparse
+            && (!(page.flags & page_write)
+                || (inherited ? !(*inherited)[index].copy_on_write : exclusive_frame(pool, page.physical_address))))
         {
             continue;
         }
         settle_access(page, page.flags, false);
-        if (first == pages.size())
+        if (!withheld)
         {
             first = index;
         }
         last = index;
         ++withheld;
     }
-    if (first == pages.size())
+    if (!withheld)
     {
-        return Status::success();
+        return {};
     }
-    auto status = arch::execution::protect(space, arch::execution::MappingView{&pages[first], last - first + 1});
+    auto status = [&]() -> Status
+    {
+        if (!sparse || last - first + 1 == withheld)
+        {
+            return protect(space, MappingView{&pages[first], last - first + 1});
+        }
+        std::array<PageMapping, ForkWrites::capacity> changed;
+        for (usize i = 0; i < withheld; ++i)
+        {
+            changed[i] = pages[writes->indices[i]];
+        }
+        return protect(space, MappingView{changed.data(), withheld});
+    }();
     if (status)
     {
         if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)

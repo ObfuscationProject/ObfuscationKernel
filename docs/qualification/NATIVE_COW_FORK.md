@@ -19,8 +19,11 @@ private reservations without copying bytes.
   `retain_shared` refuses it and shared anonymous or shared-file frames keep
   their existing alias path. After the child's address space exists, the parent
   withholds write from every private writable record whose frame is now shared
-  and issues one `execution::protect` over the affected span. Fork skips
-  protection if no parent translation changes. Eager fork copies each
+  and issues one `execution::protect`. Fork remembers up to 32 changed
+  indices while copying the child records and sends only these translations.
+  Larger sets use the span from the first to the last changed record.
+  Fork skips protection when all parent translations stay unchanged.
+  Eager fork copies each
   private page directly into an unpublished frame, overwriting every byte.
 - Resolution: a write to a withheld page either regains write access in place,
   when the faulting space holds the last reference, or moves the record to a
@@ -82,22 +85,29 @@ SDK 31 receipts: they require an ABI 31 SDK and already reject the
   translations. Each pair shows the previous count and the count checked
   today. Timing and hardware shootdowns require a guest.
 
-  | Operation | Exact owner checks | Retirement byte accesses | Image bytes read |
+  | Operation | Individual owner lookups | Retirement byte accesses | Image bytes read |
   | --- | ---: | ---: | ---: |
-  | COW fork | 36 → 0 | 0 → 0 | 0 → 0 |
-  | Eager fork | 36 → 4 | 0 → 0 | 0 → 0 |
-  | Exec static | 36 → 8 | 18 → 18 | 528 → 528 |
-  | Exec dynamic | 38 → 10 | 18 → 18 | 1,056 → 1,056 |
-  | Exit static | 18 → 4 | 18 → 18 | 0 → 0 |
-  | Exit dynamic | 20 → 6 | 20 → 20 | 0 → 0 |
+  | COW fork | 0 → 0 | 0 → 0 | 0 → 0 |
+  | Eager fork | 4 → 3 | 0 → 0 | 0 → 0 |
+  | Exec static | 8 → 0 | 18 → 0 | 528 → 528 |
+  | Exec dynamic | 10 → 0 | 18 → 0 | 1,056 → 1,056 |
+  | Exit static | 4 → 0 | 18 → 0 | 0 → 0 |
+  | Exit dynamic | 6 → 0 | 20 → 0 | 0 → 0 |
 
-  The owner column counts individual lookups. COW fork validates the four
-  resident frames in two batches and uses one protect spanning 17 records.
-  Fork still probes six descriptor slots and no leaves. Exec clears two
-  stack pages and reserves fourteen. Both paths keep the area directory.
-  A separate fixture faults immutable archive text in two processes and
-  through a private file mapping. It checks shared backing, partial-page
-  padding and a private write with one or two references. The model also compares
+  These small images now back one stack page and reserve fifteen. COW fork
+  retains three resident frames in two batches and protects two records in
+  one call, previously 17 records. Fork probes six descriptor slots and no
+  leaves. Static and dynamic exec validate six and eight exact frame tokens
+  respectively in four batches across the two spaces. Exit validates three
+  and five tokens in two batches. Successful retirement needs no retry log.
+  The model also checks repeated forks with 16 and 40 dirty pages.
+
+  A separate fixture shares immutable archive text between two processes and
+  through a private file mapping. A cold fault commits four pages. A warm
+  fault reuses 16 pages in one translation update and copies no image bytes.
+  The fixture checks mixed hit and miss rollback, protection boundaries,
+  partial-page padding and a private write with one or two references.
+  The model also compares
   intended access against the resulting records, injects a mapping change
   between the scheduler snapshot and fork copy, and exercises group exit
   and exec with a sibling on a second model CPU.

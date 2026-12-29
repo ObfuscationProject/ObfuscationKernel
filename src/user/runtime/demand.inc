@@ -61,17 +61,32 @@ struct ImagePage
 constinit std::array<ImagePage, 512> image_pages{};
 constinit smp::FineLock<smp::LockRank::page_cache> image_lock{};
 
-Result<memory::PhysicalFrame> supply(const Mapping& page, bool& hit)
+ImagePage& cache_slot(const Mapping& page)
 {
-    auto& slot = image_pages[reinterpret_cast<uptr>(page.image) / hw::page_size % image_pages.size()];
+    return image_pages[reinterpret_cast<uptr>(page.image) / hw::page_size % image_pages.size()];
+}
+
+void cache_image(const Mapping& page, const memory::PhysicalFrame& frame)
+{
+    const decltype(image_lock)::Guard guard(image_lock);
+    cache_slot(page) = {page.image, page.image_start, page.image_size, frame};
+}
+
+Result<memory::PhysicalFrame> supply(const Mapping& page, bool& hit, bool cache_only = false)
+{
     if (page.image)
     {
         const decltype(image_lock)::Guard guard(image_lock);
+        const auto& slot = cache_slot(page);
         if (slot.bytes == page.image && slot.start == page.image_start && slot.size == page.image_size
             && page_pool.retain_copy(slot.frame))
         {
             hit = true;
             return slot.frame;
+        }
+        if (cache_only)
+        {
+            return Status::not_found("uncached image neighbour");
         }
     }
     auto frame = page_pool.commit_user();
@@ -82,26 +97,17 @@ Result<memory::PhysicalFrame> supply(const Mapping& page, bool& hit)
     if (page.image)
     {
         auto* bytes = reinterpret_cast<std::byte*>(frame.value().address);
-        for (usize i = 0; i < page.image_start; ++i)
-        {
-            bytes[i] = {};
-        }
+        __builtin_memset(bytes, 0, page.image_start);
         copy_bytes(bytes + page.image_start, page.image, page.image_size);
-        for (usize i = page.image_start + page.image_size; i < hw::page_size; ++i)
-        {
-            bytes[i] = {};
-        }
+        const usize end = page.image_start + page.image_size;
+        __builtin_memset(bytes + end, 0, hw::page_size - end);
 #ifdef OK_PROCESS_COST_MODEL
         process_cost.image_bytes += page.image_size;
 #endif
     }
     else
     {
-        auto* words = reinterpret_cast<uptr*>(frame.value().address);
-        for (usize i = 0; i < hw::page_size / sizeof(uptr); ++i)
-        {
-            words[i] = 0;
-        }
+        NativePagePool::clear_pages(frame.value().address, 1);
 #ifdef OK_PROCESS_COST_MODEL
         process_cost.zero_bytes += hw::page_size;
 #endif
@@ -120,85 +126,203 @@ Result<memory::PhysicalFrame> supply(const Mapping& page, bool& hit)
     return frame;
 }
 
-// Commit the faulting page first. Optional neighbours cannot consume the last
-// frame before it. An executable cache miss reads exactly one page.
-constexpr usize fault_batch = 8;
+void undo_supply(const memory::PhysicalFrame& frame, bool hit)
+{
+    if (auto status = hit ? page_pool.release_reference(frame) : page_pool.undo_commit(frame); !status)
+    {
+        runtime_failure = status;
+    }
+}
 
-Result<usize> try_populate_batch(sched::ProcessResources& resources, usize first, usize limit)
+void materialize(Mapping& page, const memory::PhysicalFrame& frame)
+{
+    const auto access = intended_access(page);
+    page.physical_address = frame.address;
+    page.deferred = 0;
+    settle_access(page, access, !page.image);
+}
+} // namespace
+
+// Before create_space there is no live translation to update or quiesce.
+Status prepare_image_range(Pages& pages, uptr address, usize bytes)
+{
+    if (!bytes)
+    {
+        return {};
+    }
+    if (pages.published() || address >= hw::user_end || bytes > hw::user_end - address)
+    {
+        return Status::invalid_argument("invalid ELF startup range");
+    }
+    const auto end = address + bytes;
+    address &= ~uptr{hw::page_size - 1};
+    for (usize i = record_at(pages, address); address < end; ++i, address += hw::page_size)
+    {
+        if (i == pages.size() || pages[i].virtual_address != address)
+        {
+            return Status::fault("missing ELF startup page");
+        }
+        auto page = pages[i];
+        if (!page.deferred)
+        {
+            continue;
+        }
+        smp::rcu_checkpoint();
+        bool hit{};
+        auto frame = supply(page, hit);
+        if (!frame)
+        {
+            return frame.status();
+        }
+        materialize(page, frame.value());
+        if (auto status = pages.replace(i, page, frame.value()); !status)
+        {
+            undo_supply(frame.value(), hit);
+            return status;
+        }
+        if (hit)
+        {
+            if (auto status = page_pool.cancel_user(1); !status)
+            {
+                return status;
+            }
+        }
+        else if (page.image)
+        {
+            cache_image(page, frame.value());
+        }
+    }
+    return {};
+}
+
+namespace
+{
+constexpr usize fault_batch = 8;
+constexpr usize image_window = 16, image_ahead = 4;
+
+// The required frame comes first. A single undo log covers both directions.
+template <bool Image>
+Result<usize> try_populate_batch(sched::ProcessResources& resources, usize first, usize limit, bool single)
 {
     auto& pages = resources.native_pages;
     const auto mode = pages[first].deferred;
     const auto base = pages[first].virtual_address;
-    std::array<Mapping, fault_batch> saved;
-    std::array<memory::PhysicalFrame, fault_batch> frames;
-    bool hit = false;
-    usize count = 0;
-    for (; count < fault_batch && first + count < limit; ++count)
+    constexpr usize batch = Image ? image_window : fault_batch;
+    constexpr usize center = Image ? image_window / 2 : 0;
+    std::array<Mapping, center + batch> saved;
+    std::array<memory::PhysicalFrame, center + batch> frames;
+    std::array<bool, center + batch> hits{};
+    auto take = [&](usize index, usize slot, bool cache_only) -> Status
     {
-        auto& page = pages[first + count];
-        if (page.virtual_address != base + count * hw::page_size || page.deferred != mode || (count && page.image))
-        {
-            break;
-        }
-        auto frame = supply(page, hit);
+        auto& page = pages[index];
+        auto frame = supply(page, hits[slot], cache_only);
         if (!frame)
         {
-            if (!count)
+            return frame.status();
+        }
+        saved[slot] = page;
+        frames[slot] = frame.value();
+        materialize(page, frame.value());
+        return {};
+    };
+    if (auto status = take(first, center, false); !status)
+    {
+        return status;
+    }
+    usize left = center, right = center + 1;
+    if constexpr (Image)
+    {
+        while (!single && left && first > center - left)
+        {
+            const auto index = first - (center - left) - 1;
+            const auto& page = pages[index];
+            const auto span = (center - left + 2) * hw::page_size;
+            if (page.deferred != mode || page.virtual_address + span != base + hw::page_size
+                || page.image + page.image_size != pages[index + 1].image
+                || !resources.memory.contains(page.virtual_address, span) || !take(index, left - 1, true))
             {
-                return frame.status();
+                break;
             }
+            --left;
+        }
+    }
+    for (; !single && right - left < batch && first + right - center < limit; ++right)
+    {
+        const auto index = first + right - center;
+        const auto& page = pages[index];
+        if (page.virtual_address != base + (right - center) * hw::page_size || page.deferred != mode)
+        {
             break;
         }
-        saved[count] = page;
-        frames[count] = frame.value();
-        page.physical_address = frame.value().address;
-        page.deferred = 0;
-        settle_access(page, mode & 7, !page.image);
+        if constexpr (Image)
+        {
+            const auto& previous = pages[index - 1];
+            if (previous.image + previous.image_size != page.image
+                || !resources.memory.contains(base, (right - center + 1) * hw::page_size))
+            {
+                break;
+            }
+        }
+        if (!take(index, right, Image && (hits[center] || right - center >= image_ahead)))
+        {
+            break;
+        }
     }
     if (auto status = pages.publish_slice(
             resources.native_space,
-            first,
-            std::span{saved}.first(count),
-            std::span{frames}.first(count)
+            first - (center - left),
+            std::span{saved}.subspan(left, right - left),
+            std::span{frames}.subspan(left, right - left)
         );
         !status)
     {
-        for (usize i = 0; i < count; ++i)
+        for (usize i = left; i < right; ++i)
         {
-            auto undone = hit ? page_pool.release_reference(frames[i]) : page_pool.undo_commit(frames[i]);
-            if (!undone)
-            {
-                runtime_failure = undone;
-            }
+            undo_supply(frames[i], hits[i]);
         }
         return status;
     }
-    if (hit)
+    if constexpr (Image)
     {
-        if (auto cancelled = page_pool.cancel_user(1); !cancelled)
+        // Only committed frames may escape to the cache. Rollback needs sole ownership.
+        usize retained = 0;
+        for (usize i = left; i < right; ++i)
         {
-            runtime_failure = cancelled;
+            if (hits[i])
+            {
+                ++retained;
+            }
+            else
+            {
+                cache_image(saved[i], frames[i]);
+            }
+        }
+        if (retained)
+        {
+            if (auto status = page_pool.cancel_user(retained); !status)
+            {
+                runtime_failure = status;
+            }
         }
     }
-    else if (saved[0].image)
-    {
-        // Publish only after commit. Rollback needs sole ownership.
-        const auto* image = saved[0].image;
-        const decltype(image_lock)::Guard guard(image_lock);
-        image_pages[reinterpret_cast<uptr>(image) / hw::page_size % image_pages.size()] =
-            {image, saved[0].image_start, saved[0].image_size, frames[0]};
-    }
     resources.mm.translations_changed();
-    return count;
+    // The access walker advances only over the forward part of the window.
+    return right - center;
 }
 
 Result<usize> populate_batch(sched::ProcessResources& resources, usize first, usize limit)
 {
-    auto result = try_populate_batch(resources, first, limit);
-    if (!result && result.status().code() == StatusCode::no_memory && first + 1 < limit
-        && !resources.native_pages[first].image && runtime_failure)
+    const bool image = resources.native_pages[first].image != nullptr;
+    auto attempt = [&](bool single)
     {
-        return try_populate_batch(resources, first, first + 1);
+        return image ? try_populate_batch<true>(resources, first, limit, single)
+                     : try_populate_batch<false>(resources, first, limit, single);
+    };
+    auto result = attempt(false);
+    if (!result && result.status().code() == StatusCode::no_memory && (first + 1 < limit || (image && first))
+        && runtime_failure)
+    {
+        return attempt(true);
     }
     return result;
 }

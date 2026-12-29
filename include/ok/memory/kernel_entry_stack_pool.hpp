@@ -92,6 +92,9 @@ public:
     }
 
     static constexpr usize page_size = 4096;
+#ifdef OK_HOSTED_LOCK_MODEL
+    static inline thread_local usize full_checks{};
+#endif
     static constexpr usize usable_bytes = 65536;
     static constexpr usize canary_bytes = page_size;
     static constexpr usize slot_stride = usable_bytes + 2 * canary_bytes;
@@ -123,7 +126,7 @@ public:
         return Status::success();
     }
 
-    Result<KernelEntryStackHandle> reserve(KernelEntryStackOwner owner)
+    Result<KernelEntryStackHandle> reserve(KernelEntryStackOwner owner, uptr* initial_top = nullptr)
     {
         bool clean = false;
         auto reserved = [&]() -> Result<KernelEntryStackHandle>
@@ -249,6 +252,10 @@ public:
                 }
             }
             set_canaries(slot, reserved.value().generation);
+            if (initial_top)
+            {
+                *initial_top = records_[slot].top;
+            }
         }
         return reserved;
     }
@@ -347,7 +354,7 @@ public:
                && record.pid == owner.pid && record.tid == owner.tid && check_edges(record, handle.slot).ok();
     }
 
-    Status release(KernelEntryStackHandle handle, KernelEntryStackOwner owner)
+    Status release(KernelEntryStackHandle handle, KernelEntryStackOwner owner, const uptr* expected_top = nullptr)
     {
         {
             const Guard guard(lock_);
@@ -357,6 +364,10 @@ public:
             }
             // The record stays taken, with no owner, while its backing clears.
             auto& record = records_[handle.slot];
+            if (expected_top && *expected_top != record.top)
+            {
+                return Status::fault("entry stack top disagrees with canonical lease");
+            }
             auto* link = &heads_[bucket(owner)];
             while (*link != handle.slot + 1)
             {
@@ -602,6 +613,9 @@ private:
 
     [[nodiscard]] Status check_canaries(usize slot) const
     {
+#ifdef OK_HOSTED_LOCK_MODEL
+        ++full_checks;
+#endif
         return check_lanes<canary_bytes>(records_[slot], slot);
     }
 
