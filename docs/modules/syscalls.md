@@ -48,9 +48,13 @@ personalities and preserves the forced kernel-lock option.
 | `sched_yield` | Always returns to the picker. |
 | Linux `getpriority`, `setpriority` | A changed nice value posts work to the running group. Permission and range rules are unchanged. |
 | Linux `futex`, `futex_time64` | Private WAIT can return EAGAIN on a resident mismatch. A sole caller can supply a resident timeout. Its target layout and range are checked first. A match still goes through dispatch. |
-| Linux private FUTEX_WAKE | A caller with siblings can complete the normal bucket wake on the pinned frame. Posted work still ends the turn. |
+| Linux private FUTEX_WAKE | A caller with siblings can complete the normal bucket wake on the pinned frame. Posted work ends the turn. An [alternating empty reply](../qualification/SYSCALL_RETURN.md#alternating-replies) can give way to a runnable sibling. |
+| Linux `rt_sigprocmask` | A resident change can share the input and oldset translation on later x86_64 CPU 0 calls when both words fit one writable page. Delivery and recovery still take the ordinary path. |
 | Linux `read`, `write` on an AF_UNIX stream socket pair | A sole caller can transfer up to 64 resident bytes. Partial write handling, rights retirement, waits and SIGPIPE use dispatch. |
-| `poll`, Linux `ppoll` and `ppoll_time64` where available | On x86_64, a resident array on one writable page can receive all `revents` fields in one window. The timeout, signal mask and readiness rules are unchanged. |
+| `poll`, Linux `ppoll` and `ppoll_time64` where available | On x86_64, a resident array on one writable page can receive all `revents` fields in one window. A single Linux eventfd can share that window with the input. Timeout, signal mask and readiness rules are unchanged. |
+| Linux `epoll_wait`, unmasked `epoll_pwait` | A single ready level-triggered eventfd in an unshared set needs one locked sample. Edge, one-shot and multi-ready reports keep the ticketed finish. |
+| Linux `pread64`, `pwrite64`, `fsync`, `fdatasync` | A sole caller can finish a one-chunk RAM transfer or regular RAM file sync on the pinned frame. Named shared-page RAM files qualify for writes and syncs. Writes claim the file and retain Linux append semantics. |
+| `mmap`, Linux `mmap2` where available | A file mapping retains one description through the module, display and ordinary file checks. File mappings still require the kernel lock. |
 
 The x86_64 SYSCALL stub switches to the owned stack, saves the return
 PC and flags from RCX and R11 and writes the general registers directly
@@ -66,9 +70,8 @@ Small user copies check both leaves before touching either half of a
 split value. Mask and monotonic clock transfers have fixed-width helpers.
 All retain the translation window and live permission checks.
 
-A sole Linux caller can complete a one-chunk RAM `pread64`, cached
-ext4 `pread64` or `pwrite64`, or an ext4 `fsync` or `fdatasync` in
-the backend after FP spill. Stop and exec admission still apply. A
+A sole Linux caller can also complete cached ext4 transfers and barriers
+in the backend after FP spill. Stop and exec admission still apply. A
 synchronous read borrows the installed descriptor. Writes and barriers
 pin it and can hand the reference and any writer claim to a checkpoint
 continuation. Only the captured frame can register a wait. An older

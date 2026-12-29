@@ -33,8 +33,8 @@ bool copy_callback();
 
 struct
 {
-    unsigned pinned_signals{}, scalar{}, paths{}, path_words{}, ram_reads{}, tty{}, udp{}, display{}, storage{},
-        clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
+    unsigned dispatches{}, pinned_signals{}, scalar{}, paths{}, path_words{}, ram_calls{}, tty{}, udp{}, display{},
+        storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{}, mask_pairs{}, poll_pairs{};
 } services;
 } // namespace
 
@@ -46,6 +46,7 @@ struct
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_FRAME_SYSCALL_MODEL 1
 #define OK_POLL_OUTPUT_MODEL 1
+#define OK_WORD_PAIR_MODEL 1
 #include "../../src/core/shutdown_commit.hpp"
 #include "../../src/smp/cpu_time.hpp"
 #include "native_child_exit_runtime_fixture.hpp"
@@ -61,6 +62,13 @@ namespace ok::arch::execution
 {
 usize loads{}, spills{};
 bool live{};
+
+std::byte* read_word_pair(const AddressSpace& space, uptr input, uptr output, void* word)
+{
+    CHECK(smp::in_kernel_window() && same_word_page(input, output));
+    auto* result = user_bytes(space, output, sizeof(u64), true);
+    return result && copy_from_user(space, word, input, sizeof(u64)) ? result : nullptr;
+}
 
 bool write_poll_results(const AddressSpace& space, uptr address, std::span<const u16> events)
 {
@@ -201,8 +209,12 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
             f.registers[11] = f.registers[5] = f.registers[6] = 0;
             f.registers[7] = info_address + 64;
         }
-        if (number == 17)
+        if (number == 17 || number == 18)
         {
+            if (number == 18)
+            {
+                f.registers[14] = calls % 2 ? 18 : 74;
+            }
             f.registers[9] = 3;
             f.registers[11] = hw::page_size;
             f.registers[5] = 0;
@@ -477,12 +489,14 @@ void ordinary()
     const auto clocks = mock::clock_reads;
     const auto out = mock::outputs;
     const auto in = mock::copies;
+    const auto pairs = services.mask_pairs;
     mask_round = true;
     run(14, "sigprocmask");
     CHECK(services.scalar == scalar + 14);
     mask_round = false;
     // The terminal staged input is discarded and read again under dispatch.
-    CHECK(mock::outputs == out + 4 && mock::copies == in + 9 && !t.native_signal_mask.words[0]);
+    CHECK(services.mask_pairs - pairs == 3 && mock::outputs - out + services.mask_pairs - pairs == 4);
+    CHECK(mock::copies == in + 9 && !t.native_signal_mask.words[0]);
     CHECK(mock::clock_reads - clocks <= 14);
     mock::input_hook = [](uptr, usize) { mock::now += 2'000'000; };
     calls = 0;
@@ -683,6 +697,305 @@ void futex_handoff()
     cost = quantum;
 }
 
+// A synthetic trap starts at the next syscall, after user code has observed the last result.
+enum class ExchangeKind
+{
+    futex,
+    burst,
+    pipe,
+    stream,
+    condition
+};
+
+struct Exchange
+{
+    ExchangeKind kind{};
+    u64 pid{};
+    int reader[2]{}, writer[2]{};
+    enum class Last
+    {
+        start,
+        signal,
+        wait,
+        lock,
+        unlock,
+        identity,
+        read,
+        write
+    };
+    Last previous[2]{};
+    unsigned left[2]{};
+    unsigned rounds{}, wakes{}, empty{}, waits{}, retries{}, mutex_waits{}, reads{}, identities{};
+    bool held{}, contended{};
+    u32 turn{};
+
+    struct Counts
+    {
+        usize picks, captures, dispatches, allocations, entries, wakes, empty, waits, retries, mutex_waits, reads, ids;
+    } start{}, end{};
+
+    Counts counts() const
+    {
+        return {
+            kernel.scheduler().cpu_slot(0).times.read().dispatches,
+            captures,
+            services.dispatches,
+            native::futex_objects.accounting().allocations,
+            mock::entries,
+            wakes,
+            empty,
+            waits,
+            retries,
+            mutex_waits,
+            reads,
+            identities
+        };
+    }
+
+    // Sample at the same point in the protocol after three warm-up rounds.
+    void exchanged()
+    {
+        ++rounds;
+        if (rounds == 4)
+        {
+            start = counts();
+        }
+        if (rounds == 20)
+        {
+            end = counts();
+        }
+    }
+
+    void enter(hw::UserFrame& f)
+    {
+        const auto& slot = kernel.scheduler().cpu_slot(0);
+        CHECK(slot.pid == pid);
+        const unsigned side = slot.tid != pid;
+        auto& last = previous[side];
+        const auto result = static_cast<i64>(f.registers[14]);
+        mock::now += 1000;
+        f.pc = site + 2;
+        auto* data = mock::memory.data() + (info_address - hw::user_begin);
+        auto call = [&](Last action, u64 number, u64 a, u64 b, u64 c, u64 d = 0)
+        {
+            last = action;
+            f.registers[14] = number;
+            f.registers[9] = a;
+            f.registers[10] = b;
+            f.registers[11] = c;
+            f.registers[5] = d;
+            f.registers[7] = f.registers[6] = 0;
+        };
+        if (kind == ExchangeKind::pipe || kind == ExchangeKind::stream)
+        {
+            CHECK(last == Last::start || result == 1);
+            if (last == Last::read || (!side && last == Last::start))
+            {
+                if (last == Last::read)
+                {
+                    CHECK(data[side] == std::byte{static_cast<u8>(1 - side)});
+                    ++reads;
+                    if (!side)
+                    {
+                        exchanged();
+                    }
+                }
+                data[side] = std::byte{static_cast<u8>(side)};
+                return call(Last::write, 1, writer[side], info_address + side, 1);
+            }
+            return call(Last::read, 0, reader[side], info_address + side, 1);
+        }
+        const bool condition = kind == ExchangeKind::condition;
+        if (last == Last::signal || last == Last::unlock)
+        {
+            CHECK(result == 0 || result == 1);
+            ++wakes;
+            empty += !result;
+            if (condition && last == Last::signal)
+            {
+                CHECK(held);
+                held = false;
+                std::memset(data + 4, 0, 4);
+                if (std::exchange(contended, false))
+                {
+                    return call(Last::unlock, 202, info_address + 4, 129, 1);
+                }
+            }
+        }
+        if (last == Last::wait || last == Last::lock)
+        {
+            CHECK(result == 0 || result == -11);
+            retries += result == -11;
+        }
+        if (last == Last::identity)
+        {
+            CHECK(static_cast<u64>(result) == pid);
+            ++identities;
+        }
+        if (left[side])
+        {
+            --left[side];
+            return call(Last::identity, 39, 0, 0, 0);
+        }
+        // The signaler holds the mutex through WAKE. A competing
+        // reacquire must park on the mutex, a different futex key.
+        if (condition && held)
+        {
+            contended = true;
+            ++mutex_waits;
+            return call(Last::lock, 202, info_address + 4, 128, 1);
+        }
+        if (turn != side)
+        {
+            ++waits;
+            return call(Last::wait, 202, info_address, 128, turn, condition ? 0 : info_address + 64);
+        }
+        if (kind == ExchangeKind::burst && side && last != Last::identity)
+        {
+            left[side] = 63;
+            return call(Last::identity, 39, 0, 0, 0);
+        }
+        if (!side)
+        {
+            exchanged();
+        }
+        if (condition)
+        {
+            held = true;
+            data[4] = std::byte{1};
+        }
+        turn = 1 - side;
+        std::memcpy(data, &turn, 4);
+        if (kind == ExchangeKind::burst && !side)
+        {
+            left[side] = 64;
+        }
+        return call(Last::signal, 202, info_address, 129, 1, info_address + 64);
+    }
+};
+
+Exchange exchange_model;
+
+void exchanges()
+{
+    // Only an alternating reply with one recent peer can shorten the turn.
+    const auto pid = create(kernel);
+    auto& s = kernel.scheduler();
+    const auto tid = peer(kernel, pid);
+    CHECK(s.run_queue(0).size() == 2);
+    native::ReturnBudget budget{1, 2'000'001, 0};
+    budget.sample = 1;
+    native::FutexHandoff hint{};
+    const auto reply = [&](u64 owner, u64 sender, uptr word, u64 count)
+    { return hint.give_way(s, budget, owner, sender, word, count); };
+    const auto learn = [&] { CHECK(!reply(pid, pid, info_address, 1)); };
+    learn();
+    CHECK(!reply(pid, tid, info_address, 0));
+    activate(kernel, pid, tid);
+    CHECK(s.run_queue(0).size() == 1);
+    CHECK(!reply(pid, tid, info_address, 0));
+    learn();
+    CHECK(!reply(pid, pid, info_address, 0));
+    learn();
+    CHECK(!reply(pid + 1, tid, info_address, 0));
+    learn();
+    CHECK(!reply(pid, tid, info_address + 4, 0));
+    learn();
+    budget.sample += sched::fair_granule_ns;
+    CHECK(!reply(pid, tid, info_address, 0));
+    CHECK(!reply(pid, pid, info_address, 2) && !reply(pid, tid, info_address, 0));
+    learn();
+    CHECK(reply(pid, tid, info_address, 0));
+    CHECK(kernel.posix().activate(0));
+    release(kernel, pid);
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    for (auto kind :
+         {ExchangeKind::futex, ExchangeKind::condition, ExchangeKind::pipe, ExchangeKind::stream, ExchangeKind::burst})
+    {
+        auto& e = exchange_model;
+        e = {};
+        e.kind = kind;
+        e.pid = create(kernel);
+        CHECK(peer(kernel, e.pid));
+        CHECK(kernel.posix().activate(e.pid));
+        if (kind == ExchangeKind::pipe)
+        {
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                auto ends = kernel.posix().pipe(0);
+                CHECK(ends);
+                e.reader[1 - i] = ends.value()[0];
+                e.writer[i] = ends.value()[1];
+            }
+        }
+        if (kind == ExchangeKind::stream)
+        {
+            auto pair = kernel.posix().unix_socketpair(0);
+            CHECK(pair);
+            for (int i = 0; i < 2; ++i)
+            {
+                e.reader[i] = e.writer[i] = pair.value()[i];
+            }
+        }
+        CHECK(kernel.posix().activate(0));
+        auto* data = mock::memory.data() + (info_address - hw::user_begin);
+        std::memset(data, 0, 80);
+        data[64] = std::byte{1};
+        mock::owned_hook = [](hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
+        { exchange_model.enter(f); };
+        for (unsigned i = 0; e.rounds < 20; ++i)
+        {
+            CHECK(i < 4096);
+            pass();
+        }
+        const auto a = e.start, b = e.end;
+        constexpr usize n = 16;
+        CHECK(b.retries == a.retries);
+        if (kind == ExchangeKind::pipe || kind == ExchangeKind::stream)
+        {
+            CHECK(b.reads - a.reads == 2 * n && b.entries - a.entries == 4 * n);
+            CHECK(
+                b.picks - a.picks <= 6 * n && b.captures - a.captures <= 4 * n && b.dispatches - a.dispatches <= 6 * n
+            );
+        }
+        else if (kind == ExchangeKind::condition)
+        {
+            CHECK(b.waits - a.waits == n && b.mutex_waits - a.mutex_waits == n);
+            CHECK(
+                b.picks - a.picks <= 4 * n && b.captures - a.captures <= 4 * n && b.dispatches - a.dispatches <= 2 * n
+            );
+        }
+        else
+        {
+            CHECK(b.picks - a.picks == 2 * n && b.captures - a.captures == 2 * n && b.dispatches == a.dispatches);
+            CHECK(b.wakes - a.wakes == 2 * n && b.empty - a.empty == 2 * n && b.waits == a.waits);
+            CHECK(b.allocations == a.allocations && b.ids - a.ids == (kind == ExchangeKind::burst ? 128 * n : 0));
+        }
+        constexpr const char* names[] = {"futex", "getpid_pair", "pipe", "unix", "condition"};
+        std::printf(
+            "exchange=%s n=16 picks=%zu captures=%zu dispatches=%zu allocs=%zu traps=%zu wakes=%zu empty=%zu waits=%zu "
+            "retries=%zu mutex=%zu reads=%zu ids=%zu\n",
+            names[unsigned(kind)],
+            b.picks - a.picks,
+            b.captures - a.captures,
+            b.dispatches - a.dispatches,
+            b.allocations - a.allocations,
+            b.entries - a.entries,
+            b.wakes - a.wakes,
+            b.empty - a.empty,
+            b.waits - a.waits,
+            b.retries - a.retries,
+            b.mutex_waits - a.mutex_waits,
+            b.reads - a.reads,
+            b.ids - a.ids
+        );
+        std::fflush(stdout);
+        mock::owned_hook = trap;
+        release(kernel, e.pid);
+        CHECK(!native::futex_objects.accounting().live_objects);
+    }
+}
+
 void stream_pair()
 {
     auto& s = kernel.scheduler();
@@ -783,10 +1096,14 @@ void mask_changes()
     std::memcpy(input, &block, sizeof(block));
     calls = captures = 0;
     const auto outputs = mock::outputs;
+    const auto pairs = services.mask_pairs;
     measure("mask-old", 8, true);
     u64 old{};
     std::memcpy(&old, input + 16, sizeof(old));
-    CHECK(captures == 1 && mock::outputs - outputs == 8 && old == (u64{1} << (sigchld - 1)));
+    CHECK(services.mask_pairs - pairs == 6);
+    CHECK(
+        captures == 1 && mock::outputs - outputs + services.mask_pairs - pairs == 8 && old == (u64{1} << (sigchld - 1))
+    );
     CHECK(t.native_signal_mask.words[0] == old);
     CHECK(
         native::private_generate_signal(kernel, p, {{sigchld, 0, 1, 0}, pid, false})
@@ -820,6 +1137,52 @@ void mask_changes()
     mock::write_forbidden = mask_out = 0;
     mask_how = 1;
     release(kernel, other);
+    const auto alias = create(kernel);
+    auto& current = kernel.scheduler().find(alias)->leader();
+    mask_how = 2;
+    mask_out = info_address;
+    std::memcpy(input, &block, sizeof(block));
+    calls = captures = 0;
+    pass();
+    std::memcpy(&old, input, sizeof(old));
+    CHECK(calls == 8 && captures == 1 && !current.native_signal_mask.words[0] && old == (u64{1} << (sigchld - 1)));
+    CHECK(!hw::same_word_page(info_address, info_address + hw::page_size));
+    CHECK(!hw::same_word_page(hw::user_begin + hw::page_size - 7, info_address));
+    mask_out = info_address + 16;
+    for (unsigned fault : {0u, 1u, 2u})
+    {
+        calls = captures = 0;
+        static unsigned mode{};
+        mode = fault;
+        post = []
+        {
+            if (calls != 2)
+            {
+                return;
+            }
+            if (!mode)
+            {
+                mock::forbidden = info_address;
+            }
+            else if (mode == 1)
+            {
+                mock::write_forbidden = mask_out + 7;
+            }
+            else
+            {
+                mock::input_hook = [](uptr, usize) { smp::return_work[0].post(); };
+            }
+        };
+        pass();
+        mock::forbidden = mock::write_forbidden = 0;
+        mock::input_hook = nullptr;
+        post = nullptr;
+        CHECK(calls == 2 && captures == 1 && !smp::in_kernel_window());
+        CHECK(static_cast<i64>(current.native_frame.registers[14]) == (fault == 2 ? 0 : -14));
+    }
+    release(kernel, alias);
+    mask_how = 1;
+    mask_out = 0;
     number = 228;
 }
 
@@ -1110,6 +1473,68 @@ void network_turns(bool direct)
     }
 }
 
+void file_map_touch()
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& service = kernel.posix();
+    auto& pages = kernel.scheduler().find(pid)->resources().native_pages;
+    const auto before = pages.size();
+    constexpr char path[] = "/cost-map";
+    auto rw = service.open(path, posix::o_CREAT | posix::o_RDWR, 0600);
+    std::array<std::byte, hw::page_size> page{};
+    CHECK(rw && service.write(rw.value(), page).value() == page.size());
+    const auto ro = service.open(path, posix::o_RDONLY);
+    const auto wo = service.open(path, posix::o_WRONLY);
+    CHECK(ro && wo);
+    bool done = true;
+    const auto map = [&](i32 fd, uptr offset = 0)
+    {
+        return native::dispatch(
+            kernel,
+            pid,
+            {OK_SYS_MMAP, {0, hw::page_size, 3, posix::map_SHARED, static_cast<uptr>(fd), offset}},
+            done
+        );
+    };
+    smp::bkl_lock();
+    CHECK(map(-1) == -9 && map(ro.value()) == -13 && map(wo.value()) == -13 && map(rw.value(), 1) == -22);
+    CHECK(pages.size() == before);
+    for (usize i = 0; i < 4; ++i)
+    {
+        const auto locks = smp::lock_stat_total(smp::LockStat::files, false);
+        const auto address = map(rw.value());
+        CHECK(done && address > 0 && pages.size() == before + 1);
+        CHECK(smp::lock_stat_total(smp::LockStat::files, false) == locks + 1);
+        if (i == 3)
+        {
+            CHECK(service.close(rw.value()));
+        }
+        bool touched{};
+        for (const auto& record : pages)
+        {
+            if (record.virtual_address == static_cast<uptr>(address))
+            {
+                CHECK(record.flags & hw::page_write);
+                auto* byte = reinterpret_cast<u8*>(record.physical_address);
+                CHECK(*byte == i);
+                ++*byte;
+                touched = true;
+            }
+        }
+        CHECK(
+            touched
+            && native::dispatch(kernel, pid, {OK_SYS_MUNMAP, {static_cast<uptr>(address), hw::page_size}}, done) == 0
+        );
+        CHECK(done && pages.size() == before);
+    }
+    smp::bkl_unlock();
+    CHECK(service.pread(ro.value(), page, 0).value() == page.size() && page[0] == std::byte{4});
+    CHECK(service.close(ro.value()) && service.close(wo.value()) && service.unlink(path));
+    CHECK(service.activate(0));
+    release(kernel, pid);
+}
+
 void polling_costs()
 {
     const auto pid = create(kernel);
@@ -1128,15 +1553,69 @@ void polling_costs()
     auto* bytes = mock::memory.data() + info_address - hw::user_begin;
     mock::entry_trap = {hw::TrapKind::syscall, 256};
     number = 17;
-    calls = captures = services.ram_reads = 0;
+    calls = captures = services.ram_calls = 0;
     const auto requests = native::file_request_count();
     const auto previous = t.io.read();
     measure("pread4k", 8, true);
     const auto accounted = t.io.read();
     CHECK(accounted.syscr == previous.syscr + 8 && accounted.rchar == previous.rchar + 8 * page.size());
-    CHECK(captures == 1 && services.ram_reads == 7 && t.native_frame.registers[14] == page.size());
+    CHECK(captures == 1 && services.ram_calls == 7 && t.native_frame.registers[14] == page.size());
     CHECK(native::file_request_count() == requests && !std::memcmp(bytes, page.data(), page.size()));
     CHECK(!native::file_io::owners && !native::file_io::requests[p.thread_index(t)].caller.tid);
+    number = 18;
+    bytes[0] = std::byte{23};
+    bytes[page.size() - 1] = std::byte{71};
+    calls = captures = services.ram_calls = services.dispatches = 0;
+    measure("pwrite-fsync", 8, true);
+    CHECK(captures == 1 && services.ram_calls == 7 && services.dispatches == 1 && !t.native_frame.registers[14]);
+    const auto synced = t.io.read();
+    CHECK(synced.syscw == accounted.syscw + 4 && synced.wchar == accounted.wchar + 4 * page.size());
+    auto& service = kernel.posix();
+    CHECK(service.activate(pid));
+    CHECK(service.seek(3, 0, posix::SeekWhence::current).value() == page.size());
+    CHECK(service.pread(3, page, 0).value() == page.size() && !std::memcmp(bytes, page.data(), page.size()));
+    using S = smp::FreeSyscall;
+    native::ReturnBudget budget{1, 2'000'001, 0};
+    auto ram = [&](S op, i32 fd, u64 offset = 0, usize size = hw::page_size)
+    {
+        hw::UserFrame f{};
+        f.registers[14] = op == S::pwrite64 ? 18 : op == S::fsync ? 74 : 75;
+        f.registers[9] = fd;
+        f.registers[10] = info_address;
+        f.registers[11] = size;
+        f.registers[5] = offset;
+        return native::repeat_file(kernel, p, t, f, op, budget);
+    };
+    CHECK(!ram(S::fsync, -1) && ram(S::fdatasync, 3) == 0);
+    CHECK(ram(S::pwrite64, 3, ~u64{0}) == -22);
+    mock::forbidden = info_address;
+    CHECK(ram(S::pwrite64, 3) == -14);
+    mock::forbidden = 0;
+    const auto ro = service.open(path, posix::o_RDONLY);
+    CHECK(ro && ram(S::pwrite64, ro.value()) == -9 && ram(S::fsync, ro.value()) == 0 && service.close(ro.value()));
+    const auto append = service.open(path, posix::o_WRONLY | posix::o_APPEND);
+    // The hosted fixed RAM file holds just one page.
+    CHECK(append && ram(S::pwrite64, append.value()) == -75);
+    CHECK(service.ftruncate(3, 1));
+    bytes[0] = std::byte{57};
+    CHECK(ram(S::pwrite64, append.value(), 0, 1) == 1);
+    CHECK(service.seek(append.value(), 0, posix::SeekWhence::current).value() == 0 && service.close(append.value()));
+    CHECK(service.pread(3, page, 0).value() == 2 && page[0] == std::byte{23} && page[1] == bytes[0]);
+    auto& stop = native::file_io::stops[p.process_slot()];
+    stop.store(1);
+    CHECK(!ram(S::pwrite64, 3) && !ram(S::fsync, 3));
+    stop.store(0);
+    native::file_io::Request owner{};
+    auto slot = p.fd_table().entry(3);
+    owner.writer = sched::lock_file_key(slot->description, *slot->open);
+    native::file_io::owners = &owner;
+    CHECK(!ram(S::pwrite64, 3) && !owner.next);
+    native::file_io::owners = nullptr;
+    CHECK(
+        !budget.file_pending && native::file_request_count() == requests
+        && !native::file_io::requests[p.thread_index(t)].caller.tid
+    );
+    CHECK(service.activate(0));
     std::memcpy(bytes, path, sizeof(path));
     number = 262;
     calls = captures = services.paths = services.path_words = 0;
@@ -1151,6 +1630,27 @@ void polling_costs()
     CHECK(services.paths == 12 && services.path_words == 12);
     CHECK(smp::lock_stat_total(smp::LockStat::page_pool, false) == pages_before);
     CHECK(kernel.posix().activate(pid) && kernel.posix().close(held.value()));
+    // Boot installs shared-page storage for newly created regular RAM files.
+    CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
+    auto storage = native::shared_files.storage();
+    storage.resize = native::resize_shm;
+    CHECK(kernel.vfs().mount_shm(storage));
+    auto backed = service.open("/cost-backed", posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(backed && backed.value() == 3 && service.write(3, page).value() == page.size());
+    auto handle = kernel.vfs().shm_file(p.fd_table().entry(3)->open->node);
+    CHECK(handle && native::shared_files.info(handle).value().named);
+    CHECK(!ram(S::pwrite64, 3) && !ram(S::fsync, 3));
+    CHECK(s.set_shared_memory_files(native::shared_files));
+    CHECK(ram(S::fdatasync, 3) == 0 && service.activate(0));
+    bytes[0] = std::byte{101};
+    bytes[page.size() - 1] = std::byte{32};
+    number = 18;
+    calls = captures = services.ram_calls = services.dispatches = 0;
+    measure("pwrite-fsync-backed", 8, true);
+    CHECK(captures == 1 && services.ram_calls == 7 && services.dispatches == 1 && !t.native_frame.registers[14]);
+    CHECK(service.activate(pid) && native::shared_files.read(handle, 0, page).value() == page.size());
+    CHECK(!std::memcmp(bytes, page.data(), page.size()) && service.close(3));
+    CHECK(service.unlink("/cost-backed") && !native::shared_files.info(handle));
     auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);
     const auto epfd = native::desktop_epoll_create(kernel, pid, false);
     CHECK(pipe && epfd >= 0 && kernel.posix().activate(0));
@@ -1199,6 +1699,9 @@ void polling_costs()
         CHECK(last >= 0 && native::desktop_epoll_control(kernel, pid, set, 1, last, 1, i) == 0);
         watched[i] = {last, OK_POLLIN, -1};
     }
+    const auto one = native::desktop_epoll_create(kernel, pid, false);
+    constexpr u64 tag = 0x1213141516171819ULL;
+    CHECK(one >= 0 && native::desktop_epoll_control(kernel, pid, one, 1, last, 1, tag) == 0);
     CHECK(kernel.posix().activate(0));
     number = 7;
     poll_count = watched.size();
@@ -1265,7 +1768,32 @@ void polling_costs()
     poll_count = 1;
     std::memset(bytes + 64, 0, 16);
     const ok_pollfd counter{last, OK_POLLIN, 0};
+    for (auto at : {info_address + 1, hw::user_begin + hw::page_size - 7})
+    {
+        auto* record = mock::memory.data() + (at - hw::user_begin);
+        std::memcpy(record, &counter, sizeof(counter));
+        const auto combined = services.poll_pairs;
+        CHECK(probe(at, 1) == 1 && services.poll_pairs == combined + (at == info_address + 1));
+        const ok_pollfd expected{last, OK_POLLIN, OK_POLLIN};
+        CHECK(!std::memcmp(record, &expected, sizeof(expected)));
+    }
+    const ok_pollfd idle_counter{watched[4].fd, OK_POLLIN, -1};
+    std::memcpy(bytes, &idle_counter, sizeof(idle_counter));
+    CHECK(!probe(info_address, 1, -1) && !std::memcmp(bytes, &idle_counter, sizeof(idle_counter)));
     std::memcpy(bytes, &counter, sizeof(counter));
+    mock::forbidden = info_address;
+    CHECK(!probe(info_address, 1));
+    mock::forbidden = 0;
+    mock::write_forbidden = info_address + 7;
+    CHECK(!probe(info_address, 1) && !std::memcmp(bytes, &counter, sizeof(counter)));
+    calls = captures = 0;
+    pass();
+    CHECK(captures == calls && calls && static_cast<i64>(t.native_frame.registers[14]) == -14);
+    mock::write_forbidden = 0;
+    const auto combined = services.poll_pairs;
+    const auto output_count = mock::outputs;
+    run("poll1-ready", 1, 8, 1);
+    CHECK(services.poll_pairs == combined + 7 && mock::outputs == output_count + 1);
     poll_timeout = -1;
     const auto slots = smp::lock_stat_total(smp::LockStat::files, false);
     const auto direct = run("poll-eventfd", 1, 8, 1);
@@ -1298,16 +1826,58 @@ void polling_costs()
     number = 270;
     run("pselect-ready", 1, 8, 1);
     number = 232;
+    poll_timeout = 0;
     pipe_fd = set;
     const auto counters = run("epoll16", 16, 8, 1);
-    CHECK(counters[0] <= 32 && !counters[1]);
+    CHECK(counters[0] <= 16 && !counters[1]);
     u64 data{};
     std::memcpy(&data, bytes + 4, 8);
     CHECK(data == 15);
     number = 281;
     run("epoll-pwait", 16, 8, 1);
-    poll_timeout = 0;
     number = 232;
+    pipe_fd = one;
+    CHECK(run("epoll1", 1, 8, 1)[0] <= 16);
+    std::memcpy(&data, bytes + 4, 8);
+    CHECK(data == tag);
+    const auto deliver = [&](i32 fd, u32 capacity = 1)
+    {
+        hw::UserFrame frame{};
+        frame.registers[14] = 232;
+        frame.registers[9] = fd;
+        frame.registers[10] = info_address;
+        frame.registers[11] = capacity;
+        return native::ImmediatePoll{kernel, p.resources()}.run(frame);
+    };
+    const auto locks = smp::lock_stat_total(smp::LockStat::ofd_table, false);
+    CHECK(deliver(one) == 1 && deliver(set) == 1);
+    CHECK(smp::lock_stat_total(smp::LockStat::ofd_table, false) == locks + 2);
+    CHECK(!deliver(one, 0) && !deliver(-1) && !deliver(last));
+    mock::write_forbidden = info_address + 11;
+    CHECK(!deliver(one));
+    calls = captures = 0;
+    pass();
+    CHECK(calls && captures == calls && static_cast<i64>(t.native_frame.registers[14]) == -14);
+    mock::write_forbidden = 0;
+    CHECK(deliver(one) == 1);
+    auto extra = p.fd_table().entry(watched[4].fd)->description;
+    CHECK(s.eventfd_write(extra, 1, false));
+    for (auto expected : {15u, 4u, 15u, 4u})
+    {
+        CHECK(deliver(set) == 1);
+        std::memcpy(&data, bytes + 4, 8);
+        CHECK(data == expected);
+    }
+    CHECK(s.eventfd_read(extra, false).value() == 1);
+    using Desktop = lu::DesktopCodec<lu::Profile::x86_64>;
+    for (auto flag : {Desktop::epollet, Desktop::epolloneshot})
+    {
+        CHECK(native::desktop_epoll_control(kernel, pid, one, 3, last, flag | 1, tag) == 0);
+        mock::write_forbidden = info_address;
+        CHECK(!deliver(one));
+        mock::write_forbidden = 0;
+        CHECK(deliver(one) == 1 && deliver(one) == 0);
+    }
     pipe_fd = static_cast<i32>(epfd);
     std::array<u64, 3> idle{}, ready{};
     i32 registered{};
@@ -2334,11 +2904,13 @@ int main(int argc, char** argv)
         ordinary();
         timed_mismatch();
         futex_handoff();
+        exchanges();
         stream_pair();
         mask_changes();
         self_signals();
         socket_admission();
         polling_costs();
+        file_map_touch();
         contested();
         bounds();
         interrupt_return();

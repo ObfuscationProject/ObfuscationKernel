@@ -1216,6 +1216,21 @@ bool write_clock_pair(const AddressSpace& space, uptr address, const void* in)
 }
 
 #if defined(OK_KERNEL_FREESTANDING)
+std::byte* read_word_pair(const AddressSpace& space, uptr input, uptr output, void* word)
+{
+    if (!same_word_page(input, output) || !smp::in_kernel_window())
+    {
+        return nullptr;
+    }
+    auto* page = user_bytes(space, input - input % page_size, true);
+    if (!page)
+    {
+        return nullptr;
+    }
+    __builtin_memcpy(word, page + input % page_size, sizeof(u64));
+    return reinterpret_cast<std::byte*>(page + output % page_size);
+}
+
 bool write_poll_results(const AddressSpace& space, uptr address, std::span<const u16> events)
 {
     const smp::KernelWindow window(space.root);

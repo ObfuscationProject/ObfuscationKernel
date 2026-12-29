@@ -1942,8 +1942,8 @@ i64 signalfd_take(
 );
 bool signalfd_pending(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid, sched::SignalMask mask);
 bool display_mmap(
-    Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& target,
     const std::array<uptr, 6>& arguments,
     i64& result
 );
@@ -1985,6 +1985,7 @@ i64 module_file_vector_io(
 bool module_file_mmap(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& target,
     const std::array<uptr, 6>& arguments,
     i64& result
 );
