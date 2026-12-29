@@ -1046,8 +1046,8 @@ public:
 
 // A queue can hold every thread a process table admits. Lock types are a
 // build-time choice made here, not a runtime queue interface.
-// The queue lock is a spin lock on every profile, not a FineLock, for the
-// reason the task locks are (task_table.hpp): one exported layout.
+// The queue lock is a spin lock on every profile, as the task locks are
+// (task_table.hpp): one exported layout.
 using SchedulerQueueLock = smp::RankedSpinLock<smp::LockRank::run_queue>;
 using SchedulerRunQueue = ActiveRunQueue<max_thread_slots, SchedulerQueueLock>;
 static_assert(RunQueue<SchedulerRunQueue>);
