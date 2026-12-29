@@ -361,7 +361,7 @@ void image_reads(Kernel& kernel)
     native::Arguments arguments;
     PathString path("/count/program");
     native::Executable input;
-    CHECK(native::resolve_scripts(kernel, path, arguments, input));
+    CHECK(native::resolve_scripts(kernel, path, path.view(), arguments, input));
     CHECK(file.pins == 1);
     auto image = native::load(kernel, path.view(), arguments, input);
     if (!image)
@@ -423,7 +423,7 @@ void scripts(Kernel& kernel)
     auto resolve = [&](PathString& path, native::Arguments& args)
     {
         native::Executable input;
-        return native::resolve_scripts(kernel, path, args, input);
+        return native::resolve_scripts(kernel, path, path.view(), args, input);
     };
     CHECK(kernel.vfs().create_readonly_file(
         "/interp",

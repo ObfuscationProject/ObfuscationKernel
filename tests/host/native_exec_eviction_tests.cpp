@@ -15,6 +15,7 @@
 // lock released around a mock trap), the frozen check and put_prev, and the
 // dispatch of a kept syscall after the thaw.
 #include "native_clock_model.hpp"
+#include "ok/fs/procfs.hpp"
 
 #include <atomic>
 #include <thread>
@@ -1225,9 +1226,16 @@ void lifecycle_cost(Kernel& kernel, bool dynamic)
         EXPECT(complete == fork);
         EXPECT(!f.leaves && f.slots <= (fork ? 6u : exec ? 0u : 9u));
         EXPECT(!c.areas && !c.aliases);
-        EXPECT(c.owners == (fork ? 2 * old_pages : exec ? old_pages + new_pages : new_pages));
+        constexpr usize cold = 14;
+        EXPECT(
+            c.owners
+            == (fork   ? (cow ? 0 : old_pages - cold)
+                : exec ? old_pages + new_pages - 2 * cold
+                       : new_pages - cold)
+        );
+        EXPECT(c.fork_batches == (fork && cow ? 2u : 0u));
         EXPECT(c.retirement == (fork ? 0 : exec ? old_pages : new_pages));
-        EXPECT(c.zero_bytes == (exec ? 16 * hw::page_size : 0));
+        EXPECT(c.zero_bytes == (exec ? 2 * hw::page_size : 0));
         EXPECT(c.image_bytes == (exec ? (dynamic ? 1056u : 528u) : 0));
         EXPECT(c.protects == (fork && cow ? 1u : 0u));
         EXPECT(c.protected_pages == (fork && cow ? 17u : 0u));
@@ -1255,6 +1263,11 @@ void lifecycle_cost(Kernel& kernel, bool dynamic)
     {
         const auto& before = parent.resources().native_pages[i];
         const auto& after = p.resources().native_pages[i];
+        if (before.deferred)
+        {
+            EXPECT(before.reservation() && after.reservation() && before.deferred == after.deferred);
+            continue;
+        }
         EXPECT((before.physical_address == after.physical_address) == cow);
         EXPECT(before.copy_on_write == (cow && i != 0) && before.copy_on_write == after.copy_on_write);
         EXPECT(!std::memcmp(
@@ -1273,6 +1286,116 @@ void lifecycle_cost(Kernel& kernel, bool dynamic)
     EXPECT(measure("exit", child, OK_SYS_EXIT_GROUP, 0) == 0);
     EXPECT(kernel.posix().wait(group.pid, child));
     retire(kernel, group.pid);
+}
+
+void borrowed_space(Kernel& kernel, bool replace)
+{
+    const auto group = create(kernel);
+    auto& parent = process(kernel, group.pid).resources();
+    const auto generation = mock::space_generation;
+    const auto charged = native::page_pool.reserved_count();
+    const auto root = parent.native_space.root;
+    native::process_cost = {};
+    bool complete{};
+    const auto child = user::linux_bootstrap::linux_vfork<native::lu::configured_native_profile()>(
+        kernel,
+        group.pid,
+        replace ? hw::user_end - 512 : 0,
+        [&] { return call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete); }
+    );
+    EXPECT(child > 0 && complete && kernel.scheduler().frozen(group.pid));
+    auto& borrower = process(kernel, child).resources();
+    EXPECT(borrower.native_pages.empty() && !borrower.memory.area_count());
+    EXPECT(&borrower.vm() == &parent && borrower.native_space.root == root);
+    const auto limit = borrower.limits.address_space.current;
+    borrower.limits.address_space.current = parent.native_pages.size() * hw::page_size;
+    EXPECT(
+        native::native_mmap(borrower, 0, hw::page_size, 3, 0x22, ~uptr{0}, 0).status().code() == StatusCode::no_memory
+    );
+    borrower.limits.address_space.current = limit;
+    EXPECT(mock::space_generation == generation && native::page_pool.reserved_count() == charged);
+    EXPECT(!native::process_cost.fork_batches && !native::process_cost.protects);
+    const auto source = kernel_proc_source(kernel);
+    fs::ProcProcess before, after;
+    EXPECT(source.process(source.context, child, before));
+    EXPECT(before.virtual_pages == parent.native_pages.size() && before.resident_pages < before.virtual_pages);
+    const auto address = parent.native_pages[2].virtual_address;
+    EXPECT(native::resolve_user_access(borrower.native_space, address, 4, true, nullptr));
+    EXPECT(parent.native_pages[2].physical_address && !parent.native_pages[2].deferred);
+    EXPECT(source.process(source.context, child, after));
+    EXPECT(after.virtual_pages == before.virtual_pages && after.resident_pages == before.resident_pages + 8);
+    if (replace)
+    {
+        auto* path = mock::memory.data() + (path_address - hw::user_begin);
+        const auto initial = path[1];
+        path[1] = std::byte{'?'};
+        EXPECT(exec(kernel, child, child, complete) < 0 && complete);
+        EXPECT(kernel.scheduler().frozen(group.pid) && borrower.native_space.root == root);
+        path[1] = initial;
+        EXPECT(exec(kernel, child, child, complete) == 0 && !complete);
+        EXPECT(!kernel.scheduler().frozen(group.pid) && !borrower.vfork_memory && borrower.native_space.root != root);
+    }
+    EXPECT(call(kernel, child, child, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
+    EXPECT(!kernel.scheduler().frozen(group.pid) && parent.native_space.root == root);
+    EXPECT(kernel.posix().wait(group.pid, child));
+    retire(kernel, group.pid);
+}
+
+void cached_text(Kernel& kernel)
+{
+    constexpr usize bytes = 3 * hw::page_size;
+    put(64 + 32, bytes, 8);
+    put(64 + 40, bytes, 8);
+    put(120 + 8, bytes, 8);
+    put(120 + 16, hw::user_begin + bytes, 8);
+    put(120 + 24, hw::user_begin + bytes, 8);
+    native::linked_archive = elf;
+    native::process_cost = {};
+    const auto first = create(kernel), second = create(kernel);
+    auto& a = process(kernel, first.pid).resources();
+    auto& b = process(kernel, second.pid).resources();
+    constexpr usize headers_and_data = 2 * (native::ElfPrefix::initial_bytes + 16);
+    EXPECT(native::process_cost.image_bytes == headers_and_data);
+    for (auto* r : {&a, &b})
+    {
+        EXPECT(r->native_pages[0].reservation() && r->native_pages[1].reservation());
+        EXPECT(native::resolve_shm_fault(*r, hw::user_begin + 256) == native::ModuleFaultResult::resolved);
+        EXPECT(r->native_pages[0].flags == 5 && r->native_pages[1].reservation());
+    }
+    const auto frame = a.native_pages[0].physical_address;
+    EXPECT(frame && frame == b.native_pages[0].physical_address && native::page_pool.reference_count(frame) == 2);
+    EXPECT(!std::memcmp(reinterpret_cast<void*>(frame), elf.data(), hw::page_size));
+    EXPECT(native::process_cost.image_bytes == headers_and_data + hw::page_size);
+    auto* node = kernel.vfs().lookup("/image");
+    CHECK(node);
+    const auto alias =
+        native::native_mmap(a, 0, hw::page_size, 1, posix::map_PRIVATE, 4, 0, node, elf.size(), {}, false, elf);
+    EXPECT(alias && native::resolve_user_access(a.native_space, alias.value(), 1, false, nullptr));
+    EXPECT(a.native_pages.view().find(alias.value())->physical_address == frame);
+    EXPECT(native::native_munmap(a, alias.value(), hw::page_size));
+    EXPECT(!native::native_mprotect(a, hw::user_begin, hw::page_size, 7));
+    EXPECT(native::native_mprotect(a, hw::user_begin, hw::page_size, 3));
+    EXPECT(a.native_pages[0].flags == 1 && a.native_pages[0].copy_on_write);
+    EXPECT(native::resolve_user_access(a.native_space, hw::user_begin, 1, true, nullptr));
+    EXPECT(!a.native_pages[0].image && a.native_pages[0].physical_address != frame);
+    *reinterpret_cast<std::byte*>(a.native_pages[0].physical_address) = {};
+    EXPECT(native::page_pool.reference_count(frame) == 1 && *reinterpret_cast<std::byte*>(frame) == elf[0]);
+    EXPECT(native::native_mprotect(b, hw::user_begin, hw::page_size, 3));
+    EXPECT(native::resolve_user_access(b.native_space, hw::user_begin, 1, true, nullptr));
+    EXPECT(!b.native_pages[0].image && b.native_pages[0].physical_address != frame);
+    retire(kernel, first.pid);
+    retire(kernel, second.pid);
+    make_elf();
+    elf[512] = std::byte{0xa5};
+    const auto partial = create(kernel);
+    auto& r = process(kernel, partial.pid).resources();
+    EXPECT(r.native_pages[0].reservation() && r.native_pages[0].image_size == 512);
+    EXPECT(native::resolve_shm_fault(r, hw::user_begin) == native::ModuleFaultResult::resolved);
+    const auto* data = reinterpret_cast<const std::byte*>(r.native_pages[0].physical_address);
+    EXPECT(!std::memcmp(data, elf.data(), 512) && data[512] == std::byte{});
+    retire(kernel, partial.pid);
+    elf[512] = {};
+    native::linked_archive = {};
 }
 
 // A sibling changes the map after the scheduler snapshot but before the page copy.
@@ -1329,6 +1452,9 @@ int main()
     lifecycle_cost(kernel, true);
 #endif
     lifecycle_cost(kernel, false);
+    borrowed_space(kernel, false);
+    borrowed_space(kernel, true);
+    cached_text(kernel);
     changed_snapshot(kernel);
     refused_exec_thaws_sibling(kernel);
     exec_quiesces_sibling(kernel);

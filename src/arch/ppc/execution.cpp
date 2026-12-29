@@ -60,6 +60,10 @@ const PageMapping* mapping(const Space& space, uptr address)
 
 bool admissible(const PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.reservation();
+    }
     return page.virtual_address >= user_begin && page.virtual_address < user_end
            && (page.virtual_address & (page_size - 1)) == 0 && page.physical_address >= page_size
            && page.physical_address < ram_end && (page.physical_address & (page_size - 1)) == 0

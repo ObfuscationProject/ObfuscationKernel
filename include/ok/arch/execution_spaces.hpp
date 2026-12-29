@@ -443,6 +443,25 @@ constexpr bool narrow_change(MappingView& previous, MappingView& next)
     {
         return false;
     }
+    if (const auto* edit = previous.change)
+    {
+        const auto first = edit->first;
+        if (previous.records != next.records || first > previous.count || edit->removed > previous.count - first
+            || first > next.count || edit->inserted > next.count - first
+            || previous.count - edit->removed != next.count - edit->inserted || (edit->removed && !edit->saved))
+        {
+            return false;
+        }
+        const auto start = first ? first - 1 : first;
+        const auto limit = first + edit->inserted;
+        if (!MappingView{next.records + start, limit - start + (limit < next.count)}.valid())
+        {
+            return false;
+        }
+        previous = {edit->saved, edit->removed};
+        next = {next.records + first, edit->inserted};
+        return true;
+    }
     const auto same = [](const PageMapping& left, const PageMapping& right)
     {
         return left.virtual_address == right.virtual_address && left.physical_address == right.physical_address

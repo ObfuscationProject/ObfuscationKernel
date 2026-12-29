@@ -34,6 +34,10 @@ inline constinit CopyOnWriteStats copy_on_write_stats{};
 
 [[nodiscard]] constexpr u8 intended_access(const arch::execution::PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.deferred & 7;
+    }
     return static_cast<u8>(page.flags | (page.copy_on_write ? arch::execution::page_write : 0));
 }
 
@@ -86,14 +90,16 @@ inline Status share_private_page(
 inline Status withhold_shared_writes(
     MappingPages& pages,
     const arch::execution::AddressSpace& space,
-    const NativePagePool& pool
+    const NativePagePool& pool,
+    const MappingPages* inherited = nullptr
 )
 {
     usize first = pages.size(), last = 0, withheld = 0;
     for (usize index = 0; index < pages.size(); ++index)
     {
         auto& page = pages[index];
-        if (!(page.flags & arch::execution::page_write) || exclusive_frame(pool, page.physical_address))
+        if (!(page.flags & arch::execution::page_write)
+            || (inherited ? !(*inherited)[index].copy_on_write : exclusive_frame(pool, page.physical_address)))
         {
             continue;
         }
@@ -130,7 +136,8 @@ inline Result<bool> resolve_copy_on_write_at(
     NativePagePool& pool
 )
 {
-    auto page = pages[index];
+    const auto original = pages[index];
+    auto page = original;
     if (!page.copy_on_write || !page.flags)
     {
         return false;
@@ -141,7 +148,7 @@ inline Result<bool> resolve_copy_on_write_at(
         return Status::fault("copy-on-write page lost its exact frame token");
     }
     const auto previous = *owner;
-    const bool exclusive = exclusive_frame(pool, previous.address);
+    const bool exclusive = !page.image && exclusive_frame(pool, previous.address);
     auto frame = previous;
     if (!exclusive)
     {
@@ -158,6 +165,7 @@ inline Result<bool> resolve_copy_on_write_at(
             destination[word] = source[word];
         }
         page.physical_address = frame.address;
+        page.image = nullptr;
     }
     settle_access(page, intended_access(page), true);
     if (auto status = pages.replace(index, page, frame); !status)
@@ -168,19 +176,24 @@ inline Result<bool> resolve_copy_on_write_at(
         }
         return status;
     }
-    // The record no longer names `previous`, so its reference goes even if
-    // the remap fails; another owner still holds that frame.
-    const auto mapped = arch::execution::remap(space, pages[index]);
+    if (auto status = arch::execution::remap(space, pages[index]); !status)
+    {
+        if (auto restored = pages.replace(index, original, previous); !restored)
+        {
+            return restored;
+        }
+        if (!exclusive)
+        {
+            static_cast<void>(pool.release_reference(frame));
+        }
+        return status;
+    }
     if (!exclusive)
     {
         if (auto status = pool.release_reference(previous); !status)
         {
             return status;
         }
-    }
-    if (!mapped)
-    {
-        return mapped;
     }
     CopyOnWriteStats::bump(exclusive ? copy_on_write_stats.reused : copy_on_write_stats.copied);
     if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)

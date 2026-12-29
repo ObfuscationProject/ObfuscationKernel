@@ -9,12 +9,12 @@ virtual interface.
 ## Supported interface
 
 - `mmap`: exactly one of `MAP_PRIVATE` and `MAP_SHARED`, optionally with
-  `MAP_ANONYMOUS` and `MAP_FIXED`. Anonymous mappings require file descriptor
+  `MAP_ANONYMOUS`, `MAP_POPULATE` and `MAP_FIXED`. Anonymous mappings require file descriptor
   `-1` and offset zero. `MAP_SHARED | MAP_ANONYMOUS` retains the same backing
   frames across `fork`; private mappings are shared copy-on-write
   ([NATIVE_COW_FORK](NATIVE_COW_FORK.md)), or copied eagerly with
   `--native_cow_fork=n`.
-  `MAP_PRIVATE` of a readable regular file eagerly copies the requested pages,
+  Except for immutable archive reads, `MAP_PRIVATE` of a regular file copies pages at mmap,
   including nonzero page-aligned offsets and partial-EOF zero fill. It has no
   file-cache coherence. The length is nonzero and rounded up to 4096 bytes
   with overflow checks. Shared mappings on cached durable ext4 use
@@ -22,7 +22,7 @@ virtual interface.
   support Linux msync. The hosted runner is `scripts/test_mapped_files.py`.
   A nonzero address is an optional hint rounded down to a page boundary; an
   occupied or invalid hint falls back to first fit. Ordinary allocation starts
-  16 MiB above the architecture's user window base. Every new backing page is
+  16 MiB above the architecture's user window base. Every new anonymous frame is
   zeroed before publication.
   `MAP_FIXED` requires an exact page-aligned address in the user window and
   replaces native backing atomically after final page-count admission.
@@ -30,7 +30,7 @@ virtual interface.
   Its translations must be removed before the final table update, so a
   failure of that update can leave the module range unmapped.
 - `brk`: the initial break is derived from admitted ELF segment ends. Growth
-  maps zeroed read/write pages; shrink retires complete pages. Growth rejects
+  reserves demand-zero read/write pages and shrink retires complete pages. Growth rejects
   collisions, including `PROT_NONE` mappings. Failed Linux raw `brk` returns
   the unchanged break; the native operation retains its explicit error.
 - `mprotect`: page-aligned address, nonzero page-rounded length and a completely
@@ -67,11 +67,48 @@ page faults with `SIGSEGV`, where Linux would raise `SIGBUS`; an `mprotect`
 makes it an ordinary zero page. This interface does not add JIT execution or claim hardware NX on the
 preserved MIPS profiles, whose CPUs lack execute-inhibit support.
 
+## First touch and kernel access
+
+The virtual limit counts the whole range. Cold anonymous pages, the lower
+initial stack and cold archive pages also count against the pool's user
+quota. A reservation has no translation and an empty frame token. Anonymous
+`MAP_POPULATE` requests immediate zeroed backing. The syscall surface still
+has no `mlock` implementation. A private reservation survives ordinary fork
+as a new charge. Shared anonymous backing is materialized at fork.
+Anonymous mremap growth reserves its tail. MADV_DONTNEED returns private
+anonymous contents to demand-zero state and skips an already cold range.
+
+A touch commits the requested page first. Up to seven following anonymous
+pages of equal mode can join the same table update. On allocation pressure
+the optional batch can shrink to the requested page. Read-only immutable
+linked archive pages fill singly, including zero padding on partial pages.
+Exec and the dynamic loader can reuse a live cached frame. Mutable provider
+pages and writable ELF segments keep their private snapshots. A cache hit
+releases its redundant reservation after successful publication.
+
+Admission failure returns `ENOMEM`. Physical exhaustion or leaf allocation
+failure on first touch follows the ordinary user fault path (SIGSEGV).
+A checked kernel access fails with EFAULT when recovery cannot supply
+the page. The faulting VA and the existing COW, device and revoked-file
+fault paths remain distinct. Kernel copies try the backend first, then
+resolve missing readable or writable pages under mm and retry within the
+bounded uaccess loop. A hole or denied access stops the walk.
+
+The following paths prepare access before their non-waiting section.
+
+- Console writes check every vector before taking the console lock.
+- Socketcall origin capture releases the space hold to restore the argument
+  head and rechecks it under the hold.
+- Futex WAIT checks the word before taking the bucket. The atomic compare
+  stays under the bucket and a changed mapping retries outside it.
+  WAKE_OP and requeue resolve their words under mm before bucket locks.
+  Robust-list and clear-child-TID updates check writable access before
+  the atomic word operation.
+
 ## Ownership and replacement
 
-Backing and mapping metadata are charged to the canonical 1024-frame native
-`FrameAllocator` pool, which uses qualified firmware frames when supplied and
-otherwise the linker-reserved arena. `NativePagePool` retains exact owner and
+The native pool charges backing and mapping metadata to the kernel frame
+allocator. Hosted tests can use a dedicated arena. `NativePagePool` retains exact owner and
 generation handles, a shared-frame classification and counted process references.
 User pages cannot spend the kernel-object reserve. Retired page-table pins are
 independent of process references; the last reference releases backing only
@@ -79,8 +116,8 @@ after all pins retire.
 Hardware backends receive the same kernel-accessible backing addresses as the
 ELF loader; the MIPS backend retains its existing alias-to-physical translation.
 
-`PROT_NONE` pages keep their backing and contents in `native_pages`. The stable
-chunked backend view includes their records, but each backend omits their user
+`PROT_NONE` pages keep their reservation or existing backing in `native_pages`. The
+backend view includes their records, but each backend omits their user
 translation. Restoring protection remaps the same contents. Fork shares
 private pages copy-on-write (or copies them eagerly), including inaccessible
 ones, and retains references to shared anonymous frames. Per-process
@@ -95,26 +132,17 @@ quarantine. The pool does not reallocate that frame. `OK_NATIVE_FRAMES` reports
 canonical handle for diagnostics. Explicit `clear()` failure leaves the lease in
 its mapping owner for correction or retry before that final teardown.
 
-Each VM operation stages its new pages, builds a candidate page list in address
-order and hands both lists to `execution::update_space`. The backend stages
-missing leaf tables privately, one page per directory region. A refusal returns
-every staged table and user page to its pool and leaves the directory and table
-counts unchanged. After validation and allocation succeed, the backend links
-the tables and updates their counts. It clears leaves for removals, frame
-changes and switches between write and execute, drains old accesses and
-installs the new leaves.
-Unchanged records keep their translations and the handle stays valid.
-The runtime then swaps the page lists, updates the `MemoryMap` areas and
-releases what only the old list reached.
-
-The cost follows the size of the change plus a plain copy and comparison of the
-page list. Unchanged records are copied without a lookup each
-(`MappingPages::append`), areas outside the changed range are taken over
-(`updated_memory_map`), and the search for a free place goes from area to area.
-An operation therefore checks the frame tokens of the pages it touches; the
-whole list is checked when the space retires. On a debug x86_64 kernel in QEMU,
-mapping and unmapping 8 KiB in a process that holds 5120 pages takes about
-1.5 ms.
+An in-capacity edit saves the replaced records, updates the ordered
+directory under mm and passes the old slice and new bounds to
+`execution::update_space`. The backend checks ordering at both boundaries,
+stages missing tables and drains stale translations before any old frame
+can be released. A refusal restores the saved slice. The directory keeps
+its storage for small edits. Changes of length shift the trailing records.
+A growing directory, a moving mremap and multi-owner revocation can still
+require a full candidate. A metadata clone validates resident frame
+generations in batches of up to 64 and checks that reservations carry
+empty tokens. It acquires no extra references. Areas outside the edited
+range are taken over by `updated_memory_map`.
 
 A sibling may fault in the gap between clearing and installing a leaf.
 It retries an accessible page if `translation_sequence` changed during entry.
@@ -142,7 +170,7 @@ A process's mapping records form one contiguous run of kernel-object pages,
 ordered by virtual address and followed by one retirement byte per record; with
 exact frame tokens a second run holds them. Both runs grow by doubling while
 the directory is unpublished; a directory whose view a backend holds refuses
-insertion and growth, so transactions build a candidate and publish it. The
+ordinary insertion and growth. In-place updates use the mm writer protocol. The
 user window bounds the record count (`user_window_pages`, 262,144 pages, or
 196,608 on ARM). Table-walking backends allocate their translation tables from
 the same reserve through `execution::allocate_table_pages`: each space's fixed
@@ -155,8 +183,8 @@ reserve is the runtime objects' pages plus a sixteenth of the frames free at
 activation, at least 256; user pages never take reserved frames, and
 activation rejects RAM that cannot hold the reserve.
 
-Sixteen coalesced `MemoryMap` areas remain a separate limit. A change
-needs a second page list while the previous one is live, and leaf tables for
+Coalesced `MemoryMap` areas have a separate limit. A change can need
+space for an undo log or a larger directory and leaf tables for
 2 MiB regions it populates first; tables it leaves empty stay with the space.
 Capacity failure is reported without destroying the previous image. At least one
 accessible image page must remain; fully inaccessible or empty spaces are not
@@ -164,8 +192,8 @@ supported by all current backends.
 
 This is a bounded native VM slice, not completion of M1 or M5.
 Runtime-sized allocators and copy-on-write fork (the default; see
-[NATIVE_COW_FORK](NATIVE_COW_FORK.md)) arrived with `feat/mm-general`. Demand
-paging, shared files on other providers, private file-fault `SIGBUS`,
+[NATIVE_COW_FORK](NATIVE_COW_FORK.md)) arrived with `feat/mm-general`. Demand loading from mutable providers,
+shared files on other providers, private file-fault `SIGBUS`,
 unbounded heap growth and reclaim/OOM policy remain separate work.
 
 ## Verification

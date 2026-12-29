@@ -999,8 +999,9 @@ Status shutdown_mapped_files(bool& data_lost)
     return {};
 }
 
-Status native_msync(sched::ProcessResources& resources, uptr address, usize length, uptr flags)
+Status native_msync(sched::ProcessResources& caller, uptr address, usize length, uptr flags)
 {
+    auto& resources = caller.vm();
     if (address % hw::page_size || (flags & ~uptr{7}) || (flags & 5) == 5)
     {
         return Status::invalid_argument("invalid msync range or flags");

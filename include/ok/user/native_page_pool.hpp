@@ -150,6 +150,149 @@ public:
         return acquire(memory::PageKind::native_user);
     }
 
+    Status reserve_user(usize count)
+    {
+        const Guard guard(lock_);
+        if (count > user_limit_ - user_count_ - reserved_)
+        {
+            return Status::no_memory("native user reservation exceeds quota");
+        }
+        reserved_ += count;
+        return {};
+    }
+
+    Status cancel_user(usize count)
+    {
+        const Guard guard(lock_);
+        if (count > reserved_)
+        {
+            return Status::fault("native user reservation underflow");
+        }
+        reserved_ -= count;
+        return {};
+    }
+
+    [[nodiscard]] usize charged() const
+    {
+        const Guard guard(lock_);
+        return user_count_ + reserved_;
+    }
+
+    [[nodiscard]] usize reserved_count() const
+    {
+        return read(reserved_);
+    }
+
+    Result<memory::PhysicalFrame> commit_user()
+    {
+        const Guard guard(lock_);
+        if (!reserved_)
+        {
+            return Status::fault("missing native user reservation");
+        }
+        --reserved_;
+        auto result = acquire(memory::PageKind::native_user);
+        if (!result)
+        {
+            ++reserved_;
+        }
+        return result;
+    }
+
+    Status undo_commit(const memory::PhysicalFrame& frame)
+    {
+        const Guard guard(lock_);
+        if (auto status = release_reference_locked(frame); !status)
+        {
+            return status;
+        }
+        ++reserved_;
+        return {};
+    }
+
+    Status check_user_frames(std::span<const memory::PhysicalFrame> frames) const
+    {
+        const Guard guard(lock_);
+        if (!frames_)
+        {
+            return Status::not_initialized("native page pool inactive");
+        }
+        return frames_->visit_descriptors(
+            frames,
+            [](const memory::PageDescriptor& page)
+            {
+                return page.kind == static_cast<u8>(memory::PageKind::native_user) && page.references
+                           ? Status{}
+                           : Status::fault("mapping frame has no live user reference");
+            }
+        );
+    }
+
+    // Allocation and fork both serialize with this snapshot. The caller
+    // holds mm, so an exclusive anonymous frame cannot gain another owner.
+    Status inspect_private(std::span<const memory::PhysicalFrame> frames, std::span<u8> exclusive) const
+    {
+        const Guard guard(lock_);
+        if (!frames_ || exclusive.size() < frames.size())
+        {
+            return Status::invalid_argument("missing private frame snapshot");
+        }
+        usize index = 0;
+        return frames_->visit_descriptors(
+            frames,
+            [&](const memory::PageDescriptor& page)
+            {
+                if (page.kind != static_cast<u8>(memory::PageKind::native_user) || !page.references
+                    || (page.flags & (pending_flag | shared_flag | file_flag)))
+                {
+                    return Status::fault("invalid private frame");
+                }
+                exclusive[index++] = page.references == 1;
+                return Status{};
+            }
+        );
+    }
+
+    // Stop at the first special alias. Its provider owns the retain protocol.
+    Result<usize> fork_private(std::span<const memory::PhysicalFrame> frames)
+    {
+        const Guard guard(lock_);
+        usize count = 0;
+        if (!frames_)
+        {
+            return Status::not_initialized("native page pool inactive");
+        }
+        auto status = frames_->visit_descriptors(
+            frames,
+            [&](memory::PageDescriptor& page)
+            {
+                if (page.kind != static_cast<u8>(memory::PageKind::native_user) || !page.references
+                    || (page.flags & pending_flag))
+                {
+                    return Status::fault("fork lost a private frame");
+                }
+                if (page.flags & (shared_flag | file_flag))
+                {
+                    return Status::unsupported("special alias");
+                }
+                if (page.references == max_count)
+                {
+                    return Status::overflow("fork reference count exhausted");
+                }
+                ++page.references;
+                ++count;
+                return Status{};
+            }
+        );
+        // The caller publishes exactly this prefix to the embryo. Its next
+        // iteration handles the alias or reports the failure.
+        if (!count && !status && status.code() != StatusCode::unsupported)
+        {
+            return status;
+        }
+        return count;
+    }
+
     Result<Lease> allocate_kernel_page()
     {
         const Guard guard(lock_);
@@ -640,7 +783,7 @@ private:
             return Status::not_initialized("native page pool inactive");
         }
         const bool user = kind == memory::PageKind::native_user;
-        if ((user && user_count_ >= user_limit_) || (!user && object_count_ >= object_limit_))
+        if ((user && user_count_ + reserved_ >= user_limit_) || (!user && object_count_ >= object_limit_))
         {
             return Status::no_memory("native page purpose quota exhausted");
         }
@@ -865,6 +1008,7 @@ private:
     usize refuse_unpins_{};
 #endif
     usize kernel_reserve_{}, object_limit_{}, user_limit_{}, user_count_{}, object_count_{}, peak_{};
+    usize reserved_{};
     usize pinned_count_{}, pending_count_{}, pending_mount_pages_{}, quarantined_count_{};
     u64 allocations_{}, releases_{};
 };

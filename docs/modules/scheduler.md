@@ -566,6 +566,8 @@ the call pending without building a child, even while a file writer is
 settling its last slice before the stop report. SIGCONT makes the caller
 eligible to retry from its saved frame. Linux vfork and process-form clone
 use this same path, including the child stack supplied to CLONE_VFORK.
+A vfork borrower suspends the lender until exec commits or the child exits
+(see [process resources](process-resources.md)).
 For Linux callers, an unblocked queued default stop also prevents child
 creation. The caller returns to normal signal delivery in queue order with
 a restart at the captured syscall instruction, or EINTR without a qualified
@@ -768,8 +770,10 @@ The native runtime acquires a charged supervisor run per lease. It contains
 fields. A separate page charge covers stable registry records and wait
 publication words in batches. Those pages remain at the high-water mark
 because retired views and lock-free scans can still name them. Inactive
-release clears and returns the owner run. A damaged lease stays quarantined.
-The backing byte count covers leased runs and retained registry pages.
+release scrubs the entire run outside the lock. While another lease is live,
+the pool keeps at most one scrubbed run for reuse with a fresh generation,
+canaries and owner fields. The last release returns both runs. A damaged
+lease stays quarantined. Backing bytes include the spare and registry pages.
 Sparse owner iteration skips empty groups of 32 slots. Wait scans visit
 only leased records, even after a larger workload drains. Thread exit and
 exec cancel waits before returning their leases.

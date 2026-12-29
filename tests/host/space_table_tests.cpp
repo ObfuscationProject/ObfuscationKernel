@@ -644,8 +644,41 @@ int sparse_leaves()
     return 0;
 }
 
+int patch_update()
+{
+    std::array<PageMapping, 2048> pages;
+    std::array<PageMapping, 16> saved;
+    std::map<uptr, PageMapping> leaves;
+    std::set<uptr> tables;
+    for (usize i = 0; i < pages.size(); ++i)
+    {
+        pages[i] = {user_begin + i * page_size, (i + 1) * page_size, 3};
+    }
+    constexpr usize first = 1024;
+    for (usize i = 0; i < saved.size(); ++i)
+    {
+        auto& page = pages[first + i];
+        saved[i] = leaves[page.virtual_address] = page;
+        tables.insert(page.virtual_address / (8 * page_size));
+        page.flags = 1;
+    }
+    hw::MappingChange change{saved.data(), first, saved.size(), saved.size()};
+    MappingView before{pages}, after{pages};
+    before.change = &change;
+    Tables model{leaves, tables, 0};
+    CHECK(hw::update_tables(before, after, model));
+    CHECK(!model.broken && model.prepares == 16 && model.writes == 16 && model.settles == 1);
+    change.inserted = 15;
+    CHECK(!hw::narrow_change(before, after));
+    change.inserted = 16;
+    CHECK(hw::narrow_change(before, after));
+    CHECK(before.records == saved.data() && before.size() == 16 && after.size() == 16);
+    return 0;
+}
+
 int main()
 {
+    CHECK(!patch_update());
     CHECK((!sparse_leaves<0, 512>() && !sparse_leaves<256, 256>() && !sparse_leaves<64, 192>()));
     if (stable_chunks())
     {

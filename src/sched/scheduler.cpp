@@ -3105,6 +3105,16 @@ bool SchedulerState::exceeds_nproc(const ProcessControlBlock& process, bool crea
 
 Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
 {
+    return build_fork(parent, publish, false);
+}
+
+Result<ProcessId> SchedulerState::stage_vfork(ProcessId parent)
+{
+    return build_fork(parent, false, true);
+}
+
+Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, bool borrow)
+{
     smp::check_bkl("SchedulerState::fork_process");
     if (shutdown_admission_closed_)
     {
@@ -3150,10 +3160,11 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
         }
     }
     MemoryMap memory;
+    if (!borrow)
     {
         // Another thread's fault may grow the stack and replace the map.
-        const AddressSpaceGate::Hold hold(source->resources().mm);
-        if (auto status = memory.clone_from(source->resources().memory); !status)
+        const AddressSpaceGate::Hold hold(source->resources().vm().mm);
+        if (auto status = memory.clone_from(source->resources().vm().memory); !status)
         {
             return status;
         }
@@ -3185,13 +3196,13 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     auto& child_resources = child->resources();
     child_resources.personality = parent_resources.personality;
     child_resources.memory = std::move(memory);
-    child_resources.mappings = parent_resources.mappings;
+    child_resources.mappings = parent_resources.vm().mappings;
     child_resources.cwd_node = parent_resources.cwd_node;
     child_resources.cwd_mount_id = parent_resources.cwd_mount_id;
-    child_resources.program_break_base = parent_resources.program_break_base;
-    child_resources.program_break = parent_resources.program_break;
-    child_resources.program_break_limit = parent_resources.program_break_limit;
-    child_resources.next_mapping_address = parent_resources.next_mapping_address;
+    child_resources.program_break_base = parent_resources.vm().program_break_base;
+    child_resources.program_break = parent_resources.vm().program_break;
+    child_resources.program_break_limit = parent_resources.vm().program_break_limit;
+    child_resources.next_mapping_address = parent_resources.vm().next_mapping_address;
     child_resources.file_mode_mask = parent_resources.file_mode_mask;
     child_resources.limits = parent_resources.limits;
     child->has_execed_ = false;

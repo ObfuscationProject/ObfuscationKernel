@@ -1913,7 +1913,7 @@ bool private_fork_stop(
             continue;
         }
         // Leave both queues intact. Normal delivery must run earlier handlers first.
-        const sched::AddressSpaceGate::Hold hold(process.resources().mm);
+        const sched::AddressSpaceGate::Hold hold(process.resources().vm().mm);
         const auto origin = syscall_origins.identity(process, thread);
         if (origin.capture && jobctl_publish_restart(process, thread, origin, SyscallOrigins::ForkBinding{}))
         {

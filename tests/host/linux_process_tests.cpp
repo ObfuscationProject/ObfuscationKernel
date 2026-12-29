@@ -205,6 +205,10 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
             {
                 ++callbacks;
                 received = request;
+                if (operation == lu::Operation::clone && (args[0] & 0x4000))
+                {
+                    CHECK(user::linux_bootstrap::take_vfork_request() == ((args[0] & 0x100) != 0));
+                }
                 return forward ? native::dispatch(kernel, pid, request, done) : forced;
             }
         );
@@ -330,6 +334,8 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     constexpr uptr sigchld = P == lu::Profile::mips || P == lu::Profile::mips64 ? 18 : 17;
     auto [result, callbacks, request] = call(lu::Operation::clone, {sigchld, 0, 0, 0}, -11);
     CHECK(result == -11 && callbacks == 1 && request.number == OK_SYS_FORK);
+    CHECK(std::get<0>(call(lu::Operation::clone, {sigchld | 0x4100, hw::user_begin, 0, 0}, -11)) == -11);
+    CHECK(std::get<0>(call(lu::Operation::clone, {sigchld | 0x4000, hw::user_begin, 0, 0}, -11)) == -11);
     auto rejected = call(lu::Operation::clone, {sigchld | 0x100, 0, 0, 0});
     CHECK(std::get<0>(rejected) == -38 && std::get<1>(rejected) == 0);
     rejected = call(lu::Operation::clone, {sigchld, hw::user_begin, 0, 0});
@@ -354,6 +360,7 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
                 stack,
                 [&]() -> i64
                 {
+                    CHECK(lb::take_vfork_request());
                     seen = lb::take_vfork_stack();
                     lu::NativeBridge<P>::set_stack_pointer(thread->native_frame, sentinel);
                     return static_cast<i64>(child.value());
@@ -362,13 +369,13 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
             == static_cast<i64>(child.value())
         );
         CHECK(seen == stack && thread->native_frame.sp == sentinel);
-        CHECK(lb::take_vfork_stack() == 0);
+        CHECK(lb::take_vfork_stack() == 0 && !lb::take_vfork_request());
         CHECK(
             lb::linux_vfork<P>(kernel, pid, stack, [&]() -> i64 { return static_cast<i64>(child.value()); })
             == static_cast<i64>(child.value())
         );
         CHECK(thread->native_frame.sp == stack);
-        CHECK(lb::take_vfork_stack() == 0);
+        CHECK(lb::take_vfork_stack() == 0 && !lb::take_vfork_request());
         CHECK(lb::linux_vfork<P>(kernel, pid, stack, [] { return i64{-11}; }) == -11 && lb::take_vfork_stack() == 0);
         CHECK(kernel.posix().exit(child.value(), 0));
         CHECK(kernel.posix().wait(pid, child.value()));

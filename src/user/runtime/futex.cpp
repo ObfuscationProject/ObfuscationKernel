@@ -416,7 +416,7 @@ Result<FutexWait::Key> resolve_futex_key(
     // The page records under the process's mm: FUTEX_WAIT and WAKE run
     // without the kernel lock (WP6), and a sibling's mmap or munmap rewrites
     // them under mm (a held mm, WAKE_OP's or REQUEUE's, is reused).
-    auto& resources = process.resources();
+    auto& resources = process.resources().vm();
     std::optional<sched::AddressSpaceGate::Hold> records;
     hold_restored(records, resources, {{address, sizeof(u32)}});
     if (!uaccess::user_range(resources.native_space, address, sizeof(u32), access == FutexKeyAccess::retained_write))
@@ -485,7 +485,7 @@ class FutexMmHold final
 public:
     explicit FutexMmHold(sched::ProcessControlBlock& process)
     {
-        hold_.emplace(process.resources().mm);
+        hold_.emplace(process.resources().vm().mm);
     }
 
     FutexMmHold(sched::ProcessControlBlock& process, uptr word)
@@ -1334,6 +1334,11 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     wait.timeout = deadline;
     wait.expected = request.value;
     const auto& space = process->resources().native_space;
+    if (request.domain == FutexKeyDomain::private_address_space
+        && !uaccess::user_range(space, request.address, sizeof(u32)))
+    {
+        return rollback(-14);
+    }
     const auto index = futex_bucket_of(key.value());
     i64 result = 0;
     // Under the bucket: one atomic load of the word, the compare, the arm

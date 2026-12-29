@@ -97,6 +97,10 @@ const PageMapping* page_at(const Space& space, uptr address)
 
 bool admissible(const PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.reservation();
+    }
     const auto segment = page.physical_address & segment_mask;
     return page.virtual_address >= user_begin && page.virtual_address < user_end && !(page.virtual_address & 4095)
            && !(page.physical_address & 4095) && (segment == kseg0 || segment == kseg1)

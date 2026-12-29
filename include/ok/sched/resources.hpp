@@ -806,6 +806,20 @@ struct ProcessResources
     AddressSpaceGate mm{};
     mutable FilesLock files_lock{};
 
+    // The scheduler keeps the lender frozen until exec or exit.
+    ProcessResources* vfork_memory{};
+    u64 vfork_claimer{};
+
+    [[nodiscard]] ProcessResources& vm() noexcept
+    {
+        return vfork_memory ? *vfork_memory : *this;
+    }
+
+    [[nodiscard]] const ProcessResources& vm() const noexcept
+    {
+        return vfork_memory ? *vfork_memory : *this;
+    }
+
     // The operation already pins the description. Check the installation as one unit.
     [[nodiscard]] bool installed(i32 fd, u16 description, u64 token) const
     {

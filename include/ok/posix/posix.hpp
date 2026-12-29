@@ -52,6 +52,7 @@ inline constexpr u32 map_SHARED = 0x01;
 inline constexpr u32 map_PRIVATE = 0x02;
 inline constexpr u32 map_FIXED = 0x10;
 inline constexpr u32 map_ANONYMOUS = 0x20;
+inline constexpr u32 map_POPULATE = 0x8000;
 
 inline constexpr u32 f_DUPFD = 0;
 inline constexpr u32 f_GETFD = 1;

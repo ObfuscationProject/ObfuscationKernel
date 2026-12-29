@@ -12,6 +12,56 @@ snapshot. The caller's one-vCPU x86_64 icount run at `968292c4` measured
 entry, canary, FP and translation descriptions in §1 for the current tree.
 It separates hosted operation counts and projected costs from measurements.
 
+## VM and program-start update
+
+The original ranking and source references below describe the integration
+baseline. The current VM paths are described in [Native VM](qualification/NATIVE_VM.md),
+[COW fork](qualification/NATIVE_COW_FORK.md) and [process resources](modules/process-resources.md).
+Use the table here in place of the original VM estimates in sections 4–5.
+
+**M before, E after.** The baseline is the supplied 2026-12-29 run of
+`968292c4`, x86_64 release, one CPU, QEMU icount, rounded median virtual
+nanoseconds per operation (roughly guest instructions). The projections
+assume a warm process, COW fork and unchanged syscall entry. They are
+predictions for the next paired run. No post-change guest timings are available.
+
+| Operation | Before | Expected after |
+|---|---:|---:|
+| `map_unmap1` | 96,730 | 73–87k |
+| `map_unmap16` | 154,511 | 77–99k |
+| `map_touch16` | 154,627 | 175–225k |
+| `protect16` | 154,310 | 78–102k |
+| `thread_join` | 1,073,575 | 500–740k |
+| `fork_wait` | 1,165,670 | 580–840k |
+| `fork_dirty16` | 1,830,731 | 1.22–1.55M |
+| `fork_exec_wait` | 2,114,371 | 1.30–1.95M |
+
+**E.** Two trips at the baseline getpid cost already account for about
+62k in the map/unmap and protect pairs. Untouched mappings avoid the
+roughly 58k increase from one to sixteen eager pages. The remaining work
+includes area edits and moving an ordered suffix when the record count
+changes. Writing all sixteen pages still pays for sixteen zeroes, plus two
+first-touch traps, so this case can regress. Compare it separately after
+entry changes. The wider lifecycle ranges assume a scrubbed kernel stack
+is reused, a small fraction of the thread stack is touched, and ordinary
+fork still builds an independent set of tables. Sixteen individual child
+writes still incur COW traps. Exec depends heavily on how many code pages
+are touched and whether a live immutable archive mapping can supply them.
+
+**Hosted model counts.** `native_vm_tests` checks a 16-page cold pair
+with zero pool allocations in existing capacity, an eight-page first
+touch and one update per 16-page protection change. In
+`native_exec_eviction_tests` the 18-record parent needs two private
+retain batches and one parent protect. The old 36 individual frame
+ownership checks disappear. Borrowed vfork constructs no child directory
+or root. The small exec fixture zeros 8 KiB of initial stack instead of
+64 KiB. Two executions and a private file mapping share one cold text
+fill while the next code page stays absent. On a warm kernel stack,
+release still scrubs the complete run. Reserve skips the old 72 KiB clear
+and rewrites both guards. Hosted tests exercise counts and failure paths.
+Guest runs must check trap delivery, cache maintenance, cross-CPU invalidation
+and actual costs.
+
 ## Summary and order of work
 
 **Estimated.** Start with the cost paid even by an empty system call. On this branch, one successful trip through user mode reads **16 KiB of stack canaries under a shared lock**, even if the same thread runs again. Next investigate work that grows with the size of a process or holds up unrelated CPUs. For a large build, synchronous storage could move to first place. For a saturated server, socket serialization could do the same. These were hypotheses for the release build; the measurements below support the first.

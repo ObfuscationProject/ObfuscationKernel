@@ -1298,6 +1298,7 @@ public:
     // With publish=false only the builder, under the kernel lock, can address the embryo.
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
     [[nodiscard]] bool exceeds_nproc(const ProcessControlBlock& process, bool creating) const;
+    Result<ProcessId> stage_vfork(ProcessId parent);
     [[nodiscard]] ProcessControlBlock* staged_fork(ProcessId parent, ProcessId child);
     [[nodiscard]] Status discard_fork(ProcessId parent, ProcessId child);
     // Trusted serialized process mechanisms. Native and Linux syscall boundaries
@@ -2661,6 +2662,8 @@ public:
     [[nodiscard]] u8 process_usage_percent(ProcessId pid) const;
 
 private:
+    Result<ProcessId> build_fork(ProcessId parent, bool publish, bool borrow);
+
     [[nodiscard]] static bool thread_running_on_other_cpu(const ThreadControlBlock& thread, smp::CpuId cpu)
     {
         return thread.on_cpu != no_cpu && thread.on_cpu != cpu;

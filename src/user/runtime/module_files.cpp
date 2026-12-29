@@ -179,7 +179,7 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
     }
     // A sibling's mmap moves the captured origin holding mm; this call may run
     // without the kernel lock.
-    const sched::AddressSpaceGate::Hold space(process.resources().mm);
+    const sched::AddressSpaceGate::Hold space(process.resources().vm().mm);
     const auto origin = syscall_origins.identity(process, *thread);
     const auto now = arch::monotonic_nanoseconds();
     if (!origin.capture || !now)
@@ -362,8 +362,9 @@ PageFault module_page_fault(sched::ProcessResources& resources, uptr address)
 }
 } // namespace
 
-ModuleFaultResult resolve_module_fault(sched::ProcessResources& resources, uptr address, u32 translations)
+ModuleFaultResult resolve_module_fault(sched::ProcessResources& caller, uptr address, u32 translations)
 {
+    auto& resources = caller.vm();
     if (!smp::check_class_wait(__func__))
     {
         return ModuleFaultResult::bus_error;
@@ -551,7 +552,7 @@ i64 module_file_vector_io(
                 // caught signal interrupts or restarts it (module-files.md).
                 if (caller && process.resources().personality == sched::UserPersonality::linux)
                 {
-                    const sched::AddressSpaceGate::Hold space(process.resources().mm);
+                    const sched::AddressSpaceGate::Hold space(process.resources().vm().mm);
                     if (const auto origin = syscall_origins.identity(process, *caller); origin.capture)
                     {
                         if (!syscall_origins.bind_module_call(
