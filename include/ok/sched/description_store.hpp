@@ -135,7 +135,13 @@ public:
 
     ~DescriptionStore()
     {
-        visit([](auto& open) { release_file_page(open.path_pool, open.long_path); });
+        visit(
+            [](auto& open)
+            {
+                release_file_page(open.path_pool, open.long_path);
+                release_file_page(open.route.pool, open.route.buffer);
+            }
+        );
         for (usize i = boot_.size(); i < ordinary / width; ++i)
         {
             if (auto* page = pages_[i])
@@ -369,6 +375,8 @@ public:
         }
         release_file_page(open.path_pool, open.long_path);
         open.long_path = nullptr;
+        release_file_page(open.route.pool, open.route.buffer);
+        open.route.buffer = nullptr;
         // Publication overwrites every field before the next lookup.
         open.used = false;
         auto& list = id < ordinary ? normal_ : reserve_;

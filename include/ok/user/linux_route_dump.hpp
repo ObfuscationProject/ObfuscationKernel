@@ -4,6 +4,7 @@
 #include "ok/core/kernel.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/syscall/linux.hpp"
+#include "ok/user/linux_route_change.hpp"
 #include "ok/user/uaccess.hpp"
 
 namespace ok::user::linux_bootstrap
@@ -13,7 +14,7 @@ template <abi::linux_user::Profile P>
 struct RouteReply
 {
     using L = abi::linux_user::InterfaceIoctlLayout<P>;
-    std::array<u8, 16 * 92 + 20> bytes{};
+    std::array<u8, 16 * (92 + 60) + 20> bytes{};
     usize start{}, size{};
 
     void begin(u16 type, u32 sequence, usize payload)
@@ -67,6 +68,11 @@ struct RouteReply
             bytes[start + 19] = scope;
             L::store(bytes, start + 20, 4, index);
             attribute(1, ip);
+            if (ip.size() == 4)
+            {
+                attribute(2, ip);
+                bytes[start + 18] = 128;
+            }
         };
         const auto seconds = [&](u64 until) -> u32
         {
@@ -74,16 +80,18 @@ struct RouteReply
         };
         if (request.type == 26)
         {
-            if (!request.family || request.family == 10)
+            const auto dump = [&](const auto& routes, u8 family)
             {
-                nic.routes6().each(
+                routes.each(
                     [&](const auto& r)
                     {
                         begin(24, request.sequence, 12);
-                        bytes[start + 16] = 10;
+                        bytes[start + 16] = family;
                         bytes[start + 17] = r.length;
                         bytes[start + 20] = 254;
-                        bytes[start + 21] = r.origin == net::RouteOrigin::router_advertisement ? 9 : 2;
+                        bytes[start + 21] = r.origin == net::RouteOrigin::router_advertisement ? 9
+                                            : r.origin == net::RouteOrigin::configured         ? r.protocol
+                                                                                               : 2;
                         bytes[start + 22] = r.gateway ? 0 : 253;
                         bytes[start + 23] = 1;
                         if (r.length)
@@ -107,6 +115,14 @@ struct RouteReply
                         finish();
                     }
                 );
+            };
+            if (!request.family || request.family == 2)
+            {
+                dump(nic.routes4(), 2);
+            }
+            if (nic.config().ipv6 && (!request.family || request.family == 10))
+            {
+                dump(nic.routes6(), 10);
             }
         }
         else if (request.type == 68)
@@ -151,6 +167,11 @@ struct RouteReply
                 {
                     const auto& v4 = *nic.config().ipv4;
                     address(nic.index, v4.prefix, v4.address, 0);
+                    bytes[start + 18] = (nic.valid4() == ~u64{0} ? 128 : 0) | (nic.preferred4() <= nic.now() ? 32 : 0);
+                    std::array<u8, 16> cache{};
+                    L::store(cache, 0, 4, seconds(nic.preferred4()));
+                    L::store(cache, 4, 4, seconds(nic.valid4()));
+                    attribute(6, cache);
                     attribute(3, ethernet);
                     if (v4.prefix < 31)
                     {
@@ -169,27 +190,32 @@ struct RouteReply
             }
             if (nic.configured() && nic.config().ipv6 && (!request.family || request.family == 10))
             {
-                static_assert(net::EthernetInterface::max_ipv6_addresses * 64 + 128 <= 16 * 92 + 20);
+                static_assert(net::EthernetInterface::max_ipv6_addresses * 72 + 128 <= 16 * 92 + 20);
                 nic.each_ipv6(
                     [&](const auto& v6)
                     {
-                        if (v6.state == net::Ipv6AddressState::preferred
-                            || v6.state == net::Ipv6AddressState::deprecated)
+                        address(
+                            nic.index,
+                            v6.prefix,
+                            v6.address,
+                            v6.address[0] == 0xfe && (v6.address[1] & 0xc0) == 0x80 ? 253 : 0
+                        );
+                        bytes[start + 18] = (v6.temporary ? 1 : 0) | (v6.nodad ? 2 : 0)
+                                            | (v6.state == net::Ipv6AddressState::deprecated ? 32 : 0)
+                                            | (v6.state == net::Ipv6AddressState::tentative ? 64 : 0)
+                                            | (v6.state == net::Ipv6AddressState::duplicated ? 72 : 0)
+                                            | (v6.valid_until == ~u64{0} ? 128 : 0);
+                        if (v6.no_prefix_route)
                         {
-                            address(
-                                nic.index,
-                                v6.prefix,
-                                v6.address,
-                                v6.address[0] == 0xfe && (v6.address[1] & 0xc0) == 0x80 ? 253 : 0
-                            );
-                            bytes[start + 18] =
-                                (v6.temporary ? 1 : 0) | (v6.state == net::Ipv6AddressState::deprecated ? 32 : 0);
-                            std::array<u8, 16> cache{};
-                            L::store(cache, 0, 4, seconds(v6.preferred_until));
-                            L::store(cache, 4, 4, seconds(v6.valid_until));
-                            attribute(6, cache);
-                            finish();
+                            std::array<u8, 4> flags{};
+                            L::store(flags, 0, 4, bytes[start + 18] | 512);
+                            attribute(8, flags);
                         }
+                        std::array<u8, 16> cache{};
+                        L::store(cache, 0, 4, seconds(v6.preferred_until));
+                        L::store(cache, 4, 4, seconds(v6.valid_until));
+                        attribute(6, cache);
+                        finish();
                     }
                 );
             }
@@ -198,6 +224,122 @@ struct RouteReply
         finish();
     }
 };
+
+template <abi::linux_user::Profile P, class Read, class Write>
+i64 route_transfer(
+    sched::RouteDump& pending,
+    net::EthernetInterface& nic,
+    sched::FilePages* pool,
+    bool sending,
+    bool admin,
+    u32 port,
+    const std::array<u64, 6>& a,
+    Read&& read,
+    Write&& write
+)
+{
+    using C = abi::linux_user::UdpConstants<P>;
+    using L = abi::linux_user::InterfaceIoctlLayout<P>;
+    using Msg = abi::linux_user::UdpMessage;
+    const u32 flags = static_cast<u32>(a[3]);
+    if (flags & ~(sending ? C::send_flags_mask() : C::receive_flags_mask()))
+    {
+        return -95;
+    }
+    constexpr usize name_size = 12;
+    if (sending)
+    {
+        if (pending.type || pending.queued)
+        {
+            return -16;
+        }
+        if (a[2] < 16)
+        {
+            return -22;
+        }
+        if (a[2] > sched::FilePages::page_size)
+        {
+            return -105;
+        }
+        if (a[4] && a[5])
+        {
+            std::array<u8, C::sockaddr_input_limit> address{};
+            if (a[5] < name_size || a[5] > address.size())
+            {
+                return -22;
+            }
+            if (!read(a[4], std::span{address}.first(a[5])))
+            {
+                return -14;
+            }
+            if (L::load16(address, 0) != 16)
+            {
+                return -22;
+            }
+            if (L::load_int(address, 4) || L::load_int(address, 8))
+            {
+                return -95;
+            }
+        }
+        if (!pending.buffer)
+        {
+            pending.pool = pool;
+            pending.buffer = sched::acquire_file_page<sched::RouteDump::Buffer>(pool);
+            if (!pending.buffer)
+            {
+                return -105;
+            }
+        }
+        auto input = std::span{*pending.buffer}.last(a[2]);
+        if (!read(a[1], input))
+        {
+            return -14;
+        }
+        return RouteChangeRequest<P>::send(pending, nic, input.size(), admin, port);
+    }
+    if (!pending.type && !pending.queued)
+    {
+        return -11;
+    }
+    RouteReply<P> reply;
+    if (pending.type)
+    {
+        reply.encode(pending, nic);
+    }
+    const auto bytes = pending.type ? std::span<const u8>{reply.bytes}.first(reply.size)
+                                    : std::span<const u8>{*pending.buffer}.first(pending.queued);
+    const usize count = std::min<usize>(a[2], bytes.size());
+    if (count && !write(a[1], bytes.first(count)))
+    {
+        return -14;
+    }
+    if (a[4])
+    {
+        std::array<u8, 4> length{};
+        if (!read(a[5], length))
+        {
+            return -14;
+        }
+        const auto room = L::load_int(length, 0);
+        if (room < 0)
+        {
+            return -22;
+        }
+        std::array<u8, name_size> name{};
+        L::store16(name, 0, 16);
+        L::store_int(length, 0, name_size);
+        if ((room && !write(a[4], std::span{name}.first(std::min<usize>(room, name_size)))) || !write(a[5], length))
+        {
+            return -14;
+        }
+    }
+    if (!(flags & *C::message(Msg::peek)))
+    {
+        pending.type = 0;
+        pending.queued = 0;
+    }
+    return flags & *C::message(Msg::trunc) ? bytes.size() : count;
+}
 
 template <abi::linux_user::Profile P>
 i64 route_dump(
@@ -209,7 +351,6 @@ i64 route_dump(
 )
 {
     using C = abi::linux_user::UdpConstants<P>;
-    using L = abi::linux_user::InterfaceIoctlLayout<P>;
     auto& scheduler = kernel.scheduler();
     auto& resources = process.resources();
     if (opening)
@@ -261,52 +402,18 @@ i64 route_dump(
         return -9;
     }
     const net::ServiceScope gate{net::ServiceScope::Access::update};
-    auto& pending = pin.get()->route;
-    if (sending)
-    {
-        std::array<u8, 17> request{};
-        if (a[2] < request.size() || a[2] > 8192)
-        {
-            return -22;
-        }
-        if (!uaccess::copy_from_user(resources.native_space, request.data(), a[1], request.size()))
-        {
-            return -14;
-        }
-        const auto length = L::load(request, 0, 4);
-        const auto type = L::load16(request, 4);
-        if (length < request.size() || length > a[2])
-        {
-            return -22;
-        }
-        if ((type != 18 && type != 22 && type != 26 && type != 68) || L::load16(request, 6) != 0x301)
-        {
-            return -95;
-        }
-        if (pending.type)
-        {
-            return -16;
-        }
-        pending.sequence = static_cast<u32>(L::load(request, 8, 4));
-        pending.family = request[16];
-        pending.type = type;
-        return static_cast<i64>(a[2]);
-    }
-    if (!pending.type)
-    {
-        return -11;
-    }
-    RouteReply<P> reply;
-    reply.encode(pending, kernel.network_interface());
-    const usize count = a[2] < reply.size ? a[2] : reply.size;
-    if (count && !uaccess::copy_to_user(resources.native_space, a[1], reply.bytes.data(), count))
-    {
-        return -14;
-    }
-    if (!(a[3] & 2))
-    {
-        pending.type = 0;
-    }
-    return a[3] & 32 ? reply.size : count;
+    return route_transfer<P>(
+        pin.get()->route,
+        kernel.network_interface(),
+        scheduler.file_pages(),
+        sending,
+        process.credentials().euid == 0,
+        process.pid(),
+        a,
+        [&](u64 address, std::span<u8> bytes)
+        { return uaccess::copy_from_user(resources.native_space, bytes.data(), address, bytes.size()); },
+        [&](u64 address, std::span<const u8> bytes)
+        { return uaccess::copy_to_user(resources.native_space, address, bytes.data(), bytes.size()); }
+    );
 }
 } // namespace ok::user::linux_bootstrap

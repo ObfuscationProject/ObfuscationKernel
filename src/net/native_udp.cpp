@@ -1112,8 +1112,9 @@ Result<NativeUdpFrame> NativeUdpService::queue(
         return enqueue(best, source, destination, udp, staged, hops);
     }
     NativeUdpFrame delivered{NativeUdpFrameKind::unbound};
-    const u32 receivers =
-        !multicast ? ~u32{0} : interface_ ? interface_->multicast().receivers(destination, source) : 0;
+    const u32 receivers = !multicast   ? ~u32{0}
+                          : interface_ ? interface_->multicast().receivers(destination, source)
+                                       : 0;
     for (u32 mask = receivers & ports_[udp.destination_port % ports_.size()]; mask; mask &= mask - 1)
     {
 #ifdef OK_NET_POINT

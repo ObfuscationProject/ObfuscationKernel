@@ -42,6 +42,7 @@
 #include "ok/user/native_futex.hpp"
 #include "ok/user/native_owned_stat_request.hpp"
 #include "ok/user/native_select.hpp"
+#include "ok/user/native_shared_files.hpp"
 #include "ok/user/native_signal_info.hpp"
 #include "ok/user/native_signal_mask.hpp"
 #include "ok/user/native_sleep.hpp"
@@ -760,7 +761,24 @@ i64 dispatch(
                     : kernel.scheduler().socket_provider(process->resources(), static_cast<i32>(args[0]))
                           == sched::SchedulerState::SocketProvider::route)
         {
-            return route_dump<Profile>(kernel, *process, opening, network == lu::TcpCall::sendto, args);
+            if (opening)
+            {
+                return route_dump<Profile>(kernel, *process, true, false, args);
+            }
+            auto transfer = Bridge::decode_call_copying_stack(
+                frame,
+                6,
+                [&](uptr address, std::span<u8> bytes)
+                { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); }
+            );
+            return transfer ? route_dump<Profile>(
+                                  kernel,
+                                  *process,
+                                  false,
+                                  network == lu::TcpCall::sendto,
+                                  transfer.value().arguments
+                              )
+                            : -14;
         }
     }
     constexpr u32 close_range_number = Profile == lu::Profile::mips     ? 4436
@@ -1980,6 +1998,25 @@ i64 dispatch(
                 && (description->native_udp_handle || description->native_tcp_handle || description->unix_endpoint
                     || description->unix_write_pipe != sched::invalid_description || description->route.socket))
             {
+                bool ipv6 = false;
+                if (description->native_udp_handle)
+                {
+                    const auto family = kernel.native_udp().family(description->native_udp_handle);
+                    if (!family)
+                    {
+                        return -9;
+                    }
+                    ipv6 = family.value() == net::Family::ipv6;
+                }
+                else if (description->native_tcp_handle)
+                {
+                    const auto stream = kernel.native_tcp().snapshot(description->native_tcp_handle);
+                    if (!stream)
+                    {
+                        return -9;
+                    }
+                    ipv6 = stream.value().family == net::Family::ipv6;
+                }
                 return native::linux_interface_ioctl<Profile>(
                     kernel.network_interface(),
                     process->credentials().euid == 0,
@@ -1988,7 +2025,8 @@ i64 dispatch(
                     [&](u64 address, std::span<u8> bytes)
                     { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
                     [&](u64 address, std::span<const u8> bytes)
-                    { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+                    { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
+                    ipv6
                 );
             }
         }

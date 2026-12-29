@@ -36,7 +36,9 @@ Layers:
   routing ioctls on a socket (`ok/user/linux_interface_ioctl.hpp`:
   `SIOCGIFCONF`, `SIOCG/SIFFLAGS`, `SIOCG/SIFADDR`, `SIOCG/SIFNETMASK`,
   `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCADDRT`/`SIOCDELRT`) reach it, changes
-  for euid 0 only. A link may activate without IPv4 (DHCP).
+  for euid 0 only. AF_INET6 UDP and TCP sockets select `in6_ifreq` for
+  `SIOCSIFADDR` and `SIOCDIFADDR`, and `in6_rtmsg` for `SIOCADDRT` and
+  `SIOCDELRT`. The interface index is 1. A link may activate without IPv4 (DHCP).
 - Transports: `NativeUdpService` (datagram sockets of either family) and the
   TCP endpoint table (`tcp_transport.hpp`, `tcp_endpoints.hpp`);
   `NativeTcpEthernetExecutor` runs both over the interface from the kernel loop.
@@ -380,9 +382,27 @@ A zero route or server lifetime withdraws the entry. Each family has 16
 route slots. The four server slots are keyed by address and router and
 replace the earliest expiry first.
 
-There are 13 IPv6 address slots including link-local. Autonomous /64s
-use a stable interface identifier and run DAD. Renewal can restore a
-deprecated address. Unauthenticated shortening of a long valid lifetime
+Manual IPv6 addresses share 13 slots with link-local and SLAAC. A new
+address starts tentative unless the caller requests NODAD. DAD failure
+leaves a visible unusable address for explicit deletion. The preferred
+lifetime controls deprecation and the valid lifetime controls removal.
+An ioctl assigns infinite lifetimes. Prefixes shorter than /128 get a
+metric 256 on-link route unless NOPREFIXROUTE was requested. Shared
+prefixes last until their final owner's valid lifetime ends. The /128
+address itself is local after DAD and creates no subnet route.
+
+Manual and advertised routes have separate owners even for identical
+gateways and prefixes. Longest prefix wins, then lowest metric, then
+oldest insertion. Use a metric below 512 to prefer a manual default
+over every advertised default. IPv6 metric zero selects 1024. Link
+cycling keeps manual IPv6 entries and IPv4 netlink routes. The existing
+IPv4 ioctl path flushes its routes on down. Address and route lifetimes
+continue while down. Removing an address leaves sockets open. New
+unicast delivery and source checks stop accepting that address, and TCP
+can time out. Already submitted packets are not recalled.
+
+Autonomous /64s use a stable interface identifier and run DAD. Renewal
+can restore a deprecated address. Unauthenticated shortening of a long valid lifetime
 has a two-hour floor. A shorter remaining lifetime can run to expiry.
 The preferred lifetime may drop to zero immediately.
 
@@ -392,7 +412,8 @@ address runs DAD and follows the prefix lifetimes, capped at 24 hours
 preferred and 48 hours valid from creation. The interface tries to replace
 it when its preferred interval ends. Within the appropriate scope, a
 preferred address outranks a deprecated one. Then a unique local address
-serves unique local destinations and a global one all others. Temporary
+serves unique local destinations and a global one all others. With
+`use_tempaddr` set to 2, temporary
 addresses win ties, followed by the longest matching prefix within the
 first 64 bits. A full table retains existing addresses.
 
@@ -603,19 +624,43 @@ immediately.
 
 The musl 1.2.5 paths in `src/network/if_nameindex.c`, `getifaddrs.c`
 and `netlink.c` use a raw NETLINK_ROUTE socket. Each description can
-hold one request. A direct sendto of RTM_GETLINK, RTM_GETADDR,
+hold one dump or one batch of replies. A direct sendto of RTM_GETLINK, RTM_GETADDR,
 RTM_GETROUTE or the local RTM_NEWNDUSEROPT dump extension with
 REQUEST and DUMP queues the selection and sequence. One recvfrom returns
-the multipart records and NLMSG_DONE in target byte order. There are no
-subscriptions or routing updates. A second outstanding dump gives EBUSY,
+the multipart records and NLMSG_DONE in target byte order.
+A second outstanding request gives EBUSY,
 an empty queue EAGAIN. Link records supply names, indices, types, flags
 and link addresses. Address records include prefix, scope, address and
 IPv4 labels and broadcasts where applicable. Ethernet is eth0 at 1 when
 configured. IPv4 loopback is lo at 2. SIOCGIFINDEX and SIOCGIFNAME on
 the Unix datagram socket used by musl also recognize these links.
 
-Usable IPv6 address records include IFA_CACHEINFO, temporary and deprecated
-flags. RTM_GETROUTE lists IPv6 routes with metrics and remaining lifetimes.
+| Direct NETLINK_ROUTE request | Support on eth0 |
+| --- | --- |
+| RTM_NEWADDR, RTM_DELADDR | IPv4 or IPv6, IFA_LOCAL and/or IFA_ADDRESS, matching eth0 label, derived IPv4 broadcast, IFA_CACHEINFO, IFA_FLAGS including IPv6 NODAD and NOPREFIXROUTE |
+| RTM_NEWROUTE, RTM_DELROUTE | Main unicast table, RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PRIORITY, RTA_TABLE. Replace selects a configured prefix and metric |
+| RTM_GETADDR | Both families, remaining lifetimes, permanent, temporary, deprecated, tentative and DAD failure flags |
+| RTM_GETROUTE | Both families, output index, gateway, protocol, metric and finite lifetimes |
+
+The sender needs effective UID 0 for changes. REQUEST is required.
+CREATE, EXCL and REPLACE select route creation, duplicate rejection and
+replacement. Address creation accepts a missing CREATE as Linux does.
+An existing manual address can have its lifetimes replaced. The single
+IPv4 slot refuses a second address with ENOSPC. Full IPv6 address or
+route tables return ENOBUFS.
+
+The first send allocates one file page per open route description.
+Final release returns it. Each aligned mutation and 20 bytes of possible
+reply overhead must fit together in the page. A malformed outer length
+fails the send. An invalid attribute stops the batch before any change.
+After validation, operations run in order with independent results.
+Errors queue NLMSG_ERROR with the signed target errno and original
+request. ACK requests also queue a capped success with the original
+header. Receive with PEEK to keep the batch or TRUNC to learn its size.
+Drain each batch before sending again. There is no group subscription,
+netlink bind, sendmsg or recvmsg path. Programs requiring these need
+guest integration work. Use direct sendto and recvfrom here.
+
 To read RDNSS, send type 68 with flags 0x301 and at least one family byte
 after the netlink header. Each returned RTM_NEWNDUSEROPT contains a
 16-byte nduseroptmsg, one network-order type 25 option with remaining

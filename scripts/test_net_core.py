@@ -33,10 +33,11 @@ FLAGS = {
 TESTS = ('net6_tests', 'net6_control_tests', 'net6_pressure_tests', 'net_ip_tests',
          'net_neighbour_route_tests', 'net_interface_tests', 'tcp_window_tests', 'tcp_duplex_tests',
          'net_udp_tests', 'net_probe_tests', 'tcp_socketcall_tests', 'linux_socket_option_tests',
-         'net_interface_config_tests', 'linux_interface_ioctl_tests')
+         'net_interface_config_tests', 'linux_route_change_tests', 'linux_interface_ioctl_tests')
 # Kernel sources a hosted test links besides its own file.
 SOURCES = {name: ('src/net/native_udp.cpp',) for name in (
     'net6_tests', 'net6_control_tests', 'net6_pressure_tests', 'net_udp_tests', 'net_interface_config_tests')}
+SOURCES['linux_route_change_tests'] = ('src/memory/memory.cpp',)
 # Kernel headers outside include/ a hosted test reads (copied, not compiled).
 HEADERS = ('tests/host/net_cost.hpp', 'tests/host/tcp_test_storage.hpp', 'src/user/tcp_socketcall.hpp', 'src/user/tcp_timeout.hpp', 'src/user/tcp_transfer.hpp')
 sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()

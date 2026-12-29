@@ -47,7 +47,13 @@ struct Ipv6AddressSnapshot
     u8 prefix{};
     Ipv6AddressState state{};
     u64 valid_until{}, preferred_until{};
-    bool temporary{};
+    bool temporary{}, nodad{}, no_prefix_route{};
+};
+
+struct ManualAddressOptions
+{
+    u32 valid{~u32{0}}, preferred{~u32{0}};
+    bool replace{}, nodad{}, no_prefix_route{};
 };
 
 struct AdvertisedServer
@@ -113,9 +119,8 @@ struct InterfaceStats
 // changing its prefix, flushes every IPv4 route as Linux does when a device
 // loses its last address, and the new address gets its connected route; a
 // gateway is added again by the caller. Taking the interface down filters
-// receive, refuses egress and flushes the IPv4 routes; bringing it up
-// restores the connected route. IPv6 addresses and routes are kept across
-// both (Linux would restart autoconfiguration).
+// receive and refuses egress. IPv6 entries and IPv4 netlink routes survive.
+// Bringing it up restores the connected IPv4 route.
 class EthernetInterface final
 {
 public:
@@ -209,7 +214,18 @@ public:
         {
             if (a.used)
             {
-                visit(Ipv6AddressSnapshot{a.address, a.prefix, a.state, a.valid_until, a.preferred_until, a.temporary});
+                visit(
+                    Ipv6AddressSnapshot{
+                        a.address,
+                        a.prefix,
+                        a.state,
+                        a.valid_until,
+                        a.preferred_until,
+                        a.temporary,
+                        a.nodad,
+                        a.no_prefix_route
+                    }
+                );
             }
         }
     }
@@ -281,6 +297,7 @@ public:
             add_address(wire::link_local_from_mac(config.mac), 64, ~u64{0}, ~u64{0});
         }
         config_ = config;
+        use_tempaddr_ = config.temporary_iid ? 2 : 0;
         mtu6_ = config.mtu < 1280 ? 0 : config.mtu;
         configured_ = up_ = true;
         return Status::success();
@@ -316,16 +333,18 @@ public:
     // Assigns (or replaces) the IPv4 address. Any prefix 0-32 is valid as on
     // Linux; /31 and /32 have no directed broadcast. Flushes the IPv4 routes
     // unless nothing changes, then adds the connected route while up.
-    Status set_ipv4(const wire::Ipv4& address, u8 prefix)
+    Status set_ipv4(const wire::Ipv4& address, u8 prefix, u32 valid = ~u32{0}, u32 preferred = ~u32{0})
     {
         if (!configured_)
         {
             return Status::not_initialized("network interface is not configured");
         }
-        if (prefix > 32 || !unicast(address))
+        if (prefix > 32 || !unicast(address) || !valid || preferred > valid)
         {
             return Status::invalid_argument("invalid IPv4 interface address");
         }
+        valid4_ = lifetime(valid);
+        preferred4_ = lifetime(preferred);
         if (config_.ipv4 && config_.ipv4->address == address && config_.ipv4->prefix == prefix)
         {
             return Status::success();
@@ -335,6 +354,16 @@ public:
         flush_routes4();
         config_.ipv4 = Ipv4Configuration{address, prefix, {}, {}};
         return connect_ipv4();
+    }
+
+    [[nodiscard]] u64 valid4() const
+    {
+        return valid4_;
+    }
+
+    [[nodiscard]] u64 preferred4() const
+    {
+        return preferred4_;
     }
 
     // Removes the IPv4 address and with it every IPv4 route.
@@ -348,13 +377,20 @@ public:
         lease_ = {};
         flush_routes4();
         config_.ipv4.reset();
+        valid4_ = preferred4_ = ~u64{0};
         return Status::success();
     }
 
     // A configured IPv4 route. A gateway must be an on-link unicast neighbour
     // other than the interface's own address (not_found when no connected
     // route covers it); an identical prefix and gateway is already_exists.
-    Status add_route4(const wire::Ipv4& prefix, u8 length, std::optional<wire::Ipv4> gateway, u32 metric)
+    Status add_route4(
+        const wire::Ipv4& prefix,
+        u8 length,
+        std::optional<wire::Ipv4> gateway,
+        u32 metric,
+        std::optional<RouteChange> change = {}
+    )
     {
         if (!configured_)
         {
@@ -381,6 +417,15 @@ public:
             }
         }
         const auto masked = mask_prefix(prefix, length);
+        if (change)
+        {
+            auto status = routes4_.install({masked, length, gateway, 0, metric}, *change);
+            if (status)
+            {
+                refresh_gateway();
+            }
+            return status;
+        }
         bool exists = false;
         routes4_.each([&](const Route<wire::Ipv4>& r)
                       { exists = exists || (r.length == length && r.prefix == masked && r.gateway == gateway); });
@@ -402,7 +447,8 @@ public:
         const wire::Ipv4& prefix,
         u8 length,
         std::optional<wire::Ipv4> gateway,
-        std::optional<u32> metric
+        std::optional<u32> metric,
+        u8 protocol = 0
     )
     {
         if (!configured_)
@@ -418,7 +464,8 @@ public:
         routes4_.each(
             [&](const Route<wire::Ipv4>& r)
             {
-                if (!found && r.length == length && r.prefix == masked && (!gateway || r.gateway == gateway)
+                if (!found && (!protocol || (r.origin == RouteOrigin::configured && r.protocol == protocol))
+                    && r.length == length && r.prefix == masked && (!gateway || r.gateway == gateway)
                     && (!metric || r.metric == *metric))
                 {
                     found = r;
@@ -429,12 +476,265 @@ public:
         {
             return Status::not_found("no such IPv4 route");
         }
-        if (auto s = routes4_.remove(found->prefix, found->length, found->gateway, found->interface); !s)
-        {
-            return s;
-        }
+        routes4_.remove_if(
+            [&](const auto& r)
+            {
+                return r.prefix == found->prefix && r.length == found->length && r.metric == found->metric
+                       && r.gateway == found->gateway && r.origin == found->origin;
+            }
+        );
         refresh_gateway();
         return Status::success();
+    }
+
+    using TemporaryIid = std::optional<u64> (*)(void*);
+
+    Result<i32> ipv6_setting(
+        std::string_view key,
+        std::optional<i32> value,
+        bool admin,
+        TemporaryIid provider = nullptr,
+        void* context = nullptr
+    )
+    {
+        if (value && !admin)
+        {
+            return Status::permission("IPv6 configuration needs network administration");
+        }
+        if (!configured_)
+        {
+            return Status::no_device("interface is not configured");
+        }
+        if (key == "disable_ipv6")
+        {
+            if (!value)
+            {
+                return i32{!config_.ipv6};
+            }
+            if (*value != 0 && *value != 1)
+            {
+                return Status::invalid_argument("invalid IPv6 switch");
+            }
+            const bool disabled = !config_.ipv6;
+            if (disabled != (*value != 0))
+            {
+                if (*value)
+                {
+                    suspend_ipv6();
+                }
+                else if (auto status = resume_ipv6(); !status)
+                {
+                    return status;
+                }
+            }
+            return *value;
+        }
+        if (key == "accept_ra")
+        {
+            if (!value)
+            {
+                return accept_ra_;
+            }
+            if (*value < 0 || *value > 2)
+            {
+                return Status::invalid_argument("invalid router advertisement setting");
+            }
+            if (!accept_ra_ && *value)
+            {
+                restart_solicitations();
+            }
+            accept_ra_ = *value;
+            if (!accept_ra_)
+            {
+                discard_ipv6_control(true);
+            }
+            return *value;
+        }
+        if (key != "use_tempaddr")
+        {
+            return Status::not_found("unknown IPv6 setting");
+        }
+        if (!value)
+        {
+            return use_tempaddr_;
+        }
+        if (*value < -1 || *value > 2)
+        {
+            return Status::invalid_argument("invalid temporary address setting");
+        }
+        if (*value > 0 && !config_.temporary_iid && !iid_provider_)
+        {
+            if (!provider)
+            {
+                return Status::unsupported("temporary addresses need an entropy source");
+            }
+            iid_provider_ = provider;
+            iid_context_ = context;
+        }
+        use_tempaddr_ = *value;
+        for (auto& a : addresses_)
+        {
+            if (!a.used || a.manual || wire::link_local(a.address))
+            {
+                continue;
+            }
+            if (a.temporary)
+            {
+                if (*value <= 0)
+                {
+                    remove_address(a);
+                }
+            }
+            else
+            {
+                a.rotate = *value > 0 ? now_ : ~u64{0};
+            }
+        }
+        return *value;
+    }
+
+    Status add_ipv6(const wire::Ipv6& ip, u8 prefix, ManualAddressOptions options = {})
+    {
+        if (prefix > 128 || wire::multicast(ip) || wire::unspecified(ip) || wire::loopback(ip) || wire::ipv4_mapped(ip))
+        {
+            return Status::invalid_argument("invalid IPv6 address");
+        }
+        if (!configured_ || !config_.ipv6 || !mtu6_)
+        {
+            return Status::not_initialized("IPv6 disabled");
+        }
+        if (!options.valid || options.preferred > options.valid)
+        {
+            return Status::invalid_argument("invalid IPv6 lifetimes");
+        }
+        auto* existing = find_address(ip);
+        if (existing && (!options.replace || !existing->manual || existing->prefix != prefix))
+        {
+            return Status::already_exists("IPv6 address exists");
+        }
+        if (!existing && address_count_ == addresses_.size())
+        {
+            return Status::no_memory("IPv6 address table full");
+        }
+        if (prefix < 128 && !options.no_prefix_route)
+        {
+            const auto valid = std::max(lifetime(options.valid), shared_lifetime(ip, prefix));
+            if (auto s = routes6_.add({ip, prefix, {}, 0, 256, RouteOrigin::manual_prefix, valid}); !s)
+            {
+                return s;
+            }
+        }
+        if (!existing)
+        {
+            add_address(ip, prefix, lifetime(options.valid), lifetime(options.preferred));
+            existing = find_address(ip);
+        }
+        auto& a = *existing;
+        if (options.no_prefix_route)
+        {
+            release_prefix(a);
+        }
+        a.valid_until = lifetime(options.valid);
+        a.preferred_until = lifetime(options.preferred);
+        a.manual = true;
+        a.nodad = options.nodad;
+        a.no_prefix_route = options.no_prefix_route;
+        if (a.nodad)
+        {
+            cancel_probe(a);
+        }
+        if (a.nodad || a.state == Ipv6AddressState::preferred || a.state == Ipv6AddressState::deprecated)
+        {
+            a.state = options.preferred ? Ipv6AddressState::preferred : Ipv6AddressState::deprecated;
+        }
+        a.rotate = ~u64{0};
+        return Status::success();
+    }
+
+    Status remove_ipv6(const wire::Ipv6& ip, u8 prefix)
+    {
+        auto* a = find_address(ip);
+        if (!a || a->prefix != prefix)
+        {
+            return Status::not_found("no such IPv6 address");
+        }
+        remove_address(*a);
+        return Status::success();
+    }
+
+    Status add_route6(
+        const wire::Ipv6& prefix,
+        u8 length,
+        std::optional<wire::Ipv6> gateway,
+        u32 metric,
+        std::optional<RouteChange> change = {}
+    )
+    {
+        if (!up() || !config_.ipv6 || !mtu6_)
+        {
+            return Status::not_initialized("IPv6 interface down");
+        }
+        if (length > 128)
+        {
+            return Status::invalid_argument("invalid IPv6 route length");
+        }
+        if (gateway)
+        {
+            if (wire::multicast(*gateway) || wire::unspecified(*gateway) || wire::loopback(*gateway)
+                || wire::ipv4_mapped(*gateway) || find_address(*gateway))
+            {
+                return Status::invalid_argument("invalid IPv6 gateway");
+            }
+            const auto next = routes6_.lookup(*gateway, now_);
+            if (!next || next.value().gateway)
+            {
+                return Status::not_found("IPv6 gateway is not on link");
+            }
+        }
+        const auto masked = mask_prefix(prefix, length);
+        if (change)
+        {
+            return routes6_.install({masked, length, gateway, 0, metric}, *change);
+        }
+        bool exists = false;
+        routes6_.each(
+            [&](const auto& r)
+            {
+                exists |= r.origin == RouteOrigin::configured && r.prefix == masked && r.length == length
+                          && r.gateway == gateway;
+            }
+        );
+        if (exists)
+        {
+            return Status::already_exists("IPv6 route exists");
+        }
+        return routes6_.add({masked, length, gateway, 0, metric, RouteOrigin::configured});
+    }
+
+    Status remove_route6(
+        const wire::Ipv6& prefix,
+        u8 length,
+        std::optional<wire::Ipv6> gateway,
+        std::optional<u32> metric,
+        u8 protocol = 0
+    )
+    {
+        const auto masked = mask_prefix(prefix, length);
+        bool removed = false;
+        routes6_.remove_if(
+            [&](const auto& r)
+            {
+                if (removed || (protocol && r.protocol != protocol) || r.origin != RouteOrigin::configured
+                    || r.prefix != masked || r.length != length || (gateway && r.gateway != gateway)
+                    || (metric && r.metric != *metric))
+                {
+                    return false;
+                }
+                removed = true;
+                return true;
+            }
+        );
+        return removed ? Status::success() : Status::not_found("no such IPv6 route");
     }
 
     // Administrative state (Linux IFF_UP).
@@ -451,7 +751,8 @@ public:
         up_ = up;
         if (!up)
         {
-            flush_routes4();
+            routes4_.remove_if([](const auto& r) { return !r.retain_on_down; });
+            refresh_gateway();
             fragments_.clear();
             lease_ = {};
             arp_.discard_pending();
@@ -487,7 +788,8 @@ public:
     [[nodiscard]] bool local(const wire::Ipv6& address) const
     {
         const auto* slot = find_address(address);
-        return slot && slot->state != Ipv6AddressState::tentative && slot->state != Ipv6AddressState::duplicated;
+        return config_.ipv6 && slot && slot->state != Ipv6AddressState::tentative
+               && slot->state != Ipv6AddressState::duplicated;
     }
 
     [[nodiscard]] bool routable(const wire::Ipv4& destination) const
@@ -498,8 +800,8 @@ public:
 
     [[nodiscard]] bool routable(const wire::Ipv6& destination) const
     {
-        return up() && !wire::multicast(destination) && !wire::unspecified(destination) && !wire::loopback(destination)
-               && !local(destination) && routes6_.lookup(destination, now_);
+        return up() && config_.ipv6 && !wire::multicast(destination) && !wire::unspecified(destination)
+               && !wire::loopback(destination) && !local(destination) && routes6_.lookup(destination, now_);
     }
 
     [[nodiscard]] Result<wire::Ipv4> source(const wire::Ipv4&) const
@@ -515,6 +817,10 @@ public:
     // address, others a preferred global, then a deprecated one.
     [[nodiscard]] Result<wire::Ipv6> source(const wire::Ipv6& destination) const
     {
+        if (!config_.ipv6)
+        {
+            return Status::not_initialized("IPv6 disabled");
+        }
         const bool link =
             wire::link_local(destination) || (wire::multicast(destination) && (destination[1] & 15u) <= 2);
         const Address* best = nullptr;
@@ -732,10 +1038,19 @@ public:
         }
         if (version == 6 && length >= 40)
         {
-            wire::Ipv6 destination{};
+            if (!config_.ipv6)
+            {
+                return Status::not_initialized("IPv6 disabled");
+            }
+            wire::Ipv6 source{}, destination{};
             for (usize i = 0; i < 16; ++i)
             {
+                source[i] = std::to_integer<u8>(packet[8 + i]);
                 destination[i] = std::to_integer<u8>(packet[24 + i]);
+            }
+            if (!wire::unspecified(source) && !local(source))
+            {
+                return Status::invalid_argument("IPv6 source is not local");
             }
             if (wire::multicast(destination))
             {
@@ -824,11 +1139,11 @@ public:
             return Status::success();
         }
         dad_needs_rx_ = false;
-        if (config_.temporary_iid)
+        if (config_.ipv6 && use_tempaddr_ > 0)
         {
             rotate_addresses();
         }
-        if (address_count_)
+        if (config_.ipv6 && address_count_)
         {
             for (auto& a : std::span{addresses_}.first(address_end_))
             {
@@ -914,6 +1229,10 @@ public:
         {
             solicit(arp[i]);
         }
+        if (!config_.ipv6)
+        {
+            return Status::success();
+        }
         std::array<Solicitation<wire::Ipv6>, control_capacity> nd{};
         // A gateway without an entry has not failed. Its route may be as new as the advertisement.
         std::array<wire::Ipv6, decltype(routes6_)::capacity> known{};
@@ -972,7 +1291,7 @@ public:
         dad_needs_rx_ = false;
         for (auto& a : std::span{addresses_}.first(address_end_))
         {
-            if (!a.used || a.state != Ipv6AddressState::tentative || !a.dad_sent || a.dad_clock_pending
+            if (!config_.ipv6 || !a.used || a.state != Ipv6AddressState::tentative || !a.dad_sent || a.dad_clock_pending
                 || now_ < a.dad_deadline)
             {
                 continue;
@@ -1008,16 +1327,27 @@ public:
                 take(multicast_.deadline());
             }
             take(arp_.next_deadline(space));
-            take(nd_.next_deadline(space));
+            if (config_.ipv6)
+            {
+                take(nd_.next_deadline(space));
+            }
         }
         each_server([&](const auto& s) { take(s.expires); });
+        if (valid4_ != ~u64{0})
+        {
+            take(valid4_);
+        }
+        if (preferred4_ > now_ && preferred4_ != ~u64{0})
+        {
+            take(preferred4_);
+        }
         take(routes4_.next_expiry());
         take(routes6_.next_expiry());
         for (const auto& a : std::span{addresses_}.first(address_end_))
         {
             if (a.used)
             {
-                if (up() && (a.dad_sent || space) && a.state == Ipv6AddressState::tentative
+                if (config_.ipv6 && up() && (a.dad_sent || space) && a.state == Ipv6AddressState::tentative
                     && a.dad_slot == control_capacity)
                 {
                     take(a.dad_deadline);
@@ -1036,7 +1366,7 @@ public:
                 }
             }
         }
-        if (up() && config_.ipv6 && solicitations_ < router_solicitations && !router_seen_ && space
+        if (up() && config_.ipv6 && accept_ra_ && solicitations_ < router_solicitations && !router_seen_ && space
             && solicit_deadline_ != ~u64{0} && source(wire::all_routers))
         {
             take(solicit_deadline_);
@@ -1136,13 +1466,13 @@ private:
         Ipv6AddressState state{};
         u64 valid_until{}, preferred_until{}, dad_deadline{};
         u8 dad_slot{control_capacity};
-        bool dad_sent{}, dad_clock_pending{}, temporary{};
+        bool dad_sent{}, dad_clock_pending{}, temporary{}, manual{}, nodad{}, no_prefix_route{};
         u64 created{}, rotate{~u64{0}};
     };
 
     // RFC 6724 section 5: state, kind of address (rule 6), temporary, prefix.
     // Only the first 64 bits count, so that interface identifiers never decide.
-    static bool better_source(const Address& a, const Address& best, const wire::Ipv6& destination)
+    bool better_source(const Address& a, const Address& best, const wire::Ipv6& destination) const
     {
         if (a.state != best.state)
         {
@@ -1156,7 +1486,7 @@ private:
         }
         if (a.temporary != best.temporary)
         {
-            return a.temporary;
+            return a.temporary == (use_tempaddr_ > 1);
         }
         for (usize i = 0; i < 8; ++i)
         {
@@ -1194,6 +1524,11 @@ private:
         return !wire::unspecified(a) && !wire::multicast(a) && !wire::broadcast(a) && !wire::loopback(a) && a[0] < 240;
     }
 
+    [[nodiscard]] u64 lifetime(u32 seconds) const
+    {
+        return seconds == ~u32{0} ? ~u64{0} : deadline(now_, u64{seconds} * 1000);
+    }
+
     void advance(u64 now)
     {
         if (now <= now_)
@@ -1202,6 +1537,10 @@ private:
         }
         // Expire before delivery or renewal, even while the link is down.
         now_ = now;
+        if (valid4_ != ~u64{0} && now_ >= valid4_)
+        {
+            static_cast<void>(clear_ipv4());
+        }
         routes4_.expire(now_);
         routes6_.expire(now_);
         if (address_count_)
@@ -1329,6 +1668,10 @@ private:
     {
         if (auto* existing = find_address(address))
         {
+            if (existing->manual)
+            {
+                return;
+            }
             // Unauthenticated advertisements cannot cut a long lease below two hours.
             const u64 floor = deadline(now_, 7200000);
             if (valid > floor || valid > existing->valid_until)
@@ -1344,7 +1687,7 @@ private:
             {
                 existing->state = preferred > now_ ? Ipv6AddressState::preferred : Ipv6AddressState::deprecated;
             }
-            if (config_.temporary_iid && !temporary && preferred > now_)
+            if (use_tempaddr_ > 0 && !temporary && preferred > now_)
             {
                 existing->rotate = now_;
             }
@@ -1363,7 +1706,7 @@ private:
                 a = {true, address, prefix, Ipv6AddressState::tentative, valid, preferred, now_};
                 a.temporary = temporary;
                 a.created = now_;
-                if (config_.temporary_iid && !temporary && !wire::link_local(address))
+                if (use_tempaddr_ > 0 && !temporary && !wire::link_local(address))
                 {
                     a.rotate = now_;
                 }
@@ -1402,7 +1745,7 @@ private:
             {
                 continue;
             }
-            const auto iid = config_.temporary_iid();
+            const auto iid = config_.temporary_iid ? config_.temporary_iid() : iid_provider_(iid_context_);
             if (!iid || !*iid)
             {
                 continue;
@@ -1443,8 +1786,149 @@ private:
         }
     }
 
+    u64 shared_lifetime(const wire::Ipv6& ip, u8 prefix) const
+    {
+        u64 valid{};
+        for (const auto& other : addresses_)
+        {
+            if (other.used && other.address != ip && other.manual && !other.no_prefix_route && other.prefix == prefix
+                && wire::prefix_match(other.address, ip, prefix))
+            {
+                valid = std::max(valid, other.valid_until);
+            }
+        }
+        return valid;
+    }
+
+    void release_prefix(const Address& a)
+    {
+        if (a.manual && !a.no_prefix_route && a.prefix < 128)
+        {
+            const auto valid = shared_lifetime(a.address, a.prefix);
+            if (valid > now_)
+            {
+                static_cast<void>(routes6_.add({a.address, a.prefix, {}, 0, 256, RouteOrigin::manual_prefix, valid}));
+            }
+            else
+            {
+                static_cast<void>(routes6_.remove(a.address, a.prefix, {}, 0, RouteOrigin::manual_prefix));
+            }
+        }
+    }
+
+    void restart_solicitations()
+    {
+        router_seen_ = false;
+        solicitations_ = 0;
+        solicit_deadline_ = now_;
+    }
+
+    void discard_ipv6_control(bool solicitations_only)
+    {
+        for (usize n = control_count_; n; --n)
+        {
+            const auto slot = (control_head_ + n - 1) % control_capacity;
+            const auto& frame = control_[slot];
+            if (frame.length >= 55 && wire::be16(frame.bytes, 12) == wire::ethertype_ipv6
+                && (!solicitations_only
+                    || (wire::byte(frame.bytes, 20) == wire::protocol_icmpv6
+                        && wire::byte(frame.bytes, 54) == wire::icmpv6::router_solicitation)))
+            {
+                discard_control(slot);
+            }
+        }
+    }
+
+    void suspend_ipv6()
+    {
+        config_.ipv6 = false;
+        nd_.discard_pending();
+        servers_ = {};
+        routes6_.remove_if([](const auto& r) { return r.origin == RouteOrigin::router_advertisement; });
+        for (auto& a : addresses_)
+        {
+            if (!a.used)
+            {
+                continue;
+            }
+            if (!a.manual && !wire::link_local(a.address))
+            {
+                remove_address(a);
+                continue;
+            }
+            cancel_probe(a);
+            if (!a.nodad && a.state != Ipv6AddressState::duplicated)
+            {
+                a.state = Ipv6AddressState::tentative;
+                a.dad_sent = a.dad_clock_pending = false;
+                a.dad_deadline = now_;
+            }
+        }
+        discard_ipv6_control(false);
+    }
+
+    Status resume_ipv6()
+    {
+        if (config_.mtu < 1280)
+        {
+            return Status::invalid_argument("IPv6 needs MTU 1280");
+        }
+        const auto link = wire::link_local_from_mac(config_.mac);
+        if (!find_address(link) && address_count_ == addresses_.size())
+        {
+            return Status::no_space("IPv6 address table full");
+        }
+        if (auto status = routes6_.add({{0xfe, 0x80}, 64, {}, 0, 256, RouteOrigin::connected}); !status)
+        {
+            return Status::no_space("IPv6 route table full");
+        }
+        if (!find_address(link))
+        {
+            add_address(link, 64, ~u64{0}, ~u64{0});
+        }
+        mtu6_ = config_.mtu;
+        config_.ipv6 = true;
+        restart_solicitations();
+        return Status::success();
+    }
+
+    // Move the queue tail together with the transmit completion owners.
+    void discard_control(usize slot)
+    {
+        const usize last = (control_head_ + control_count_ - 1) % control_capacity;
+        while (slot != last)
+        {
+            const usize next = (slot + 1) % control_capacity;
+            control_[slot] = control_[next];
+            if (lease_.slot == next)
+            {
+                lease_.slot = slot;
+            }
+            for (auto& address : addresses_)
+            {
+                if (address.dad_slot == next)
+                {
+                    address.dad_slot = slot;
+                }
+            }
+            slot = next;
+        }
+        --control_count_;
+    }
+
+    void cancel_probe(Address& a)
+    {
+        if (a.dad_slot != control_capacity)
+        {
+            discard_control(a.dad_slot);
+            a.dad_slot = control_capacity;
+        }
+    }
+
     void remove_address(Address& a)
     {
+        cancel_probe(a);
+        release_prefix(a);
         --address_count_;
         a = {};
         while (address_end_ && !addresses_[address_end_ - 1].used)
@@ -1804,12 +2288,17 @@ private:
             // A router that stops advertising itself loses its default routes.
             if (before && before->router && !nd.router && nd_.find(nd.target) && !nd_.find(nd.target)->router)
             {
-                routes6_.remove_if([&](const Route<wire::Ipv6>& r) { return r.gateway == nd.target; });
+                routes6_.remove_if([&](const Route<wire::Ipv6>& r)
+                                   { return r.origin == RouteOrigin::router_advertisement && r.gateway == nd.target; });
             }
             return;
         }
         if (nd.kind == NdKind::router_advertisement)
         {
+            if (!accept_ra_)
+            {
+                return;
+            }
             add(stats_.router_advertisements);
             router_seen_ = true;
             if (nd.source_link)
@@ -1822,7 +2311,9 @@ private:
             {
                 if (!route.lifetime)
                 {
-                    static_cast<void>(routes6_.remove(route.prefix, route.length, ip.source, 0));
+                    static_cast<void>(
+                        routes6_.remove(route.prefix, route.length, ip.source, 0, RouteOrigin::router_advertisement)
+                    );
                     return;
                 }
                 const u32 metric = route.preference == 1 ? 512 : route.preference == 3 ? 2048 : 1024;
@@ -1868,7 +2359,9 @@ private:
                     }
                     else
                     {
-                        static_cast<void>(routes6_.remove(p.prefix, p.length, {}, 0));
+                        static_cast<void>(
+                            routes6_.remove(p.prefix, p.length, {}, 0, RouteOrigin::router_advertisement)
+                        );
                     }
                 }
                 if (p.autonomous && p.length == 64 && !wire::unspecified(mask_prefix(p.prefix, 64)))
@@ -1896,6 +2389,7 @@ private:
     void duplicate(Address& a)
     {
         add(stats_.dad_conflicts);
+        cancel_probe(a);
         a.state = Ipv6AddressState::duplicated;
     }
 
@@ -1969,7 +2463,8 @@ private:
 
     void solicit_router()
     {
-        if (config_.ipv6 && solicitations_ < router_solicitations && now_ >= solicit_deadline_ && !router_seen_)
+        if (config_.ipv6 && accept_ra_ && solicitations_ < router_solicitations && now_ >= solicit_deadline_
+            && !router_seen_)
         {
             auto from = source(wire::all_routers);
             if (from)
@@ -2131,8 +2626,12 @@ private:
     Multicast multicast_{};
     Ipv4Fragments fragments_{};
     InterfaceConfig config_{};
+    i32 use_tempaddr_{}, accept_ra_{1};
+    TemporaryIid iid_provider_{};
+    void* iid_context_{};
     bool configured_{}, up_{}, router_seen_{}, dad_needs_rx_{};
     u16 mtu6_{}, identification_{};
+    u64 valid4_{~u64{0}}, preferred4_{~u64{0}};
     u64 now_{}, solicit_deadline_{~u64{0}}, icmp_refilled_{};
     u8 solicitations_{}, icmp_tokens_{icmp_burst};
     Arp arp_{};

@@ -28,6 +28,13 @@ constexpr std::array<std::string_view, ProcFileSystem::control_count> control_na
     "kernel",
     "vm",
     "random",
+    "net",
+    "ipv6",
+    "conf",
+    "eth0",
+    "disable_ipv6",
+    "use_tempaddr",
+    "accept_ra",
     "overcommit_memory",
     "uuid",
     "boot_id",
@@ -51,7 +58,18 @@ constexpr Kind parent_of(Kind kind)
     {
         case Kind::kernel:
         case Kind::vm:
+        case Kind::sys_net:
             return Kind::sys;
+        case Kind::ipv6:
+            return Kind::sys_net;
+        case Kind::conf:
+            return Kind::ipv6;
+        case Kind::eth0:
+            return Kind::conf;
+        case Kind::disable_ipv6:
+        case Kind::use_tempaddr:
+        case Kind::accept_ra:
+            return Kind::eth0;
         case Kind::random:
         case Kind::pid_max:
             return Kind::kernel;
@@ -65,6 +83,11 @@ constexpr Kind parent_of(Kind kind)
         default:
             return kind >= Kind::dev ? Kind::net : Kind::kernel;
     }
+}
+
+constexpr bool ipv6_control(Kind kind)
+{
+    return kind >= Kind::disable_ipv6 && kind <= Kind::accept_ra;
 }
 
 constexpr bool process_link(Kind kind)
@@ -607,7 +630,7 @@ Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* proc
 {
     const bool folder = kind == Kind::root || kind == Kind::pid || kind == Kind::task || kind == Kind::fd
                         || kind == Kind::fdinfo || kind == Kind::net || kind == Kind::sys
-                        || (kind >= Kind::kernel && kind <= Kind::random) || kind == Kind::pressure,
+                        || (kind >= Kind::kernel && kind <= Kind::eth0) || kind == Kind::pressure,
                link = kind == Kind::self || process_link(kind) || kind == Kind::link;
     const auto type = folder ? NodeType::directory : link ? NodeType::symlink : NodeType::regular;
     // Linux gives procfs files size 0; a symlink's size is its target's here,
@@ -618,7 +641,7 @@ Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* proc
         .size = 0,
         .mode = mode_for(
             type,
-            kind == Kind::oom_adj                                                                   ? 0644u
+            kind == Kind::oom_adj || ipv6_control(kind)                                             ? 0644u
             : kind == Kind::auxv || kind == Kind::environ || kind == Kind::io || kind == Kind::info ? 0400u
             : kind == Kind::fd || kind == Kind::fdinfo                                              ? 0500u
             : folder                                                                                ? 0555u
@@ -876,7 +899,7 @@ Result<Node*> ProcFileSystem::ProcNode::lookup_child_retained(std::string_view c
 Node* ProcFileSystem::ProcNode::find(std::string_view child)
 {
     auto& owner = *owner_;
-    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random))
+    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::eth0))
     {
         if (child == "..")
         {
@@ -888,7 +911,7 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
             {
                 return &owner.system_.back();
             }
-            return &owner.controls_[0];
+            return &owner.controls_[static_cast<usize>(parent_of(kind_)) - static_cast<usize>(Kind::kernel)];
         }
         for (auto& item : owner.controls_)
         {
@@ -1076,7 +1099,7 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         entry.metadata = metadata;
         static_cast<void>(entry.name.assign(name));
     };
-    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random))
+    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::eth0))
     {
         for (const auto& item : owner_->controls_)
         {
@@ -1199,15 +1222,19 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
         return path;
     }
     if (&root == &owner_->root_
-        && (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random)))
+        && (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::eth0)))
     {
         static_cast<void>(path.assign(
-            kind_ == Kind::pressure ? "/pressure"
-            : kind_ == Kind::net    ? "/net"
-            : kind_ == Kind::sys    ? "/sys"
-            : kind_ == Kind::kernel ? "/sys/kernel"
-            : kind_ == Kind::vm     ? "/sys/vm"
-                                    : "/sys/kernel/random"
+            kind_ == Kind::pressure  ? "/pressure"
+            : kind_ == Kind::net     ? "/net"
+            : kind_ == Kind::sys     ? "/sys"
+            : kind_ == Kind::sys_net ? "/sys/net"
+            : kind_ == Kind::ipv6    ? "/sys/net/ipv6"
+            : kind_ == Kind::conf    ? "/sys/net/ipv6/conf"
+            : kind_ == Kind::eth0    ? "/sys/net/ipv6/conf/eth0"
+            : kind_ == Kind::kernel  ? "/sys/kernel"
+            : kind_ == Kind::vm      ? "/sys/vm"
+                                     : "/sys/kernel/random"
         ));
         return path;
     }
@@ -1238,6 +1265,10 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
 // The kernfs rule of /sys: opening a 0444 file for writing is EACCES for root too.
 ControlNode ProcFileSystem::ProcNode::control_node() const
 {
+    if (ipv6_control(kind_))
+    {
+        return {.network = true};
+    }
     if (kind_ == Kind::oom_adj || directory() || kind_ == Kind::self || process_link(kind_) || kind_ == Kind::link)
     {
         return {};
@@ -1247,7 +1278,7 @@ ControlNode ProcFileSystem::ProcNode::control_node() const
 
 Status ProcFileSystem::ProcNode::write(usize offset, std::span<const std::byte> bytes)
 {
-    if (kind_ != Kind::oom_adj || !owner_->source_.adjust)
+    if (ipv6_control(kind_) ? !owner_->source_.ipv6_conf : (kind_ != Kind::oom_adj || !owner_->source_.adjust))
     {
         return Status::denied("read-only procfs file");
     }
@@ -1276,6 +1307,11 @@ Status ProcFileSystem::ProcNode::write(usize offset, std::span<const std::byte> 
         {
             return Status::invalid_argument("invalid adjustment");
         }
+    }
+    if (ipv6_control(kind_))
+    {
+        const auto result = owner_->source_.ipv6_conf(owner_->source_.context, name(), negative ? -value : value);
+        return result ? Status::success() : result.status();
     }
     const auto& entry = owner_->entries_[entry_];
     return owner_->source_.adjust(owner_->source_.context, entry.pid, entry.image, negative ? -value : value);
@@ -1320,6 +1356,25 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
     const auto& source = owner_->source_;
     Result<FileBuffer> result{std::in_place};
     Text text{result.value(), offset, count};
+    if (ipv6_control(kind_))
+    {
+        if (!source.ipv6_conf)
+        {
+            return Status::no_device("IPv6 configuration unavailable");
+        }
+        auto setting = source.ipv6_conf(source.context, name(), {});
+        if (!setting)
+        {
+            return setting.status();
+        }
+        const i64 value = setting.value();
+        if (value < 0)
+        {
+            text.put('-');
+        }
+        text.number(value < 0 ? -value : value).put('\n');
+        return result;
+    }
     if (kind_ == Kind::self)
     {
         if (source.self)

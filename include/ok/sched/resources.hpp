@@ -177,6 +177,10 @@ struct RouteDump
     u16 type{};
     u8 family{};
     bool socket{};
+    using Buffer = std::array<u8, FilePages::page_size>;
+    Buffer* buffer{};
+    FilePages* pool{};
+    usize queued{};
 };
 
 struct OpenFileDescription
