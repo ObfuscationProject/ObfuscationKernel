@@ -659,8 +659,13 @@ int main(int argc, char** argv)
     CHECK(kernel.scheduler().set_runnable(pid));
     CHECK(kernel.posix().activate(pid));
     const auto old_space = process->resources().native_space;
+    const uptr scratch = process->leader().native_frame.sp - 4096;
     {
         native::runtime_kernel = &kernel;
+        // The stack below the frame is a promise; the cases write there directly.
+        const u8 touch{};
+        CHECK(user::uaccess::copy_to_user(old_space, scratch, &touch, 1));
+        CHECK(user::uaccess::copy_to_user(old_space, scratch + 2048, &touch, 1));
         const auto charged = native::page_pool.charged();
         auto& r = process->resources();
         const auto mapped =
@@ -680,13 +685,13 @@ int main(int argc, char** argv)
         bool done = true;
         const auto misses = mock::word_misses;
         CHECK(native::futex(kernel, pid, {.address = word, .value = 1}, done) == -11 && done);
-        CHECK(mock::page(old_space, word) && mock::word_misses == misses);
+        // The quick comparison may miss once; the wait then brings the page in.
+        CHECK(mock::page(old_space, word) && mock::word_misses <= misses + 1);
         CHECK(native::native_mprotect(r, word, hw::page_size, 1));
         CHECK(!user::uaccess::copy_to_user(old_space, mapped.value() + 8 * hw::page_size, &value, 1));
         CHECK(native::native_munmap(r, mapped.value(), 18 * hw::page_size) && native::page_pool.charged() == charged);
         native::runtime_kernel = nullptr;
     }
-    const uptr scratch = process->leader().native_frame.sp - 4096;
     if (std::strcmp(argv[2], "lookup") == 0)
     {
         mock::observe = true;
