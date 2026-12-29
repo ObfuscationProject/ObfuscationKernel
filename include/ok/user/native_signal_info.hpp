@@ -128,9 +128,16 @@ struct SignalInfoCodec
         {
             return false;
         }
-        for (usize i = 0; i < bytes; ++i)
+        if consteval
         {
-            out[offset + i] = next[i];
+            for (usize i = 0; i < bytes; ++i)
+            {
+                out[offset + i] = next[i];
+            }
+        }
+        else
+        {
+            __builtin_memcpy(out.data() + offset, next.data(), bytes);
         }
         return true;
     }

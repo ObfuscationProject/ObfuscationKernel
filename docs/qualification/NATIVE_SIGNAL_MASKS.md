@@ -1,5 +1,11 @@
 # Native per-thread Linux signal masks
 
+For the current [bounded return](ASTRA_ENTRY_COST.md), the signal gate
+serializes the staged update and resident oldset copy. A failed attempt
+leaves the original mask for normal dispatch, which commits the requested
+mask even on an oldset fault. The SDK28 qualification below predates
+handler delivery.
+
 The SDK28 working implementation stores a canonical128-bit `sched::SignalMask`
 in each native TCB and implements the Linux `rt_sigprocmask` byte contract on all
 ten profiles. This is one prerequisite for signal support, not caught-signal

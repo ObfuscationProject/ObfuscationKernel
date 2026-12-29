@@ -809,14 +809,13 @@ Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 
 Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
-        || stack.top() - stack.lower() < 4096)
+    const auto top = stack.entry_top();
+    if (!top)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top());
-    if (result && result.value().kernel_stack_pointer
-        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    auto result = enter_impl(space, frame, top);
+    if (result && result.value().kernel_stack_pointer && !stack.contains(result.value().kernel_stack_pointer))
     {
         return Status::fault("privileged capture escaped the owned kernel stack");
     }

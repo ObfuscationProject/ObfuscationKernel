@@ -247,7 +247,8 @@ Result<hw::Trap> enter_unlocked(
         OK_RETURN_POINT(space);
 #endif
         smp::begin_user(space.root);
-        // Trap handlers can resume earlier. Always close failed entries here.
+        // SMP trap handlers resume before servicing interrupts. Refusals
+        // and the other backends still need the wrapper to close the window.
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(rcu);
 #endif
@@ -261,7 +262,11 @@ Result<hw::Trap> enter_unlocked(
         auto trap =
             entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
 #endif
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START)
+        if (entered && !trap)
+#else
         if (entered)
+#endif
         {
             smp::rcu_resume();
         }

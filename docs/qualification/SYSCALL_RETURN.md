@@ -27,6 +27,8 @@ retain the single-trap contract. Every profile shares the same admission.
   memory. Its normal pipe lock and wake path still apply. Failure before
   transfer returns to dispatch for recovery, waiting or SIGPIPE. After
   commit a post or copy failure settles the result once, even on freeze.
+  A resident Linux mask update can complete under a nonblocking signal
+  hold when neither mask admits a queued signal.
 * The final trap reaches the TCB. The restart and VFS observers share a
   single claim over the frame, CPU pin, lease, epoch, sequence and space.
   The space hold covers both when siblings can replace the mapping.
@@ -34,13 +36,15 @@ retain the single-trap contract. Every profile shares the same admission.
   needs the VFS observer's saved image.
 * Ordinary calls detach the hardware view while retaining the activation.
   Dispatch can create restart and wait records. Resuming the same slot
-  issues a fresh view epoch. A wait arm, deferred trap, yield, pending
-  delivery, signal return, stop, process replacement, interrupt or fault
-  takes the full boundary. No ptrace or seccomp interceptor is enabled.
+  issues a fresh view epoch. A wait arm, deferred trap, yield, outstanding
+  delivery, stop, process replacement, interrupt or fault takes the full
+  boundary. [Caught self-signals and validated returns](ASTRA_ENTRY_COST.md)
+  can retain a pick across separate activations. No ptrace or seccomp interceptor is enabled.
   Any future interceptor must veto the shortcut before execution.
 * An occupied turn ends at the first competing eligible thread, work post,
-  due deadline, missing or backwards time sample, 2 ms fair granule or 32
-  entries. The scheduler charges the whole interval once at `put_prev`.
+  due deadline, missing or backwards time sample, 2 ms fair granule, 32
+  consecutive samples without progress or 256 entries. The scheduler
+  charges the whole interval once at `put_prev`.
   Every hardware entry publishes the root, enters and resumes RCU, and
   closes the user window, even on refusal. Immediate returns share a
   backend accounting interval. An ordinary dispatch separates two user
@@ -54,11 +58,11 @@ retain the single-trap contract. Every profile shares the same admission.
 
 The kernel entry pool on all ten profiles has two mapped supervisor canary
 pages per stack. The unmapped guard below the initial **user** stack is
-separate. Full scans cover every activation and deactivation, preflight,
-retirement and reuse. Each inner transition checks the 32 bytes next to
-each end of the stack. A contiguous overflow crosses that edge. A skipped
-edge can delay detection until deactivation. Test-point builds scan both
-pages on every inner transition. An inactive epoch lookup validates the
+separate. Full scans cover preflight, lease top checks and retirement
+before reuse. Activation, deactivation and each inner transition check
+the 32 bytes next to each end of the stack. A contiguous overflow crosses
+that edge. A skipped edge can delay detection until retirement. Test-point
+builds scan both pages on every transition. An inactive epoch lookup validates the
 pool, slot, generation, owner, state and quarantine under the lock. It
 does not rescan memory. No hardware writer owns that view. A stale handle,
 expired epoch, foreign view, wrong CPU or wrong stack top cannot resume.
@@ -171,7 +175,8 @@ For eight synthetic calls the unlocked loop picks and activates once, with
 four kernel lock acquisitions instead of 32. Ordinary calls retain eight
 captures. Immediate calls need one. The clock model counted 14 reads for
 eight immediate calls including step housekeeping, slot accounting and the
-final boundary. Eight ordinary getuid or mask changes used 20. Ordinary
+final boundary. Eight ordinary getuid calls used 20. The mask path now
+uses 14 for eight resident updates. Ordinary
 dispatch needs separate user-to-system and system-to-user timestamps.
 Admission reuses these samples to check the slice, including time consumed
 by dispatch. CPU time readers still sample inside their sequence checks.
@@ -182,8 +187,8 @@ The supplied x86_64 profiles at `f53fc140` are the baseline. Each Linux
 profile has a constant syscall table. A row holds the first generated
 operation and the overlapping socket, batch, desktop, credential and
 restart classifications. It preserves aliases, MIPS bases and the sparse
-ARM TLS call. The bounded turn passes the classification from the backend
-to capture, routing and dispatch. A resumed frame or a direct model entry
+ARM TLS call. Immediate calls look up the operation. The final trap shares
+its classification across capture, routing and dispatch. A resumed frame or a direct model entry
 without that row classifies its own number. The descriptor, subcall and
 user arguments still determine the actual provider.
 

@@ -9,6 +9,11 @@ as ordinary SDK31 execution.
 
 ## Routing and admission
 
+For a caught, unblocked self-signal to a sole running leader, the CPU
+pin already identifies the task and same-group permission applies.
+The [bounded return](ASTRA_ENTRY_COST.md) can queue and consume that
+occurrence under one signal hold. Other targets use the lookup below.
+
 Positive targets are looked up in the global task-ID namespace. A live nonleader
 TID names its owner group; an exited nonleader is absent. A retired leader still
 names living siblings. Lookup precedes signal validation; permission follows

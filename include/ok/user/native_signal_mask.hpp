@@ -4,7 +4,9 @@
 #include "ok/sched/signal_mask.hpp"
 
 #include <array>
+#include <bit>
 #include <span>
+#include <type_traits>
 
 namespace ok::user::native
 {
@@ -33,48 +35,33 @@ struct SignalMaskCodec
         return mask;
     }
 
+    using Word = std::conditional_t<word_bytes == 8, u64, u32>;
+
+    static constexpr Word wire_order(Word value)
+    {
+        return Abi::profile.big_endian == (std::endian::native == std::endian::big) ? value : std::byteswap(value);
+    }
+
     static constexpr SignalMask decode(const std::array<std::byte, bytes>& input)
     {
         SignalMask mask;
-        for (usize word = 0; word < bytes / word_bytes; ++word)
+        const auto words = std::bit_cast<std::array<Word, bytes / word_bytes>>(input);
+        for (usize i = 0; i < words.size(); ++i)
         {
-            u64 value{};
-            for (usize offset = 0; offset < word_bytes; ++offset)
-            {
-                value |= static_cast<u64>(input[word * word_bytes + offset])
-                         << (8 * (Abi::profile.big_endian ? word_bytes - 1 - offset : offset));
-            }
-            for (usize bit = 0; bit < word_bytes * 8; ++bit)
-            {
-                if (value & (u64{1} << bit))
-                {
-                    mask.set(static_cast<u32>(word * word_bytes * 8 + bit + 1));
-                }
-            }
+            // Even on big-endian ILP32, the first word holds signals 1..32.
+            mask.words[i * word_bytes / 8] |= u64{wire_order(words[i])} << (i * word_bytes * 8 % 64);
         }
         return mask;
     }
 
     static constexpr std::array<std::byte, bytes> encode(SignalMask mask)
     {
-        std::array<std::byte, bytes> output{};
-        for (usize word = 0; word < bytes / word_bytes; ++word)
+        std::array<Word, bytes / word_bytes> words{};
+        for (usize i = 0; i < words.size(); ++i)
         {
-            u64 value{};
-            for (usize bit = 0; bit < word_bytes * 8; ++bit)
-            {
-                if (mask.contains(static_cast<u32>(word * word_bytes * 8 + bit + 1)))
-                {
-                    value |= u64{1} << bit;
-                }
-            }
-            for (usize offset = 0; offset < word_bytes; ++offset)
-            {
-                output[word * word_bytes + offset] =
-                    static_cast<std::byte>(value >> (8 * (Abi::profile.big_endian ? word_bytes - 1 - offset : offset)));
-            }
+            words[i] = wire_order(static_cast<Word>(mask.words[i * word_bytes / 8] >> (i * word_bytes * 8 % 64)));
         }
-        return output;
+        return std::bit_cast<std::array<std::byte, bytes>>(words);
     }
 };
 

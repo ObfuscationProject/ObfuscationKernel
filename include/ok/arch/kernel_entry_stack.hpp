@@ -34,6 +34,17 @@ public:
         return valid() ? record_->top : 0;
     }
 
+    // Sample the epoch once for all backend admission checks.
+    [[nodiscard]] uptr entry_top() const noexcept
+    {
+        if (!valid())
+        {
+            return 0;
+        }
+        const auto low = record_->lower, high = record_->top;
+        return ((low | high) & 15) == 0 && high > low && high - low >= 4096 ? high : 0;
+    }
+
     [[nodiscard]] u64 owner_pid() const noexcept
     {
         return valid() ? record_->pid : 0;

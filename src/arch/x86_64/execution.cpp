@@ -314,19 +314,20 @@ u64* leaf_word(const Space& value, uptr address)
     return &reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(address >> 12) & 511];
 }
 
-u64 lookup(const AddressSpace& space, uptr address)
+u64 lookup(const Space& value, uptr address)
 {
     if (address < user_begin || address >= user_end)
     {
         return 0;
     }
-    const auto* value = storage(space);
-    if (value == nullptr)
-    {
-        return 0;
-    }
-    auto* entry = leaf_word(*value, address);
+    auto* entry = leaf_word(value, address);
     return entry ? std::atomic_ref<u64>{*entry}.load(std::memory_order_acquire) : 0;
+}
+
+u64 lookup(const AddressSpace& space, uptr address)
+{
+    const auto* value = storage(space);
+    return value ? lookup(*value, address) : 0;
 }
 
 bool permits(u64 entry, bool write)
@@ -1152,7 +1153,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     {
         return Status::not_initialized("native address space is unavailable");
     }
-    const u64 code = lookup(space, frame.pc);
+    const u64 code = lookup(*value, frame.pc);
     const auto tlb = value->tlb.current();
     // Like Linux, the stack need not be mapped; only an access to it faults (a
     // detached musl thread unmaps its own stack before its exit syscall).
@@ -1233,14 +1234,13 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 
 Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack, u32* resident)
 {
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
-        || stack.top() - stack.lower() < 4096)
+    const auto top = stack.entry_top();
+    if (!top)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top(), resident);
-    if (result && result.value().kernel_stack_pointer
-        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    auto result = enter_impl(space, frame, top, resident);
+    if (result && result.value().kernel_stack_pointer && !stack.contains(result.value().kernel_stack_pointer))
     {
         return Status::fault("privileged capture escaped the owned kernel stack");
     }
@@ -1252,10 +1252,7 @@ extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
     ok::smp::rcu_resume();
     auto& cpu = this_cpu();
     auto& frame = *cpu.active_frame;
-    for (usize i = 0; i < 15; ++i)
-    {
-        frame.registers[i] = saved->registers[i];
-    }
+    __builtin_memcpy(frame.registers.data(), saved->registers, sizeof(saved->registers));
     frame.pc = saved->pc;
     frame.sp = saved->sp;
     frame.flags = saved->flags;
@@ -1278,7 +1275,7 @@ extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
         reinterpret_cast<uptr>(saved)
     };
     // A device line routed to this CPU runs its top half here, on any CPU.
-    if (!complete_local(vector))
+    if (vector != 256 && !complete_local(vector))
     {
         complete_irq(vector, interrupt::TimerWake::user);
     }

@@ -190,8 +190,14 @@ void queue_transactions()
     expect(q.enqueue({Maximum, 0, 1, 2}) == Shared::Enqueue::queued);
     expect(!q.consume(fallback));
     expect(q.peek(mask, fallback));
+    q.discard(40);
+    expect(q.maybe_pending() && q.pending_mask().contains(Maximum));
+    expect(q.consume(fallback) && !q.maybe_pending() && !q.pending_mask().contains(Maximum));
+    expect(q.enqueue({40, 0, 7, 8}) == Shared::Enqueue::queued);
+    expect(q.enqueue({Maximum, 0, 1, 2}) == Shared::Enqueue::queued);
+    expect(q.peek(mask, fallback));
     q.retire();
-    expect(!q.consume(fallback));
+    expect(!q.maybe_pending() && !q.consume(fallback));
     expect(q.reset({4, 4, 2}) && !q.consume(fallback));
     expect(q.enqueue({10, 0, 1, 2}) == Shared::Enqueue::queued);
     expect(directed.enqueue({12, -6, 1, 2}) == Directed::Enqueue::queued);

@@ -233,13 +233,19 @@ capture checks the canonical CPU slot, lease and epoch for both observers.
 The final frame is borrowed while both observers have exclusive access.
 Independent observations keep a private image and compare it on claim.
 A wait arm posts work even when the wait completes during dispatch.
-Interrupts, ticks, faults, yield, exec, exit, signal return and file slices
-end the turn. Signal delivery, stops and frozen traps keep the full boundary.
+Interrupts, ticks, faults, yield, exec, exit, stops, frozen traps and file
+slices end the turn. A caught self-directed Linux `kill` on a sole running
+leader and a validated signal return can keep the pick. Both close the
+activation and require a new one. A pending signal, wait or work post
+prevents direct resumption. Other deliveries use the normal pick path.
 
 The backend itself can complete identity reads, monotonic clock reads,
 empty private Linux futex wakes, untimed private futex mismatches,
 small scalar plain-pipe transfers and a zero-timeout Linux `poll` of
 one anonymous pipe by a sole thread with resident input and output.
+Linux `rt_sigprocmask` can also complete here under the signal gate
+when both masks block all queued signals. Exposing a signal, recovery
+of user memory or contention on the gate moves the call to dispatch.
 The last trap reaches the observers. An inaccessible buffer, a potentially
 blocking operation or a broken pipe goes through normal dispatch. A wake
 from a committed pipe transfer can end a turn without replaying the I/O.
@@ -247,9 +253,10 @@ Each entry still opens and closes translation and RCU windows. See the
 [producer inventory and model](../qualification/SYSCALL_RETURN.md).
 
 The turn starts at the clock sample before housekeeping. Admission to
-another entry stops at 2 ms, at 32 entries even on a stalled clock, or at
-the earliest scheduler, module timer, storage or network deadline. Child waits
-use the scheduler heap. A missing or backwards sample ends the turn.
+another entry stops at 2 ms, at 256 entries or at the earliest scheduler,
+module timer, storage or network deadline. Child waits use the scheduler
+heap. A missing or backwards sample ends the turn, as do 32 consecutive
+samples without clock progress.
 These are checks between calls. One call
 or user interval can run longer, as can a single file chunk. A timer trap
 always returns to the outer loop. Thus even an uninterrupted stream of

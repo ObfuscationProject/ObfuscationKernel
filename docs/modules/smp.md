@@ -614,15 +614,16 @@ discarded when popped ([terminal contract](tty.md#93-stop-and-continue--landed-s
 The entry stack pool keeps one active
 lease per CPU; the scheduler's no-argument current thread and activation act
 for the calling CPU. Activation verifies the cached stack top against the
-lease under the pool lock. Both 4 KiB canary pages are checked on activation
-and deactivation. During an activation, each immediate return checks both
-inner edges (32 bytes each), CPU, owner, lease, epoch and view. Dispatch
-invalidates the view and checks the edges on detachment and resumption.
-Contiguous growth crosses an edge first. A discontinuous overwrite may
-remain undetected until deactivation. Test-point builds check both pages
-on each of these transitions. Inactive epoch lookups check the owner,
+lease under the pool lock. Activation, deactivation, detachment, resumption
+and immediate return check both inner canary edges (32 bytes each).
+Immediate returns verify the CPU, owner, lease, epoch, top and captured
+stack pointer. Detachment invalidates the view. Contiguous growth crosses
+an edge first. A discontinuous overwrite can escape detection until the
+next full check, at latest on retirement before reuse. Test-point builds
+check both 4 KiB pages at every transition. Inactive epoch lookups check the owner,
 generation, state and quarantine under the pool lock. No hardware writer
-owns the detached view. Retirement and preflight keep their full scans.
+owns the detached view. Preflight, lease top checks and retirement read
+every word using the 256-byte period of the canary pattern.
 The mapped supervisor canaries are separate from the user stack guard.
 With more than one CPU started the interrupt report ends
 with `OK_SMP_CPUS scope=hardware online=N cpuK=<user entries>:<local

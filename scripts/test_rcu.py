@@ -25,6 +25,8 @@ def check_entry(root):
     ordered("x86_64/execution.S", "ok_x86_syscall_entry:", "swapgs", "%gs:CPU_USER_RSP")
     ordered("x86_64/execution.S", "ok_x86_trap_common:", "swapgs", "ok_x86_trap_user:",
             "%gs:CPU_ACTIVE_FRAME", "call ok_x86_execution_trap")
+    ordered("x86_64/execution.cpp", "void ok_x86_execution_trap(", "rcu_resume()",
+            "vector != 256 && !complete_local(vector)", "complete_irq(vector, interrupt::TimerWake::user)")
     ordered("x86_64/execution.cpp", "void ok_x86_execution_kernel_trap(", "if (platform_vector(vector))",
             "rcu_resume()", "complete_irq(vector, interrupt::TimerWake::idle)", "rcu_resume()", "complete_local(vector)")
     ordered("../interrupt/platform_irq.cpp", "bool wait_here(", "while (!self.woken.load(",
@@ -32,7 +34,8 @@ def check_entry(root):
     ordered("../core/kernel_main.cpp", "idle_window.begin()", "kernel_timer_deadline()", "kernel_tasks_pending()",
             "idle_window.valid()", "idle_until_interrupt(target)", "idle_window.end()")
     ordered("../user/runtime/smp.cpp", "enter_unlocked(", "account_user_mode(Entry::begin)", "begin_user(",
-            "rcu_enter(smp::RcuMode::user)", "fp.enter(", "hw::enter_owned(", "rcu_resume()", "end_user()",
+            "rcu_enter(smp::RcuMode::user)", "fp.enter(", "hw::enter_owned(", "defined(OK_ARCH_SMP_START)",
+            "if (entered && !trap)", "rcu_resume()", "end_user()",
             "repeat_immediate(", "account_user_mode(trap ? Entry::trapped : Entry::refused, last_trap)")
     ordered("aarch64/execution.S", "ok_arm_user_trap:", "mrs x1, tpidr_el1",
             "ldr x1, [x1, #CPU_ACTIVE_FRAME]", "bl ok_arm_execution_trap")

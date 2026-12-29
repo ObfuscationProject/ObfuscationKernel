@@ -37,6 +37,7 @@ public:
         }
         owner_ = identity;
         fallback_ = {};
+        fallback_mask_ = {};
         return true;
     }
 
@@ -44,6 +45,7 @@ public:
     {
         queue_.retire();
         fallback_ = {};
+        fallback_mask_ = {};
         owner_ = {};
     }
 
@@ -63,10 +65,7 @@ public:
         {
             // Linux's pending bit is subsumed by an allocated same-number
             // record; it is not an additional occurrence behind that record.
-            if (info.signal >= 32)
-            {
-                fallback_[info.signal - 32] = 0;
-            }
+            clear_fallback(info.signal);
             return result == Queue::Enqueue::queued ? Enqueue::queued : Enqueue::coalesced;
         }
         if (result != Queue::Enqueue::full)
@@ -86,6 +85,7 @@ public:
             return Enqueue::exhausted;
         }
         fallback_[info.signal - 32] = ++next_fallback_;
+        fallback_mask_.set(info.signal);
         return Enqueue::queued;
     }
 
@@ -99,7 +99,7 @@ public:
         const auto result = queue_.enqueue_value(info);
         if (result == Queue::Enqueue::queued && info.signal >= 32)
         {
-            fallback_[info.signal - 32] = 0;
+            clear_fallback(info.signal);
         }
         return result;
     }
@@ -165,11 +165,12 @@ public:
         typename Queue::Delivery allocated;
         const bool found = queue_.peek(blocked, allocated);
         u32 fallback = 0;
-        for (u32 signal = 32; signal <= MaximumSignal; ++signal)
+        for (usize i = 0; i < MaximumSignal / 64; ++i)
         {
-            if (fallback_[signal - 32] && !blocked.contains(signal))
+            const auto eligible = fallback_mask_.words[i] & ~blocked.words[i];
+            if (eligible)
             {
-                fallback = signal;
+                fallback = i * 64 + lowest_bit(eligible) + 1;
                 break;
             }
         }
@@ -202,17 +203,14 @@ public:
         {
             return false;
         }
-        fallback_[signal - 32] = 0;
+        clear_fallback(signal);
         return true;
     }
 
     void discard(u32 signal) noexcept
     {
         queue_.discard(signal);
-        if (signal >= 32 && signal <= MaximumSignal)
-        {
-            fallback_[signal - 32] = 0;
-        }
+        clear_fallback(signal);
     }
 
     [[nodiscard]] sched::SignalMask pending_mask() const
@@ -222,12 +220,9 @@ public:
             return {};
         }
         auto mask = queue_.pending_mask();
-        for (u32 signal = 32; signal <= MaximumSignal; ++signal)
+        for (usize i = 0; i < MaximumSignal / 64; ++i)
         {
-            if (fallback_[signal - 32])
-            {
-                mask.set(signal);
-            }
+            mask.words[i] |= fallback_mask_.words[i];
         }
         return mask;
     }
@@ -244,19 +239,23 @@ public:
         {
             return true;
         }
-        for (const auto& record : fallback_)
-        {
-            if (Queue::relaxed(record) != 0)
-            {
-                return true;
-            }
-        }
-        return false;
+        return Queue::relaxed(fallback_mask_.words[0]) != 0
+               || (MaximumSignal == 128 && Queue::relaxed(fallback_mask_.words[1]) != 0);
     }
 
 private:
+    void clear_fallback(u32 signal)
+    {
+        if (signal >= 32 && signal <= MaximumSignal)
+        {
+            fallback_[signal - 32] = 0;
+            fallback_mask_.set(signal, false);
+        }
+    }
+
     Queue queue_{};
     Identity owner_{};
+    sched::SignalMask fallback_mask_{};
     std::array<u64, MaximumSignal - 31> fallback_{};
     u64 next_fallback_{};
 };

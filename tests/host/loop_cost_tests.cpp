@@ -30,7 +30,7 @@ void return_point(Point);
 
 struct
 {
-    unsigned tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{}, descriptions{};
+    unsigned tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
 } services;
 } // namespace
 
@@ -91,6 +91,8 @@ u64 number{228}; // x86_64 clock_gettime
 void (*post)(){};
 i32 pipe_fd{};
 bool mismatch{};
+uptr mask_how{1}, mask_out{};
+bool bad_return{};
 
 void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
 {
@@ -102,7 +104,7 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
     mock::now += cost;
     if (mock::entry_trap.kind == hw::TrapKind::syscall)
     {
-        CHECK(++calls <= 128);
+        CHECK(++calls <= 256);
         f.pc = site + 2;
         f.registers[14] = number;
         f.registers[9] = number == 35 || number == 99 ? info_address : 1;
@@ -123,8 +125,38 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         }
         if (number == 14)
         {
-            f.registers[11] = 0;
+            f.registers[9] = mask_how;
+            f.registers[11] = mask_out;
             f.registers[5] = 8;
+        }
+        if (number == 62)
+        {
+            const auto& slot = kernel.scheduler().cpu_slot(cpu);
+            if (mock::last_frame.pc == handler)
+            {
+                using Frame = native::X86SignalFrame;
+                CHECK(slot.thread->native_signal_mask.contains(sigchld));
+                CHECK(
+                    mock::last_frame.registers[9] == sigchld
+                    && mock::last_frame.registers[10] == f.sp + Frame::info_offset
+                );
+                CHECK(mock::last_frame.registers[11] == f.sp + 8 && !mock::last_frame.fp_state[160]);
+                auto* bytes = mock::memory.data() + (f.sp - hw::user_begin);
+                u32 sender{};
+                std::memcpy(&sender, bytes + Frame::info_offset + Frame::InfoCodec::pid_offset, sizeof(sender));
+                CHECK(sender == slot.pid);
+                // Edit the saved RAX, or refuse the return through a bad CS.
+                const u64 edited = 0x1234;
+                std::memcpy(bytes + Frame::context_offset + (bad_return ? 144 : 13 * 8), &edited, sizeof(edited));
+                f.sp += 8;
+                f.registers[14] = 15;
+            }
+            else
+            {
+                CHECK(!slot.thread->native_signal_mask.contains(sigchld) && f.fp_state[160] == 0x58);
+                f.registers[9] = slot.pid;
+                f.registers[10] = sigchld;
+            }
         }
         if (number <= 1)
         {
@@ -310,7 +342,7 @@ void ordinary()
         CHECK(native::entry_stacks.accounting().activations == before + 1);
         CHECK(t.user_ns == time + 8 * quantum && !t.syscall_pending);
         CHECK(static_cast<i64>(t.native_frame.registers[14]) == (mismatch ? -11 : n <= 1 ? 1 : 0));
-        CHECK(captures == (n <= 1 || n == 202 ? 1 : 8));
+        CHECK(captures == (n <= 1 || n == 202 || n == 14 ? 1 : 8));
     };
     run(102, "getuid");
     run(202, "futex-wake");
@@ -318,7 +350,9 @@ void ordinary()
     std::memset(mock::memory.data() + info_address - hw::user_begin, 0, sizeof(u32));
     run(202, "futex-mismatch");
     mismatch = false;
+    const auto clocks = mock::clock_reads;
     run(14, "sigprocmask");
+    CHECK(mock::clock_reads - clocks <= 14);
     mock::input_hook = [](uptr, usize) { mock::now += 2'000'000; };
     calls = 0;
     pass();
@@ -354,6 +388,91 @@ void ordinary()
     CHECK(kernel.posix().read(pipe_fd, {&byte, 1}).status().code() == StatusCode::would_block);
     CHECK(kernel.posix().activate(0));
     release(kernel, pid);
+    number = 228;
+}
+
+void mask_changes()
+{
+    const auto pid = create(kernel);
+    auto& p = *kernel.scheduler().find(pid);
+    auto& t = p.leader();
+    action(kernel, pid, handler);
+    number = 14;
+    mask_how = 0;
+    mask_out = info_address + 16;
+    auto* input = mock::memory.data() + (info_address - hw::user_begin);
+    const u64 block = (u64{1} << (sigchld - 1)) | (u64{1} << 8) | (u64{1} << 18);
+    std::memcpy(input, &block, sizeof(block));
+    calls = captures = 0;
+    const auto outputs = mock::outputs;
+    measure("mask-old", 8, true);
+    u64 old{};
+    std::memcpy(&old, input + 16, sizeof(old));
+    CHECK(captures == 1 && mock::outputs - outputs == 8 && old == (u64{1} << (sigchld - 1)));
+    CHECK(t.native_signal_mask.words[0] == old);
+    CHECK(
+        native::private_generate_signal(kernel, p, {{sigchld, 0, 1, 0}, pid, false})
+        == native::JobSignalOutcome::accepted
+    );
+    // The pending signal stays blocked through an unrelated change.
+    const u64 extra = 2;
+    std::memcpy(input, &extra, sizeof(extra));
+    calls = captures = 0;
+    measure("mask-blocked", 8, true);
+    CHECK(captures == 1 && t.native_signal_mask.contains(2));
+    std::memcpy(input, &block, sizeof(block));
+    mask_how = 1;
+    calls = captures = 0;
+    pass();
+    CHECK(calls == 1 && captures == 1 && !t.native_signal_mask.contains(sigchld));
+    mock::entry_trap = {hw::TrapKind::timer};
+    pass();
+    CHECK(mock::last_frame.pc == handler);
+    release(kernel, pid);
+
+    const auto other = create(kernel);
+    auto& thread = kernel.scheduler().find(other)->leader();
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    mask_how = 0;
+    mock::write_forbidden = mask_out;
+    calls = 0;
+    pass();
+    CHECK(calls == 1 && thread.native_signal_mask.contains(sigchld));
+    CHECK(static_cast<i64>(thread.native_frame.registers[14]) == -14);
+    mock::write_forbidden = mask_out = 0;
+    mask_how = 1;
+    release(kernel, other);
+    number = 228;
+}
+
+void self_signals()
+{
+    number = 62;
+    for (bool corrupt : {false, true})
+    {
+        const auto pid = create(kernel);
+        auto& p = *kernel.scheduler().find(pid);
+        auto& t = p.leader();
+        action(kernel, pid, handler, native::X86SignalDelivery::restart);
+        t.native_frame.fp_state[160] = 0x58;
+        bad_return = corrupt;
+        calls = captures = services.signal_scans = 0;
+        const auto before = native::entry_stacks.accounting().activations;
+        const auto outputs = mock::outputs;
+        const auto expected = corrupt ? 2u : 8u;
+        measure(corrupt ? "bad-sigreturn" : "signal-self", expected, true);
+        CHECK(captures == expected && !services.signal_scans && mock::outputs - outputs == expected);
+        CHECK(native::entry_stacks.accounting().activations - before == expected);
+        CHECK(kernel.scheduler().exit_pending(pid) == corrupt);
+        if (!corrupt)
+        {
+            CHECK(!t.syscall_pending && !native::private_signal_maybe_pending(kernel, p, t));
+            CHECK(!t.native_signal_mask.contains(sigchld) && t.native_frame.fp_state[160] == 0x58);
+            CHECK(t.native_frame.registers[14] == 0x1234 && t.native_frame.pc == site + 2);
+        }
+        release(kernel, pid);
+    }
+    bad_return = false;
     number = 228;
 }
 
@@ -603,6 +722,26 @@ void bounds()
     mock::entry_trap = {hw::TrapKind::syscall, 256};
     cost = 0;
     expect_entries(32);
+    number = 39;
+    cost = 1'000;
+    captures = 0;
+    const auto clocks = mock::clock_reads;
+    const auto user = p.leader().user_ns;
+    const auto activations = native::entry_stacks.accounting().activations;
+    expect_entries(256);
+    CHECK(captures == 1 && native::entry_stacks.accounting().activations == activations + 1);
+    CHECK(mock::clock_reads - clocks <= 262 && p.leader().user_ns == user + 256 * cost);
+    std::printf("bounded getpid entries=256 captures=%zu clocks=%zu\n", captures, mock::clock_reads - clocks);
+    post = []
+    {
+        if (calls == 2)
+        {
+            mock::now -= cost + 1;
+        }
+    };
+    expect_entries(2);
+    post = nullptr;
+    number = 228;
     cost = quantum;
     static const auto other = create(kernel);
     CHECK(s.block_process(other));
@@ -1286,6 +1425,8 @@ int main(int argc, char** argv)
     if (direct)
     {
         ordinary();
+        mask_changes();
+        self_signals();
         polling_costs();
         bounds();
         interrupt_return();

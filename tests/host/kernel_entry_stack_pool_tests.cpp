@@ -327,8 +327,9 @@ void guard_failure(bool suffix, unsigned path)
         check(view.ok(), "activate before corruption");
         active = view.value();
     }
-    const usize index = path == 1 ? (suffix ? Pool::canary_bytes + Pool::usable_bytes : Pool::canary_bytes - 1)
-                                  : (suffix ? Pool::canary_bytes + Pool::usable_bytes + 731 : 511);
+    const usize index = path == 1 || path == 3
+                            ? (suffix ? Pool::canary_bytes + Pool::usable_bytes : Pool::canary_bytes - 1)
+                            : (suffix ? Pool::canary_bytes + Pool::usable_bytes + 731 : 511);
     backing[index] ^= std::byte{1};
     if (path == 1)
     {
@@ -397,7 +398,17 @@ void transition_coverage(bool suffix, bool migrate)
     constexpr Owner owner{11, 12};
     check(pool.activate(backing).ok(), "transition arena");
     const auto lease = pool.reserve(owner).value();
+#ifdef OK_HOSTED_LOCK_MODEL
+    const auto scans = Pool::full_checks;
+#endif
     const auto view = pool.activate_entry(lease, owner, 0).value();
+    check(view.entry_top() == view.top() && view.entry_top(), "backend admits canonical bounds");
+    check(
+        pool.can_repeat(lease, owner, 0, view, view.lower(), view.top())
+            && !pool.can_repeat(lease, owner, 0, view, view.top(), view.top())
+            && !pool.can_repeat(lease, owner, 0, view, view.lower(), view.top() - 16),
+        "repeat checks captured SP and cached top together"
+    );
     const auto repeat = [&] { return pool.can_repeat(lease, owner, 0, view); };
     auto stale = lease;
     ++stale.generation;
@@ -414,14 +425,17 @@ void transition_coverage(bool suffix, bool migrate)
         check(!repeat(), "every inner byte vetoes repeat");
         byte ^= std::byte{1};
     }
-    check(pool.suspend_entry(lease, owner, 0, view).ok() && !view.valid(), "dispatch revokes hardware view");
+    check(
+        pool.suspend_entry(lease, owner, 0, view).ok() && !view.valid() && !view.entry_top(),
+        "dispatch revokes hardware view"
+    );
     const auto epoch = pool.inactive_epoch(lease, owner);
     check(epoch && pool.active_on(0) && !pool.release(lease, owner), "dispatch retains stack exclusively");
     check(
         !pool.continue_entry(stale, owner, 0, 0) && !pool.continue_entry(lease, owner, 1, 0),
         "reject foreign continuation"
     );
-    const auto top = pool.lease_top(lease, owner).value();
+    const auto top = reinterpret_cast<uptr>(backing.data()) + Pool::canary_bytes + Pool::usable_bytes;
     auto next = pool.continue_entry(lease, owner, 0, top);
     check(next && !view.valid() && pool.accounting().activations == 1, "one activation, distinct views");
     check(pool.active_epoch(lease, owner, next.value()).value() != epoch.value(), "old epoch stays dead");
@@ -434,13 +448,30 @@ void transition_coverage(bool suffix, bool migrate)
             pool.inactive_epoch(lease, owner).ok() && !pool.inactive_epoch(stale, owner),
             "epoch lookup uses metadata"
         );
-        status(pool.activate_entry(lease, owner, 0).status(), StatusCode::fault, "same CPU rechecks full pages");
+#ifdef OK_ENABLE_TEST_POINTS
+        status(pool.activate_entry(lease, owner, 1).status(), StatusCode::fault, "debug activation checks gaps");
+#else
+        check(pool.activate_entry(lease, owner, 1).ok() && !next.value().valid(), "migration issues a fresh view");
+        check(pool.deactivate_entry(lease, owner, 1).ok(), "migration keeps bounded checks");
+#endif
     }
     else
     {
         backing[suffix ? edge + 32 : edge - 32] ^= std::byte{1};
-        status(pool.deactivate_entry(lease, owner, 0), StatusCode::fault, "deactivation checks full pages");
+#ifdef OK_ENABLE_TEST_POINTS
+        status(pool.deactivate_entry(lease, owner, 0), StatusCode::fault, "debug deactivation checks gaps");
+#else
+        check(pool.deactivate_entry(lease, owner, 0).ok() && !next.value().valid(), "release checks edges");
+#endif
     }
+#ifndef OK_ENABLE_TEST_POINTS
+#ifdef OK_HOSTED_LOCK_MODEL
+    check(Pool::full_checks == scans, "no page scan on activation, repeat, dispatch or deactivation");
+#endif
+    status(pool.release(lease, owner), StatusCode::fault, "retirement checks gaps before reuse");
+#elif defined(OK_HOSTED_LOCK_MODEL)
+    check(Pool::full_checks > scans, "debug checks pages on transitions");
+#endif
     check(pool.accounting().quarantined_slots == 1, "distant corruption quarantined");
 }
 

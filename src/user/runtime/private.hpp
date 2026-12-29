@@ -2302,7 +2302,8 @@ bool private_signal_call(
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
     bool& complete,
-    i64& result
+    i64& result,
+    bool* frame_ready = nullptr
 );
 // Interval timers (timers.cpp). An expiry signal is sent, dropped as ignored
 // or by a departed target, or stays owed to the timer until a later step.
