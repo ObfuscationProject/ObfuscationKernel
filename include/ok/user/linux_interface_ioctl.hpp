@@ -205,22 +205,24 @@ i64 linux_interface_ioctl(
         }
         const i32 length = L::load_int(conf, 0);
         const u64 buffer = L::load_word(conf, L::ifconf_buffer);
-        const auto address = nic.configured() ? nic.ipv4_address() : std::nullopt;
         i32 total = 0;
-        if (address && !buffer)
+        for (const auto& a : nic.addresses4())
         {
-            total = static_cast<i32>(L::ifreq_size);
-        }
-        else if (address && length >= static_cast<i32>(L::ifreq_size))
-        {
-            std::array<u8, L::ifreq_size> entry{};
-            put_name(entry);
-            L::put_ipv4(entry, L::ifreq_union, *address);
-            if (!write(buffer, entry))
+            if (buffer)
             {
-                return efault;
+                if (length < total + static_cast<i32>(L::ifreq_size))
+                {
+                    break;
+                }
+                std::array<u8, L::ifreq_size> entry{};
+                std::copy(a.label.begin(), a.label.end(), entry.begin());
+                L::put_ipv4(entry, L::ifreq_union, a.address);
+                if (buffer > ~u64{0} - static_cast<u64>(total) || !write(buffer + total, entry))
+                {
+                    return efault;
+                }
             }
-            total = static_cast<i32>(L::ifreq_size);
+            total += L::ifreq_size;
         }
         L::store_int(conf, 0, total);
         return write(argument, conf) ? 0 : efault;
@@ -364,12 +366,26 @@ i64 linux_interface_ioctl(
     {
         return einval;
     }
-    if (!nic.configured() || !named(request))
+    const std::string_view label{reinterpret_cast<const char*>(request.data())};
+    if (!nic.configured() || !nic.valid_label(label))
     {
         return enodev;
     }
-    const auto address = nic.ipv4_address();
-    const auto prefix = nic.config().ipv4 ? nic.config().ipv4->prefix : u8{};
+    std::optional<net::wire::Ipv4> address;
+    u8 prefix{};
+    for (const auto& a : nic.addresses4())
+    {
+        if (label == name || nic.label_of(a) == label)
+        {
+            address = a.address;
+            prefix = a.prefix;
+            break;
+        }
+    }
+    if (label != name && !address && operation != Op::set_address)
+    {
+        return enodev;
+    }
     switch (operation)
     {
         case Op::get_flags:
@@ -457,7 +473,7 @@ i64 linux_interface_ioctl(
             // inet_abc_len: 0.0.0.0 removes the address; class D and E are EINVAL.
             if (wanted == net::wire::Ipv4{})
             {
-                return nic.clear_ipv4() ? 0 : einval;
+                return address ? route_error(nic.remove_ipv4(*address, prefix)) : 0;
             }
             if (wanted[0] >= 224)
             {
@@ -468,7 +484,7 @@ i64 linux_interface_ioctl(
                 return 0;
             }
             const u8 classful = wanted[0] < 128 ? 8 : wanted[0] < 192 ? 16 : 24;
-            return nic.set_ipv4(wanted, classful) ? 0 : einval;
+            return route_error(nic.set_ipv4(wanted, classful, ~u32{0}, ~u32{0}, label));
         }
         case Op::set_netmask:
         {
@@ -481,7 +497,7 @@ i64 linux_interface_ioctl(
             {
                 return einval;
             }
-            return nic.set_ipv4(*address, *length) ? 0 : einval;
+            return route_error(nic.set_ipv4(*address, *length, ~u32{0}, ~u32{0}, label));
         }
         default:
             return eopnotsupp;

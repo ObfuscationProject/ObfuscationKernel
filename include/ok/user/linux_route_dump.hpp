@@ -328,6 +328,20 @@ struct RouteReply
                         {
                             attribute(5, *r.gateway);
                         }
+                        if constexpr (sizeof(r.prefix) == 4)
+                        {
+                            if (r.origin == net::RouteOrigin::connected)
+                            {
+                                for (const auto& a : nic.addresses4())
+                                {
+                                    if (!a.secondary && a.covers(r.prefix, r.length))
+                                    {
+                                        attribute(7, a.address);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         std::array<u8, 4> word{};
                         L::store(word, 0, 4, nic.index);
                         attribute(4, word);
@@ -350,6 +364,31 @@ struct RouteReply
             {
                 dump(nic.routes6(), 10);
             }
+        }
+        else if (request.type == 34)
+        {
+            const auto rule = [&](u8 family, u8 table, u32 priority)
+            {
+                if (request.family && request.family != family)
+                {
+                    return;
+                }
+                begin(32, request.sequence, 12);
+                bytes[start + 16] = family;
+                bytes[start + 20] = table;
+                bytes[start + 23] = 1; // FR_ACT_TO_TBL
+                std::array<u8, 4> word{};
+                L::store_int(word, 0, priority);
+                attribute(6, word);
+                L::store_int(word, 0, table);
+                attribute(15, word);
+                finish();
+            };
+            rule(2, 255, 0);
+            rule(2, 254, 32766);
+            rule(2, 253, 32767);
+            rule(10, 255, 0);
+            rule(10, 254, 32766);
         }
         else if (request.type == 30)
         {
@@ -429,16 +468,16 @@ struct RouteReply
         {
             if (!request.family || request.family == 2)
             {
-                if (nic.configured() && nic.config().ipv4)
+                for (const auto& v4 : nic.addresses4())
                 {
-                    const auto& v4 = *nic.config().ipv4;
                     address(nic.index, v4.prefix, v4.address, 0);
-                    bytes[start + 18] = (nic.valid4() == ~u64{0} ? 128 : 0) | (nic.preferred4() <= nic.now() ? 32 : 0);
+                    bytes[start + 18] = (v4.valid_until == ~u64{0} ? 128 : 0)
+                                        | (v4.preferred_until <= nic.now() ? 32 : 0) | v4.secondary;
                     std::array<u8, 16> cache{};
-                    L::store(cache, 0, 4, seconds(nic.preferred4()));
-                    L::store(cache, 4, 4, seconds(nic.valid4()));
+                    L::store(cache, 0, 4, seconds(v4.preferred_until));
+                    L::store(cache, 4, 4, seconds(v4.valid_until));
                     attribute(6, cache);
-                    attribute(3, ethernet);
+                    attribute(3, std::span{v4.label}.first(nic.label_of(v4).size() + 1));
                     if (v4.prefix < 31)
                     {
                         auto broadcast = v4.address;
@@ -456,7 +495,11 @@ struct RouteReply
             }
             if (nic.configured() && nic.config().ipv6 && (!request.family || request.family == 10))
             {
-                static_assert(net::EthernetInterface::max_ipv6_addresses * 72 + 128 <= 16 * 92 + 20);
+                static_assert(
+                    net::EthernetInterface::max_ipv6_addresses * 72 + net::EthernetInterface::max_ipv4_addresses * 88
+                        + 52
+                    <= 16 * (92 + 60)
+                );
                 nic.each_ipv6(
                     [&](const auto& v6)
                     {
@@ -519,7 +562,8 @@ struct RouteNotifications
     static void sample(Image& image, const net::EthernetInterface& nic, u64 epoch)
     {
         static_assert(
-            2 * 84 + 128 + net::EthernetInterface::max_ipv6_addresses * 72 + 16 * (92 + 60)
+            2 * 84 + 52 + net::EthernetInterface::max_ipv4_addresses * 88
+                + net::EthernetInterface::max_ipv6_addresses * 72 + 16 * (92 + 60)
             <= sched::FilePages::page_size
         );
         image.size = 0;
@@ -823,14 +867,36 @@ i64 route_option(sched::RouteDump& socket, bool set, const std::array<u64, 6>& a
     using Timeout = native::TcpTimeout<P>;
     using L = lu::InterfaceIoctlLayout<P>;
     constexpr usize index = static_cast<usize>(P);
-    if (a[1] != lu::tcp_sol_socket[index])
+    const u32 option = a[2];
+    const bool netlink = a[1] == 270;
+    const bool membership = netlink && (option == 1 || option == 2);
+    bool* toggle = nullptr;
+    if (netlink)
+    {
+        if (option == 10)
+        {
+            toggle = &socket.cap_ack;
+        }
+        if (option == 11)
+        {
+            toggle = &socket.ext_ack;
+        }
+        if (option == 12)
+        {
+            toggle = &socket.strict_check;
+        }
+        if (!toggle && !(membership && set))
+        {
+            return -static_cast<i64>(lu::tcp_errno_enoprotoopt[index]);
+        }
+    }
+    else if (a[1] != lu::tcp_sol_socket[index])
     {
         return -92;
     }
-    const u32 option = a[2];
     const bool send = option == lu::tcp_so_sndbuf[index];
-    const bool time = Timeout::receive(option);
-    if (!time && !send && option != lu::tcp_so_rcvbuf[index])
+    const bool time = !netlink && Timeout::receive(option);
+    if (!netlink && !time && !send && option != lu::tcp_so_rcvbuf[index])
     {
         return -92;
     }
@@ -848,7 +914,32 @@ i64 route_option(sched::RouteDump& socket, bool set, const std::array<u64, 6>& a
         {
             return -14;
         }
-        if (time)
+        if (membership)
+        {
+            const auto group = L::load_int(value, 0);
+            if (group < 1 || group > 32)
+            {
+                return -22;
+            }
+            const u32 mask = 1u << (group - 1);
+            if (!(socket.supported_groups & mask))
+            {
+                return RouteChangeRequest<P>::unsupported;
+            }
+            if (option == 1)
+            {
+                socket.groups |= mask;
+            }
+            else
+            {
+                socket.groups &= ~mask;
+            }
+        }
+        else if (toggle)
+        {
+            *toggle = L::load_int(value, 0) != 0;
+        }
+        else if (time)
         {
             auto result = Timeout::decode(std::as_bytes(value));
             if (!result)
@@ -880,7 +971,7 @@ i64 route_option(sched::RouteDump& socket, bool set, const std::array<u64, 6>& a
     }
     else
     {
-        L::store_int(value, 0, limit);
+        L::store_int(value, 0, toggle ? *toggle : limit);
     }
     const usize count = std::min<usize>(size, capacity);
     L::store_int(length, 0, count);
@@ -966,7 +1057,13 @@ i64 route_transfer(
         {
             return -105;
         }
-        sched::RouteDump request{.port = port, .buffer = pending.buffer};
+        sched::RouteDump request{
+            .port = port,
+            .buffer = pending.buffer,
+            .cap_ack = pending.cap_ack,
+            .ext_ack = pending.ext_ack,
+            .strict_check = pending.strict_check
+        };
         u32 single_link{};
         const auto result = RouteChangeRequest<P>::send(
             request,
@@ -1151,10 +1248,12 @@ i64 route_dump(
             [&](auto&& visitor) { scheduler.visit_route_sockets(visitor); }
         );
     };
-    if (call == Call::bind || call == Call::connect || call == Call::getsockname || call == Call::getpeername)
+    const bool option = call == Call::getsockopt || call == Call::setsockopt;
+    if (option || call == Call::bind || call == Call::connect || call == Call::getsockname || call == Call::getpeername)
     {
         const auto before = socket.groups;
-        const auto result = route_name<P>(socket, call, a, read, write, bind);
+        const auto result = option ? route_option<P>(socket, call == Call::setsockopt, a, read, write)
+                                   : route_name<P>(socket, call, a, read, write, bind);
         RouteNotifications<P>::subscription(
             scheduler.route_monitor(),
             kernel.network_interface(),
@@ -1162,10 +1261,6 @@ i64 route_dump(
             socket.groups
         );
         return result;
-    }
-    if (call == Call::getsockopt || call == Call::setsockopt)
-    {
-        return route_option<P>(socket, call == Call::setsockopt, a, read, write);
     }
     if (!route_data_call(call))
     {

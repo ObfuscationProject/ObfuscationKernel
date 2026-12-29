@@ -428,7 +428,23 @@ void exercise()
     reset();
     begin(20, add, 2, 24);
     attr(2, net::wire::Ipv4{192, 0, 2, 9});
-    check(-28);
+    constexpr std::array<u8, 7> label{'e', 't', 'h', '0', ':', '1', 0};
+    attr(3, label);
+    check(0);
+    check(-17);
+    assert(nic.addresses4().size() == 2 && nic.addresses4()[1].secondary && nic.routes4().size() == 2);
+    lb::RouteReply<P> aliases;
+    aliases.encode({.type = 22, .family = 2}, nic);
+    const usize second = L::load(aliases.bytes, 0, 4);
+    assert(
+        aliases.bytes[second + 18] == 129 && std::equal(label.begin(), label.end(), aliases.bytes.begin() + second + 64)
+    );
+    reset();
+    begin(21, 5, 2, 24);
+    attr(2, net::wire::Ipv4{192, 0, 2, 9});
+    attr(3, label);
+    check(0);
+    assert(nic.local(v4) && nic.config().ipv4->gateway == router);
     reset();
     begin(24, 0x505, 2, 0);
     attr(5, net::wire::Ipv4{192, 0, 2, 9});
@@ -570,6 +586,22 @@ void exercise()
     }
     check(mips ? -132 : -105);
     assert(nic.routes6().size() == 16);
+    reset();
+    socket.cap_ack = socket.ext_ack = socket.strict_check = true;
+    begin(22, 0x301, 2, 1);
+    assert(send() == 24 && !socket.type && L::load_int(page, 16) == -22);
+    assert(L::load16(page, 6) == 0x300 && L::load16(page, 38) == 1 && L::load16(page, 36) > 5);
+    assert(std::equal(input.begin(), input.begin() + 16, page.begin() + 20));
+    reset();
+    // The request starts at the beginning of the same scratch page.
+    cursor = input.size();
+    L::store_int(input, 0, cursor);
+    L::store16(input, 4, 21);
+    L::store16(input, 6, 1);
+    L::store_int(input, 8, 924);
+    assert(send() == static_cast<i64>(cursor) && L::load_int(page, 8) == 924 && L::load_int(page, 16) < 0);
+    assert(std::equal(input.begin(), input.begin() + 16, page.begin() + 20));
+    socket.cap_ack = socket.ext_ack = socket.strict_check = false;
     reset();
     begin(22, 0x301, 10, 0);
     assert(send() == 24 && socket.type == 22 && socket.sequence == 123);

@@ -663,8 +663,8 @@ Result<IpAddress> NativeUdpService::local_source(const IpAddress& address, const
             }
             return address;
         }
-        const auto current = interface_->ipv4_address();
-        return IpAddress{current ? *current : wire::Ipv4{}};
+        const auto current = interface_->source(destination.ipv4());
+        return IpAddress{current ? current.value() : wire::Ipv4{}};
     }
     if (!address.unspecified())
     {

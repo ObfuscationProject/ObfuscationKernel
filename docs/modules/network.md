@@ -31,9 +31,8 @@ Layers:
   Down drops queued controls, held packets and tentative probes.
   DAD restarts on up. An address that failed DAD cannot
   receive unicast traffic.
-  Its IPv4 address, prefix, routes and administrative state change at run
-  time (Linux devinet/FIB semantics, one address); the Linux interface and
-  routing ioctls on a socket (`ok/user/linux_interface_ioctl.hpp`:
+  Its IPv4 addresses, prefixes, routes and administrative state change at run
+  time. The Linux interface and routing ioctls on a socket (`ok/user/linux_interface_ioctl.hpp`:
   `SIOCGIFCONF`, `SIOCG/SIFFLAGS`, `SIOCG/SIFADDR`, `SIOCG/SIFNETMASK`,
   `SIOCGIFHWADDR`, `SIOCGIFINDEX`, `SIOCADDRT`/`SIOCDELRT`) reach it, changes
   for euid 0 only. AF_INET6 UDP and TCP sockets select `in6_ifreq` for
@@ -440,6 +439,28 @@ entry after failed probes prunes learned gateways and restarts router
 solicitation. An accepted advertisement clearing the neighbour's router
 flag removes its gateway routes.
 
+## IPv4 addresses
+
+eth0 holds up to five IPv4 addresses, each with its own prefix, preferred
+and valid deadlines and a label of up to 15 bytes. Use eth0 or an alias
+such as eth0:1. The first address on a subnet is primary. Further addresses
+on the same network with the same prefix length share its connected route
+and carry IFA_F_SECONDARY. Deletion or expiry promotes the oldest remaining
+member of that subnet, equivalent to
+[Linux promote_secondaries enabled](https://docs.kernel.org/networking/ip-sysctl.html).
+Removing the last member removes its connected route. Losing the last
+IPv4 address flushes IPv4 routes. Administrative up restores one connected
+route per subnet.
+
+SIOCGIFCONF sizes and copies complete eth0 entries in insertion order.
+Address and netmask ioctls on eth0 select the first entry. An alias
+selects the entry with that label. Setting an alias address to zero
+removes it. The configuration view still reports the first address.
+ARP replies and unicast delivery recognize every local address.
+Unbound UDP and TCP use the longest matching next-hop subnet, preferring
+a non-deprecated address and then its primary. An explicit bind keeps its
+address across changes. IP_PKTINFO reports the addressed local alias.
+
 ## IPv4 datagrams and lease checks
 
 Only the interface admits fragments. It checks each header and destination
@@ -596,6 +617,22 @@ holes for retransmission before the timeout. Only cumulative ACKs release
 send bytes. Timeout or entry to persist clears the reports. Without SACK,
 three duplicate ACKs and NewReno partial ACKs drive fast recovery.
 
+A fast retransmission of the oldest outstanding byte restarts the RTO on
+submission. Retransmitting later holes leaves that deadline unchanged.
+An ACK covering the old recovery point permits recovery of a new flight.
+On the second consecutive data timeout, a large segment gets a smaller
+retry to handle missing ICMP MTU feedback. Submission limits the rest of
+that connection to a 576-byte IPv4 or 1280-byte IPv6 packet including
+options. This heuristic can reduce throughput after congestion loss.
+There is no upward probing. Carrier loss suppresses device transmit credit
+until the next positive carrier sample. The normal route retry budget
+applies when an address disappears. User timeouts still run.
+
+Synchronized connections check the reset sequence itself, independent of
+payload length. A nonexact in-window reset elicits a rate-limited challenge
+ACK under [RFC 5961](https://www.rfc-editor.org/rfc/rfc5961#section-3.2).
+TIME-WAIT ignores resets and keeps Ethernet tuples for two MSLs.
+
 TCP retains the RFC 6298 RTT estimator and Karn's retransmission rule.
 It does not negotiate timestamps or provide PAWS. At 100 Mbit/s even
 a continuous payload takes over 343 seconds to reuse sequence numbers,
@@ -650,7 +687,7 @@ port ID and request sequence in their netlink headers.
 | sendto, recvfrom, sendmsg, recvmsg, read, write, readv, writev | Up to eight vectors per message. PEEK preserves the datagram. TRUNC returns its full length. recvmsg sets MSG_TRUNC on short copies. |
 | sendmmsg, recvmmsg | One datagram per message, per-message lengths, partial batch counts and receive timeout. |
 | poll, select, epoll | Writable, readable with queued data. Empty nonblocking receives and DONTWAIT return EAGAIN. |
-| setsockopt, getsockopt | SO_SNDBUF and SO_RCVBUF double and clamp the requested byte count. SO_RCVTIMEO supports legacy and time64 layouts. NETLINK_CAP_ACK, NETLINK_EXT_ACK and NETLINK_GET_STRICT_CHK return ENOPROTOOPT. |
+| setsockopt, getsockopt | SO_SNDBUF and SO_RCVBUF double and clamp the requested byte count. SO_RCVTIMEO supports legacy and time64 layouts. SOL_NETLINK accepts integer NETLINK_CAP_ACK, NETLINK_EXT_ACK and NETLINK_GET_STRICT_CHK. ADD_MEMBERSHIP and DROP_MEMBERSHIP are set-only. |
 
 Dumps snapshot the interface during send. Receives return one datagram
 at a time with whole aligned records through NLMSG_DONE. Link records
@@ -663,37 +700,46 @@ musl also recognize these links.
 
 | Direct NETLINK_ROUTE request | Support on eth0 |
 | --- | --- |
-| RTM_NEWADDR, RTM_DELADDR | IPv4 or IPv6, IFA_LOCAL and/or IFA_ADDRESS, matching eth0 label, derived IPv4 broadcast, IFA_CACHEINFO, IFA_FLAGS including IPv6 NODAD and NOPREFIXROUTE |
+| RTM_NEWADDR, RTM_DELADDR | IPv4 or IPv6, IFA_LOCAL and/or IFA_ADDRESS, eth0 or IPv4 alias label, derived IPv4 broadcast, IFA_CACHEINFO, IFA_FLAGS including IPv6 NODAD and NOPREFIXROUTE |
 | RTM_NEWROUTE, RTM_DELROUTE | Main unicast table, RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PRIORITY, RTA_TABLE. Replace selects a configured prefix and metric |
 | RTM_GETLINK | Dump or single lookup by index or IFLA_IFNAME. Includes MTU and accepts the VF and skip-stats hints. |
 | RTM_NEWLINK, RTM_SETLINK | Change IFF_UP by Ethernet index only |
+| RTM_NEWNEIGH, RTM_DELNEIGH | IPv4 or IPv6 NDA_DST on eth0. Installation requires a unicast NDA_LLADDR and permanent, reachable or stale state. |
 | RTM_GETNEIGH | IPv4 ARP and IPv6 neighbour snapshots including NUD state, router bit and resolved MAC |
 | RTM_GETADDR | Both families, remaining lifetimes, permanent, temporary, deprecated, tentative and DAD failure flags |
-| RTM_GETROUTE | Both families, output index, gateway, protocol, metric and finite lifetimes |
+| RTM_GETRULE | Fixed lookup rules for local and main, plus IPv4 default. No policy changes. |
+| RTM_GETROUTE | Dumps of both families with output index, gateway, protocol, metric and finite lifetimes. Single host queries return the resolved output index, destination, preferred source and optional gateway. |
 
 The sender needs effective UID 0 for changes. REQUEST is required.
 CREATE, EXCL and REPLACE select route creation, duplicate rejection and
 replacement. Address creation accepts a missing CREATE as Linux does.
-An existing manual address can have its lifetimes replaced. The single
-IPv4 slot refuses a second address with ENOSPC. Full IPv6 address or
-route tables return ENOBUFS.
+An existing manual address can have its lifetimes replaced. Full address
+or route tables return ENOBUFS. Single route queries accept an optional
+local source, output device and UID. UID has no effect on lookup.
+Strict checking requires full headers on link, address, route, rule and
+neighbour dumps and rejects unsupported header fields.
 
 One scratch page holds a request of at most 4096 bytes. The receive
 queue holds at most 16 pages, with up to 4080 data bytes per page.
-Each aligned mutation plus 20 bytes of possible reply overhead must
-fit together with the rest of its batch on one receive page. Full
+The maximum replies for a mutation batch must fit a receive page.
+Each uncapped error reserves the aligned request plus 20 bytes. CAP_ACK
+limits the echoed request to its header. EXT_ACK reserves up to another
+32 bytes for an aligned NLMSGERR_ATTR_MSG on error. Replies must also
+leave space for unread requests on the scratch page. Full
 queues return ENOBUFS before applying the batch. A malformed outer length
 fails the send. An invalid attribute stops the batch before any change.
 After validation, operations run in order with independent results.
 Errors queue NLMSG_ERROR with the signed target errno and original
-request. ACK requests also queue a capped success with the original
+request subject to [netlink ACK options](https://man7.org/linux/man-pages/man7/netlink.7.html).
+ACK requests also queue a capped success with the original
 header. Receive with PEEK to keep the batch or TRUNC to learn its size.
 
 Bind with a mask of RTMGRP_LINK (1), RTMGRP_IPV4_IFADDR (16),
 RTMGRP_IPV4_ROUTE (64), RTMGRP_IPV6_IFADDR (256) and
 RTMGRP_IPV6_ROUTE (1024). Bind again to change the mask. Unrelated
-group bits and multicast destinations return EOPNOTSUPP. There is
-no NETLINK_ADD_MEMBERSHIP option.
+group bits and multicast destinations return EOPNOTSUPP.
+NETLINK_ADD_MEMBERSHIP and NETLINK_DROP_MEMBERSHIP take the one-based
+group number (1, 5, 7, 9 or 11). Changes affect the shared description.
 
 Notifications use kernel port and sequence zero, with the group mask
 in the source sockaddr_nl. Each successful mutation, interface ioctl,

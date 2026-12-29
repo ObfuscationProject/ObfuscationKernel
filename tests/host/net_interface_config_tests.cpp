@@ -2,6 +2,9 @@
 // DHCP client needs (broadcast with SO_BROADCAST, the 0.0.0.0 source, limited
 // broadcast receive on an unconfigured link, privileged ports left to the
 // system call layer). Model only: no NIC, guest or system call executes here.
+#include <ok/abi/linux_udp_control.hpp>
+#include <ok/abi/linux_unix_rights.hpp>
+#include <ok/net/native_tcp_stream.hpp>
 #include <ok/net/native_udp.hpp>
 
 #include <cstdio>
@@ -255,6 +258,113 @@ void runtime_configuration()
     CHECK(!idle.up() && !idle.broadcast(limited));
 }
 
+void multi_address()
+{
+    Unconfigured f;
+    auto& nic = f.nic;
+    const wire::Ipv4 alias{192, 0, 2, 51}, other{198, 51, 100, 5}, gateway{198, 51, 100, 1}, remote{203, 0, 113, 1};
+    CHECK(nic.add_ipv4(lease, 24, {.valid = 4, .preferred = 2}));
+    CHECK(nic.add_ipv4(alias, 24, {}, "eth0:1"));
+    CHECK(nic.add_ipv4(other, 24) && nic.routes4().size() == 2);
+    CHECK(nic.add_route4({}, 0, gateway, 10) && nic.source(remote).value() == other);
+    CHECK(nic.source(server).value() == lease && nic.broadcast({198, 51, 100, 255}));
+    std::array<std::byte, 1514> frame{};
+    net::NativeTcpStreamService tcp{net::tcp::TableIdentity{27}};
+    for (auto ip : {lease, alias, other})
+    {
+        const auto peer = ip == other ? gateway : server;
+        auto n = wire::build_arp(std::span{frame}.subspan(14), 1, server_mac, peer, {}, ip);
+        CHECK(n && wire::build_ethernet(frame, wire::broadcast_mac, server_mac, wire::ethertype_arp, n.value()));
+        CHECK(nic.receive(frame, 1100).family == net::Delivery::control && nic.control());
+        auto arp = wire::arp(nic.control()->subspan(14));
+        CHECK(arp && arp.value().operation == 2 && arp.value().sender_ip == ip);
+        nic.pop_control();
+        auto listener = tcp.open();
+        CHECK(
+            f.udp.local_address(IpAddress{ip}) && listener && tcp.bind(listener.value(), {ip, 5000})
+            && tcp.listen(listener.value(), 1)
+        );
+        auto h = f.udp.open();
+        CHECK(h && f.udp.bind(h.value(), IpAddress{ip}, 5000));
+        auto incoming = frame4(self_mac, peer, ip, 9000, 5000);
+        auto received = nic.receive(incoming, 1100);
+        CHECK(received.family == net::Delivery::ipv4 && f.udp.deliver(received.packet));
+        CHECK(f.udp.peek(h.value()));
+        using Control = abi::linux_user::UdpControl<abi::linux_user::Profile::x86_64>;
+        Control info{};
+        info.packet(128, {.packet_info = true}, &nic, IpAddress{ip}, 64);
+        CHECK(std::equal(ip.begin(), ip.end(), info.bytes.begin() + Control::header + 4));
+        auto built = f.udp.build_datagram(h.value(), IpAddress{peer}, 9000, payload, frame);
+        CHECK(built && built.value() && sent(frame).source == ip);
+    }
+    auto wildcard = f.udp.open();
+    CHECK(wildcard && f.udp.build_datagram(wildcard.value(), IpAddress{remote}, 9000, payload, frame));
+    CHECK(sent(frame).source == other);
+    CHECK(nic.set_up(false) && nic.set_up(true) && nic.routes4().size() == 2);
+    CHECK(nic.tick(3000) && nic.local(lease) && nic.source(server).value() == alias);
+    // Both sources are waiting on the same unresolved neighbour.
+    const wire::Ipv4 pending{192, 0, 2, 101};
+    for (auto ip : {lease, alias})
+    {
+        auto built = wire::build_udp(std::span{frame}.subspan(14), ip, pending, 5000, 9000, 1, 64, payload);
+        CHECK(built && nic.output(frame, built.value()).value() == 0);
+    }
+    CHECK(nic.arp().pending() == 2);
+    CHECK(nic.tick(5000) && !nic.local(lease) && nic.local(alias) && !nic.addresses4()[0].secondary);
+    CHECK(nic.arp().pending() == 1);
+    CHECK(nic.change_neighbour(pending, server_mac, net::NeighbourState::permanent, false, true, true));
+    CHECK(nic.flush([&](wire::Bytes packet) { return sent(packet).source == alias; }) == 1);
+    CHECK(nic.routable(server) && nic.remove_ipv4(alias, 24) && !nic.routable(server) && nic.routable(gateway));
+    for (u8 i = 6; i < 10; ++i)
+    {
+        CHECK(nic.add_ipv4({198, 51, 100, i}, 24));
+    }
+    CHECK(!nic.add_ipv4(lease, 24) && nic.routes4().size() == 1 && nic.local(other));
+}
+
+// Exercise the same prepare / output / completion boundary as Ethernet TCP.
+void address_return()
+{
+    net::EthernetInterface nic;
+    const wire::Ipv4 alias{192, 0, 2, 51};
+    CHECK(nic.configure({self_mac, 1500, net::Ipv4Configuration{lease, 24, server, server_mac}, false}));
+    CHECK(nic.add_ipv4(alias, 24, {}, "eth0:1"));
+    net::tcp::Connection<> c;
+    CHECK(c.active_open({alias, 5000}, {server, 9000}, 100, 0));
+    std::array<std::byte, 1514> frame{};
+    auto send = [&](u64 now, bool accepted)
+    {
+        auto packet = c.prepare(std::span{frame}.subspan(14), now);
+        CHECK(packet && packet.value());
+        auto framed = nic.output(frame, packet.value()->length, true);
+        CHECK(bool(framed) == accepted);
+        CHECK(c.complete_transmit(packet.value()->token, accepted, now, !accepted));
+        auto ip = wire::ipv4(std::span{frame}.subspan(14));
+        CHECK(ip && ip.value().source == alias);
+        return wire::tcp(ip.value()).value().fields.sequence;
+    };
+    CHECK(send(0, true) == 100);
+    auto synack = wire::build_tcp(
+        frame,
+        server,
+        alias,
+        1,
+        64,
+        {9000, 5000, 200, 101, wire::tcp_syn | wire::tcp_ack, 4000},
+        {},
+        {}
+    );
+    CHECK(synack && c.receive(std::span{frame}.first(synack.value()), 1));
+    CHECK(send(1, true) == 101 && c.write(payload));
+    CHECK(nic.remove_ipv4(alias, 24) && send(2, false) == 101);
+    CHECK(!c.snapshot().flight && !c.snapshot().retransmissions);
+    CHECK(nic.add_ipv4(alias, 24) && send(3, true) == 101);
+    nic.set_carrier(false, 4);
+    CHECK(!nic.running() && nic.local(alias) && c.tick(2000) && !c.snapshot().retransmissions);
+    nic.set_carrier(true, 2001);
+    CHECK(nic.running() && send(2001, true) == 101 && c.snapshot().retransmissions == 1);
+}
+
 // The boot configuration (static images) and runtime changes agree.
 void static_configuration()
 {
@@ -296,5 +406,7 @@ int main()
     dhcp_transport();
     runtime_configuration();
     static_configuration();
+    multi_address();
+    address_return();
     std::printf("PASS net interface configuration scope=model checks=%zu\n", checks);
 }
