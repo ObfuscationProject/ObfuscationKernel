@@ -367,11 +367,16 @@ Status IsoFileSystem::system_use(Bytes area, Extensions& info) const
                         continue;
                     }
                     EpochTimestamp t;
-                    if (times.size() < width || !timestamp(times.first(width), t))
+                    if (times.size() < width)
                     {
                         return invalid();
                     }
+                    const bool known = timestamp(times.first(width), t);
                     times = times.subspan(width);
+                    if (!known)
+                    {
+                        continue; // Zero bytes mean "not specified" (ECMA-119 9.1.5).
+                    }
                     if (bit == 2)
                     {
                         info.times.modification = t;
@@ -606,11 +611,10 @@ Status IsoFileSystem::scan(IsoNode& directory)
                 m.attributes.mark(Attribute::blocks512);
                 if (!m.attributes.has(Attribute::modification_time))
                 {
-                    if (!timestamp(b.subspan(18, 7), m.attributes.modification))
+                    if (timestamp(b.subspan(18, 7), m.attributes.modification))
                     {
-                        return invalid();
+                        m.attributes.mark(Attribute::modification_time);
                     }
-                    m.attributes.mark(Attribute::modification_time);
                 }
                 if (special)
                 {

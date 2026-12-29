@@ -426,7 +426,7 @@ void damage()
         }
         reject(disk);
     }
-    for (int kind = 0; kind < 7; ++kind)
+    for (int kind = 0; kind < 6; ++kind)
     {
         auto disk = fat32();
         if (kind == 0)
@@ -456,14 +456,138 @@ void damage()
             disk[162][43] = B{16};
             put(disk[162], 58, 2, 2);
         }
-        if (kind == 6)
-        {
-            raw(disk[162], 32, "DATE       ");
-            disk[162][43] = B{32};
-            put(disk[162], 56, 0x1ff, 2);
-        }
         reject(disk);
     }
+}
+
+// Entries that other systems leave behind must not cost the user the volume.
+void tolerated()
+{
+    auto disk = fat32();
+    raw(disk[162], 32, "DATE       ");
+    disk[162][43] = B{32};
+    put(disk[162], 56, 0x1ff, 2);
+    // A long-name part whose short entry was deleted by a tool without long names.
+    disk[162][64] = B{0x41};
+    disk[162][65] = B{'l'};
+    disk[162][75] = B{15};
+    disk[162][96] = B{0xe5};
+    raw(disk[162], 128, "AFTER      ");
+    disk[162][139] = B{32};
+    auto fs = std::make_unique<FatFileSystem>();
+    CHECK(fs->mount(disk));
+    auto* file = fs->root()->lookup("DATE");
+    CHECK(file && !file->metadata().attributes.has(Attribute::modification_time) && fs->root()->lookup("AFTER"));
+    CHECK(fs->root()->list().value().count == 2);
+}
+
+bool bad_clock(EpochTimestamp& now)
+{
+    now = {.seconds = 5, .nanoseconds = 7};
+    return true;
+}
+
+// Running out of space is an ordinary answer: nothing leaks and the volume stays usable.
+void full(bool ex, bool counted)
+{
+    auto disk = ex ? exfat() : fat32();
+    auto fs = std::make_unique<FatFileSystem>();
+    CHECK(fs->mount(disk, true, {.clock = counted ? bad_clock : nullptr}));
+    auto* root = fs->root();
+    CHECK(root->create("keep", NodeType::regular) && root->create("big", NodeType::regular));
+    auto *keep = root->lookup("keep"), *big = root->lookup("big");
+    const auto cluster = root->metadata().block_size;
+    Data block(cluster, B{7}), many(cluster * 3, B{8});
+    CHECK(keep->write(0, block) && big->write(0, block));
+    u64 free = 0;
+    if (counted)
+    {
+        free = root->filesystem_statistics().value().free_blocks;
+    }
+    u64 clusters = 1;
+    while (true)
+    {
+        const auto status = big->write64(clusters * cluster, many);
+        if (!status)
+        {
+            CHECK(status.code() == StatusCode::no_space);
+            break;
+        }
+        clusters += 3;
+    }
+    CHECK(big->size64().value() == clusters * cluster && big->read(0, 1).value().data[0] == B{7});
+    const auto left = root->filesystem_statistics().value().free_blocks;
+    CHECK(left < 3 && (!counted || left == free - (clusters - 1)));
+    CHECK(big->truncate64((clusters + left + 1) * cluster).code() == StatusCode::no_space);
+    if (left)
+    {
+        CHECK(big->truncate64((clusters + left) * cluster));
+    }
+    CHECK(!root->filesystem_statistics().value().free_blocks && fs->sync());
+    // On a clean and full volume, neither a directory nor a longer parent fits.
+    CHECK(root->create_child("sub", {NodeType::directory, 0755, 0, 0}).status().code() == StatusCode::no_space);
+    CHECK(!root->filesystem_statistics().value().read_only && keep->read(0, 1).value().data[0] == B{7});
+    usize names = 0;
+    for (;; ++names)
+    {
+        const auto status = root->create("name" + std::to_string(names), NodeType::regular);
+        if (!status)
+        {
+            CHECK(status.code() == StatusCode::no_space);
+            break;
+        }
+    }
+    CHECK(keep->read(0, 1).value().data[0] == B{7} && fs->sync());
+    // One free cluster serves the directory or its longer parent, not both.
+    CHECK(big->truncate64((clusters + left - 1) * cluster));
+    CHECK(root->create("sub", NodeType::directory).code() == StatusCode::no_space);
+    CHECK(root->filesystem_statistics().value().free_blocks == 1);
+    while (names)
+    {
+        CHECK(root->remove("name" + std::to_string(--names), false));
+    }
+    CHECK(root->remove("big", false) && fs->sync());
+    const auto released = root->filesystem_statistics().value().free_blocks;
+    fs = std::make_unique<FatFileSystem>();
+    CHECK(fs->mount(disk) && fs->root()->filesystem_statistics().value().free_blocks == released);
+    CHECK(!fs->root()->filesystem_statistics().value().read_only && fs->root()->create("sub", NodeType::directory));
+    CHECK(fs->root()->lookup("keep")->read(0, 1).value().data[0] == B{7});
+}
+
+// Alternating files split every cluster into a run of its own until the run table is full.
+void fragmented()
+{
+    auto disk = fat32();
+    auto fs = std::make_unique<FatFileSystem>();
+    CHECK(fs->mount(disk));
+    auto* root = fs->root();
+    CHECK(root->create("a", NodeType::regular) && root->create("b", NodeType::regular));
+    Node* files[]{root->lookup("a"), root->lookup("b")};
+    const auto free = root->filesystem_statistics().value().free_blocks;
+    Data block(4096, B{9});
+    usize sizes[2]{}, turn = 0;
+    while (true)
+    {
+        const auto status = files[turn]->write(sizes[turn], block);
+        if (!status)
+        {
+            CHECK(status.code() == StatusCode::overflow);
+            break;
+        }
+        sizes[turn] += block.size();
+        turn ^= 1;
+    }
+    CHECK(files[turn]->size64().value() == sizes[turn] && files[turn]->read(0, 1).value().data[0] == B{9});
+    CHECK(root->filesystem_statistics().value().free_blocks == free - (sizes[0] + sizes[1]) / 4096);
+    // One file's holes take every run again; the free tail then needs one too many.
+    CHECK(root->remove(turn ? "b" : "a", false) && root->create("c", NodeType::regular));
+    auto* wide = root->lookup("c");
+    const auto left = root->filesystem_statistics().value().free_blocks;
+    CHECK(wide->truncate64(sizes[turn] + 2 * 4096).code() == StatusCode::overflow);
+    CHECK(!wide->size64().value() && root->filesystem_statistics().value().free_blocks == left);
+    CHECK(files[turn ^ 1]->read(0, 1).value().data[0] == B{9});
+    CHECK(root->remove("c", false) && root->remove(turn ? "a" : "b", false) && fs->sync());
+    CHECK(root->filesystem_statistics().value().free_blocks == free);
 }
 
 void roundtrip(bool ex)
@@ -881,6 +1005,17 @@ void optical()
             CHECK(link && link->read_link(target).value() == 7 && !std::memcmp(target.data(), "AltName", 7));
         }
     }
+    {
+        // ECMA-119 9.1.5: a date of zero bytes is not specified.
+        auto d = iso(true, false);
+        std::fill_n(d[20].begin() + 86 + 7, 7, B{});
+        std::fill_n(d[30].begin() + 172, 7, B{});
+        auto provider = std::make_unique<IsoFileSystem>();
+        const auto root = mount_volume(d, {.iso = provider.get()}, false, {});
+        CHECK(root);
+        auto* file = root.value()->lookup("AltName");
+        CHECK(file && !file->metadata().attributes.has(Attribute::modification_time));
+    }
     for (unsigned i = 0; i < 8; ++i)
     {
         auto d = iso(i == 4, false);
@@ -1183,6 +1318,13 @@ int main(int argc, char** argv)
     }
     probe();
     damage();
+    tolerated();
+    for (const bool counted : {false, true})
+    {
+        full(false, counted);
+        full(true, counted);
+    }
+    fragmented();
     large();
     roundtrip(false);
     roundtrip(true);

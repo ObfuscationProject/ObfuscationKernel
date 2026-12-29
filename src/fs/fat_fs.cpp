@@ -280,7 +280,7 @@ Status FatFileSystem::decode_times(FatNode& node)
                 time
             ))
         {
-            return corrupt();
+            continue; // An unusable date is unknown. The file is still good.
         }
         if (!i)
         {
@@ -321,8 +321,10 @@ Status FatFileSystem::stamp(FatNode& node, TimestampChange access, TimestampChan
             {
                 continue;
             }
-            change.seconds = clock ? now.seconds : 315532800 - options_.utc_quarters * 900;
-            change.nanoseconds = clock ? now.nanoseconds : 0;
+            // A clock outside the format's years must not refuse the write itself.
+            const i64 first = 315532800 - options_.utc_quarters * 900, last = first + 4039286399LL;
+            change.seconds = !clock || now.seconds < first ? first : now.seconds > last ? last : now.seconds;
+            change.nanoseconds = clock && change.seconds == now.seconds ? now.nanoseconds : 0;
         }
         if (change.nanoseconds >= 1000000000 || change.seconds < 0 || change.seconds > 4400000000LL)
         {
@@ -466,6 +468,7 @@ Status FatFileSystem::set_label(std::string_view label)
     {
         return st;
     }
+    const auto before = write_sequence_;
     const auto update = [&]() -> Status
     {
         if (label_slot_ == 0xffffffff)
@@ -523,7 +526,7 @@ Status FatFileSystem::set_label(std::string_view label)
         return info_.volume_label.assign(label);
     };
     auto st = update();
-    if (!st)
+    if (!st && write_sequence_ != before)
     {
         failed_ = true;
     }
@@ -1220,10 +1223,8 @@ Status FatFileSystem::scan_fat(FatNode& dir)
         const u8 first = std::to_integer<u8>(e[0]), attr = std::to_integer<u8>(e[11]);
         if (first == 0xe5)
         {
-            if (count)
-            {
-                return corrupt();
-            }
+            // Tools without long names delete only the short entry.
+            count = expected = 0;
             continue;
         }
         if (attr == 0x0f)
@@ -1875,6 +1876,7 @@ Status FatFileSystem::start_write()
     {
         return {};
     }
+    const auto before = write_sequence_;
     if (auto st = set_dirty(true); !st)
     {
         return st;
@@ -1884,7 +1886,10 @@ Status FatFileSystem::start_write()
     if (!st)
     {
         failed_ = true;
+        return st;
     }
+    // The mark alone is no partial mutation.
+    write_sequence_ = before;
     return st;
 }
 
@@ -2100,7 +2105,8 @@ Status FatFileSystem::extend(FatNode& node, u32 wanted)
     {
         return {};
     }
-    if (wanted > info_.cluster_count)
+    const u32 held = chain.count;
+    if (wanted > info_.cluster_count || (free_count_ != 0xffffffff && wanted - held > free_count_))
     {
         return Status::no_space();
     }
@@ -2109,7 +2115,9 @@ Status FatFileSystem::extend(FatNode& node, u32 wanted)
     {
         return Status::overflow("FAT chain admission budget");
     }
-    if (node.contiguous_)
+    const auto before = write_sequence_;
+    const bool contiguous = node.contiguous_;
+    if (contiguous)
     {
         for (u32 i = 0; i < chain.count; ++i)
         {
@@ -2126,7 +2134,19 @@ Status FatFileSystem::extend(FatNode& node, u32 wanted)
         auto next = allocate_cluster(chain, node.directory_);
         if (!next)
         {
-            return next.status();
+            const auto status = next.status();
+            if (status.code() == StatusCode::no_space || status.code() == StatusCode::overflow)
+            {
+                // Refused for want of clusters or run slots: give back what was taken.
+                walk_budget_ -= chain.count - held; // shrink returns it
+                if (auto undone = shrink(node, held); !undone)
+                {
+                    return undone;
+                }
+                node.contiguous_ = contiguous;
+                write_sequence_ = before;
+            }
+            return status;
         }
         if (last)
         {
@@ -2349,7 +2369,13 @@ Result<u32> FatFileSystem::free_slots(FatNode& directory, u32 count)
         auto st = entry(directory, slot, e);
         if (st.code() == StatusCode::not_found)
         {
-            if (auto s = extend(directory, directory.chain_.count + 1); !s)
+            // All missing slots at once, so that a refusal leaves the directory as it was.
+            const u32 missing = count - run, per = static_cast<u32>(cluster_bytes() / 32);
+            if (slot + missing > 65535)
+            {
+                return Status::overflow("directory needs an end marker");
+            }
+            if (auto s = extend(directory, directory.chain_.count + (missing + per - 1) / per); !s)
             {
                 return s;
             }
@@ -2858,13 +2884,8 @@ Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, cons
     {
         return st;
     }
+    const auto before = write_sequence_;
     node.slots_ = static_cast<u32>(ex ? 2 + (units.size + 14) / 15 : 1 + (units.size + 12) / 13);
-    auto free = free_slots(parent, node.slots_);
-    if (!free)
-    {
-        return free.status();
-    }
-    node.slot_ = free.value();
     if (directory)
     {
         if (auto st = extend(node, 1); !st)
@@ -2899,6 +2920,22 @@ Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, cons
             }
         }
     }
+    const auto prepared = write_sequence_;
+    auto free = free_slots(parent, node.slots_);
+    if (!free)
+    {
+        // Nothing names the new cluster yet.
+        if (directory && write_sequence_ == prepared)
+        {
+            if (auto st = shrink(node, 0); !st)
+            {
+                return st;
+            }
+            write_sequence_ = before;
+        }
+        return free.status();
+    }
+    node.slot_ = free.value();
     if (auto st = write_set(node, true); !st)
     {
         return st;
