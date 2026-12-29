@@ -5,6 +5,7 @@
 #include "../native_lifecycle.hpp"
 #include "../signals/private_signal_scheduler_relocation.hpp"
 #include "futex_buckets.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/core/native_shutdown.hpp"
 #include "ok/display/seat.hpp"
 #include "ok/net/service_gate.hpp"

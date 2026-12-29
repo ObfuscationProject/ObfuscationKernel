@@ -1,6 +1,5 @@
 // Native runtime service state, its reports, thread retirement, result encoding,
 // process completion and shutdown. The units are mapped in src/user/README.md.
-#include "ok/arch/bytes.hpp"
 #include "runtime/private.hpp"
 
 namespace ok::user::native
