@@ -3,6 +3,7 @@
 #include <ok/net/icmp.hpp>
 #include <ok/net/neighbour.hpp>
 #include <ok/net/route.hpp>
+#include "ok/arch/bytes.hpp"
 
 #include <string_view>
 
@@ -879,10 +880,7 @@ public:
     {
         const auto emit = [this, &sink](const wire::Mac& mac, wire::Bytes packet, u16 type)
         {
-            for (usize i = 0; i < packet.size(); ++i)
-            {
-                flush_[14 + i] = packet[i];
-            }
+            bulk::copy(flush_.data() + 14, packet.data(), packet.size());
             auto length = finish(flush_, packet.size(), mac, type);
             return length && sink(wire::Bytes{flush_.data(), length.value()});
         };
@@ -1624,10 +1622,7 @@ private:
         }
         auto& f = control_[(control_head_ + control_count_) % control_capacity];
         f.length = length.value();
-        for (usize i = 0; i < f.length; ++i)
-        {
-            f.bytes[i] = scratch_[i];
-        }
+        bulk::copy(f.bytes.data(), scratch_.data(), f.length);
         ++control_count_;
     }
 

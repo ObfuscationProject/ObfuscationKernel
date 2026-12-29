@@ -1,8 +1,10 @@
 #pragma once
 
 #include <ok/core/types.hpp>
+#include "ok/arch/bytes.hpp"
 
 #include <array>
+#include <bit>
 #include <span>
 
 namespace ok::net::wire
@@ -29,21 +31,59 @@ inline void be16(std::span<std::byte> bytes, usize at, u16 value)
     bytes[at + 1] = std::byte{static_cast<u8>(value)};
 }
 
+namespace checksum_detail
+{
+inline u16 fold(u32 value)
+{
+    value = (value >> 16) + (value & 0xffffu);
+    return static_cast<u16>((value >> 16) + (value & 0xffffu));
+}
+
+// Addition modulo 2^word_bits - 1 preserves the 16-bit end-around carry.
+// Byte order and an odd fragment boundary each swap the two byte lanes.
+template <bool copying, bool little = std::endian::native == std::endian::little>
+inline u16 accumulate(Bytes bytes, std::byte* output, u32 initial, bool odd)
+{
+    uptr words{};
+    usize at{};
+    for (; bytes.size() - at >= sizeof(uptr); at += sizeof(uptr))
+    {
+        const auto word = bulk::load_word(bytes.data() + at);
+        if constexpr (copying)
+        {
+            bulk::store_word(output + at, word);
+        }
+        words += word;
+        words += words < word;
+    }
+    const u64 wide = words;
+    u32 partial = fold(static_cast<u32>(wide)) + fold(static_cast<u32>(wide >> 32));
+    for (; at < bytes.size(); ++at)
+    {
+        const auto value = bytes[at];
+        if constexpr (copying)
+        {
+            output[at] = value;
+        }
+        partial += std::to_integer<u32>(value) << (((at & 1) == little) ? 8 : 0);
+    }
+    auto value = fold(partial);
+    if (little != odd)
+    {
+        value = std::byteswap(value);
+    }
+    return fold(fold(initial) + value);
+}
+} // namespace checksum_detail
+
 inline u32 sum(Bytes bytes, u32 initial = 0)
 {
-    u32 value = (initial & 0xffffu) + (initial >> 16);
-    for (usize at = 0; at < bytes.size(); at += 2)
-    {
-        const u16 word =
-            static_cast<u16>((u16{byte(bytes, at)} << 8) | (at + 1 < bytes.size() ? byte(bytes, at + 1) : 0));
-        value += word;
-        value = (value & 0xffffu) + (value >> 16);
-    }
-    while (value >> 16)
-    {
-        value = (value & 0xffffu) + (value >> 16);
-    }
-    return value;
+    return checksum_detail::accumulate<false>(bytes, nullptr, initial, false);
+}
+
+inline u16 copy_sum(std::byte* out, Bytes bytes, u32 initial, bool odd = false)
+{
+    return checksum_detail::accumulate<true>(bytes, out, initial, odd);
 }
 
 // A complete buffer is required: sum does not carry odd-byte parity between
@@ -269,10 +309,7 @@ inline Result<usize> build_udp(
     {
         return Status::invalid_argument("IPv4 UDP input aliases output");
     }
-    for (usize i = 0; i < 28; ++i)
-    {
-        output[i] = std::byte{};
-    }
+    bulk::fill(output.data(), 0, 28);
     output[0] = std::byte{0x45};
     output[8] = std::byte{ttl};
     output[9] = std::byte{17};
@@ -288,13 +325,8 @@ inline Result<usize> build_udp(
     be16(output, 20, source_port);
     be16(output, 22, destination_port);
     be16(output, 24, static_cast<u16>(length - 20));
-    for (usize i = 0; i < payload.size(); ++i)
-    {
-        output[28 + i] = payload[i];
-    }
-    u16 transport_checksum = static_cast<u16>(
-        ~sum(Bytes{output.data() + 20, length - 20}, pseudo_sum(source, destination, 17, static_cast<u16>(length - 20)))
-    );
+    const auto seed = sum(output.subspan(20, 8), pseudo_sum(source, destination, 17, static_cast<u16>(length - 20)));
+    u16 transport_checksum = static_cast<u16>(~copy_sum(output.data() + 28, payload, seed));
     if (!transport_checksum)
     {
         transport_checksum = 0xffff;

@@ -384,6 +384,19 @@ void copy_on_write_references_stay_private()
         CHECK(pool.release_reference(live.value()));
     }
     CHECK(pool.used_count() == 0 && pool.free_count() == 2);
+
+    auto a = pool.allocate_frame(), b = pool.allocate_frame();
+    CHECK(a && b);
+    auto stale = b.value();
+    ++stale.generation;
+    const std::array batch{a.value(), stale, b.value()};
+    usize consumed{};
+    CHECK(!pool.release_unmapped(batch, consumed) && consumed == 1);
+    CHECK(!pool.valid(a.value()) && pool.valid(b.value()) && pool.used_count() == 1);
+    CHECK(pool.pin(b.value()));
+    CHECK(pool.release_unmapped(std::span{batch}.last(1), consumed) && consumed == 1);
+    CHECK(pool.pending_count() == 1 && !pool.retain_copy(b.value()));
+    CHECK(pool.unpin(b.value()) && pool.used_count() == 0 && pool.free_count() == 2);
 }
 
 void failed_final_release_preserves_retry_state()

@@ -424,7 +424,7 @@ Status flush_file(File& file, Flush mode, bool targeted = false, usize* budget =
                 }
                 const usize left = file.size - current.offset;
                 const usize count = left < hw::page_size ? left : hw::page_size;
-                copy_bytes(gathered.data() + length, bytes(current), count);
+                bulk::read_shared(gathered.data() + length, bytes(current), count);
                 length += count;
             }
         }
@@ -612,7 +612,7 @@ void overlay(const fs::Node& node, usize offset, std::span<std::byte> data)
         const usize length = data.size() - i < hw::page_size - within ? data.size() - i : hw::page_size - within;
         if (page)
         {
-            copy_bytes(data.data() + i, bytes(*page) + within, length);
+            bulk::read_shared(data.data() + i, bytes(*page) + within, length);
         }
         i += length;
     }
@@ -653,17 +653,12 @@ void resized(fs::Node& node, usize size)
     {
         if (page->offset <= start && start - page->offset < hw::page_size)
         {
-            for (usize i = start - page->offset; i < hw::page_size; ++i)
-            {
-                bytes(*page)[i] = std::byte{};
-            }
+            const auto within = start - page->offset;
+            bulk::zero_shared(bytes(*page) + within, hw::page_size - within);
         }
         else if (size < file->size && page->offset > start)
         {
-            for (usize i = 0; i < hw::page_size; ++i)
-            {
-                bytes(*page)[i] = std::byte{};
-            }
+            bulk::zero_shared(bytes(*page), hw::page_size);
         }
     }
     file->size = size;
@@ -690,7 +685,7 @@ void written(fs::Node& node, usize offset, std::span<const std::byte> data)
     const auto within = offset % hw::page_size;
     if (auto* page = lookup(*file, offset - within); page)
     {
-        copy_bytes(bytes(*page) + within, data.data(), data.size());
+        bulk::write_shared(bytes(*page) + within, data.data(), data.size());
     }
 }
 
@@ -869,28 +864,21 @@ Result<Page*> obtain(File& file, usize offset)
         usize copied{};
         while (status && copied < hw::page_size && offset < file.size && copied < file.size - offset)
         {
-            auto read = file.node->read(offset + copied, hw::page_size - copied);
-            if (!read || !read.value().size || read.value().size > hw::page_size - copied)
+            auto* out = reinterpret_cast<std::byte*>(frame.value().address + copied);
+            auto read = file.node->read_chunk(offset + copied, {out, hw::page_size - copied});
+            if (!read || !read.value() || read.value() > hw::page_size - copied)
             {
                 status = read ? Status::io_error("short mapped file fill") : read.status();
                 break;
             }
-            copy_bytes(
-                reinterpret_cast<void*>(frame.value().address + copied),
-                read.value().data.data(),
-                read.value().size
-            );
-            copied += read.value().size;
+            copied += read.value();
         }
         if (!status)
         {
             static_cast<void>(page_pool.release_reference(frame.value()));
             return status;
         }
-        for (; copied < hw::page_size; ++copied)
-        {
-            reinterpret_cast<std::byte*>(frame.value().address)[copied] = std::byte{};
-        }
+        bulk::fill(reinterpret_cast<void*>(frame.value().address + copied), 0, hw::page_size - copied);
         // An alias or page-table allocation can still fail.
         {
             const Guard guard(lock);

@@ -1248,7 +1248,7 @@ void interface_mss(typename IP::Address self, typename IP::Address remote, u16 m
         const u32 n = std::min(offered, capacity - received);
         ingress(201 + received, 701, tcp_ack, 1, wire::Bytes{data}.first(n));
         received += n;
-        delayed = !delayed && n == offered && capacity - received >= offered;
+        delayed = !here.address.loopback() && !delayed && n == offered && capacity - received >= offered;
         if (delayed)
         {
             quiet(1);

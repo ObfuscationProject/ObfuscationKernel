@@ -47,6 +47,188 @@ void SchedulerState::discard_desktop_object(DesktopHandle handle)
     desktop_objects_.release(handle);
 }
 
+namespace
+{
+constexpr u32 epoll_read = 1 | 0x40, epoll_write = 4 | 0x100;
+
+bool counter_ready(const EventfdObject& counter, u32 events)
+{
+    return (counter.counter && (events & epoll_read))
+           || (counter.counter < eventfd_counter_max && (events & epoll_write));
+}
+
+bool pipe_ready(const PipeReadiness& pipe, const OpenFileDescription& open, u32 events)
+{
+    return (open.readable && (!pipe.writers || (pipe.buffered && (events & epoll_read))))
+           || (open.writable && (!pipe.readers || (pipe.available && (events & epoll_write))));
+}
+
+// A rearmed registration keeps its place in the current rotation. Only
+// MOD pays to move the eligible suffix. Producers always append in O(1).
+void rearm(EpollObject& object, EpollRegistration& node)
+{
+    EpollCursor cursor{.delivery = true};
+    auto* next = object.candidate(cursor);
+    if (!next)
+    {
+        object.queue(node);
+        return;
+    }
+    const auto first = next->order;
+    bool inserted = false;
+    while (next)
+    {
+        auto& current = *next;
+        cursor.after = current.turn;
+        (current.scan ? cursor.scan : cursor.ready) = current.after;
+        if (!inserted && current.order - first > node.order - first)
+        {
+            object.queue(node);
+            inserted = true;
+        }
+        if (inserted)
+        {
+            object.unlink(current);
+            object.queue(current);
+        }
+        next = object.candidate(cursor);
+    }
+    if (!inserted)
+    {
+        object.queue(node);
+    }
+}
+} // namespace
+
+void SchedulerState::EpollWakes::add(DesktopHandle handle, OwedWakeBatch& owed)
+{
+    const u32 bit = 1u << handle.slot;
+    if (!(mask & bit))
+    {
+        mask |= bit;
+        keys[handle.slot] = epoll_wait_key(handle);
+        owed.owe(static_cast<u8>(desktop_wait), keys[handle.slot]);
+    }
+}
+
+void SchedulerState::EpollWakes::send(SchedulerState& scheduler)
+{
+    while (mask)
+    {
+        const auto key = keys[lowest_bit(mask)];
+        mask &= mask - 1;
+        scheduler.wake_waiters(desktop_wait, key);
+    }
+}
+
+// Under ofd_table. Publish interest before sampling the pipe under its lock.
+void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescription& open, bool added)
+{
+    auto& object = *node.owner;
+    bool ready = true;
+    if (auto* counter = desktop_objects_.eventfd(open.desktop))
+    {
+        ready = counter_ready(*counter, node.entry.events);
+    }
+    else if (
+        open.pipe < pipes_.size() && !open.node && !open.unix_endpoint && !open.unix_datagram
+        && open.unix_write_pipe == invalid_description
+    )
+    {
+        if (added)
+        {
+            auto& source = pipe_watches_[open.pipe];
+            node.pipe_next = source.head;
+            if (source.head)
+            {
+                source.head->pipe_back = &node.pipe_next;
+            }
+            node.pipe_back = &source.head;
+            source.head = &node;
+            source.interested.store(true, std::memory_order_release);
+        }
+        const auto state = pipe_readiness(open.pipe);
+        ready = !state || pipe_ready(state.value(), open, node.entry.events);
+    }
+    else
+    {
+        node.scan = true;
+    }
+    if (ready && !added && !node.turn)
+    {
+        rearm(object, node);
+    }
+    else if (ready)
+    {
+        object.queue(node);
+    }
+    else
+    {
+        object.unlink(node);
+    }
+}
+
+void SchedulerState::announce_counter(
+    u16 description,
+    const EventfdObject& counter,
+    EpollWakes& wakes,
+    OwedWakeBatch& owed
+)
+{
+    for (auto* node = descriptions_.watches(description); node; node = node->reverse)
+    {
+        if (node->entry.disabled)
+        {
+            continue;
+        }
+        if (!counter_ready(counter, node->entry.events))
+        {
+            node->owner->unlink(*node);
+            continue;
+        }
+        wakes.add(open_description(node->owner->description)->desktop, owed);
+        ++node->entry.edge;
+        node->owner->queue(*node);
+    }
+}
+
+void SchedulerState::announce_pipe(u16 pipe, bool readable)
+{
+    auto& source = pipe_watches_[pipe];
+    if (!source.interested.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    EpollWakes wakes;
+    OwedWakeBatch owed{owed_wakes_};
+    {
+        const OfdGuard table(ofd_table_);
+        if (!source.head)
+        {
+            source.interested.store(false, std::memory_order_release);
+            return;
+        }
+        const auto state = pipe_readiness(pipe);
+        for (auto* node = source.head; node; node = node->pipe_next)
+        {
+            const auto* open = open_description(node->entry.description);
+            if (node->entry.disabled || !(readable ? open->readable : open->writable))
+            {
+                continue;
+            }
+            if (state && !pipe_ready(state.value(), *open, node->entry.events))
+            {
+                node->owner->unlink(*node);
+                continue;
+            }
+            wakes.add(open_description(node->owner->description)->desktop, owed);
+            ++node->entry.edge;
+            node->owner->queue(*node);
+        }
+    }
+    wakes.send(*this);
+}
+
 Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data)
 {
     OwedWakeBatch owed{owed_wakes_};
@@ -101,6 +283,7 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
             {
                 return status;
             }
+            watch_epoll(*descriptions_.watches(target), *watched, true);
         }
         else if (operation == 3)
         {
@@ -112,6 +295,8 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
             found->entry.data = data;
             found->entry.disabled = false;
             found->entry.edge = 0;
+            ++found->modification;
+            watch_epoll(*found, *watched, false);
         }
         else
         {
@@ -202,26 +387,25 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& outp
     output.epoll_ = epoll;
     output.revision_ = object->snapshot();
     ++open->references;
-    const bool delivery = !cursor || cursor->delivery;
-    auto* node = delivery ? object->at(object->first) : first_registration(*object, cursor);
-    if (delivery && cursor && cursor->more)
-    {
-        // The previous batch still pins its last target. Its successor may
-        // have closed before this lock was acquired.
-        auto* last = object->at(cursor->last);
-        node = last ? object->at(last->after) : nullptr;
-    }
+    const bool delivery = cursor && (cursor->delivery || cursor->scan_only);
+    auto* node = delivery ? object->candidate(*cursor) : first_registration(*object, cursor);
     while (node && output.count_ < limit)
     {
         const auto& entry = node->entry;
         if (delivery)
         {
-            node = object->at(node->after);
+            output.tickets_[output.count_] = {node->order, node->modification, node->index, node->scan};
+            cursor->after = node->turn;
+            (node->scan ? cursor->scan : cursor->ready) = node->after;
+            node = object->candidate(*cursor);
         }
         else
         {
-            cursor->last = node->index;
-            cursor->after = node->order;
+            if (cursor)
+            {
+                cursor->last = node->index;
+                cursor->after = node->order;
+            }
             node = object->at(node->next);
         }
         if (entry.disabled)
@@ -243,10 +427,6 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& outp
     if (cursor)
     {
         cursor->more = node != nullptr;
-        if (delivery && node)
-        {
-            cursor->last = node->before;
-        }
     }
     return output.count_;
 }
@@ -289,7 +469,11 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
             {
                 found->entry.disabled = true;
             }
-            if (edge)
+            if (oneshot || !found->scan)
+            {
+                object->unlink(*found);
+            }
+            if (edge && found->scan)
             {
                 found->entry.edge = epoll_edge_valid | stamp;
             }
@@ -297,16 +481,45 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
     }
 }
 
-void SchedulerState::epoll_rotate(u16 epoll, u16 target, i32 fd)
+// Only the kernel-lock owner delivers. Announcements can cross user copy.
+void SchedulerState::epoll_finish(u16 epoll, EpollTicket ticket, u64 sampled, bool reported, bool partial, u64 stamp)
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(epoll);
-    if (auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr)
+    auto* object = open ? desktop_objects_.epoll(open->desktop) : nullptr;
+    auto* node = object ? object->at(ticket.index) : nullptr;
+    if (!node || node->order != ticket.order || node->modification != ticket.modification)
     {
-        if (auto* node = object->find(target, fd))
+        return;
+    }
+    auto& entry = node->entry;
+    if (!reported)
+    {
+        if (!node->scan && entry.edge == sampled)
         {
-            object->rotate(*node);
+            object->unlink(*node);
         }
+        return;
+    }
+    const bool edge = (entry.events & 0x80000000u) && (!node->scan || !(stamp & epoll_edge_valid));
+    entry.disabled = entry.events & 0x40000000u;
+    if (edge || entry.disabled || partial)
+    {
+        ++object->retired;
+    }
+    if (!node->turn)
+    {
+        return;
+    }
+    object->unlink(*node);
+    if (node->scan && edge)
+    {
+        entry.edge = epoll_edge_valid | stamp;
+    }
+    // A newer edge is still owed even if the old one was delivered.
+    if (!edge || node->scan || entry.edge != sampled)
+    {
+        object->queue(*node);
     }
 }
 
@@ -512,6 +725,7 @@ Result<SignalMask> SchedulerState::signalfd_mask(u16 description) const
 
 Result<u64> SchedulerState::eventfd_read(u16 description, bool park)
 {
+    EpollWakes wakes;
     OwedWakeBatch owed{owed_wakes_};
     u64 key{}, value{};
     {
@@ -537,7 +751,9 @@ Result<u64> SchedulerState::eventfd_read(u16 description, bool park)
         value = counter->semaphore ? 1 : counter->counter;
         owed.owe(static_cast<u8>(desktop_wait), key);
         counter->counter -= value;
+        announce_counter(description, *counter, wakes, owed);
     }
+    wakes.send(*this);
     wake_waiters(desktop_wait, key);
     return value;
 }
@@ -548,6 +764,7 @@ Status SchedulerState::eventfd_write(u16 description, u64 value, bool park)
     {
         return Status::invalid_argument("eventfd cannot add 2^64-1");
     }
+    EpollWakes wakes;
     OwedWakeBatch owed{owed_wakes_};
     u64 key{};
     {
@@ -576,7 +793,9 @@ Status SchedulerState::eventfd_write(u16 description, u64 value, bool park)
         }
         owed.owe(static_cast<u8>(desktop_wait), key);
         counter->counter += value;
+        announce_counter(description, *counter, wakes, owed);
     }
+    wakes.send(*this);
     wake_waiters(desktop_wait, key);
     return {};
 }

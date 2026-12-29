@@ -6,6 +6,7 @@
 #include "inotify.hpp"
 #include "lookup_caller.hpp"
 #include "mapped_file.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/mode_policy.hpp"
@@ -482,6 +483,23 @@ Result<usize> Ext4Node::read_link(std::span<std::byte> out) const
 
 Result<FileBuffer> Ext4Node::read(usize offset, usize count) const
 {
+    Result<FileBuffer> result(std::in_place);
+    auto bytes =
+        read_chunk(offset, std::span{result.value().data}.first(count < max_file_data ? count : max_file_data));
+    if (!bytes)
+    {
+        return bytes.status();
+    }
+    result.value().size = bytes.value();
+    return result;
+}
+
+Result<usize> Ext4Node::read_chunk(usize offset, std::span<std::byte> out) const
+{
+    if (out.size() > max_file_data)
+    {
+        out = out.first(max_file_data);
+    }
     if (!fs_)
     {
         return Status::not_found("ext4 node has no owner");
@@ -491,11 +509,10 @@ Result<FileBuffer> Ext4Node::read(usize offset, usize count) const
         return Status::busy("ext4 backend operation is active");
     }
     const mapped::Hold hold(cache_.bound());
-    auto result = fs_->operation(this, [&] { return read_active(offset, count); });
+    auto result = fs_->operation(this, [&] { return read_active(offset, out); });
     if (cache_.bound() && result && mapped::operations)
     {
-        auto& out = result.value();
-        mapped::operations->read(*this, offset, {out.data.data(), out.size});
+        mapped::operations->read(*this, offset, out.first(result.value()));
     }
     return result;
 }
@@ -1875,10 +1892,7 @@ Status Ext4FileSystem::read_block(u32 block, Block& out) const
     }
     if (const auto slot = transaction_slot(block); slot < transaction_count_)
     {
-        for (usize i = 0; i < block_size_; ++i)
-        {
-            out[i] = transaction_data_[slot][i];
-        }
+        bulk::copy(out.data(), transaction_data_[slot].data(), block_size_);
         return Status::success();
     }
     return io_status(device_->read_blocks(static_cast<u64>(block) * (block_size_ / 512), {out.data(), block_size_}));
@@ -1953,10 +1967,7 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
             return status;
         }
         auto& staged = transaction_data_[slot];
-        for (usize i = 0; i < block_size_; ++i)
-        {
-            staged[i] = data[i];
-        }
+        bulk::move(staged.data(), data.data(), block_size_);
         // The superblock and descriptor checksums cover their final bytes.
         if (metadata_csum_ && block == 1024 / block_size_)
         {
@@ -3220,10 +3231,7 @@ Status Ext4FileSystem::zero_tail(const Inode& node)
     {
         return status;
     }
-    for (usize i = size % block_size_; i < block_size_; ++i)
-    {
-        data[i] = std::byte{0};
-    }
+    bulk::fill(data.data() + size % block_size_, 0, block_size_ - size % block_size_);
     return write_data_block(block.value(), data);
 }
 
@@ -3325,10 +3333,7 @@ Status Ext4FileSystem::resize(Ext4Node& owner, Inode& node, usize size, SyncTick
             {
                 return status;
             }
-            for (usize i = size % block_size_; i < block_size_; ++i)
-            {
-                data[i] = std::byte{0};
-            }
+            bulk::fill(data.data() + size % block_size_, 0, block_size_ - size % block_size_);
             // Journal the tail with the shrink so the old size never exposes zeros.
             if (auto status = write_block(block.value(), data); !status.ok())
             {
@@ -3761,7 +3766,7 @@ Result<Metadata> Ext4Node::query_metadata_active() const
     return metadata;
 }
 
-Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
+Result<usize> Ext4Node::read_active(usize offset, std::span<std::byte> out) const
 {
     if (!fs_ || !ino_)
     {
@@ -3774,48 +3779,34 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
     }
     if ((r16(data.value().data()) & mode_type_mask) == mode_symlink)
     {
-        FileBuffer buffer{};
-        auto output = fs_->read_symlink(
-            data.value(),
-            offset,
-            std::span{buffer.data}.first(count < buffer.data.size() ? count : buffer.data.size())
-        );
-        if (!output)
-        {
-            return output.status();
-        }
-        if (count)
+        auto output = fs_->read_symlink(data.value(), offset, out);
+        if (output && !out.empty())
         {
             if (auto status = fs_->access_event(ino_, data.value()); !status)
             {
                 return status;
             }
         }
-        buffer.size = output.value();
-        return buffer;
+        return output;
     }
     if ((r16(data.value().data()) & mode_type_mask) != mode_regular)
     {
         return Status::invalid_argument("not a regular file");
     }
     const auto size = file_size(data.value().data());
-    FileBuffer out{};
-    const auto limit = count < out.data.size() ? count : out.data.size();
-    out.size = offset >= size ? 0 : (limit < size - offset ? limit : size - offset);
-    if (auto status =
-            fs_->read_regular(*const_cast<Ext4Node*>(this), data.value(), offset, std::span{out.data}.first(out.size));
-        !status)
+    const usize length = offset >= size ? 0 : (out.size() < size - offset ? out.size() : size - offset);
+    if (auto status = fs_->read_regular(*const_cast<Ext4Node*>(this), data.value(), offset, out.first(length)); !status)
     {
         return status;
     }
-    if (count)
+    if (!out.empty())
     {
         if (auto status = fs_->access_event(ino_, data.value()); !status)
         {
             return status;
         }
     }
-    return out;
+    return length;
 }
 
 Status Ext4Node::read_image(usize offset, ImageBuffers buffers) const
@@ -3884,9 +3875,9 @@ Status Ext4FileSystem::read_regular(Ext4Node& node, const Inode& record, usize o
         {
             return io_status(corrupt());
         }
-        for (usize i = 0; i < out.size(); ++i)
+        if (!out.empty())
         {
-            out[i] = bytes[offset + i];
+            bulk::copy(out.data(), bytes.data() + offset, out.size());
         }
         return {};
     }
@@ -3917,10 +3908,7 @@ Status Ext4FileSystem::read_regular(Ext4Node& node, const Inode& record, usize o
         {
             length = out.size() - done;
         }
-        for (usize i = 0; i < length; ++i)
-        {
-            out[done + i] = buffer[within + i];
-        }
+        bulk::copy(out.data() + done, buffer.data() + within, length);
         done += length;
     }
     return {};
@@ -4092,10 +4080,7 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, Wr
         {
             length = input.size() - done;
         }
-        for (usize i = 0; i < length; ++i)
-        {
-            buffer[within + i] = input[done + i];
-        }
+        bulk::copy(buffer.data() + within, input.data() + done, length);
         const auto old_size = file_size(node.data());
         const auto end = position + length;
         if (end > old_size)

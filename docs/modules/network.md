@@ -10,7 +10,10 @@ Layers:
 - Wire codecs (`ok/net/wire.hpp`, `tcp_wire.hpp`, `ip.hpp`, `icmp.hpp`):
   Ethernet, ARP, IPv4, IPv6 with skippable extension headers, UDP and TCP for
   both families, ICMPv4/ICMPv6 echo and errors, neighbour discovery. Families
-  are selected statically through the `AddressFamily` concept.
+  are selected statically through the `AddressFamily` concept. UDP and TCP
+  packet builders sum native words with end-around carry as they copy the
+  payload. A wrapped TCP send ring carries byte parity into the second run.
+  Receivers validate the wire checksum before changing a receive queue.
 - Neighbours and routes (`neighbour.hpp`, `route.hpp`): one RFC 4861 cache
   type for ARP and neighbour discovery, and a longest-prefix routing table
   per family.
@@ -58,16 +61,25 @@ Layers:
   sockets only sleeps on their wait queues.
 - IPv4 loopback routes all of `127.0.0.0/8` locally. A wildcard listener
   accepts on the addressed alias. An unbound client uses `127.0.0.1` and
-  a free ephemeral port. UDP copies a datagram into the receive queue.
+  a free ephemeral port. A UDP sender gathers directly into a spare slot.
+  Local delivery exchanges its index with a free queue slot. A destructive
+  Linux receive detaches the head by exchanging it with the spare before
+  publishing bytes. Reentrant sends cannot overwrite that view. Peeks
+  and nested transfers use private scratch. Native receives retain the
+  head until successful publication. NIC ingress copies borrowed bytes.
   TCP runs the ordinary handshake, data, reset and FIN state machines
-  through a bounded delivery loop. Reads can reopen a small window. The
-  socket call wakes waiters on changed endpoints before it returns or
-  sleeps, even when the CPU running the link poller is idle.
-  Neither path needs NIC credit.
+  through a bounded delivery loop. Established, synchronized pairs can
+  pass a segment from the send ring directly into transport ingress and
+  acknowledge it in the same pass. Both packets count against the budget.
+  Reads can reopen a small window. Local data requests an immediate ACK.
+  UDP and TCP publish changed channels under the service gate before
+  returning, including when the link poller is idle. Neither path needs
+  NIC credit. See [local socket calls](../qualification/NETPATH.md).
 - UDP reserves the bound address and port within the socket family. A
   wildcard covers every address in that family even while connected.
-  Distinct specific addresses can share a port. Delivery chooses the most
-  specific matching local address and peer. Changes in local writability
+  Distinct specific addresses can share a port. A port-indexed bitmap
+  selects candidates in slot order. Delivery checks the full port and
+  chooses the most specific matching local address and peer. Changes in local writability
   wake poll waiters even when the NIC has no transmit credit. Only output
   watches link the shared transmit-credit channel, including EPOLLWRNORM
   inside an epoll descriptor watched by select or poll. A datagram is
@@ -83,13 +95,19 @@ Layers:
   personalities. Consume and last close return the charges. Exhaustion
   drops the incoming datagram. The kernel embeds the pool even at rest.
   The extra 32 slots cost 46 KiB of permanent payload storage (94,208
-  bytes total, up from 47,104), plus metadata. Closing every socket
+  queue bytes total, up from 47,104), plus metadata. A further 1,472
+  payload bytes in either configuration belong to the spare slot and
+  never count towards a queue's capacity. Closing every socket
   leaves that memory allocated.
   For small-memory images configure xmake with `--small_udp_pool=y`.
   This removes the extra slots and keeps two per socket (2,944 bytes
   reported by SO_RCVBUF). Use the matching SDK. Including metadata the
-  service takes 98,728 bytes by default or 50,568 with the smaller pool
+  service takes 101,312 bytes by default or 52,640 with the smaller pool
   on hosted x86-64. Alignment and pointer widths depend on the profile.
+- A single UDP poll pins the description once. A ready result or a
+  zero-timeout miss publishes revents without allocating a wait object.
+  A sleeper retains the pin through registration and checks readiness
+  again after linking its channels.
 - UDP receive wait queues retain only tickets. Under the task lock, notification
   and pruning check the live process slot and PID before reading the thread
   registration. Exec resets the leader's wait under the same lock. Linux
@@ -155,8 +173,9 @@ Layers:
   Only untimed calls can restart with `SA_RESTART`. A signal, timeout or
   stream error after progress returns the count. A reset leaves queued
   data readable before the pending error is reported once.
-- TCP delays an ACK only while the peer can still send
-  another full segment within the last window advertised. The sender
+- Loopback data gets an immediate ACK. On the link, TCP delays an ACK
+  only while the peer can still send another full segment within the
+  last window advertised. The sender
   gets a prompt ACK for a short segment, a second segment, a gap or gap
   fill, a FIN or a zero-window probe. Other in-order data waits at most
   40 ms. Full segments and receive-window updates use the current
@@ -360,6 +379,10 @@ wait. The network deadline covers TCP retransmit, persist, delayed ACK,
 route retry, orphan retirement, FIN-WAIT-2 and TIME-WAIT. It also covers
 ARP and IPv6 neighbour probes, address and route lifetimes, duplicate
 address detection, router solicitations and the optional link diagnostic.
+The TCP endpoint table maintains separate minima for timers, local output
+and Ethernet output. Only Ethernet output is gated by transmit credit.
+A slot update repairs the affected path in a binary tree. A deadline
+query reads the root, and timer and output selection skip idle subtrees.
 
 Linux receive and send timeouts, poll and nested epoll timers use the
 scheduler heap. DNS resolution runs outside this stack. A resolver waiting
@@ -369,7 +392,9 @@ A nonempty UDP FIFO or TCP output with credit, loopback work, deferred
 closes and undelivered readiness changes require another pass. CPU 0 also checks the network
 deadline before repeating a syscall and keeps it as a limit for the turn.
 A socket update on any CPU posts CPU 0 and cancels its published idle
-window. The first remote cancellation sends one kick. The first link
+window unless local delivery settled its readiness work and left no
+earlier deadline. A wake still posts independently. The first remote
+cancellation sends one kick. The first link
 pass samples the NIC even if activation already published FIFO space.
 A driven link then uses device posts for RX and can retry a blocked FIFO
 without one. A full control queue defers new solicitations until

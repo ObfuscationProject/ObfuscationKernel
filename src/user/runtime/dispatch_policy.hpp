@@ -29,7 +29,7 @@
 // (hotplug, named from its descriptor: SMP_SCALING_WP7B.md); the Linux
 // signal calls and native kill, under the signal gate (and the task table for
 // a kill's lookups) instead of the kernel lock.
-#include "ok/abi/linux_profile_data.hpp"
+#include "ok/abi/linux_dispatch.hpp"
 #include "ok/abi/linux_user.hpp"
 #include "ok/core/types.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -676,45 +676,8 @@ template <lu::Profile P>
            || row_requires_bkl(native_lock_modes, static_cast<usize>(number), bkl_dispatch_forced);
 }
 
-// Preserve the first generated row on profiles with syscall aliases.
 template <lu::Profile P>
-struct LinuxNumbers
-{
-    static constexpr u32 base = P == lu::Profile::mips ? 4000 : P == lu::Profile::mips64 ? 5000 : 0;
-    static constexpr auto operations = []() consteval
-    {
-        std::array<lu::Operation, 512> table{};
-        table.fill(lu::Operation::count);
-        for (usize i = 0; i < linux_operation_count; ++i)
-        {
-            const auto operation = static_cast<lu::Operation>(i);
-            const auto number = lu::Codec<P>::syscall_number(operation);
-            if (!number || operation == lu::Operation::arm_set_tls)
-            {
-                continue;
-            }
-            auto& row = table[*number - base];
-            if (row == lu::Operation::count)
-            {
-                row = operation;
-            }
-        }
-        return table;
-    }();
-
-    [[nodiscard]] static constexpr lu::Operation lookup(u64 number) noexcept
-    {
-        if constexpr (constexpr auto tls = lu::Codec<P>::syscall_number(lu::Operation::arm_set_tls); tls.has_value())
-        {
-            if (number == *tls)
-            {
-                return lu::Operation::arm_set_tls;
-            }
-        }
-        const auto offset = number - base;
-        return offset < operations.size() ? operations[offset] : lu::Operation::count;
-    }
-};
+using LinuxNumbers = lu::LinuxNumbers<P>;
 
 template <lu::Profile P>
 [[nodiscard]] constexpr std::optional<lu::Operation> unlocked_operation(u64 number) noexcept

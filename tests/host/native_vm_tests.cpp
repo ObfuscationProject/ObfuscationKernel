@@ -17,6 +17,14 @@ namespace hw = ok::arch::execution;
 
 namespace ok::user::native
 {
+struct MappingPagesFaultProbe
+{
+    static usize set_frame_pages(MappingPages& pages, usize count)
+    {
+        return std::exchange(pages.frame_pages_, count);
+    }
+};
+
 struct SharedMemoryFilesFaultProbe
 {
     static void final_release(SharedMemoryFiles& files, bool refuse)
@@ -2126,6 +2134,23 @@ void check_range_owner_states(native::QuarantinedSpace& saved, usize pending, us
     CHECK(actual_pending == pending && actual_discharged == discharged && actual_borrowed == borrowed);
 }
 
+void check_metadata_retry_after_owner_release()
+{
+    Fixture fixture;
+    const auto users = native::page_pool.user_count();
+    const auto objects = native::page_pool.object_count();
+    auto image = modeled_image();
+    const auto count = native::MappingPagesFaultProbe::set_frame_pages(image.pages, 0);
+    CHECK(!image.retire());
+    auto* saved = retained_range();
+    CHECK(saved && native::page_pool.user_count() == users);
+    check_range_owner_states(*saved, 0, 2, 0);
+    native::MappingPagesFaultProbe::set_frame_pages(saved->pages, count);
+    CHECK(native::retry_quarantined_retirement());
+    CHECK(!saved->used && native::page_pool.object_count() == objects && native::page_pool.user_count() == users);
+    native::runtime_failure = {};
+}
+
 void check_range_rollback_retains_unconsumed_owners()
 {
     Fixture fixture;
@@ -2206,28 +2231,28 @@ void check_fixed_replacement_retains_only_failed_removed_owner()
 void check_munmap_retains_only_failed_removed_owner()
 {
     Fixture fixture;
-    const auto mapped = fixture.map(3 * hw::page_size);
+    const auto mapped = fixture.map(4 * hw::page_size);
     CHECK(mapped);
     auto& resources = fixture.resources;
-    const auto old_address = mock::page(resources.native_space, mapped.value())->physical_address;
+    const auto old_address = mock::page(resources.native_space, mapped.value() + hw::page_size)->physical_address;
     const auto old = *native::page_pool.handle(old_address);
     const auto users = native::page_pool.user_count();
     native::NativePagePoolFaultProbe::exact_release(native::page_pool, old, 1);
-    CHECK(native::native_munmap(resources, mapped.value(), 2 * hw::page_size));
+    CHECK(native::native_munmap(resources, mapped.value(), 3 * hw::page_size));
     CHECK(!native::runtime_failure);
     auto* saved = retained_range();
     CHECK(saved);
-    check_range_owner_states(*saved, 1, 1, 0);
+    check_range_owner_states(*saved, 1, 2, 0);
     CHECK(!mock::page(resources.native_space, mapped.value()));
-    CHECK(mock::page(resources.native_space, mapped.value() + 2 * hw::page_size));
+    CHECK(mock::page(resources.native_space, mapped.value() + 3 * hw::page_size));
     CHECK(native::page_pool.valid(old) && native::page_pool.reference_count(old.address) == 1);
-    CHECK(native::page_pool.user_count() == users - 1);
+    CHECK(native::page_pool.user_count() == users - 2);
     for (const auto& page : resources.native_pages)
     {
         CHECK(native::page_pool.reference_count(page.physical_address) == 1);
     }
     CHECK(native::retry_quarantined_retirement());
-    CHECK(!saved->used && !native::page_pool.valid(old) && native::page_pool.user_count() == users - 2);
+    CHECK(!saved->used && !native::page_pool.valid(old) && native::page_pool.user_count() == users - 3);
     native::NativePagePoolFaultProbe::exact_release(native::page_pool, {}, 0);
     native::runtime_failure = {};
 }
@@ -3289,6 +3314,7 @@ int main(int argc, char** argv)
     check_partial_pin_retirement_preserves_failed_token();
     check_incomplete_quarantine_keeps_all_owner_edges();
     check_missing_and_stale_tokens_refuse_without_mutation();
+    check_metadata_retry_after_owner_release();
     check_range_rollback_retains_unconsumed_owners();
     check_fixed_replacement_retains_only_failed_removed_owner();
     check_munmap_retains_only_failed_removed_owner();

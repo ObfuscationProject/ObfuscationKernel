@@ -3,6 +3,8 @@
 #include "ok/abi/linux_user.hpp"
 #include "ok/posix/posix.hpp"
 
+#include <bit>
+
 namespace ok::abi::linux_user
 {
 enum class StatLayout : u8
@@ -71,14 +73,15 @@ struct StatCodec final
                 }
             }
         }
-        std::array<u8, 256> bytes{};
-        auto put = [&](usize offset, usize width, u64 value)
+        // All fallible checks precede the first store. Clear ABI padding too.
+        __builtin_memset(out.data(), 0, length);
+        const auto put = [&](usize offset, auto value)
         {
-            for (usize index = 0; index < width; ++index)
+            if constexpr (Codec<Target>::profile.big_endian != (std::endian::native == std::endian::big))
             {
-                const usize shift = Codec<Target>::profile.big_endian ? (width - index - 1) * 8 : index * 8;
-                bytes[offset + index] = static_cast<u8>(value >> shift);
+                value = std::byteswap(value);
             }
+            __builtin_memcpy(out.data() + offset, &value, sizeof(value));
         };
         const auto& attributes = status.attributes;
         // st_rdev: a device node's own number, zero for everything else.
@@ -86,8 +89,15 @@ struct StatCodec final
             attributes.has(fs::Attribute::special_device) ? attributes.special : fs::FilesystemDevice{};
         const auto stamp = [&](usize offset, usize width, const fs::EpochTimestamp& time)
         {
-            put(offset, 8, static_cast<u64>(time.seconds));
-            put(offset + 8, width, time.nanoseconds);
+            put(offset, static_cast<u64>(time.seconds));
+            if (width == 4)
+            {
+                put(offset + 8, static_cast<u32>(time.nanoseconds));
+            }
+            else
+            {
+                put(offset + 8, static_cast<u64>(time.nanoseconds));
+            }
         };
         if (layout == StatLayout::statx)
         {
@@ -96,33 +106,34 @@ struct StatCodec final
             // Anonymous inodes report the same fields.
             const bool mounted = status.mount_id != fs::VirtualFileSystem::automatic_mount_id;
             put(0,
-                4,
-                status.provider == posix::FileStatusProvider::volatile_shared_file
-                        || status.provider == posix::FileStatusProvider::anonymous_pipe
-                        || status.provider == posix::FileStatusProvider::anonymous_inode
-                        || status.provider == posix::FileStatusProvider::anonymous_socket
-                    ? 0x71f
-                : mounted ? 0x17ff
-                          : 0x7ff);
+                static_cast<u32>(
+                    status.provider == posix::FileStatusProvider::volatile_shared_file
+                            || status.provider == posix::FileStatusProvider::anonymous_pipe
+                            || status.provider == posix::FileStatusProvider::anonymous_inode
+                            || status.provider == posix::FileStatusProvider::anonymous_socket
+                        ? 0x71f
+                    : mounted ? 0x17ff
+                              : 0x7ff
+                ));
             if (mounted)
             {
-                put(144, 8, status.mount_id);
+                put(144, static_cast<u64>(status.mount_id));
             }
-            put(4, 4, status.block_size);
-            put(16, 4, status.link_count);
-            put(20, 4, status.uid);
-            put(24, 4, status.gid);
-            put(28, 2, status.mode);
-            put(32, 8, attributes.inode);
-            put(40, 8, status.size);
-            put(48, 8, status.blocks);
+            put(4, static_cast<u32>(status.block_size));
+            put(16, static_cast<u32>(status.link_count));
+            put(20, static_cast<u32>(status.uid));
+            put(24, static_cast<u32>(status.gid));
+            put(28, static_cast<u16>(status.mode));
+            put(32, static_cast<u64>(attributes.inode));
+            put(40, static_cast<u64>(status.size));
+            put(48, static_cast<u64>(status.blocks));
             stamp(64, 4, attributes.access);
             stamp(96, 4, attributes.change);
             stamp(112, 4, attributes.modification);
-            put(128, 4, special.major);
-            put(132, 4, special.minor);
-            put(136, 4, attributes.device.major);
-            put(140, 4, attributes.device.minor);
+            put(128, static_cast<u32>(special.major));
+            put(132, static_cast<u32>(special.minor));
+            put(136, static_cast<u32>(attributes.device.major));
+            put(140, static_cast<u32>(attributes.device.minor));
         }
         else
         {
@@ -132,35 +143,31 @@ struct StatCodec final
                 const u64 minor = number.minor;
                 return (minor & 255) | (u64{number.major} << 8) | ((minor & ~u64{255}) << 12);
             };
-            put(0, 8, encode_device(attributes.device));
-            put(8, 8, attributes.inode);
+            put(0, static_cast<u64>(encode_device(attributes.device)));
+            put(8, static_cast<u64>(attributes.inode));
             if constexpr (Target == Profile::x86_64)
             {
-                put(16, 8, status.link_count);
-                put(24, 4, status.mode);
-                put(28, 4, status.uid);
-                put(32, 4, status.gid);
-                put(40, 8, encode_device(special));
-                put(56, 8, status.block_size);
+                put(16, static_cast<u64>(status.link_count));
+                put(24, static_cast<u32>(status.mode));
+                put(28, static_cast<u32>(status.uid));
+                put(32, static_cast<u32>(status.gid));
+                put(40, static_cast<u64>(encode_device(special)));
+                put(56, static_cast<u64>(status.block_size));
             }
             else
             {
-                put(16, 4, status.mode);
-                put(20, 4, status.link_count);
-                put(24, 4, status.uid);
-                put(28, 4, status.gid);
-                put(32, 8, encode_device(special));
-                put(56, 4, status.block_size);
+                put(16, static_cast<u32>(status.mode));
+                put(20, static_cast<u32>(status.link_count));
+                put(24, static_cast<u32>(status.uid));
+                put(28, static_cast<u32>(status.gid));
+                put(32, static_cast<u64>(encode_device(special)));
+                put(56, static_cast<u32>(status.block_size));
             }
-            put(48, 8, status.size);
-            put(64, 8, status.blocks);
+            put(48, static_cast<u64>(status.size));
+            put(64, static_cast<u64>(status.blocks));
             stamp(72, 8, attributes.access);
             stamp(88, 8, attributes.modification);
             stamp(104, 8, attributes.change);
-        }
-        for (usize index = 0; index < length; ++index)
-        {
-            out[index] = bytes[index];
         }
         return length;
     }

@@ -408,6 +408,12 @@ directory. Shutdown detaches the mount after draining process resources.
 
 ## Contents of RAM files
 
+For file reads `Node::read_chunk` takes a caller-owned kernel span. RAM and
+ext4 nodes fill it directly, including on cache hits. Other providers can
+use the default adapter for a by-value `FileBuffer`. On an error the caller
+discards the chunk. A user copy can fault, so positional I/O stages a chunk
+before committing a write or publishing a read.
+
 When the native runtime mounts /dev/shm, it also binds the storage of every
 RAM filesystem of the VFS. From then on each new regular file, in `/tmp` and
 `/run` as well as in `/dev/shm`, gets a shared-memory file from the native
@@ -436,6 +442,20 @@ name preserves the data and its charge through the last open reference and
 against the mount until the pool frees it. Recreating the name creates a
 different file. Shutdown detaches the mount and releases the contents of all
 RAM files (`retire_ram_contents`) before checking the shared file ledger.
+
+Shared-file reads check all frames in the published interval before
+copying. While a sizing owner builds the extension, readers may still
+use the old extent. An overwrite of published bytes runs under the
+shared-file lock or sets `writing` while outside it. Readers in `settled`
+wait for that flag to clear. Writers wait for `sizing`.
+
+A writable mapping can still race a file operation. Aligned, complete
+native words in the shared view use relaxed atomic accesses. Short edges
+use atomic bytes. Each word stays within one frame and the requested
+interval, so a store never reads and rewrites adjacent mapped bytes.
+The lock publishes file state. Sampling a word together is compatible
+with the byte view, which promises no snapshot across a racing mapping.
+Shared mapped cache pages use the same access rules.
 
 Standalone VFS users keep the 48 buffers for writable regular files.
 

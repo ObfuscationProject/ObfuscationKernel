@@ -216,10 +216,10 @@ inline Result<usize> build_tcp(
     {
         return Status::invalid_argument("IPv4 TCP input aliases output");
     }
-    for (usize i = 0; i < 20 + header; ++i)
-    {
-        output[i] = std::byte{};
-    }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(cleared, 20 + header);
+#endif
+    bulk::fill(output.data(), 0, 20 + header);
     output[0] = std::byte{0x45};
     output[8] = std::byte{ttl};
     output[9] = std::byte{6};
@@ -240,18 +240,10 @@ inline Result<usize> build_tcp(
     output[33] = std::byte{fields.flags};
     be16(output, 34, fields.window);
     be16(output, 38, fields.urgent_pointer);
-    for (usize i = 0; i < options.size(); ++i)
-    {
-        output[40 + i] = options[i];
-    }
-    for (usize i = 0; i < payload.size(); ++i)
-    {
-        output[20 + header + i] = payload[i];
-    }
-    const u16 transport_checksum = static_cast<u16>(
-        ~sum(Bytes{output.data() + 20, length - 20}, pseudo_sum(source, destination, 6, static_cast<u16>(length - 20)))
-    );
-    be16(output, 36, transport_checksum);
+    bulk::copy(output.data() + 40, options.data(), options.size());
+    const auto seed =
+        sum(output.subspan(20, header), pseudo_sum(source, destination, 6, static_cast<u16>(length - 20)));
+    be16(output, 36, static_cast<u16>(~copy_sum(output.data() + 20 + header, payload, seed)));
     return length;
 }
 } // namespace ok::net::wire

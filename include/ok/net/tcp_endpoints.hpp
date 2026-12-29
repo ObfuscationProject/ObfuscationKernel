@@ -2,6 +2,7 @@
 #include <ok/memory/charges.hpp>
 #include <ok/net/tcp_transport.hpp>
 
+#include <bit>
 #include <concepts>
 #include <new>
 
@@ -195,29 +196,15 @@ public:
         {
             return 0;
         }
-        u64 next = ~u64{0};
-        if (!connection_count_ || retired_)
+        if (retired_)
         {
-            return next;
+            return never;
         }
-        for (const auto& slot : connections_)
-        {
-            if (!slot.used || slot.terminal)
-            {
-                continue;
-            }
-            const auto& core = *slot.core;
-            auto due = core.next_deadline(core.peer().address.loopback() ? 0 : ethernet_after);
-            if (slot.closing && core.state_ != State::time_wait && slot.retire_deadline < due)
-            {
-                due = slot.retire_deadline;
-            }
-            if (due < next)
-            {
-                next = due;
-            }
-        }
-        return next;
+        const auto& next = work_[1];
+        return Core::min64(
+            Core::min64(next.timer, next.local),
+            next.ethernet > ethernet_after ? next.ethernet : ethernet_after
+        );
     }
 
     [[nodiscard]] bool prepared() const
@@ -377,6 +364,7 @@ public:
                 {
                     bump(slot);
                 }
+                schedule(static_cast<usize>(&slot - connections_.data()));
             }
         }
         return {};
@@ -455,6 +443,7 @@ public:
         }
         (send ? slot->sizes.send : slot->sizes.receive) = size;
         bump(*slot);
+        schedule(handle.slot);
         return {};
     }
 
@@ -579,8 +568,7 @@ public:
             if (slot.used && slot.parent && slot.parent_slot == handle.slot
                 && slot.parent_generation == handle.generation && slot.queue_order && slot.queue_order <= order
                 && !slot.terminal && !slot.accept_operation
-                && (slot.core->snapshot().state == State::established
-                    || slot.core->snapshot().state == State::close_wait))
+                && (slot.core->state_ == State::established || slot.core->state_ == State::close_wait))
             {
                 chosen = i;
                 order = slot.queue_order;
@@ -799,7 +787,8 @@ public:
             {
                 return stale();
             }
-            const auto s = slot->core->snapshot();
+            const auto& core = *slot->core;
+            const auto s = observe(core);
             out.sequence = slot->sequence;
             out.readable_bytes = s.receive_buffered;
             out.eof = s.eof;
@@ -809,7 +798,7 @@ public:
             if (!out.error && !s.write_shutdown && !s.prepared
                 && (s.state == State::established || s.state == State::close_wait))
             {
-                out.writable_bytes = s.send_capacity - s.send_buffered;
+                out.writable_bytes = core.tx_.size() - s.send_buffered;
             }
         }
         return out;
@@ -829,6 +818,38 @@ public:
             slot->core->snapshot(),
             slot->references,
             slot->terminal || retired_
+        };
+    }
+
+    struct TransferState
+    {
+        State state{};
+        usize send_capacity{}, send_buffered{}, receive_buffered{};
+        u64 receive_consumed{};
+        u32 receive_window{};
+        bool terminal{}, local{}, eof{}, write_shutdown{}, error_pending{};
+    };
+
+    [[nodiscard]] Result<TransferState> transfer_state(Handle handle) const
+    {
+        const auto* slot = connection(handle);
+        if (!slot)
+        {
+            return stale();
+        }
+        const auto& core = *slot->core;
+        return TransferState{
+            core.state_,
+            core.tx_.size(),
+            core.tx_size_,
+            core.rx_size_,
+            core.receive_consumed_,
+            core.window(),
+            slot->terminal || retired_,
+            core.local_.address.loopback(),
+            core.eof_ || core.read_shutdown_,
+            core.write_shutdown_,
+            core.failure_ != Failure::none && !core.error_reported_
         };
     }
 
@@ -860,6 +881,7 @@ public:
                 received_bytes(*slot, result.value());
             }
             bump(*slot);
+            schedule(handle.slot);
         }
         return result;
     }
@@ -883,11 +905,11 @@ public:
         {
             return Status::io_error("TCP endpoint readiness is terminal");
         }
-        const auto before = slot->core->snapshot();
         auto result = slot->core->write(bytes);
-        if (result && changed(before, slot->core->snapshot()))
+        if (result && result.value())
         {
             bump(*slot);
+            schedule(handle.slot);
         }
         return result;
     }
@@ -937,15 +959,12 @@ public:
         {
             return Status::io_error("TCP endpoint readiness is terminal");
         }
-        const auto before = slot->core->snapshot();
         auto result = slot->core->read(bytes);
         if (result && result.value())
         {
             received_bytes(*slot, result.value());
-        }
-        if (result && changed(before, slot->core->snapshot()))
-        {
             bump(*slot);
+            schedule(handle.slot);
         }
         return result;
     }
@@ -975,11 +994,12 @@ public:
         {
             return Status::io_error("TCP endpoint readiness is terminal");
         }
-        const auto before = slot->core->snapshot();
+        const auto before = observe(*slot->core);
         auto result = slot->core->shutdown(read, write);
-        if (result && changed(before, slot->core->snapshot()))
+        if (result && before != observe(*slot->core))
         {
             bump(*slot);
+            schedule(handle.slot);
         }
         return result;
     }
@@ -1001,15 +1021,16 @@ public:
         {
             return stale();
         }
-        if (slot->core->snapshot().prepared)
+        if (slot->core->plan_.active)
         {
             return Status::busy("complete prepared TCP packet before taking its error");
         }
-        const auto before = slot->core->snapshot();
+        const auto before = observe(*slot->core);
         const Failure taken = slot->core->take_error(soft);
-        if (changed(before, slot->core->snapshot()))
+        if (before != observe(*slot->core))
         {
             bump(*slot);
+            schedule(handle.slot);
         }
         return taken;
     }
@@ -1028,14 +1049,14 @@ public:
             return false;
         }
         const usize i = static_cast<usize>(slot - connections_.data());
-        const auto before = slot->core->snapshot();
+        const auto before = observe(*slot->core);
         now_ = now;
         auto taken = slot->core->icmp_error(error, quoted_sequence, now);
         if (!taken)
         {
             return taken.status();
         }
-        if (changed(before, slot->core->snapshot()))
+        if (before != observe(*slot->core))
         {
             bump(*slot);
         }
@@ -1113,24 +1134,15 @@ private:
             {
                 return IngressResult{true, false, true};
             }
-            const auto before = slot->core->snapshot();
+            const auto before = observe(*slot->core);
             now_ = now;
             auto received = receive(*slot->core);
             if (!received)
             {
                 return received.status();
             }
-            if constexpr (dynamic)
-            {
-                const auto& core = *slot->core;
-                if (!slot->sizes.send && before.send_buffered > core.tx_size_ && core.sending()
-                    && before.send_buffered >= core.tx_.size() / 2 && core.cc_.window() >= core.tx_.size() / 2
-                    && !core.write_shutdown_)
-                {
-                    grow(*slot, true);
-                }
-            }
-            if (changed(before, slot->core->snapshot()))
+            acknowledged_bytes(*slot, before.send_buffered);
+            if (before != observe(*slot->core))
             {
                 bump(*slot);
             }
@@ -1202,7 +1214,7 @@ private:
             return opened;
         }
         auto received = receive(*slot.core);
-        if (!received || slot.core->snapshot().state != State::syn_received)
+        if (!received || slot.core->state_ != State::syn_received)
         {
             static_cast<void>(slot.core->abort());
             release_core(slot);
@@ -1210,6 +1222,14 @@ private:
                             : Result<IngressResult>{received.status()};
         }
         allocate(slot);
+        if (local.address.loopback())
+        {
+            if (auto* client = tuple(peer, local); client && client != &slot)
+            {
+                client->reverse = static_cast<u16>(available.value() + 1);
+                slot.reverse = static_cast<u16>(client - connections_.data() + 1);
+            }
+        }
         slot.references = 0;
         listeners_[first].next_listener = owner + 1;
         slot.reuse_port = listener_slot.reuse_port;
@@ -1237,18 +1257,18 @@ public:
         {
             timed_ = now;
         }
-        if (!connection_count_)
+        const auto timer = [](const Work& work) { return work.timer; };
+        for (usize i = first_due(0, now, timer); i < Connections; i = first_due(i + 1, now, timer))
         {
-            return {};
-        }
-        for (usize i = 0; i < Connections; ++i)
-        {
+#ifdef OK_NET_POINT
+            OK_NET_POINT(scans, 1);
+#endif
             auto& slot = connections_[i];
-            if (!slot.used || selected(i))
+            if (selected(i))
             {
                 continue;
             }
-            const auto before = slot.core->snapshot();
+            const auto before = observe(*slot.core);
             if (slot.closing && now >= slot.retire_deadline && before.state != State::time_wait)
             {
                 slot.abort_pending = true;
@@ -1257,7 +1277,7 @@ public:
             {
                 static_cast<void>(slot.core->tick(now));
             }
-            if (changed(before, slot.core->snapshot()))
+            if (before != observe(*slot.core))
             {
                 bump(slot);
             }
@@ -1266,8 +1286,7 @@ public:
         return Status::success();
     }
 
-    // Commit the sender before entering the receiver. A reply is another
-    // iteration, never a nested call. A full pass leaves work for the poller.
+    // A full pass leaves work for the poller. Both directions share the budget.
     template <IssSource Source>
     Status loopback(u64 now, Source& iss)
     {
@@ -1275,11 +1294,40 @@ public:
         {
             return {};
         }
-        std::array<std::byte, packet_capacity> packet{};
+        if (pending_)
+        {
+            return Status::busy("TCP endpoint ticket is outstanding");
+        }
+        if (auto status = tick(now); !status)
+        {
+            return status;
+        }
+        std::array<std::byte, packet_capacity> packet;
         for (usize n = 0; n < 32; ++n)
         {
-            // Every packet in this pass shares one clock sample.
-            auto next = prepare_packet(packet, now, true, n == 0);
+            if (work_[1].local == never || work_[1].local > now)
+            {
+                break;
+            }
+            if (n + 1 < 32)
+            {
+                auto slot = output_slot(local_round_robin_, now, true);
+                if (slot == Connections)
+                {
+                    slot = output_slot(0, now, true);
+                }
+                auto direct = local_data(slot, now, packet);
+                if (!direct)
+                {
+                    return direct.status();
+                }
+                if (direct.value())
+                {
+                    ++n; // The reverse ACK also spends a packet.
+                    continue;
+                }
+            }
+            auto next = prepare_packet(packet, now, true, false);
             if (!next)
             {
                 return next.status();
@@ -1399,23 +1447,47 @@ private:
             return std::optional<EndpointPacket>{};
         }
         auto& cursor = local.value_or(false) ? local_round_robin_ : round_robin_;
-        for (usize checked = 0; checked < (reply ? 1 : Connections); ++checked)
+        usize start = cursor;
+        bool wrapped = false;
+        for (;;)
         {
-            const usize i = reply ? *reply : (cursor + checked) % Connections;
+            usize i = reply ? *reply : output_slot(start, now, local);
+            if (i == Connections && cursor && !wrapped && !reply)
+            {
+                i = output_slot(0, now, local);
+                wrapped = true;
+            }
+            if (i >= Connections || (wrapped && i >= cursor))
+            {
+                break;
+            }
+#ifdef OK_NET_POINT
+            OK_NET_POINT(scans, 1);
+#endif
             auto& slot = connections_[i];
+            start = i + 1;
             if ((!skipped.empty() && skipped[i]) || !slot.used || slot.terminal
                 || (local && slot.core->peer().address.loopback() != *local) || !ensure_connection(i))
             {
+                if (reply)
+                {
+                    break;
+                }
                 continue;
             }
-            const auto before = slot.core->snapshot();
             auto prepared = slot.core->prepare(output, now);
+            // A zero-window attempt can start persist without emitting bytes.
+            schedule(i);
             if (!prepared)
             {
                 return prepared.status();
             }
             if (!prepared.value())
             {
+                if (reply)
+                {
+                    break;
+                }
                 continue;
             }
             ticket_ = {identity_, slot.generation, ++transmit_serial_, prepared.value()->token, static_cast<u32>(i)};
@@ -1424,10 +1496,7 @@ private:
             {
                 cursor = static_cast<u16>((i + 1) % Connections);
             }
-            if (changed(before, slot.core->snapshot()))
-            {
-                bump(slot);
-            }
+            bump(slot); // Prepared always changes writability.
             return std::optional<EndpointPacket>{EndpointPacket{prepared.value()->length, ticket_}};
         }
         return std::optional<EndpointPacket>{};
@@ -1449,7 +1518,6 @@ public:
             return Status::invalid_argument("TCP endpoint clock moved backward");
         }
         auto& slot = connections_[ticket.slot];
-        const auto before = slot.core->snapshot();
         auto result = slot.core->complete_transmit(ticket.core_token, accepted, now, route_failed);
         if (!result)
         {
@@ -1458,10 +1526,7 @@ public:
         pending_ = false;
         ticket_ = {};
         now_ = now;
-        if (changed(before, slot.core->snapshot()))
-        {
-            bump(slot);
-        }
+        bump(slot);
         settle(ticket.slot, now);
         return Status::success();
     }
@@ -1521,6 +1586,7 @@ private:
         u64 accept_operation{}, accept_queue_order{};
         u32 references{};
         usize parent_slot{};
+        u16 reverse{}; // One-based hint, checked against the full reverse tuple.
         bool used{}, exhausted{}, terminal{}, parent{}, closing{}, abort_pending{}, reuse_port{};
     };
 
@@ -1533,6 +1599,190 @@ private:
         u32 references{}, uid{};
         bool used{}, exhausted{}, terminal{}, reuse_port{};
     };
+
+    // Output credit can postpone Ethernet, never a local packet or timer.
+    static constexpr u64 never = ~u64{0};
+    static constexpr usize leaves = std::bit_ceil(Connections);
+
+    struct Work
+    {
+        u64 timer{never}, local{never}, ethernet{never};
+        bool operator==(const Work&) const = default;
+    };
+
+    void schedule(usize i)
+    {
+        const auto& slot = connections_[i];
+        Work next;
+        if (slot.used && !slot.terminal)
+        {
+            const auto& core = *slot.core;
+            next.timer = core.timer_deadline();
+            if (slot.closing && core.state_ != State::time_wait)
+            {
+                next.timer = Core::min64(next.timer, slot.retire_deadline);
+            }
+            (core.peer_.address.loopback() ? next.local : next.ethernet) = core.output_deadline();
+        }
+        for (usize node = leaves + i; work_[node] != next;)
+        {
+            work_[node] = next;
+            if (node == 1)
+            {
+                return;
+            }
+            const auto& sibling = work_[node ^ 1];
+            next = {
+                Core::min64(next.timer, sibling.timer),
+                Core::min64(next.local, sibling.local),
+                Core::min64(next.ethernet, sibling.ethernet)
+            };
+            node /= 2;
+        }
+    }
+
+    // Locate the first due leaf at or beyond start, skipping idle subtrees.
+    template <class Deadline>
+    [[nodiscard]] usize first_due(usize start, u64 now, Deadline deadline) const
+    {
+        const auto due = [&](usize node)
+        {
+            const auto time = deadline(work_[node]);
+            return time != never && time <= now;
+        };
+        if (start >= Connections || !due(1))
+        {
+            return Connections;
+        }
+        usize node = start ? leaves + start : 1;
+        while (!due(node))
+        {
+            while (node & 1)
+            {
+                node /= 2;
+            }
+            if (!node)
+            {
+                return Connections;
+            }
+            ++node;
+        }
+        while (node < leaves)
+        {
+            node *= 2;
+            node += !due(node);
+        }
+        return node - leaves;
+    }
+
+    [[nodiscard]] usize output_slot(usize start, u64 now, std::optional<bool> local) const
+    {
+        return first_due(
+            start,
+            now,
+            [&](const Work& next)
+            { return local ? (*local ? next.local : next.ethernet) : Core::min64(next.local, next.ethernet); }
+        );
+    }
+
+    // Only an idle, synchronized pair can complete both directions without
+    // a wire image. Control and recovery use normal output.
+    Result<bool> local_data(usize index, u64 now, std::span<std::byte> scratch)
+    {
+        if (index >= Connections)
+        {
+            return false;
+        }
+        auto& sender = connections_[index];
+        if (!sender.reverse || limits_.transmit_max - transmit_serial_ < 2)
+        {
+            return false;
+        }
+        auto& receiver = connections_[sender.reverse - 1];
+        const auto ready = [&](const ConnectionSlot& slot)
+        {
+            if (!slot.used || slot.terminal || slot.closing || limits_.readiness_max - slot.sequence < 3)
+            {
+                return false;
+            }
+            const auto& core = *slot.core;
+            return core.state_ == State::established && core.next_token_ != never && !core.write_shutdown_
+                   && !core.reset_pending_ && !core.pending_syn_ && !core.rtx_.active && !core.recovery_
+                   && !core.retransmit_head_ && !core.ooo_count_ && !core.correction_ && !core.route_.deadline
+                   && core.snd_una_ == core.snd_max_ && core.snd_nxt_ == core.snd_max_;
+        };
+        if (receiver.reverse != index + 1 || !ready(sender) || !ready(receiver))
+        {
+            return false;
+        }
+        auto& tx = *sender.core;
+        auto& rx = *receiver.core;
+        typename Core::Plan data{};
+        if (rx.tx_size_ || tx.peer_ != rx.local_ || rx.peer_ != tx.local_ || tx.snd_nxt_ != rx.rcv_nxt_
+            || rx.snd_nxt_ != tx.rcv_nxt_ || !tx.send_next(data) || data.kind != Core::Kind::data || data.offset
+            || data.payload > rx.acceptable_window())
+        {
+            return false;
+        }
+
+        // No callbacks or other table commands between submission and ingress.
+        const auto send = [&](Core& from, Core& to, typename Core::Plan& plan, Bytes payload) -> Status
+        {
+            auto& fields = plan.fields;
+            fields.source_port = from.local_.port;
+            fields.destination_port = to.local_.port;
+            fields.acknowledgment = from.rcv_nxt_;
+            fields.window = static_cast<u16>(from.window() >> from.receive_shift_);
+            ++transmit_serial_;
+            plan.token = ++from.next_token_;
+            from.plan_ = plan;
+            if (auto status = from.commit_transmit(true, now, false, true); !status)
+            {
+                return status;
+            }
+            auto result = to.ingress(from.local_.address, to.local_.address, {fields, {}, payload}, now);
+            return result ? Status{} : result.status();
+        };
+#ifdef OK_NET_POINT
+        OK_NET_POINT(pairs, 1);
+#endif
+        const auto buffered = tx.tx_size_;
+        const Bytes ring{tx.tx_};
+        auto bytes = ring.subspan(tx.tx_head_);
+        if (bytes.size() < data.payload)
+        {
+            bulk::copy(scratch.data(), bytes.data(), bytes.size());
+            bulk::copy(scratch.data() + bytes.size(), ring.data(), data.payload - bytes.size());
+            bytes = scratch;
+        }
+        auto status = send(tx, rx, data, bytes.first(data.payload));
+        if (status && rx.pending_ack_)
+        {
+            typename Core::Plan ack{};
+            ack.kind = Core::Kind::ack;
+            ack.fields.flags = tcp_ack;
+            ack.fields.sequence = rx.snd_nxt_;
+            status = send(rx, tx, ack, {});
+        }
+        if (tx.snd_una_ != tx.snd_max_)
+        {
+            tx.arm(now);
+        }
+        acknowledged_bytes(sender, buffered);
+        // Each end prepared, completed and accepted one segment.
+        sender.sequence += 3;
+        receiver.sequence += 3;
+        mark_changed(index);
+        mark_changed(sender.reverse - 1);
+        schedule(index);
+        schedule(sender.reverse - 1);
+        local_round_robin_ = static_cast<u16>((index + 1) % Connections);
+        if (!status)
+        {
+            return status;
+        }
+        return true;
+    }
 
     static Status stale()
     {
@@ -1624,7 +1874,7 @@ private:
         {
             return false;
         }
-        const auto state = slot.core->snapshot().state;
+        const auto state = slot.core->state_;
         return slot.used && slot.parent && slot.parent_slot == parent.slot
                && slot.parent_generation == parent.generation && slot.queue_order && !slot.terminal
                && (state == State::established || state == State::close_wait);
@@ -1653,6 +1903,9 @@ private:
     {
         for (auto& slot : connections_)
         {
+#ifdef OK_NET_POINT
+            OK_NET_POINT(scans, 1);
+#endif
             if (slot.used && slot.core->local() == local && slot.core->peer() == peer)
             {
                 return &slot;
@@ -1719,6 +1972,19 @@ private:
         {
             // Do not retry a failed contiguous allocation on every packet.
             retry = deadline(now_, 1000);
+        }
+    }
+
+    void acknowledged_bytes(ConnectionSlot& slot, usize buffered)
+    {
+        if constexpr (dynamic)
+        {
+            const auto& core = *slot.core;
+            if (!slot.sizes.send && buffered > core.tx_size_ && core.sending() && buffered >= core.tx_.size() / 2
+                && core.cc_.window() >= core.tx_.size() / 2 && !core.write_shutdown_)
+            {
+                grow(slot, true);
+            }
         }
     }
 
@@ -1872,7 +2138,7 @@ private:
                 return i;
             }
             if (slot.used && slot.closing && !slot.accept_operation && !selected(i) && (!quota || slot.uid == uid)
-                && slot.core->snapshot().state == State::fin_wait_2
+                && slot.core->state_ == State::fin_wait_2
                 && (oldest == Connections || slot.retire_deadline < connections_[oldest].retire_deadline))
             {
                 oldest = i;
@@ -1900,6 +2166,8 @@ private:
         slot.parent_generation = slot.queue_order = slot.retire_deadline = slot.accept_operation =
             slot.accept_queue_order = 0;
         slot.parent_slot = 0;
+        slot.reverse = 0;
+        schedule(static_cast<usize>(&slot - connections_.data()));
     }
 
     bool selected(usize i) const
@@ -1986,13 +2254,32 @@ private:
         return true;
     }
 
-    static bool changed(const Snapshot& a, const Snapshot& b)
+    struct Observation
     {
-        return a.state != b.state || a.failure != b.failure || a.error_pending != b.error_pending
-               || a.send_buffered != b.send_buffered || a.receive_buffered != b.receive_buffered || a.eof != b.eof
-               || a.write_shutdown != b.write_shutdown || a.prepared != b.prepared || a.peer_window != b.peer_window
-               || a.receive_window != b.receive_window || a.send_unacknowledged != b.send_unacknowledged
-               || a.receive_next != b.receive_next;
+        usize send_buffered{}, receive_buffered{};
+        u32 peer_window{}, receive_window{}, send_unacknowledged{}, receive_next{};
+        State state{};
+        Failure failure{};
+        bool error_pending{}, eof{}, write_shutdown{}, prepared{};
+        bool operator==(const Observation&) const = default;
+    };
+
+    static Observation observe(const Core& core)
+    {
+        return {
+            core.tx_size_,
+            core.rx_size_,
+            core.peer_window_,
+            core.window(),
+            core.snd_una_,
+            core.rcv_nxt_,
+            core.state_,
+            core.failure_,
+            core.failure_ != Failure::none && !core.error_reported_,
+            core.eof_ || core.read_shutdown_,
+            core.write_shutdown_,
+            core.plan_.active
+        };
     }
 
     void reclaim(ConnectionSlot& slot, bool reuse = false)
@@ -2012,6 +2299,15 @@ private:
             return;
         }
         static_cast<void>(slot.core->abort());
+        if (slot.reverse)
+        {
+            auto& peer = connections_[slot.reverse - 1];
+            if (peer.reverse == static_cast<usize>(&slot - connections_.data()) + 1)
+            {
+                peer.reverse = 0;
+            }
+            slot.reverse = 0;
+        }
         if (slot.core->local().address.loopback())
         {
             --local_count_;
@@ -2021,6 +2317,7 @@ private:
             release_core(slot);
         }
         slot.used = false;
+        schedule(static_cast<usize>(&slot - connections_.data()));
         --connection_count_;
         slot.references = 0;
         slot.parent = false;
@@ -2048,7 +2345,7 @@ private:
             {
                 if (auto* client = tuple(child.core->peer(), child.core->local()); client && client != &child)
                 {
-                    const auto state = client->core->snapshot().state;
+                    const auto state = client->core->state_;
                     if (client->core->abort(state == State::syn_sent ? Failure::refused : Failure::reset))
                     {
                         bump(*client);
@@ -2067,23 +2364,29 @@ private:
 
     void settle(usize i, u64 now)
     {
+        settle_connection(i, now);
+        schedule(i);
+    }
+
+    void settle_connection(usize i, u64 now)
+    {
         auto& slot = connections_[i];
         if (!slot.used || selected(i))
         {
             return;
         }
-        auto snapshot = slot.core->snapshot();
+        auto state = slot.core->state_;
         if (slot.parent)
         {
             auto& owner = listeners_[slot.parent_slot];
-            if (!owner.used || owner.generation != slot.parent_generation || snapshot.state == State::closed
-                || snapshot.state == State::listen || slot.terminal)
+            if (!owner.used || owner.generation != slot.parent_generation || state == State::closed
+                || state == State::listen || slot.terminal)
             {
                 bump(owner);
                 reclaim(slot);
                 return;
             }
-            if (!slot.queue_order && (snapshot.state == State::established || snapshot.state == State::close_wait))
+            if (!slot.queue_order && (state == State::established || state == State::close_wait))
             {
                 if (accept_serial_ == ~u64{0})
                 {
@@ -2099,32 +2402,31 @@ private:
         {
             static_cast<void>(slot.core->abort());
             slot.abort_pending = false;
-            snapshot = slot.core->snapshot();
+            state = slot.core->state_;
         }
         if (!slot.closing)
         {
             return;
         }
-        if ((now >= slot.retire_deadline && snapshot.state != State::time_wait)
-            || (snapshot.state == State::closed && !slot.core->reset_pending()) || snapshot.state == State::listen
-            || snapshot.state == State::syn_sent || snapshot.state == State::syn_received)
+        if ((now >= slot.retire_deadline && state != State::time_wait)
+            || (state == State::closed && !slot.core->reset_pending()) || state == State::listen
+            || state == State::syn_sent || state == State::syn_received)
         {
             reclaim(slot);
             return;
         }
         // Local delivery holds no delayed packets. Keep TIME_WAIT until
         // the other end has taken the last ACK, including crossed FINs.
-        if (snapshot.state == State::time_wait && slot.core->local().address.loopback())
+        if (state == State::time_wait && slot.core->local().address.loopback())
         {
             auto* peer = tuple(slot.core->peer(), slot.core->local());
-            if (!peer || peer->core->snapshot().state == State::closed
-                || peer->core->snapshot().state == State::time_wait)
+            if (!peer || peer->core->state_ == State::closed || peer->core->state_ == State::time_wait)
             {
                 reclaim(slot);
                 return;
             }
         }
-        if (snapshot.state != State::time_wait && !slot.core->orphan(now))
+        if (state != State::time_wait && !slot.core->orphan(now))
         {
             reclaim(slot);
         }
@@ -2138,6 +2440,7 @@ private:
     std::array<BufferOwner, dynamic ? Connections + 1 : 0> owners_{};
     memory::ChargeAccount charge_{Connections * ((sizeof(Core) + 4095) / 4096) * 4096};
     std::array<ConnectionSlot, Connections> connections_{};
+    std::array<Work, 2 * leaves> work_{};
     std::array<ListenerSlot, Listeners> listeners_{};
     // Socket calls and the poller share the same coalesced readiness edges.
     std::array<u32, (Connections + Listeners + 31) / 32> changes_{};

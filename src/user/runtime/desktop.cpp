@@ -67,16 +67,11 @@ constexpr u64 signalfd_retry_ns = 10'000'000;
 // maximum), a timerfd (readable with an unread expiration) or a signalfd
 // (readable while the polling thread has a selected signal pending). An
 // epoll instance is wait.cpp's (nested_epoll_events).
-bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& events)
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopKind kind, u16& events)
 {
     const auto description_id = wait.descriptions[index];
-    const auto* description = kernel.scheduler().referenced_description(description_id);
-    if (!description || !description->desktop)
-    {
-        return false;
-    }
     events = 0;
-    switch (description->desktop.kind)
+    switch (kind)
     {
         case sched::DesktopKind::inotify:
             events = fs::notify::available(description->desktop) ? OK_POLLIN : 0;
@@ -555,7 +550,7 @@ i64 desktop_epoll_wait(
     {
         return -3;
     }
-    const auto epoll = desktop_target(kernel, *process, epfd);
+    auto epoll = desktop_target(kernel, *process, epfd);
     if (!epoll.description)
     {
         return -9;
@@ -582,7 +577,7 @@ i64 desktop_epoll_wait(
     timing.write_normal = 0x100; // EPOLLWRNORM
     layout.epoll = epoll.id;
     timing.epoll = layout;
-    return begin_poll(kernel, pid, timing, complete);
+    return begin_epoll(kernel, pid, timing, complete, epoll.pin);
 }
 
 i64 inotify_init(Kernel& kernel, u32 uid, bool big, bool close_on_exec, bool nonblocking)

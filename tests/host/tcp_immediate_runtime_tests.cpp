@@ -1545,6 +1545,102 @@ void replaced_pipe(Kernel& kernel)
     retire(kernel, group);
 }
 
+void transfer_races(Kernel& kernel)
+{
+    enum class Change
+    {
+        shutdown_signal,
+        reinstall,
+        frame,
+        epoch
+    };
+    static Change change;
+    static net::TcpStreamHandle handle;
+    auto& ops = kernel.native_tcp_operations();
+    auto& service = kernel.native_tcp();
+    auto& table = service.endpoints();
+    auto iss = [](net::tcp::Endpoint, net::tcp::Endpoint) { return Result<u32>{77}; };
+    u16 port = 58500;
+    for (auto variant : {Change::shutdown_signal, Change::reinstall, Change::frame, Change::epoch})
+    {
+        change = variant;
+        const auto group = create(kernel, true);
+        const auto pid = group.pid;
+        auto& process = *kernel.scheduler().find(pid);
+        auto& thread = process.leader();
+        const net::tcp::Endpoint address{{127, 0, 0, 1}, port++};
+        const auto listener = ops.open(pid).value();
+        const auto fd = ops.open(pid).value();
+        CHECK(ops.bind(pid, listener, address) && ops.listen(pid, listener, 1));
+        CHECK(ops.bind(pid, fd, {address.address, port++}));
+        CHECK(ops.connect(pid, fd, address, 123, service.now()) && table.loopback(service.now(), iss));
+        const auto peer = ops.accept(pid, listener).value();
+        const auto receiver = *service.snapshot(stream(kernel, group, peer)).value().endpoint;
+        handle = stream(kernel, group, fd);
+        const auto description = process.fd_table().entry(fd)->description;
+        auto& frame = thread.native_frame;
+        frame = {};
+        frame.pc = hw::user_begin + 256;
+        frame.sp = hw::user_begin + 4096;
+        frame.registers[14] = 1;
+        frame.registers[9] = fd;
+        frame.registers[10] = payload_pointer;
+        frame.registers[11] = 1;
+        capture_trap(kernel, group);
+        thread.syscall_pending = true;
+        mock::after_usercopy = []
+        {
+            mock::after_usercopy = nullptr;
+            auto& k = *native::runtime_kernel;
+            auto& scheduler = k.scheduler();
+            auto& current = *scheduler.current_thread();
+            auto& owner = *scheduler.find(current.owner);
+            const auto number = static_cast<i32>(current.native_frame.registers[9]);
+            switch (change)
+            {
+                case Change::shutdown_signal:
+                    expect(k.native_tcp().shutdown_write(handle).code() == StatusCode::busy);
+                    expect(
+                        native::private_generate_signal(k, owner, {{13, -6, 1, 0}, current.tid, true})
+                        == native::JobSignalOutcome::accepted
+                    );
+                    break;
+                case Change::reinstall:
+                {
+                    const auto id = owner.fd_table().entry(number)->description;
+                    CHECK(scheduler.close_descriptor(owner.resources(), number));
+                    CHECK(scheduler.install_descriptor(owner.resources(), number, id, false));
+                    break;
+                }
+                case Change::frame:
+                    current.native_frame.fp_state.back() ^= 1;
+                    break;
+                case Change::epoch:
+                    CHECK(native::entry_stacks.activate_entry(current.entry_stack, {current.owner, current.tid}, 0));
+                    CHECK(native::entry_stacks.deactivate_entry(current.entry_stack, {current.owner, current.tid}, 0));
+                    break;
+            }
+        };
+        {
+            const native::SignalHold signals;
+            const auto result = native::tcp_immediate_runtime.dispatch(kernel, process, thread);
+            const bool completed = change == Change::shutdown_signal;
+            expect(!mock::after_usercopy && bool(result) == completed && thread.syscall_pending != completed);
+            expect(!native::syscall_origins.thread_ownership(thread).live);
+            expect(table.state(receiver).value().transport.receive_buffered == (completed ? 1u : 0u));
+            expect(kernel.scheduler().open_description(description)->references == 1);
+            if (completed)
+            {
+                expect(native::private_signal_pending(kernel, process, thread).pending_mask().contains(13));
+                CHECK(service.shutdown_write(handle));
+            }
+        }
+        thread.syscall_pending = false;
+        retire(kernel, group);
+        CHECK(table.loopback(service.now(), iss));
+    }
+}
+
 void original_guard_closes(Kernel& kernel)
 {
     const auto group = create(kernel, false);
@@ -1850,19 +1946,12 @@ void local_sockets(Kernel& kernel, bool separate)
         invoke(kernel, server, 7, {hw::user_begin + 896, 1, ~uptr{0}}, true);
         expect(poll_wait(server.pid));
     };
-    auto resume_server = [&](bool udp, uptr result = 1)
+    auto resume_server = [&](uptr result = 1)
     {
         auto* thread = kernel.scheduler().find_thread(server.pid, server.pid);
         kernel.scheduler().find_thread(client.pid, client.pid)->native_active = false;
-        if (udp)
-        {
-            CHECK(kernel.poll_network());
-        }
-        else
-        {
-            // A TCP socket call must wake the channel before the next network pass.
-            expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
-        }
+        // Local delivery must wake the channel before the next network pass.
+        expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
         mock::entry_trap = {hw::TrapKind::timer};
         for (usize i = 0; i < 4 && thread->syscall_pending; ++i)
         {
@@ -1913,7 +2002,7 @@ void local_sockets(Kernel& kernel, bool separate)
         expect(invoke(kernel, client, 42, {fd, address_pointer, 16}) == (nonblocking ? -115 : 0));
         if (nonblocking)
         {
-            resume_server(false);
+            resume_server();
             check_epoll(fd, OK_POLLOUT);
         }
         expect(poll_now(kernel, client, fd, OK_POLLOUT) == OK_POLLOUT);
@@ -1938,7 +2027,7 @@ void local_sockets(Kernel& kernel, bool separate)
         expect(invoke(kernel, client, 44, {fd, payload_pointer, 1, 0, 0, 0}) == 1);
         if (separate)
         {
-            resume_server(udp);
+            resume_server();
         }
         expect(poll_now(kernel, server, child, OK_POLLIN) == OK_POLLIN);
         mock::memory[128] = {};
@@ -1955,7 +2044,7 @@ void local_sockets(Kernel& kernel, bool separate)
                 CHECK(poll_wait(server.pid)->transfer.done == 2 * window);
                 expect(tcp_poll_links(kernel, server, child) == 1);
                 expect(invoke(kernel, client, 0, {fd, input, chunk}) == chunk);
-                resume_server(false, total);
+                resume_server(total);
                 for (usize i = chunk; i < total; i += chunk)
                 {
                     expect(invoke(kernel, client, 0, {fd, input, chunk}) == chunk);
@@ -2695,6 +2784,7 @@ int main()
     replaced_pipe(kernel);
     native_stream_accounting(kernel);
     deferred_socket(kernel);
+    transfer_races(kernel);
     original_guard_closes(kernel);
     CHECK(kernel.activate_network());
     local_sockets(kernel, false);

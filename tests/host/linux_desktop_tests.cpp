@@ -499,9 +499,9 @@ int main()
     CHECK(native::poll_waits[0].pid == pid);
     {
         auto resolved = native::poll_objects.resolve(native::poll_waits[0].object);
-        CHECK(resolved && resolved.value()->epoll && resolved.value()->count == 1);
+        CHECK(resolved && resolved.value()->epoll && resolved.value()->count == 0);
         CHECK(kernel.scheduler().open_description(epoll_id)->references == 2);
-        CHECK(kernel.scheduler().open_description(resolved.value()->descriptions[0])->references == 2);
+        CHECK(kernel.scheduler().open_description(process->fd_table().entry(readfd)->description)->references == 1);
     }
     CHECK(kernel.scheduler().write_pipe(kernel.scheduler().open_description(writer)->pipe, {&byte, 1}, true));
     CHECK(process->state() != sched::ProcessState::blocked);
@@ -710,9 +710,12 @@ int main()
         {
             CHECK(kernel.scheduler().epoll_control(epoll_id, 1, writer, i, D::epollout | D::epolloneshot, i));
         }
-        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1024, 0) == 1024);
-        CHECK(get<u64>(1028 + 1023 * 12) == 1023);
-        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1024, 0) == 0);
+        {
+            PagePressure pressure{0};
+            CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1024, 0) == 1024);
+            CHECK(get<u64>(1028 + 1023 * 12) == 1023);
+            CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1024, 0) == 0);
+        }
         for (i32 i = 0; i < 1024; ++i)
         {
             CHECK(kernel.scheduler().epoll_control(epoll_id, 2, writer, i, 0, 0));
@@ -789,7 +792,7 @@ int main()
         CHECK(kernel.posix().close(static_cast<i32>(outer)));
         CHECK(linux_call(0, counter, ua(256), 8) == 8);
         CHECK(kernel.scheduler().epoll_control(epoll_id, 2, target, counter, 0, 0));
-        // An ADD whose wake preceded the link still needs a link to the new file.
+        // An ADD before link publication must invalidate the channel pass.
         static const auto instance_id = epoll_id;
         static const auto counter_id = target;
         static const auto counter_fd = counter;
@@ -801,6 +804,13 @@ int main()
         CHECK(kernel.scheduler().eventfd_write(target, 1, false));
         resume(true);
         CHECK(get<u64>(1028) == 85);
+        CHECK(linux_call(0, counter, ua(256), 8) == 8);
+        native::before_poll_links = [](Kernel& k) { CHECK(k.scheduler().eventfd_write(counter_id, 1, false)); };
+        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1, -1) == 1 && done);
+        native::before_poll_links = nullptr;
+        CHECK(get<u64>(1028) == 85);
+        CHECK(process->state() != sched::ProcessState::blocked && !process->leader().wait_registration.active());
+        process->leader().state = sched::ProcessState::running;
         CHECK(kernel.posix().close(static_cast<i32>(counter)));
         CHECK(kernel.scheduler().open_description(epoll_id)->references == 1);
     }
@@ -1078,19 +1088,13 @@ int main()
         const auto target = process->fd_table().entry(static_cast<i32>(efd))->description;
         put_event(0, D::epollin, 1);
         CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, efd, ua(0)) == 0);
-        std::array<i32, 8> extra{};
-        if (fill_links)
+        // Only scan sources need their own links beside the instance.
+        std::array<i32, 9> extra{};
+        const usize extras = fill_links ? 2 : extra.size();
+        for (usize i = 0; i < extras; ++i)
         {
-            // The instance and first eventfd use the two owner links.
-            CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, semaphore, ua(0)) == 0);
-        }
-        else
-        {
-            for (auto& fd : extra)
-            {
-                fd = static_cast<i32>(linux_call(D::eventfd, 0));
-                CHECK(fd >= 0 && linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, fd, ua(0)) == 0);
-            }
+            extra[i] = static_cast<i32>(linux_call(D::timerfd_create, 1, D::nonblock));
+            CHECK(extra[i] >= 0 && linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, extra[i], ua(0)) == 0);
         }
         put<ok_pollfd>(1200, {static_cast<i32>(epfd), OK_POLLIN, 0});
         put<u64>(1232, 1);
@@ -1151,18 +1155,14 @@ int main()
             {
                 CHECK(frames.release(taken[--count]));
             }
-            CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_del, semaphore) == 0);
             for (auto id : held)
             {
                 CHECK(links.release(id));
             }
         }
-        else
+        for (usize i = 0; i < extras; ++i)
         {
-            for (auto fd : extra)
-            {
-                CHECK(kernel.posix().close(fd));
-            }
+            CHECK(kernel.posix().close(extra[i]));
         }
         CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_del, efd) == 0);
     }
@@ -1483,8 +1483,7 @@ int main()
         CHECK(kernel.posix().close(static_cast<i32>(ep)));
         CHECK(kernel.posix().close(edge_read) && kernel.posix().close(edge_write));
     }
-    // Another CPU closes a target while a nested scan evaluates its set. The
-    // timer before it reads the clock, in the readiness and the channel scan.
+    // Close a pinned scan target during nested readiness and link collection.
     for (const bool linking : {false, true})
     {
         static struct
@@ -1492,39 +1491,27 @@ int main()
             Kernel* kernel;
             i32 fd;
             u16 id;
-            usize skip;
             bool held;
         } race;
 
         const auto timer = linux_call(D::timerfd_create, 1, D::nonblock);
-        auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);
+        const auto quiet = static_cast<i32>(linux_call(D::timerfd_create, 1, D::nonblock));
         const auto inner = linux_call(D::epoll_create1, 0), outer = linux_call(D::epoll_create1, 0);
-        CHECK(timer >= 3 && pipe && inner >= 3 && outer >= 3);
+        CHECK(timer >= 3 && quiet >= 3 && inner >= 3 && outer >= 3);
         put_event(0, D::epollin, 1);
         CHECK(linux_call(D::epoll_ctl, inner, D::epoll_ctl_add, timer, ua(0)) == 0);
-        CHECK(linux_call(D::epoll_ctl, inner, D::epoll_ctl_add, pipe.value()[0], ua(0)) == 0);
+        CHECK(linux_call(D::epoll_ctl, inner, D::epoll_ctl_add, quiet, ua(0)) == 0);
         CHECK(linux_call(D::epoll_ctl, outer, D::epoll_ctl_add, inner, ua(0)) == 0);
-        race = {&kernel, pipe.value()[0], process->fd_table().entry(pipe.value()[0])->description, linking, false};
-        mock::clock_read = +[]
+        race = {&kernel, quiet, process->fd_table().entry(quiet)->description, false};
+        (linking ? native::during_nested_links : mock::clock_read) = +[]
         {
-            const auto close = +[]
-            {
-                auto& scheduler = race.kernel->scheduler();
-                CHECK(race.kernel->posix().close(race.fd));
-                const auto* open = scheduler.open_description(race.id);
-                race.held = open && open->references == 1;
-            };
-            if (race.skip)
-            {
-                mock::clock_read = close;
-            }
-            else
-            {
-                close();
-            }
+            auto& scheduler = race.kernel->scheduler();
+            CHECK(race.kernel->posix().close(race.fd));
+            const auto* open = scheduler.open_description(race.id);
+            race.held = open && open->references == 1;
         };
         CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, linking ? -1 : 0) == 0);
-        CHECK(!mock::clock_read && race.held);
+        CHECK(!mock::clock_read && !native::during_nested_links && race.held);
         CHECK(!kernel.scheduler().open_description(race.id));
         if (linking)
         {
@@ -1537,7 +1524,7 @@ int main()
             native::cancel_poll(kernel, pid);
             process->leader().state = sched::ProcessState::running;
         }
-        for (const auto fd : {timer, i64{pipe.value()[1]}, inner, outer})
+        for (const auto fd : {timer, inner, outer})
         {
             CHECK(kernel.posix().close(static_cast<i32>(fd)));
         }

@@ -131,8 +131,8 @@ public:
         std::span<const u8> copied_stack_from_sp = {}
     )
     {
-        // The first four arguments are registers even on O32.
-        if (count <= 4)
+        // Only O32 needs a stack snapshot beyond the first four words.
+        if (count <= (Selected == Profile::mips ? 4u : 6u))
         {
             const auto number = syscall_number(frame);
             if (number > 0xffffffffU)
@@ -145,12 +145,12 @@ public:
                 usize slot = profile.argument_registers[i];
                 if constexpr (Selected == Profile::i386)
                 {
-                    constexpr usize slots[]{4, 6, 5, 1};
+                    constexpr usize slots[]{4, 6, 5, 1, 0, 2};
                     slot = slots[i];
                 }
                 else if constexpr (Selected == Profile::x86_64)
                 {
-                    constexpr usize slots[]{9, 10, 11, 5};
+                    constexpr usize slots[]{9, 10, 11, 5, 7, 6};
                     slot = slots[i];
                 }
                 call.arguments[i] = word(frame.registers[slot]);
@@ -227,30 +227,24 @@ public:
 
     [[nodiscard]] static Status encode_return(Frame& frame, Return value)
     {
-        // The result replaces both result registers. Only PPC merges condition bits.
-        RegisterFile registers{};
-        if constexpr (Selected == Profile::ppc)
-        {
-            registers.condition = ppc_condition(frame);
-        }
-        if (auto status = UserCodec::encode_return(registers, value); !status.ok())
+        u64 result{};
+        if (auto status = UserCodec::encode_result(result, value); !status)
         {
             return status;
         }
         constexpr usize result_slot = Selected == Profile::i386     ? 7
                                       : Selected == Profile::x86_64 ? 14
                                                                     : profile.return_register;
-        frame.registers[result_slot] = static_cast<uptr>(registers.integer[profile.return_register]);
+        frame.registers[result_slot] = static_cast<uptr>(result);
         if constexpr (Selected == Profile::mips || Selected == Profile::mips64)
         {
-            frame.registers[7] = static_cast<uptr>(registers.integer[7]);
+            frame.registers[7] = value.error != 0;
         }
         if constexpr (Selected == Profile::ppc)
         {
-            for (usize i = 0; i < 4; ++i)
-            {
-                frame.fp_state[ppc_condition_offset + i] = static_cast<u8>(registers.condition >> ((3 - i) * 8));
-            }
+            constexpr auto bit = static_cast<u8>(UserCodec::ppc_error_bit >> 24);
+            auto& high = frame.fp_state[ppc_condition_offset];
+            high = (high & ~bit) | (value.error ? bit : 0);
         }
         return Status::success();
     }

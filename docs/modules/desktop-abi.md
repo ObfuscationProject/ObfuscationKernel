@@ -80,22 +80,27 @@ signalfd re-check every 10 ms (as poll's other channel-less sources do).
 
 ## Edge-triggered and nested epoll
 
-`wake_waiters` stores the next serial of one counter in the channel's hashed
-bucket (256) before it takes the channel's waiters. An `EPOLLET` registration
-stores, at each report, the latest serial of its target's channels sampled
-before the check; it reports again only when it is ready and a later serial
-appeared, that is when a
-producer committed new data or room since (Linux queues an edge-triggered
-item from the target's wakeup callback). A collision or a wake without new
-data reports early, which edge-triggered readers tolerate by reading to
-`EAGAIN`. A timerfd target's stamp is its expiration total; a target no
-channel covers (a signalfd) reports while ready. `EPOLL_CTL_MOD` clears the
-stored stamp, so a ready target reports once more.
+Ordinary anonymous pipes and eventfds announce readiness to each interested
+instance. ADD and MOD test current readiness. A subsequent producer wake
+advances the registration's serial and queues it once, even if several
+writes precede a wait. The waiter rechecks readiness. A stale sample can
+remove a quiet entry or consume an `EPOLLET` edge only if its serial still
+matches. A newer announcement stays queued. A complete one-shot report
+disables the same registration until MOD, including when the target is
+still ready. A ticket identifies the insertion and MOD version so a late
+report cannot change a replacement.
+
+The separate `scan_list` contains FIFOs, sockets, timers, signals, nested
+instances and other providers that still need a probe. For these sources
+`EPOLLET` compares the latest channel wake serial sampled before readiness
+with the last report. Buckets are hashed, so collisions can report early.
+A timerfd uses its expiration total. An uncovered source such as a signalfd
+reports while ready. MOD clears the stamp.
 
 An epoll descriptor polled, or watched by another instance, evaluates its
 own registrations one level deeper (Linux `ep_eventpoll_poll`) and is
-readable while one would report; its waits link the channels of everything
-it watches. `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
+readable while one would report. Its waits link the instance and the
+channels of scan sources recursively. `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
 instance itself is `ELOOP`, and so is one that would make a chain of more than
 four links between instances. The check adds the longest chain above the
 instance to the longest one below the target, so the order in which a chain is
@@ -106,11 +111,8 @@ Registrations live on demand-allocated pages with separate insertion and
 delivery orders, lookup by description and fd, and reverse links for final close.
 An add uses a free resident slot before requesting another page. If a new
 page is needed and unavailable, it returns `ENOMEM` without changing the set.
-The snapshot takes a reference on the instance and each enabled target
-under the table lock. It stores eight entries inline and grows in pages.
-A wait takes over the target references and releases them on refresh or
-cancellation. The inspection cursor follows insertion order even if a
-slot is deleted and reused between batches.
+Only an unbounded inspection snapshot can grow in pages. The inspection
+cursor follows insertion order even across deletion and slot reuse.
 
 Each instance has a readiness generation. A registration edit
 or a timer expiration advances it and each enabled ancestor once under
@@ -126,24 +128,39 @@ edge that moved only the generation for an expiry, not for a lost wake.
 
 ## epoll_wait
 
-`epoll_wait` pins its instance and takes references to its enabled targets
-under the description lock. Nested readiness and channel scans hold their
-own snapshots through evaluation. A blocking wait watches the instance
-change channel even for an empty set, and watches nested instances too. A successful ADD,
-MOD or DEL wakes that channel after dropping the lock. The owner refreshes
-the snapshot when either count changes and rebuilds the links if it sleeps
-again. A change during linking forces another pass even for a quiet target.
+`epoll_wait` pins its instance. It takes references on at most eight
+candidates at a time under `ofd_table`. Nested evaluations hold their own
+pins. A quiet owner drops target pins before sleeping. Final close unlinks
+all reverse watches, including the pipe links, under the same lock.
 
-The open instance owns one delivery queue, shared across threads, `dup`
-and `fork`. ADD appends, MOD keeps the entry in place and DEL or final
-close unlinks it. A wait copies at most `maxevents` records. If ready
-entries or unexamined batches remain, it moves the prefix through the
-last copied record to the tail. This uses one lookup and a constant number
-of link changes. A full report needs no rotation. The kernel
-lock serializes reports. Rotation changes the snapshot generation under
-`ofd_table` so another parked owner refreshes its order. It produces no
-edge for an enclosing instance. Polling or inspecting the instance
-does not consume a turn.
+The two lists share one turn counter per open instance across threads,
+`dup` and `fork`. The wait merges their heads in turn order up to the
+counter sampled at the start of the pass. A successful level report
+appends to the tail, past this cutoff. ADD appends, MOD preserves a queued
+turn if still eligible, and DEL removes it. Polling an instance never
+consumes a turn. The kernel lock serializes delivery, and `ofd_table`
+protects queue changes and ticket validation across user copies.
+
+### Publication and wake ordering
+
+Eventfd updates, registration changes and queue insertion share
+`ofd_table`. Pipe registration publishes interest with release ordering
+before sampling under the pipe lock. A producer changes the pipe under
+that lock, drops it and checks interest with acquire ordering. If the
+producer locked first, the registering sample observes the change. If the
+sample locked first, the pipe lock orders publication before the producer's
+check. The producer then takes `ofd_table` and samples the pipe in the
+same lock order as ADD. Only the table holder can clear an empty list's
+interest flag. No producer retains a registration pointer after unlocking.
+
+The producer queues and records an owed wake for each distinct instance
+before dropping the table lock, then wakes its generation-qualified key.
+Even an empty instance has a channel. An owner publishes its links,
+checks each instance revision and rechecks readiness before sleeping.
+An announcement before linking is visible to that check. A later one
+finds the link. A control edit crossing the link pass forces a retry even
+if the new target is quiet. A competing consumer can remove readiness
+before the check, in which case sleeping again is valid.
 
 For a fixed set of R ready registrations and capacity M, all report in
 at most `ceil(R/M)` successful waits with normal storage and no copy faults.
@@ -170,9 +187,9 @@ uses the temporary mask of `epoll_pwait` where supported.
 
 Edge checks take the latest wake serial as they walk the channels.
 Nested readiness uses eight inline entries per level on the kernel stack,
-bounded by `max_epoll_depth`. If the full snapshot or report buffers cannot
-grow, the wait scans in pinned batches of eight in delivery order. It may
-return a short report from the first ready batch. It checks every batch
+bounded by `max_epoll_depth`. Immediate waits use no snapshot or report
+pages, even for a full 1024-event return. They continue in batches until
+the output fills or the pass ends. A quiet wait checks every candidate
 before sleeping and retains the earliest timer deadline.
 
 Channel collection deduplicates the nested set and releases any scratch
@@ -272,11 +289,11 @@ The idle-deadline worktree moves registration snapshots out of
 The scheduler owns the readiness generation and the retained snapshot
 operation. These header changes join the worktree's merge-time ABI bump.
 
-The fairness worktree adds delivery links to `EpollRegistration` in
-`EpollObject::Page`, queue endpoints to `EpollObject` in `DesktopObjects`
-and a delivery flag to `EpollCursor`. `SchedulerState` gains
-`epoll_rotate`. Each page still holds 32 registrations. The UAPI and
-module ABI number are unchanged in this worktree.
+The ready lists change `EpollRegistration`, `EpollObject::Page`,
+`EpollObject`, `DesktopObjects`, `EpollCursor` and `EpollSnapshot`.
+`SchedulerState` adds pipe watch heads and uses `epoll_finish` with an
+`EpollTicket` in place of prefix rotation. Each page still holds 32
+registrations. The UAPI and module ABI number are unchanged in this worktree.
 
 ## Advisory file locks
 

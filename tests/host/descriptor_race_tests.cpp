@@ -2361,6 +2361,98 @@ void retained_provider_counts()
     expect_clean_checks();
 }
 
+void announced_description_races()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    auto& scheduler = f.scheduler;
+    auto& files = f.resources(pid);
+    auto instance = scheduler.create_desktop_object(DesktopKind::epoll);
+    CHECK(instance);
+    auto ep = scheduler.allocate_description({.desktop = instance.value()});
+    CHECK(ep && scheduler.install_descriptor(files, 12, ep.value()));
+    auto pair = scheduler.create_pipe(files);
+    CHECK(pair);
+    const i32 fd = pair.value()[0];
+    const auto reader = f.description(pid, fd);
+    const auto pipe = scheduler.open_description(reader)->pipe;
+    constexpr u32 edge = 0x80000001, once = 0x40000001;
+    const auto list = [&](EpollSnapshot& entries)
+    {
+        EpollCursor cursor{.delivery = true};
+        auto count = scheduler.epoll_registrations(ep.value(), entries, &cursor);
+        CHECK(count && !cursor.more);
+        return count.value();
+    };
+    const auto finish = [&](EpollSnapshot& entries)
+    { scheduler.epoll_finish(ep.value(), entries.ticket(0), entries[0].edge, true, false, 0); };
+    constexpr usize rounds = 128;
+    Barrier barrier{2};
+    {
+        const FreePaths free_paths;
+        std::thread sibling(
+            [&]
+            {
+                const smp::ScopedHostedCpu second{1};
+                const std::byte byte{42};
+                for (usize i = 0; i < rounds; ++i)
+                {
+                    barrier.arrive_and_wait();
+                    CHECK(scheduler.write_pipe(pipe, {&byte, 1}, true));
+                    barrier.arrive_and_wait();
+                    barrier.arrive_and_wait();
+                    CHECK(scheduler.write_pipe(pipe, {&byte, 1}, true));
+                    barrier.arrive_and_wait();
+                }
+                barrier.arrive_and_wait();
+                static_cast<void>(scheduler.write_pipe(pipe, {&byte, 1}, true));
+            }
+        );
+        for (usize i = 0; i < rounds; ++i)
+        {
+            barrier.arrive_and_wait();
+            CHECK(scheduler.epoll_control(ep.value(), 1, reader, fd, edge, i));
+            barrier.arrive_and_wait();
+            EpollSnapshot first{};
+            CHECK(list(first) == 1 && first[0].data == i);
+            barrier.arrive_and_wait();
+            if (i % 3 == 0)
+            {
+                finish(first);
+            }
+            else
+            {
+                if (i % 3 == 1)
+                {
+                    CHECK(scheduler.epoll_control(ep.value(), 2, reader, fd, 0, 0));
+                }
+                CHECK(scheduler.epoll_control(ep.value(), i % 3 == 1 ? 1 : 3, reader, fd, once, i + 1));
+                // A delayed commit may not disable a modified or reused slot.
+                finish(first);
+            }
+            barrier.arrive_and_wait();
+            EpollSnapshot second{}, quiet{};
+            CHECK(list(second) == 1 && second[0].data == i + (i % 3 != 0));
+            finish(second);
+            CHECK(list(quiet) == 0);
+            CHECK(scheduler.epoll_control(ep.value(), 2, reader, fd, 0, 0));
+            std::array<std::byte, 2> bytes{};
+            CHECK(scheduler.read_pipe(pipe, bytes, true).value() == bytes.size());
+        }
+        CHECK(scheduler.epoll_control(ep.value(), 1, reader, fd, edge, 42));
+        barrier.arrive_and_wait();
+        CHECK(scheduler.close_descriptor(files, fd));
+        auto reused = scheduler.allocate_description({.readable = true});
+        CHECK(reused && reused.value() == reader && scheduler.install_descriptor(files, fd, reused.value()));
+        sibling.join();
+        EpollSnapshot empty{};
+        CHECK(list(empty) == 0);
+    }
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
 void watched_description_reuse()
 {
     const smp::ScopedHostedCpu cpu{0};
@@ -2455,6 +2547,7 @@ int main()
     description_pages();
     rights_collection_cost();
     retained_provider_counts();
+    announced_description_races();
     watched_description_reuse();
     descriptor_reservation_versus_pty();
     shared_udp_description();

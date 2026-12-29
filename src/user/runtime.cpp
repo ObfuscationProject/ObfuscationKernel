@@ -1,5 +1,6 @@
 // Native runtime service state, its reports, thread retirement, result encoding,
 // process completion and shutdown. The units are mapped in src/user/README.md.
+#include "ok/arch/bytes.hpp"
 #include "runtime/private.hpp"
 
 namespace ok::user::native
@@ -8,12 +9,7 @@ inline namespace runtime_detail
 {
 void copy_bytes(void* dst, const void* src, usize size)
 {
-    auto* out = static_cast<std::byte*>(dst);
-    auto* in = static_cast<const std::byte*>(src);
-    for (usize i = 0; i < size; ++i)
-    {
-        out[i] = in[i];
-    }
+    bulk::move(dst, src, size);
 }
 
 #if !defined(OK_KERNEL_FREESTANDING) && !defined(OK_HOSTED_OWNER_ROWS)

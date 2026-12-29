@@ -2782,12 +2782,15 @@ void bind_descriptor_wait(
 }
 
 // A newly trapped syscall's family and whether it runs without the kernel lock.
+using Classified = lu::ClassifiedCall<lu::configured_native_profile()>;
+
 struct SyscallRoute
 {
     smp::KernelFamily family{smp::KernelFamily::other};
     bool free{};
     bool bail_out{};
     bool clock64{};
+    bool socket_published{};
     std::optional<smp::FreeSyscall> named{};
     i32 fd{-1};
     std::optional<sched::PinnedDescription> pinned{};
@@ -3123,14 +3126,23 @@ void route_io(
 }
 
 template <lu::Profile Profile>
-SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+SyscallRoute route_linux(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    lu::ClassifiedCall<Profile> classified = {}
+)
 {
     using Bridge = lu::NativeBridge<Profile>;
     using O = lu::Operation;
     using S = smp::FreeSyscall;
     SyscallRoute route;
     const u64 number = Bridge::syscall_number(thread.native_frame);
-    const auto operation = dispatch_policy::LinuxNumbers<Profile>::lookup(number);
+    if (classified.number() != number)
+    {
+        classified = lu::ClassifiedCall<Profile>{number};
+    }
+    const auto operation = classified.operation();
     route.family = dispatch_policy::linux_family(operation);
     if (route.family == smp::KernelFamily::identity)
     {
@@ -3148,7 +3160,7 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
         route.free = !dispatch_policy::bkl_required<Profile>(operation);
         return route;
     }
-    if (captured_socket(thread))
+    if (classified.socket_family() && captured_socket(thread))
     {
         route.family = smp::KernelFamily::net;
         if (operation == O::read || operation == O::write)
@@ -3164,11 +3176,13 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
     if (dispatch_policy::bkl_required<Profile>(operation))
     {
         // Socket calls have no generated row: their family's rule decides.
-        if (const auto socket = linux_socket_family<Profile>(kernel, process, thread, number);
-            socket && !dispatch_policy::bkl_dispatch_forced)
+        if (classified.socket_family() && !dispatch_policy::bkl_dispatch_forced)
         {
-            route.family = *socket;
-            route_io(kernel, process, thread, route);
+            if (const auto socket = linux_socket_family<Profile>(kernel, process, thread, number))
+            {
+                route.family = *socket;
+                route_io(kernel, process, thread, route);
+            }
         }
         return route;
     }
@@ -3395,7 +3409,8 @@ void refine_held_route(
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
     SyscallRoute& route,
-    bool bail_outs
+    bool bail_outs,
+    Classified classified = {}
 )
 {
     constexpr auto profile = lu::configured_native_profile();
@@ -3417,8 +3432,12 @@ void refine_held_route(
         number = call.number;
         first = call.arguments[0];
     }
-    const auto operation = linux ? dispatch_policy::unlocked_operation<profile>(number) : std::nullopt;
-    const bool unlocked = linux ? operation.has_value() : dispatch_policy::native_unlocked(number);
+    if (linux && classified.number() != number)
+    {
+        classified = Classified{number};
+    }
+    const auto operation = classified.operation();
+    const bool unlocked = linux ? dispatch_policy::linux_unlocked(operation) : dispatch_policy::native_unlocked(number);
     if (!unlocked)
     {
         return;
@@ -3446,7 +3465,7 @@ void refine_held_route(
         bail_outs
         && (dispatch_policy::converted(route.family)
             || route.family
-                   == (linux ? dispatch_policy::linux_family(*operation) : dispatch_policy::native_family(number)));
+                   == (linux ? dispatch_policy::linux_family(operation) : dispatch_policy::native_family(number)));
 }
 
 // A free descriptor call, as the kernel-lock path runs it (the same
@@ -3557,17 +3576,22 @@ i64 free_file_call(
 
 // The provider publishes once while the capture is live. Both paths
 // already hold the signal gate when TCP can arm a wait or raise SIGPIPE.
-void dispatch_captured_socket(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+void dispatch_captured_socket(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool* local = nullptr
+)
 {
     if (syscall_origins.has_tcp_immediate(thread))
     {
-        if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread); !status)
+        if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread, local); !status)
         {
             runtime_failure = status;
             started = false;
         }
     }
-    else if (const auto status = dispatch_linux_udp(kernel, process, thread); !status)
+    else if (const auto status = dispatch_linux_udp(kernel, process, thread, local); !status)
     {
         static_cast<void>(linux_udp_receive_invariant(status));
     }
@@ -3581,7 +3605,8 @@ i64 free_call(
     sched::ThreadControlBlock& thread,
     SyscallRoute& route,
     bool& complete,
-    u64 monotonic = 0
+    u64 monotonic = 0,
+    Classified classified = {}
 )
 {
     constexpr auto profile = lu::configured_native_profile();
@@ -3674,7 +3699,7 @@ i64 free_call(
             signals.emplace();
         }
         complete = false;
-        dispatch_captured_socket(kernel, process, thread);
+        dispatch_captured_socket(kernel, process, thread, &route.socket_published);
         return 0;
     }
     std::optional<net::ServiceScope> net_service;
@@ -3694,8 +3719,11 @@ i64 free_call(
     if (linux && route.family == smp::KernelFamily::signal)
     {
         using Bridge = lu::NativeBridge<profile>;
-        if (dispatch_policy::LinuxNumbers<profile>::lookup(Bridge::syscall_number(thread.native_frame))
-            == lu::Operation::rt_sigprocmask)
+        if (classified.number() != Bridge::syscall_number(thread.native_frame))
+        {
+            classified = Classified{Bridge::syscall_number(thread.native_frame)};
+        }
+        if (classified.operation() == lu::Operation::rt_sigprocmask)
         {
             const auto call = Bridge::decode_call(thread.native_frame, 4);
             if (!call)
@@ -3729,7 +3757,9 @@ i64 free_call(
             pid,
             thread.native_frame,
             complete,
-            native
+            native,
+            {},
+            classified
         );
         if (!complete
             && (route.family == smp::KernelFamily::unix_socket || route.family == smp::KernelFamily::fd
@@ -3814,6 +3844,7 @@ struct ReturnBudget
     u64 sample{};
     std::optional<i64> committed{};
     smp::FreeSyscall transfer{};
+    Classified classified{};
 
     bool within(u64 now) const
     {
@@ -3903,7 +3934,7 @@ std::atomic<bool> interrupt_reported{}, timer_reported{};
 // Each CPU owns its pointer for one non-reentrant backend call.
 constinit std::array<ReturnBudget*, smp::max_cpus> budgets{};
 
-bool retain_call(const sched::ProcessControlBlock& process, const hw::UserFrame& frame)
+bool retain_call(const sched::ProcessControlBlock& process, const hw::UserFrame& frame, Classified classified)
 {
     using N = syscall::Number;
     if (process.resources().personality == Personality::native)
@@ -3912,9 +3943,8 @@ bool retain_call(const sched::ProcessControlBlock& process, const hw::UserFrame&
         return n != N::exit && n != N::exit_group && n != N::execve && n != N::sched_yield && n != N::power_prepare
                && n != N::power_commit;
     }
-    constexpr auto profile = lu::configured_native_profile();
     using O = lu::Operation;
-    const auto op = dispatch_policy::LinuxNumbers<profile>::lookup(lu::NativeBridge<profile>::syscall_number(frame));
+    const auto op = classified.operation();
     return op != O::exit && op != O::exit_group && op != O::execve && op != O::execveat && op != O::sched_yield
            && op != O::rt_sigreturn && op != O::sigreturn;
 }
@@ -3967,13 +3997,13 @@ bool runtime_detail::repeat_immediate(
     memory::KernelEntryStackHandle lease,
     u64 pid,
     u64 tid,
-    u64& last_trap
+    u64& last_trap,
+    smp::CpuId cpu
 )
 {
     constexpr auto profile = lu::configured_native_profile();
     using O = lu::Operation;
     using S = smp::FreeSyscall;
-    const auto cpu = smp::current_cpu();
     auto* direct_budget = budgets[cpu];
     if (!direct_budget || direct_budget->entries >= ReturnBudget::max_entries
         || !RestartAdapter<profile>::syscall_trap(trap) || !view.contains(trap.kernel_stack_pointer) || slot.pid != pid
@@ -3990,11 +4020,12 @@ bool runtime_detail::repeat_immediate(
     uptr output{};
     i32 fd{};
     usize size{};
+    u16 poll_events{};
     bool wide{}, mismatch{};
     if (linux)
     {
-        const auto op =
-            dispatch_policy::LinuxNumbers<profile>::lookup(lu::NativeBridge<profile>::syscall_number(frame));
+        direct_budget->classified = Classified{lu::NativeBridge<profile>::syscall_number(frame)};
+        const auto op = direct_budget->classified.operation();
         if (dispatch_policy::bkl_required<profile>(op))
         {
             return false;
@@ -4002,6 +4033,49 @@ bool runtime_detail::repeat_immediate(
         if (op == O::getpid || op == O::gettid)
         {
             name = op == O::getpid ? S::getpid : S::gettid;
+        }
+        else if (op == O::poll)
+        {
+            using Poll = lu::PollCodec<profile>;
+            const auto call = lu::NativeBridge<profile>::decode_call(frame, 3);
+            if (!call || static_cast<u32>(call.value().arguments[1]) != 1 || static_cast<u32>(call.value().arguments[2])
+                || !process.resources().limits.descriptors() || !kernel.scheduler().single_threaded(process)
+                || owns_call_state(process, thread))
+            {
+                return false;
+            }
+            output = static_cast<uptr>(call.value().arguments[0]);
+            std::array<u8, Poll::record_size> record{};
+            if (!hw::copy_from_user(process.resources().native_space, record.data(), output, record.size()))
+            {
+                return false;
+            }
+            const auto item = Poll::decode(record);
+            // The sole thread owns the fd until return. No provider or wait can run here.
+            auto pin = kernel.scheduler().pin_descriptor(slot.process->resources(), item.fd, false);
+            if (!pin || pin->pipe == sched::invalid_description || pin->node || pin->unix_endpoint || pin->unix_datagram
+                || pin->unix_write_pipe != sched::invalid_description || pin->pty_endpoint || pin->module_file
+                || (pin->flags & posix::o_PATH))
+            {
+                return false;
+            }
+            constexpr auto both = posix::ReadyEvents::readable | posix::ReadyEvents::writable;
+            const auto state = kernel.posix().poll_description<posix::ReadinessPolicy::linux>(pin.id(), both);
+            if (!state)
+            {
+                return false;
+            }
+            const auto events = static_cast<u16>(state.value().events);
+            poll_events = events & (OK_POLLERR | OK_POLLHUP);
+            if (events & OK_POLLIN)
+            {
+                poll_events |= item.events & (OK_POLLIN | Poll::read_normal);
+            }
+            if (events & OK_POLLOUT)
+            {
+                poll_events |= item.events & (OK_POLLOUT | Poll::write_normal);
+            }
+            family = F::poll;
         }
         else if (op == O::read || op == O::write)
         {
@@ -4172,6 +4246,25 @@ bool runtime_detail::repeat_immediate(
         return false;
     }
     u64 value = name == S::getpid ? pid : name == S::gettid ? tid : 0;
+    if (family == F::poll)
+    {
+#ifdef OK_SERVICE_POINT
+        OK_SERVICE_POINT(descriptions);
+#endif
+        constexpr bool swap = lu::Codec<profile>::profile.big_endian != (std::endian::native == std::endian::big);
+        const u16 result = swap ? std::byteswap(poll_events) : poll_events;
+        if (!hw::copy_to_user(
+                process.resources().native_space,
+                output + offsetof(ok_pollfd, revents),
+                &result,
+                sizeof(result)
+            ))
+        {
+            direct_budget->entries = ReturnBudget::max_entries;
+            return false;
+        }
+        value = poll_events != 0;
+    }
     if (family == F::pipe)
     {
         auto& scheduler = kernel.scheduler();
@@ -4748,14 +4841,27 @@ user_entry:
         {
             budgets[cpu] = &budget;
         }
-        auto trap =
-            shared_capture.enter(syscall_origins, vfs_continuations, process, running, view, kernel.scheduler());
+        auto trap = shared_capture.enter(
+            syscall_origins,
+            vfs_continuations,
+            process,
+            running,
+            view,
+            kernel.scheduler(),
+            cpu,
+            &budget.classified
+        );
         if (direct)
         {
             budgets[cpu] = nullptr;
         }
         const auto capture = trap ? trap.value().kernel_stack_pointer : 0;
+#if defined(OK_ENABLE_TEST_POINTS) || defined(OK_LOCK_DEBUG)
         const bool captured = capture != 0 && view.contains(capture);
+#else
+        // BackendCapture rejects every out-of-view or missing required SP.
+        const bool captured = capture != 0;
+#endif
         const bool needs_capture =
             trap
             && (trap.value().kind == hw::TrapKind::syscall || trap.value().kind == hw::TrapKind::timer
@@ -4796,7 +4902,7 @@ user_entry:
         // Dispatch can retain the activation, never the hardware view.
         const bool keep = direct && trap && !bad_capture && budget.entries < ReturnBudget::max_entries
                           && RestartAdapter<lu::configured_native_profile()>::syscall_trap(trap.value())
-                          && retain_call(*process, running->native_frame);
+                          && retain_call(*process, running->native_frame, budget.classified);
         if (keep)
         {
             retained.held = entry_stacks.suspend_entry(running->entry_stack, retained.owner, cpu, view).ok();
@@ -5008,12 +5114,17 @@ user_entry:
         // lock, as does a retained pipe call. Locked routes check for a freeze.
         constexpr auto profile = lu::configured_native_profile();
         const bool linux = process->resources().personality == Personality::linux;
+        auto& classified = budget.classified;
+        if (linux && !trapped_this_step)
+        {
+            classified = Classified{lu::NativeBridge<profile>::syscall_number(running->native_frame)};
+        }
         const bool fresh = trapped_this_step && !lock.held() && !linux_udp_delay_slot;
         auto route = [&]() -> SyscallRoute
         {
             if (fresh)
             {
-                return linux ? route_linux<profile>(kernel, *process, *running)
+                return linux ? route_linux<profile>(kernel, *process, *running, classified)
                              : route_native(kernel, *process, *running);
             }
             // resume_needs_lock already checked the retained call's thread count.
@@ -5029,9 +5140,7 @@ user_entry:
                 }
             }
             SyscallRoute held;
-            held.family = linux ? dispatch_policy::linux_number_family<profile>(
-                                      lu::NativeBridge<profile>::syscall_number(running->native_frame)
-                                  )
+            held.family = linux ? dispatch_policy::linux_family(classified.operation())
                                 : dispatch_policy::native_family(hw::syscall(running->native_frame).number);
             return held;
         }();
@@ -5053,7 +5162,8 @@ user_entry:
                 *process,
                 *running,
                 route,
-                !lock.caller_held() && !dispatch_policy::bkl_dispatch_forced
+                !lock.caller_held() && !dispatch_policy::bkl_dispatch_forced,
+                classified
             );
         }
         recheck_socket_route(kernel, *process, route);
@@ -5082,8 +5192,8 @@ user_entry:
 #endif
         if (route.free)
         {
-            smp::FreeSyscallScope free_scope;
-            result = free_call(kernel, *process, *running, route, complete, fresh ? budget.sample : 0);
+            smp::FreeSyscallScope free_scope(cpu, kernel.scheduler().cpu_count());
+            result = free_call(kernel, *process, *running, route, complete, fresh ? budget.sample : 0, classified);
             // The handler reached work still under the kernel lock before any
             // side effect (WP7a): the call runs again under the lock, counted
             // as a bail-out.
@@ -5171,7 +5281,8 @@ user_entry:
             }
             else
 #if defined(OK_STEP_SIGNALS)
-                if (!private_signal_call(kernel, *process, *running, complete, result))
+                if ((route.family != F::signal && route.family != F::timer)
+                    || !private_signal_call(kernel, *process, *running, complete, result))
 #endif
             {
                 if (const auto object = native_udp_receive_object(*running); object.pool)
@@ -5208,13 +5319,7 @@ user_entry:
                     result = 0;
                     dispatch_captured_socket(kernel, *process, *running);
                 }
-                else if (
-                    linux
-                    && lu::batch_numbers<profile>.matches(
-                        lu::NativeBridge<profile>::snapshot(running->native_frame)
-                            .integer[lu::Codec<profile>::profile.number_register]
-                    )
-                )
+                else if (linux && classified.batch())
                 {
                     result = linux_udp_delay_slot ? -95 : dispatch_batch(kernel, *process, *running, complete);
                 }
@@ -5227,7 +5332,7 @@ user_entry:
                     (process->resources().personality == Personality::native
                      && native_unix_path_call(hw::syscall(running->native_frame), kernel.scheduler(), *process)
                             != lu::UnixPathCall::none)
-                    || (process->resources().personality == Personality::linux
+                    || (linux && classified.socket_family()
                         && linux_unix_path_call<lu::configured_native_profile()>(
                                running->native_frame,
                                kernel.scheduler(),
@@ -5249,7 +5354,9 @@ user_entry:
                                                running->native_frame,
                                                complete,
                                                [&](hw::Syscall call, bool& done)
-                                               { return dispatch(kernel, chosen.pid, call, done); }
+                                               { return dispatch(kernel, chosen.pid, call, done); },
+                                               {},
+                                               classified
                                            )
                                      : dispatch(kernel, chosen.pid, hw::syscall(running->native_frame), complete);
                     }
@@ -5259,8 +5366,9 @@ user_entry:
                     }
                 }
                 else if (
-                    tcp_immediate_frame(kernel, *process, *running)
-                    || (linux && linux_udp_frame(kernel, *process, *running))
+                    (!linux || classified.socket_family())
+                    && (tcp_immediate_frame(kernel, *process, *running)
+                        || (linux && linux_udp_frame(kernel, *process, *running)))
                 )
                 {
                     // A replacement cannot supply a missing trap capture.
@@ -5354,7 +5462,8 @@ user_entry:
                                       }
 #endif
                                       return Status::success();
-                                  }
+                                  },
+                                  classified
                               )
                             : dispatch(kernel, chosen.pid, hw::syscall(running->native_frame), complete);
                 }
@@ -5413,12 +5522,13 @@ user_entry:
         {
             bind_descriptor_wait(kernel, *after, *resumed, true);
         }
-        if (after && resumed && resumed->native_active && complete)
+        if (after && resumed && resumed->native_active && (complete || (route.free && route.socket_published)))
         {
             auto& current = *resumed;
             current.syscall_pending = false;
             current.console_wait_epoch = 0;
-            if (auto status = set_result(*after, current.native_frame, result); !status.ok())
+            // Captured sockets publish under their original description pin.
+            if (auto status = complete ? set_result(*after, current.native_frame, result) : Status{}; !status.ok())
             {
                 lock.take();
                 runtime_failure = status;

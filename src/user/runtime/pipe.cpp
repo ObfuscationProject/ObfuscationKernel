@@ -412,7 +412,7 @@ i64 resume_pipe_read(Kernel& kernel, sched::ProcessControlBlock& process, memory
         cancel_pipe_read(kernel, object, "efault", -14);
         return -14;
     }
-    std::array<std::byte, sched::pipe_capacity> buffer{};
+    std::array<std::byte, sched::pipe_capacity> buffer;
     auto read = kernel.scheduler().read_pipe(wait.pipe, {buffer.data(), wait.count}, true);
     if (!read && read.status().code() == StatusCode::would_block && !(description->flags & posix::o_NONBLOCK))
     {
@@ -483,7 +483,7 @@ i64 begin_pipe_read(
     {
         return -9;
     }
-    std::array<std::byte, sched::pipe_capacity> buffer{};
+    std::array<std::byte, sched::pipe_capacity> buffer;
     if (description->unix_datagram)
     {
         return run_unix_path_call(
@@ -1006,7 +1006,7 @@ Result<usize> attempt_pipe_write(Kernel& kernel, sched::ProcessControlBlock& pro
             staged = ready.value().available;
         }
     }
-    std::array<std::byte, sched::pipe_capacity> buffer{};
+    std::array<std::byte, sched::pipe_capacity> buffer;
     sched::UnixPeerCredentials sender{};
     if (description && description->unix_write_pipe != sched::invalid_description)
     {
@@ -1273,7 +1273,7 @@ i64 begin_pipe_write(
         {
             return -90;
         }
-        std::array<std::byte, sched::pipe_capacity> buffer{};
+        std::array<std::byte, sched::pipe_capacity> buffer;
         const auto payload = std::span<std::byte>{buffer}.first(count);
         if (count && !pipe_gather(process.resources().native_space, payload, input, vectors))
         {

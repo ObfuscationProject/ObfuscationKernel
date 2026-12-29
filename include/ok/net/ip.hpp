@@ -166,9 +166,9 @@ inline Status options(Bytes header)
 
 inline void copy(std::span<std::byte> output, usize at, Bytes input)
 {
-    for (usize i = 0; i < input.size(); ++i)
+    if (!input.empty())
     {
-        output[at + i] = input[i];
+        bulk::move(output.data() + at, input.data(), input.size());
     }
 }
 } // namespace ip_detail
@@ -326,10 +326,7 @@ struct Ipv4Family
         u16 identification
     )
     {
-        for (usize i = 0; i < 20; ++i)
-        {
-            output[i] = std::byte{};
-        }
+        bulk::fill(output.data(), 0, 20);
         output[0] = std::byte{0x45};
         output[8] = std::byte{ttl};
         output[9] = std::byte{protocol};
@@ -379,10 +376,7 @@ struct Ipv6Family
         u16
     )
     {
-        for (usize i = 0; i < 40; ++i)
-        {
-            output[i] = std::byte{};
-        }
+        bulk::fill(output.data(), 0, 40);
         output[0] = std::byte{0x60};
         be16(output, 4, static_cast<u16>(length));
         output[6] = std::byte{protocol};
@@ -518,11 +512,9 @@ inline Result<usize> build_udp(
     be16(output, header + 2, destination_port);
     be16(output, header + 4, static_cast<u16>(length - header));
     be16(output, header + 6, 0);
-    ip_detail::copy(output, header + 8, payload);
-    u16 value = static_cast<u16>(~sum(
-        Bytes{output.data() + header, length - header},
-        Family::pseudo(source, destination, protocol_udp, length - header)
-    ));
+    const auto seed =
+        sum(output.subspan(header, 8), Family::pseudo(source, destination, protocol_udp, length - header));
+    u16 value = static_cast<u16>(~copy_sum(output.data() + header + 8, payload, seed));
     if (!value)
     {
         value = 0xffff;
@@ -570,11 +562,11 @@ inline Result<usize> build_tcp(
     {
         return Status::invalid_argument("TCP input aliases output");
     }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(cleared, ip + header);
+#endif
     Family::header(output, source, destination, protocol_tcp, length - ip, ttl, identification);
-    for (usize i = ip; i < ip + header; ++i)
-    {
-        output[i] = std::byte{};
-    }
+    bulk::fill(output.data() + ip, 0, header);
     be16(output, ip, fields.source_port);
     be16(output, ip + 2, fields.destination_port);
     tcp_detail::be32(output, ip + 4, fields.sequence);
@@ -584,15 +576,14 @@ inline Result<usize> build_tcp(
     be16(output, ip + 14, fields.window);
     be16(output, ip + 18, fields.urgent_pointer);
     ip_detail::copy(output, ip + 20, options);
-    ip_detail::copy(output, ip + header, payload);
-    ip_detail::copy(output, ip + header + payload.size(), tail);
-    be16(
-        output,
-        ip + 16,
-        static_cast<u16>(
-            ~sum(Bytes{output.data() + ip, length - ip}, Family::pseudo(source, destination, protocol_tcp, length - ip))
-        )
-    );
+    const auto seed = sum(output.subspan(ip, header), Family::pseudo(source, destination, protocol_tcp, length - ip));
+    auto* data = output.data() + ip + header;
+    auto value = copy_sum(data, payload, seed);
+    if (!tail.empty())
+    {
+        value = copy_sum(data + payload.size(), tail, value, payload.size() % 2);
+    }
+    be16(output, ip + 16, static_cast<u16>(~value));
     return length;
 }
 

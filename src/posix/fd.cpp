@@ -1,4 +1,5 @@
 #include "../fs/inotify.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/net/native_tcp_stream.hpp"
 #include "ok/net/service_gate.hpp"
@@ -1329,7 +1330,7 @@ Result<usize> PosixService::read_node(const FileDescriptor& entry, std::span<std
     while (count < out.size())
     {
         const usize wanted = out.size() - count;
-        auto data = entry.node->read(entry.offset + count, wanted);
+        auto data = entry.node->read_chunk(entry.offset + count, out.subspan(count));
         if (!data)
         {
             if (count)
@@ -1338,8 +1339,11 @@ Result<usize> PosixService::read_node(const FileDescriptor& entry, std::span<std
             }
             return data.status();
         }
-        const auto chunk = data.value().size < wanted ? data.value().size : wanted;
-        __builtin_memcpy(out.data() + count, data.value().data.data(), chunk);
+        const auto chunk = data.value();
+        if (chunk > wanted)
+        {
+            return Status::io_error("provider exceeded read capacity");
+        }
         count += chunk;
         if (chunk < (wanted < fs::max_file_data ? wanted : fs::max_file_data))
         {
@@ -1664,14 +1668,8 @@ Result<usize> PosixService::pread(const FileDescriptor& entry, std::span<std::by
     {
         return usize{0};
     }
-    auto result = entry.node->read(offset, out.size());
-    if (!result)
-    {
-        return result.status();
-    }
-    const auto count = result.value().size < out.size() ? result.value().size : out.size();
-    __builtin_memcpy(out.data(), result.value().data.data(), count);
-    return fs::notify::transferred(entry, fs::notify::access, count);
+    auto count = entry.node->read_chunk(offset, out);
+    return count ? fs::notify::transferred(entry, fs::notify::access, count.value()) : count;
 }
 
 Result<usize> PosixService::pwrite(Fd fd, std::span<const std::byte> in, usize offset)
@@ -1847,10 +1845,7 @@ Result<usize> PosixService::readv(Fd fd, std::span<const IoVector> vectors)
             const auto remaining = result.value() - copied;
             const auto count = vector.length < remaining ? vector.length : remaining;
             auto* output = reinterpret_cast<std::byte*>(vector.base);
-            for (usize index = 0; index < count; ++index)
-            {
-                output[index] = gathered[copied + index];
-            }
+            bulk::copy(output, gathered.data() + copied, count);
             copied += count;
             if (copied == result.value())
             {
@@ -1888,10 +1883,7 @@ Result<usize> PosixService::readv(Fd fd, std::span<const IoVector> vectors)
             const auto remaining = result.value() - position;
             const auto count = vector.length < remaining ? vector.length : remaining;
             auto* output = reinterpret_cast<std::byte*>(vector.base);
-            for (usize index = 0; index < count; ++index)
-            {
-                output[index] = gathered[position + index];
-            }
+            bulk::copy(output, gathered.data() + position, count);
             position += count;
             if (position == result.value())
             {
@@ -1965,10 +1957,7 @@ Result<usize> PosixService::writev(Fd fd, std::span<const IoVector> vectors)
             const auto remaining = requested - position;
             const auto count = vector.length < remaining ? vector.length : remaining;
             const auto* input = reinterpret_cast<const std::byte*>(vector.base);
-            for (usize index = 0; index < count; ++index)
-            {
-                gathered[position + index] = input[index];
-            }
+            bulk::copy(gathered.data() + position, input, count);
             position += count;
             if (position == requested)
             {
@@ -1992,10 +1981,7 @@ Result<usize> PosixService::writev(Fd fd, std::span<const IoVector> vectors)
             const auto remaining = gathered.size() - size;
             const auto count = vector.length < remaining ? vector.length : remaining;
             const auto* source = reinterpret_cast<const std::byte*>(vector.base);
-            for (usize i = 0; i < count; ++i)
-            {
-                gathered[size + i] = source[i];
-            }
+            bulk::copy(gathered.data() + size, source, count);
             size += count;
         }
         return write(fd, {gathered.data(), size});

@@ -498,6 +498,15 @@ bool SchedulerState::release_unless_last(u16 id)
 
 Status SchedulerState::release_description(u16 id)
 {
+    if (release_unless_last(id))
+    {
+        return {};
+    }
+    return release_slow(id);
+}
+
+[[gnu::noinline]] Status SchedulerState::release_slow(u16 id)
+{
     // A reference that is not the last one (a pin a free syscall drops) needs
     // only ofd_table; a last release runs its unlocked phase with no
     // scheduler lock: each provider, the PTY table, the socket path and the
@@ -704,7 +713,9 @@ Status SchedulerState::release_description(u16 id)
         {
             return;
         }
+        announce_pipe(index, true);
         wake_waiters(ThreadWaitReason::pipe_read, index);
+        announce_pipe(index, false);
         wake_waiters(ThreadWaitReason::pipe_write, index);
         const auto released = finish_pipe_close(index);
         if (result && !released)
@@ -1432,7 +1443,9 @@ Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
+    announce_pipe(pipe, true);
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
+    announce_pipe(pipe, false);
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     return {};
 }
@@ -1537,6 +1550,7 @@ Result<usize> SchedulerState::pipe_size(u16 pipe, std::optional<u32> requested)
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
         buffer.capacity = capacity;
     }
+    announce_pipe(pipe, false);
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     return capacity;
 }
@@ -1915,16 +1929,11 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         }
         u16 record = invalid_description;
         count = unix_read_count(pipe, out.size(), record);
-        for (usize i = 0; i < count;)
-        {
-            const auto left = pipe_capacity - buffer.position(i) % pipe_capacity;
-            const auto bytes = count - i < left ? count - i : left;
-            __builtin_memcpy(out.data() + i, &buffer.byte(i), bytes);
-            i += bytes;
-        }
+        buffer.transfer(0, out.first(count));
         detached = consume_unix_bytes_locked(pipe, count, record);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
+    announce_pipe(pipe, false);
     wake_waiters(ThreadWaitReason::pipe_write, pipe);
     if (detached.used)
     {
@@ -1996,18 +2005,13 @@ Result<usize> SchedulerState::write_pipe_fragment(
         {
             return Status::would_block("UNIX sender table full");
         }
-        for (usize i = 0; i < count;)
-        {
-            const auto left = pipe_capacity - buffer.position(buffer.size + i) % pipe_capacity;
-            const auto bytes = count - i < left ? count - i : left;
-            __builtin_memcpy(&buffer.byte(buffer.size + i), in.data() + i, bytes);
-            i += bytes;
-        }
+        buffer.transfer(buffer.size, in.first(count));
         buffer.size += count;
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
     }
     // A2: the data is visible under the pipe lock before the channel is woken,
     // and the wake is owed from there (spec 4.10).
+    announce_pipe(pipe, true);
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
     return count;
 }
