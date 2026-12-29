@@ -92,6 +92,10 @@ disables the same registration until MOD, including when the target is
 still ready. A ticket identifies the insertion and MOD version so a late
 report cannot change a replacement.
 
+A native window answers its opener only: another process that shares the
+epoll instance after a fork gets no `EPOLLERR` for it from a quiet entry,
+while `poll` on the descriptor itself reports the error.
+
 The separate `scan_list` contains nested instances, process-local sources,
 streams without a channel, signalfds and other providers that still need
 a probe. Console input, display and input nodes are probed with the

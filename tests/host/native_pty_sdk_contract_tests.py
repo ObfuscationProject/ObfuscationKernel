@@ -148,7 +148,7 @@ class NativePtySdkContract(unittest.TestCase):
             with self.subTest(module_abi=version):
                 self.refused('ABI107')
         self.module.write_text('inline constexpr u32 kernel_module_abi_version = 107;\n')
-        for version in (19, 20, 21, 22, 24):
+        for version in (19, 20, 21, 22, 23, 25):
             self.uapi.write_text(FIXTURES.UAPI_HEADER.replace('MINOR 24', f'MINOR {version}'))
             with self.subTest(uapi_minor=version):
                 self.refused('UAPI 0.24.0')

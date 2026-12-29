@@ -468,6 +468,8 @@ establish post-probe activity or reclamation. The names below omit `.py`.
 | `test_desktop_clipboard` | Debug kernel checks |
 | `test_musl_userland` | `--require-runtime-frames`, also via `tools/qualify_workstation` with `--musl-runtime-frames` |
 | `test_shared_files`, `observe_shared_write_seal_qemu` | Paired frame and shared-file ledger samples |
+| `test_fork_race` | `OK_SMP_CPUS` shows user code on every online CPU |
+| `test_audio_playback` | Sound interrupts and controller errors in the IRQ reports |
 
 Also enable the option to collect exit-time lock evidence in
 `test_halt_after_udp` and `test_durable_ext4`. These scripts tolerate

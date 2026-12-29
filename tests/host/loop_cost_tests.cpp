@@ -96,6 +96,7 @@ u64 number{228}; // x86_64 clock_gettime
 void (*post)(){};
 i32 pipe_fd{};
 i32 poll_timeout{};
+uptr select_mask{};
 bool mismatch{};
 uptr mask_how{1}, mask_out{};
 bool bad_return{};
@@ -150,7 +151,7 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         if (number == 23 || number == 270)
         {
             f.registers[9] = pipe_fd + 1;
-            f.registers[10] = info_address;
+            f.registers[10] = select_mask;
             f.registers[11] = f.registers[5] = f.registers[6] = 0;
             f.registers[7] = info_address + 64;
         }
@@ -735,7 +736,7 @@ void polling_costs()
     const auto ep = p.fd_table().entry(epfd)->description;
     const auto reader = p.fd_table().entry(pipe.value()[0])->description;
     const auto writer = p.fd_table().entry(pipe.value()[1])->description;
-    const auto run = [&](const char* name, usize size, usize visits, u64 result)
+    const auto run = [&](const char* name, usize size, usize visits, u64 result, usize entries = 1)
     {
         calls = captures = services.descriptions = 0;
         const auto allocations = native::poll_objects.accounting().allocations;
@@ -755,7 +756,7 @@ void polling_costs()
         );
         std::fflush(stdout);
         CHECK(t.native_frame.registers[14] == result && !t.syscall_pending);
-        CHECK(captures == 1 && services.descriptions == visits);
+        CHECK(captures == entries && services.descriptions == visits);
         CHECK(native::poll_objects.accounting().allocations == allocations);
         return std::array<u64, 3>{delta, pool, smp::bkl_cpus[0].acquired.load() - locks};
     };
@@ -800,7 +801,13 @@ void polling_costs()
     const u64 bits = u64{1} << last;
     std::memcpy(bytes, &bits, sizeof(bits));
     number = 23;
+    select_mask = info_address;
     run("select-ready", 1, 8, 1);
+    // A result over two pages could stop half way: the restartable path takes it.
+    select_mask = (info_address / hw::page_size + 1) * hw::page_size - 4;
+    std::memcpy(mock::memory.data() + select_mask - hw::user_begin, &bits, sizeof(bits));
+    run("select-two-pages", 1, 8, 1, 8);
+    select_mask = info_address;
     number = 270;
     run("pselect-ready", 1, 8, 1);
     number = 232;

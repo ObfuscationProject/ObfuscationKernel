@@ -296,6 +296,12 @@ class ImmediatePoll
             return {};
         }
         const auto length = Select::mask_bytes(count);
+        // The one result left may stop between two pages for the same reason.
+        const u64 output = args[1] | args[2] | args[3];
+        if (output % hw::page_size + length > hw::page_size)
+        {
+            return {};
+        }
         std::array<SelectMask, 3> interests{}, results{};
         std::array<u8, Select::max_mask_bytes> bytes;
         for (usize i = 0; i < 3; ++i)

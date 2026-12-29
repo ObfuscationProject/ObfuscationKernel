@@ -197,7 +197,7 @@ class NativeTtySdkContract(unittest.TestCase):
                 with self.subTest(validator=validator, module_abi=version):
                     self.refused(validator, 'ABI107')
             module.write_text(good_module)
-            for version in (19, 20, 21, 22, 24):
+            for version in (19, 20, 21, 22, 23, 25):
                 uapi.write_text(good_uapi.replace('MINOR 24', f'MINOR {version}'))
                 with self.subTest(validator=validator, uapi_minor=version):
                     self.refused(validator, 'UAPI 0.24.0')

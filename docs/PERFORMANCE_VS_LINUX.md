@@ -12,6 +12,37 @@ snapshot. The caller's one-vCPU x86_64 icount run at `968292c4` measured
 entry, canary, FP and translation descriptions in §1 for the current tree.
 It separates hosted operation counts and projected costs from measurements.
 
+## Measured on 2026-12-29
+
+Kernel `f977283b` (module ABI 107), x86_64 release, one CPU, QEMU icount,
+rounded median virtual nanoseconds per operation, beside Linux 6.12 in the
+same run. The first column is `968292c4` where it was measured. These are
+instruction counts, not times on hardware. Rows whose Linux samples were
+spread too far to compare are left out.
+
+| Operation | `968292c4` | `f977283b` | Linux |
+|---|---:|---:|---:|
+| `getpid` | 30,924 | 1,271 | 342 |
+| `poll1` | - | 2,120 | 797 |
+| `epoll16` | - | 2,711 | 867 |
+| `open_close` | - | 12,615 | 9,302 |
+| `stat` | - | 8,648 | 7,323 |
+| `stat_missing` | - | 7,135 | 8,105 |
+| `create_unlink` | - | 90,429 | 27,233 |
+| `pread4k` | - | 10,891 | 5,379 |
+| `pwrite4k` | - | 11,736 | 5,743 |
+| `pwrite_fsync` | - | 17,891 | 6,115 |
+| `map_unmap1` | 96,730 | 19,570 | 9,957 |
+| `map_unmap16` | - | 25,136 | 10,833 |
+| `map_touch16` | - | 77,789 | 179,430 |
+| `protect16` | - | 28,207 | 12,919 |
+| `malloc64` | - | 2,089 | 1,924 |
+| `file_map_touch` | - | 30,348 | 14,541 |
+| `fork_dirty16` | - | 590,551 | 421,128 |
+
+Creating and unlinking a file, small calls and synchronous writes are the
+largest remaining gaps.
+
 ## VM and program-start update
 
 The original ranking and source references below describe the integration
