@@ -856,7 +856,10 @@ bool display_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const std
         0,
         nullptr,
         buffer.value()->length,
-        decode(buffer.value()->storage)
+        decode(buffer.value()->storage),
+        true,
+        {},
+        process.credential_word(sched::ProcessControlBlock::CredentialWord::euid) == 0
     );
     result = mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
     return true;

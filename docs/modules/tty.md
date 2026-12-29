@@ -99,11 +99,14 @@ slot = PTY slave), `TerminalSide`, `TerminalSubject` (keyed by the open file
 description) and `TerminalJobFacts`. The scheduler owns the console terminal
 and queues terminal signals in its outbox. A new entry posts CPU 0 under
 the tty lock and marks the outboxes pending. A drain skips the terminal
-scan on a clear mark. Otherwise it clears the mark under the same lock
-and snapshots which outboxes need service. A send that queues more work
-sets the mark again. The runtime sends outside that lock during housekeeping,
-after locked terminal paths and in the exit commit (before orphaned-group
-signals). An unlocked write must leave the retained turn for the drain. Lease claim, revoke and retirement reset
+scan on a clear mark. The signal gate serializes drains. The mark stays
+set from enqueue through the last send, including while the entry is out
+of the queue. A final scan under the tty lock leaves new work marked.
+Sends run outside the tty lock. A free call drains after dropping its
+gates and descriptor pin, including a last close. Any CPU can join the
+drain before picking. Entry checks the mark again before running the
+user frame. The exit commit still drains before orphaned-group signals.
+Lease claim, revoke and retirement reset
 the whole console terminal: compat termios, wiped ldisc, 24×80 window, no
 association.
 
@@ -171,6 +174,8 @@ and calls `attach_terminals(vfs)` before mounting; nothing is mounted at
 | `/dev/console` | c | 5,1 | 1281 | 0600 | 0:0 |
 | `/dev/ptmx` | c | 5,2 | 1282 | 0666 | 0:0 |
 | `/dev/pts` | dir | — | 2 | 0755 | 0:0 |
+| `/dev/fd` | symlink | — | 10 | 0777 | 0:0 |
+| `/dev/stdin`, `/dev/stdout`, `/dev/stderr` | symlink | — | 33–35 | 0777 | 0:0 |
 | `/dev/shm` before the [RAM mount](filesystem.md#shared-memory-directory) | dir | — | 4 | 0755 | 0:0 |
 | `/dev/pts/N` (N < 8) | c | 136,N | 34816+N | 0620 | opener euid:egid |
 
@@ -265,8 +270,10 @@ path ignore it. `terminal_status(description)` serves fstat,
   the OS native PTY fixture asserts; Linux reports 0). PIDs above INT32_MAX give
   EOVERFLOW.
 - **TIOCSPGRP** (gated, §9.6). Value < 0: EINVAL. Not the caller's ctty:
-  ENOTTY. No such group: ESRCH. Group in another session: EPERM. A group stays
-  valid while a zombie member remains.
+  ENOTTY. A group stays valid while a zombie member remains. When no group
+  matches, Linux also accepts a PID in this session and records the supplied
+  number without moving the process. Native calls still require a group.
+  An absent target gives ESRCH and another session gives EPERM.
 - **TIOCNOTTY.** From the session leader: SIGHUP then SIGCONT to the foreground
   group, and the association is cleared. From another member: only that
   process detaches. Not the caller's ctty, or a master: ENOTTY.
@@ -286,6 +293,7 @@ for everything except TCGETS and TIOCGWINSZ.
 | TCSETSW | 0x5403 | 0x5403 | 0x540f | 0x802c7415 | in termios | yes |
 | TCSETSF | 0x5404 | 0x5404 | 0x5410 | 0x802c7416 | in termios; flush input first | yes |
 | TCSBRK | 0x5409 | 0x5409 | 0x5405 | 0x2000741d | scalar; completes at once | yes |
+| TCXONC | — | 0x540a | 0x5406 | 0x2000741e | PTY scalar 0..3, else EINVAL | yes |
 | TCFLSH | 0x540b | 0x540b | 0x5407 | 0x2000741f | scalar 0..2 over the whole word, else EINVAL | yes |
 | TIOCGWINSZ | 0x5413 | 0x5413 | 0x40087468 | 0x40087468 | out 8 bytes | no |
 | TIOCSWINSZ | 0x5414 | 0x5414 | 0x80087467 | 0x80087467 | in 8 bytes; SIGWINCH to the foreground on change | no |
@@ -304,7 +312,7 @@ Linux columns are generated from Linux 6.13.4 and musl 1.2.5; the generated
 S4 and on PTY descriptors in S5, with TIOCGPTN and TIOCSPTLCK
 (`OK_TIOCGPTN`, `OK_TIOCSPTLCK`); TIOCNOTTY and the gate landed in S8
 (`OK_TIOCNOTTY` maps natively). The gate checks TCSETS, TCSETSW, TCSETSF and
-TIOCSPGRP on a master against the slave it names (Linux `real_tty`); TCSBRK
+TIOCSPGRP on a master against the slave it names (Linux `real_tty`); TCSBRK, TCXONC
 and TCFLSH on a master are not checked (Linux checks the master itself, never
 a controlling terminal). On a PTY master,
 termios, window, foreground and session requests act on the slave's terminal;
@@ -312,7 +320,13 @@ TCFLSH and FIONREAD act on the master's own direction (its queue to read, its
 input not yet read by the slave). TIOCGPTN and TIOCSPTLCK on a raw-pair master
 give ENOTTY: raw pairs never appear in `/dev/pts`.
 
-Every other request gives ENOTTY, including TCXONC, TCGETS2, TIOCPKT, TIOCSTI,
+Linux TCXONC controls the addressed PTY end. TCOOFF suspends writes and
+removes POLLOUT until TCOON wakes writers. IXON input cannot cancel this
+stop. TCIOFF and TCION send VSTOP and VSTART directly, even while stopped.
+A disabled character sends nothing. A full queue gives EAGAIN. The console
+has no flow-controlled transport and gives ENOTTY.
+
+Every other request gives ENOTTY, including TCGETS2, TIOCPKT, TIOCSTI,
 TIOCGPTPEER and TIOCOUTQ. On a hung-up ptmx slave every request in the table
 gives EIO except TIOCSPGRP, which gives ENOTTY; an unknown request still gives
 ENOTTY at step 2 (§14 row 19).
@@ -515,7 +529,10 @@ the stop only when it is the signal the thread would dequeue next (directed
 queue, then shared, lowest number first, ignored signals passed over), so a
 lower-numbered fatal or caught signal is delivered first. A ppoll or pselect
 interrupted by a caught signal keeps its temporary mask across a stop, and the
-handler runs under it after the continue.
+handler runs under it after the continue. A ppoll still waiting at the stop
+checks for a caught signal under its temporary mask before rescanning on
+continue. A ready wake while stopped releases the wait ticket once. It
+does not commit the syscall result. Without a stop, readiness still wins.
 
 ### 9.3 Stop and continue — landed (S2 overlay, S3 generation)
 
@@ -632,7 +649,7 @@ ctty, has a foreground group, and the caller is not in it.
 |---|---|---|---|
 | read | EIO | EIO | SIGTTIN to the caller's group; the call restarts when the caller is continued, or EINTR / SA_RESTART under a Linux handler |
 | write with TOSTOP | allowed | EIO | SIGTTOU to the caller's group; same restart rule |
-| TCSETS\*, TCFLSH, TCSBRK, TIOCSPGRP | allowed | EIO (ENOTTY for TIOCSPGRP) | SIGTTOU to the caller's group; same restart rule |
+| TCSETS\*, TCFLSH, TCXONC, TCSBRK, TIOCSPGRP | allowed | EIO (ENOTTY for TIOCSPGRP) | SIGTTOU to the caller's group; same restart rule |
 
 - If the caller would neither stop nor have the call interrupted (pid 1), the
   result is EIO.
@@ -1026,7 +1043,7 @@ source and return EAGAIN without one. Writes are discarded.
 S6 adds two runners (hosted model evidence only) and extends one:
 
 - `python3 -B scripts/test_devfs_terminals.py --output <dir>` prints
-  `DEVFS_TERMINAL_MODEL_PASS nodes=11 pts_capacity=8 locked_listed=1
+  `DEVFS_TERMINAL_MODEL_PASS nodes=14 pts_capacity=8 locked_listed=1
   strict_lookup=1 constinit=1 guest=0`: the root's eleven entries with their
   numbers, inodes and modes, a `constinit` instance, an empty `/dev/pts`
   without a namespace, locked entries listed, strict decimal lookup, stale

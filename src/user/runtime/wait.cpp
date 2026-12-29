@@ -778,6 +778,10 @@ Result<usize> arm_poll(
     }
     const auto previous = wait.ticket;
     wait.ticket = registration.value();
+    if (wait.linux_events && !wait.epoll && !wait.select_sets && !wait.tcp_endpoint.generation)
+    {
+        wait.continue_generation = scheduler.wait_snapshot(*scheduler.find(wait.pid), thread).continue_generation;
+    }
     if (wait.tcp_endpoint.generation && wait.transfer.request.linux)
     {
         const auto* process = scheduler.find(wait.pid);

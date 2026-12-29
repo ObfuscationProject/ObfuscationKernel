@@ -13,7 +13,7 @@ namespace ok::fs
 // fixed set of nodes that live as long as the object; where it is mounted
 // (normally /dev) is distribution policy.
 //
-//   fd       link to /proc/self/fd
+//   fd       link to /proc/self/fd, with stdin, stdout and stderr linking to its entries
 //   null     reads end of file, writes are discarded
 //   zero     reads zero bytes, writes are discarded
 //   full     reads zero bytes, writes fail with ENOSPC
@@ -46,10 +46,14 @@ public:
         multiplexer,
         random,
         urandom,
-        fd
+        fd,
+        standard_input,
+        standard_output,
+        standard_error
     };
     static constexpr usize device_count = 8;
-    static constexpr usize root_entry_count = device_count + 3; // The devices, pts, shm and fd.
+    static constexpr usize link_count = 4;
+    static constexpr usize root_entry_count = device_count + 2 + link_count; // Devices, pts, shm and links.
     // With every seat0 device attached: displays, seat0 and the input directory.
     // Module nodes and directories add up to ModuleFileTable::root_entry_capacity.
     static constexpr usize max_root_entry_count =
@@ -595,7 +599,12 @@ private:
         u16 index_;
     };
 
-    Device fd_{*this, Kind::fd};
+    std::array<Device, link_count> links_{
+        Device{*this, Kind::fd},
+        Device{*this, Kind::standard_input},
+        Device{*this, Kind::standard_output},
+        Device{*this, Kind::standard_error}
+    };
     Directory root_;
     Subdirectory pts_root_, shm_root_;
     InputDirectory input_root_;

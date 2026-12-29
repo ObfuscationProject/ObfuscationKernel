@@ -51,6 +51,9 @@ void sleeps(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<
         CHECK(kernel.posix().activate(pid));
     };
     using O = lu::Operation;
+    const u32 process_clock = (~static_cast<u32>(pid) << 3) | 2;
+    const u32 thread_clock = (~static_cast<u32>(thread.tid) << 3) | 6;
+    constexpr u32 missing = (~123456u << 3) | 2;
     for (O op :
          {O::nanosleep, O::nanosleep_time32, O::clock_nanosleep, O::clock_nanosleep_time32, O::clock_nanosleep_time64})
     {
@@ -98,6 +101,26 @@ void sleeps(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<
         mock::clock_fail = false;
         if (clocks)
         {
+            for (u32 clock : {4u, 5u, 6u})
+            {
+                CHECK(invoke(clock) == -95 && done);
+            }
+            for (u32 clock : {missing, thread_clock, 3u, 0xffffffffu})
+            {
+                CHECK(invoke(clock) == -22 && done);
+            }
+            for (u32 clock : {process_clock, 2u, 7u, 11u})
+            {
+                CHECK(invoke(clock) == 0 && !done);
+                CHECK(thread.native_deadline.armed());
+                retire();
+            }
+            mock::realtime_fail = true;
+            CHECK(invoke(11, 1) == -5 && done);
+            mock::realtime_fail = false;
+            mock::epoch = {1, 0};
+            CHECK(invoke(11, 1) == 0 && done);
+            mock::realtime_fail = true;
             CHECK(invoke(99, 0, 0) == -22 && done); // Clock rejection precedes request copy.
             CHECK(invoke(0, 1, 0) == -22 && done);  // Absolute realtime epoch not supplied.
             record(0, 0, wide);
@@ -173,6 +196,15 @@ void sleeps(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<
             continue;
         }
         ++clock_layouts;
+        for (u32 clock : {2u, 3u, process_clock, thread_clock, thread_clock - 1, process_clock - 2, 4u, 6u, 7u})
+        {
+            CHECK(call(op, {clock, request, 0, 0}) == 0);
+            CHECK(call(op, {clock, 1, 0, 0}) == -14);
+        }
+        for (u32 clock : {missing, missing | 4, 0xffffffffu})
+        {
+            CHECK(call(op, {clock, 0, 0, 0}) == -22);
+        }
         const bool resolution = op == O::clock_getres || op == O::clock_getres_time32 || op == O::clock_getres_time64;
         const bool wide = op == O::clock_gettime64 || op == O::clock_getres_time64;
         const usize size = wide ? 16 : 2 * lu::Codec<P>::profile.word_bytes;
@@ -263,6 +295,18 @@ void sleeps(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<
             CHECK(call(op, {0, exact, 0, 0}) == -14 && done && mock::memory == before);
             mock::forbidden = 0;
             CHECK(call(op, {0, exact, 0, 0}) == 0 && done);
+            const auto realtime = mock::memory;
+            for (u32 clock : {5u, 11u})
+            {
+                mock::memory.fill(std::byte{0x55});
+                CHECK(call(op, {clock, exact, 0, 0}) == 0 && done);
+                CHECK(!std::memcmp(
+                    realtime.data() + mock::memory.size() - size,
+                    mock::memory.data() + mock::memory.size() - size,
+                    size
+                ));
+            }
+            mock::memory = realtime;
             const u64 values[2]{resolution ? 0 : static_cast<u64>(seconds), resolution ? u64{1} : u64{987654321}};
             for (usize field = 0; field < 2; ++field)
             {
@@ -566,6 +610,53 @@ void runtime_timeout(Kernel& kernel, sched::ProcessId pid)
     CHECK(mock::copies == copies && !thread.native_deadline.armed());
     CHECK(lu::NativeBridge<lu::Profile::x86_64>::decode_return(mock::last_frame).value().value == 0);
     CHECK(kernel.posix().activate(pid));
+    const auto other =
+        kernel.scheduler().create_thread(pid, kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096}));
+    CHECK(other);
+    auto* peer = kernel.scheduler().find_thread(pid, other.value());
+    CHECK(peer);
+    peer->cpu_ns = 199;
+    peer->user_ns = 42;
+    const u32 clock = (~static_cast<u32>(peer->tid) << 3) | 6;
+    CHECK(user::linux_bootstrap::cpu_time(kernel.scheduler(), pid, clock) == 199);
+    CHECK(user::linux_bootstrap::cpu_time(kernel.scheduler(), pid, clock - 1) == 42);
+    CHECK(!user::linux_bootstrap::cpu_time(kernel.scheduler(), pid, clock - 4));
+    thread.syscall_pending = true;
+    thread.native_frame = {};
+    thread.native_frame.registers[14] = 230;
+    thread.native_frame.registers[9] = clock;
+    thread.native_frame.registers[11] = hw::user_begin;
+    std::memcpy(mock::memory.data(), &request, sizeof(request));
+    done = true;
+    CHECK(
+        user::linux_bootstrap::dispatch<lu::Profile::x86_64>(
+            kernel,
+            pid,
+            thread.native_frame,
+            done,
+            [&](hw::Syscall c, bool& complete) { return native::dispatch(kernel, pid, c, complete); }
+        ) == 0
+        && !done
+    );
+    CHECK(thread.native_deadline.deadline() == 216);
+    const auto ticket = thread.wait_registration.ticket();
+    mock::now += 1000000;
+    CHECK(native::service_deadlines(kernel));
+    CHECK(kernel.scheduler().wait_snapshot(*process, thread).probed);
+    CHECK(native::resume_interrupted_wait(kernel, {pid, pid}, mock::now, true) != native::InterruptedWait::failed);
+    CHECK(kernel.scheduler().wait_pending(ticket) && thread.native_deadline.armed());
+    peer->cpu_ns += 17;
+    mock::now += 1000000;
+    CHECK(native::service_deadlines(kernel));
+    CHECK(kernel.scheduler().wait_snapshot(*process, thread).probed);
+    CHECK(native::resume_interrupted_wait(kernel, {pid, pid}, mock::now, true) != native::InterruptedWait::failed);
+    CHECK(!kernel.scheduler().wait_pending(ticket));
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::timeout);
+    thread.native_deadline.cancel();
+    thread.syscall_pending = false;
+    CHECK(kernel.scheduler().exit_thread(pid, peer->tid));
+    CHECK(!user::linux_bootstrap::cpu_time(kernel.scheduler(), pid, clock));
+    CHECK(kernel.posix().activate(pid));
     CHECK(native::begin_sleep(kernel, pid, mock::now, {1, 0}, false, done));
     // The first sample is early, but housekeeping crosses the deadline.
     const auto wakes = kernel.scheduler().wakes(sched::WakeSource::timer);
@@ -573,6 +664,14 @@ void runtime_timeout(Kernel& kernel, sched::ProcessId pid)
     CHECK(native::step(kernel));
     CHECK(kernel.scheduler().wakes(sched::WakeSource::timer) == wakes + 1 && !thread.native_deadline.armed());
     CHECK(kernel.posix().activate(pid));
+    const auto foreign = kernel.scheduler().create_user_process(
+        "clock-target",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
+    );
+    CHECK(foreign && kernel.posix().activate(pid));
+    const u32 named = (~static_cast<u32>(foreign.value()) << 3) | 2;
+    CHECK(user::linux_bootstrap::cpu_time(kernel.scheduler(), pid, named));
+    CHECK(!user::linux_bootstrap::cpu_time(kernel.scheduler(), pid, named | 4));
     CHECK(native::begin_sleep(kernel, pid, mock::now, {1, 0}, false, done));
     const auto generation = thread.native_deadline.generation();
     native::release_process(kernel, pid);

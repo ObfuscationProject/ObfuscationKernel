@@ -110,6 +110,7 @@ struct RestartAdapter
                 case Tty::set_flush:
                 case Tty::drain_break:
                 case Tty::flush:
+                case Tty::flow:
                 case Tty::set_foreground:
                     return Family::terminal_control;
                 default:

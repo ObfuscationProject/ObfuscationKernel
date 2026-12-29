@@ -939,7 +939,14 @@ i64 desktop_mremap(Kernel& kernel, sched::ProcessId pid, uptr address, usize old
     {
         return -3;
     }
-    auto moved = native_mremap(process->resources(), address, old_size, new_size, may_move);
+    auto moved = native_mremap(
+        process->resources(),
+        address,
+        old_size,
+        new_size,
+        may_move,
+        process->credential_word(sched::ProcessControlBlock::CredentialWord::euid) == 0
+    );
     if (!moved)
     {
         if (moved.status().code() == StatusCode::fault)

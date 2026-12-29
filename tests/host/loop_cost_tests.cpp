@@ -194,6 +194,12 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         f.registers[14] = number;
         f.registers[9] = number == 35 || number == 99 ? info_address : 1;
         f.registers[10] = number == 35 ? 0 : info_address;
+        if (number == 3 || number == 16)
+        {
+            f.registers[9] = pipe_fd;
+            f.registers[10] = 0x5414; // x86_64 TIOCSWINSZ
+            f.registers[11] = info_address;
+        }
         if (number == 44)
         {
             f.registers[14] = calls % 2 ? 44 : 45;
@@ -1137,10 +1143,65 @@ void polling_costs()
     number = 228;
 }
 
+// Interleave a remote sender with every handoff of a sleep ticket. Only
+// the resumed owner may dequeue, and an obsolete ticket must stay dead.
+void signal_handoffs()
+{
+    auto& s = kernel.scheduler();
+    for (bool directed : {false, true})
+    {
+        for (unsigned cut = 0; cut <= 4; ++cut)
+        {
+            const auto pid = create(kernel);
+            action(kernel, pid, handler);
+            auto& p = *s.find(pid);
+            auto& t = p.leader();
+            const auto send = [&](unsigned pos)
+            {
+                if (cut != pos)
+                {
+                    return;
+                }
+                const smp::ScopedHostedCpu remote{1};
+                CHECK(
+                    native::private_generate_signal(kernel, p, {{sigchld, directed ? -6 : 0, 1, 0}, pid, directed})
+                    == native::JobSignalOutcome::accepted
+                );
+            };
+            send(0);
+            activate(kernel, pid, pid);
+            t.native_frame.registers[14] = 35;
+            t.syscall_pending = true;
+            native::signal_return[0] = false;
+            send(1);
+            CHECK(native::signal_return[0] == (cut == 1));
+            bool complete = true;
+            CHECK(native::begin_sleep(kernel, pid, mock::now, {1, 0}, false, complete) && !complete);
+            const auto ticket = t.wait_registration.ticket();
+            send(2);
+            {
+                native::StepLock lock;
+                native::settle_park(kernel, lock, 0);
+            }
+            send(3);
+            s.put_prev(0);
+            send(4);
+            CHECK(t.probe && t.queued_cpu != sched::no_cpu && s.wait_pending(ticket));
+            CHECK(!native::audit_signal_probes(kernel));
+            mock::entry_trap = {hw::TrapKind::timer};
+            pass();
+            CHECK(mock::last_frame.pc == handler && !t.syscall_pending && !s.wait_pending(ticket));
+            CHECK(!s.probe_wait(ticket) && !native::private_signal_maybe_pending(kernel, p, t));
+            release(kernel, pid);
+        }
+    }
+}
+
 void secondary()
 {
     auto& s = kernel.scheduler();
     CHECK(s.configure_cpus(2) && s.set_online_cpus(3));
+    signal_handoffs();
     const auto pid = create(kernel);
     CHECK(s.set_cpu_affinity(pid, 2));
     native::secondary_admission = true;
@@ -1164,6 +1225,72 @@ void secondary()
         smp::return_work[1].begin();
         CHECK(ok_smp_secondary_step(1) && calls == 1);
         post = nullptr;
+        auto& p = *s.find(pid);
+        auto& action = *native::private_signal_table(kernel, pid)->find(28);
+        action.handler = handler;
+        action.flags = 0x04000004;
+        action.restorer = handler + 4;
+        for (bool remote : {false, true})
+        {
+            frame(p.leader());
+            p.leader().native_signal_mask = {};
+            number = 102;
+            calls = 0;
+            post = remote ? +[] {
+                auto& s = kernel.scheduler();
+                const auto pid = s.cpu_slot(1).pid;
+                const smp::ScopedHostedCpu other{0};
+                CHECK(native::send_kernel_process_signal(kernel, pid, OK_SIGWINCH) == native::KernelSignalSend::sent);
+            } : +[] {
+                auto& s = kernel.scheduler();
+                const sched::TtyLock::Guard hold(s.tty_lock());
+                CHECK(s.terminal_storage(1).owe(s.cpu_slot(1).pid, tty::TerminalSignal::winch, false));
+            };
+            mock::entry_trap = {hw::TrapKind::syscall, 256};
+            smp::return_work[1].begin();
+            CHECK(ok_smp_secondary_step(1) && calls == 1);
+            post = nullptr;
+            CHECK(!sched::terminal_outbox_pending && native::private_signal_maybe_pending(kernel, p, p.leader()));
+            mock::entry_trap = {hw::TrapKind::timer};
+            smp::return_work[1].begin();
+            CHECK(ok_smp_secondary_step(1) && mock::last_frame.pc == handler && mock::last_frame.registers[9] == 28);
+            CHECK(!native::private_signal_maybe_pending(kernel, p, p.leader()));
+        }
+    }
+    // A session leader resizes its controlling PTY, then closes the
+    // last master. No intervening user trap may see the old disposition.
+    auto pair = s.prepare_pty_pair(pid);
+    CHECK(pair && pair.value().validate());
+    const auto fds = pair.value().descriptors();
+    pair.value().publish_checked();
+    auto& process = *s.find(pid);
+    auto subject = s.terminal_subject(process.fd_table().entry(fds[1])->description);
+    CHECK(subject && s.acquire_terminal(subject.value().terminal, process, true, sched::AcquireMode::ioctl));
+    {
+        const smp::ScopedHostedCpu other{1};
+        frame(process.leader());
+        process.leader().native_signal_mask = {};
+        const u16 size[4]{52, 121, 0, 0};
+        std::memcpy(mock::memory.data() + info_address - hw::user_begin, size, sizeof(size));
+        pipe_fd = fds[1];
+        number = 16;
+        calls = 0;
+        mock::entry_trap = {hw::TrapKind::syscall, 256};
+        smp::return_work[1].begin();
+        CHECK(ok_smp_secondary_step(1) && calls == 1 && process.leader().native_frame.registers[14] == 0);
+        mock::entry_trap = {hw::TrapKind::timer};
+        smp::return_work[1].begin();
+        CHECK(ok_smp_secondary_step(1) && mock::last_frame.pc == handler && mock::last_frame.registers[9] == 28);
+        pipe_fd = fds[0];
+        number = 3;
+        calls = 0;
+        mock::entry_trap = {hw::TrapKind::syscall, 256};
+        smp::return_work[1].begin();
+        CHECK(ok_smp_secondary_step(1) && calls == 1 && process.leader().native_frame.registers[14] == 0);
+        const auto entries = mock::entries;
+        smp::return_work[1].begin();
+        static_cast<void>(ok_smp_secondary_step(1));
+        CHECK(mock::entries == entries && process.wait_status() == OK_SIGHUP && process.departed());
     }
     native::secondary_admission = false;
     release(kernel, pid);
@@ -1618,15 +1745,17 @@ void return_point(Point point)
     }
 }
 
-void late(std::function<void()> producer)
+void late(std::function<void()> producer, bool signal = false)
 {
     calls = seen = 0;
     publish = producer;
     pass();
     publish = {};
-    const bool admitted = target != static_cast<unsigned>(Point::checking);
+    // A signal has a second veto at the user window, after the result
+    // (and any repeat side effect) committed.
+    const bool admitted = target && (!signal || target > point_index(Point::space));
     CHECK(calls == (admitted ? 2u : 1u));
-    CHECK(seen == (admitted ? point_index(Point::count) : 1u));
+    CHECK(seen == (admitted ? point_index(Point::count) : target ? point_index(Point::rcu) : 1u));
     ++cases;
 }
 
@@ -1920,7 +2049,8 @@ void late_posts()
                 {
                     const sched::TtyLock::Guard guard(s.tty_lock());
                     CHECK(terminal.owe(pid, signal, true));
-                }
+                },
+                true
             );
         }
         late(
@@ -1947,7 +2077,8 @@ void late_posts()
                         )
                         == native::JobSignalOutcome::accepted
                     );
-                }
+                },
+                true
             );
             release(kernel, pid);
         }
@@ -1959,7 +2090,8 @@ void late_posts()
                 p.leader().syscall_pending = true;
                 native::queue_pipe_sigpipe(kernel, p, pid);
                 p.leader().syscall_pending = false;
-            }
+            },
+            true
         );
         release(kernel, pid);
 
@@ -2081,7 +2213,8 @@ int main(int argc, char** argv)
         return bringup(argv[2]);
     }
     const bool direct = argc == 1;
-    CHECK(direct || (argc == 2 && std::strcmp(argv[1], "single") == 0));
+    const bool handoffs = argc == 2 && std::strcmp(argv[1], "signals") == 0;
+    CHECK(direct || handoffs || (argc == 2 && std::strcmp(argv[1], "single") == 0));
     [[maybe_unused]] u64 (*const forks)(Kernel&, u64, u64) = &fork;
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
@@ -2094,6 +2227,13 @@ int main(int argc, char** argv)
     kernel.scheduler().set_accounting_clock([]() noexcept { return arch::monotonic_nanoseconds().value(); });
     const auto violations = smp::lock_violation_count(0);
     signals();
+    if (handoffs)
+    {
+        secondary();
+        CHECK(smp::lock_violation_count(0) == violations);
+        std::puts("OK_SIGNAL_HANDOFF scope=model guest=0");
+        return 0;
+    }
     costs(direct);
     identities(direct);
     network_turns(direct);

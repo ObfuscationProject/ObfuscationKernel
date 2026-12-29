@@ -892,6 +892,10 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
         const auto now = accounting_now();
         thread.fair_lag_ns =
             lag_after_sleep(thread.fair_lag_ns, now > thread.fair_slept_ns ? now - thread.fair_slept_ns : 0);
+        if (thread.sharing != SharingPolicy::normal && thread.fair_lag_ns < 0)
+        {
+            thread.fair_lag_ns = 0;
+        }
         thread.fair_slept_ns = 0;
     }
     const bool refill = handle.tid == audio::refill_tid.load(std::memory_order_relaxed);
@@ -900,7 +904,8 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
     for (;;)
     {
         auto cpu = select_from(thread, allowed);
-        const bool handoff = ipc && cpu == smp::current_cpu() && cpu_slots_[cpu].occupied();
+        const bool handoff =
+            ipc && thread.sharing == SharingPolicy::normal && cpu == smp::current_cpu() && cpu_slots_[cpu].occupied();
         if (woken && !handoff)
         {
             cpu = spare_cpu(cpu, allowed);
@@ -1587,6 +1592,50 @@ CpuUsage SchedulerState::thread_usage(const ProcessControlBlock& process, const 
     return {thread.user_ns, total > thread.user_ns ? total - thread.user_ns : 0};
 }
 
+std::optional<u64> SchedulerState::cpu_clock_ns(ProcessId pid, ThreadId tid, bool user_only)
+{
+    auto target = pin(pid);
+    if (!target)
+    {
+        return {};
+    }
+    TaskHold hold{*target.slot()};
+    if (target->departed())
+    {
+        return {};
+    }
+    const ThreadControlBlock* selected = nullptr;
+    if (tid)
+    {
+        for (const auto& thread : target->live_threads())
+        {
+            if (thread.tid == tid)
+            {
+                selected = &thread;
+                break;
+            }
+        }
+        if (!selected)
+        {
+            return {};
+        }
+    }
+    const auto now = accounting_now();
+    if (!user_only)
+    {
+        return residency_ns(*this, target.slot()->block(), selected, now, false);
+    }
+    u64 user = selected ? selected->user_ns : target->user_ns_;
+    for (const auto& thread : target->live_threads())
+    {
+        if ((!selected || &thread == selected) && thread.user_since_ns && now > thread.user_since_ns)
+        {
+            user += now - thread.user_since_ns;
+        }
+    }
+    return user;
+}
+
 CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
 {
     TaskHold hold{task_slot(process)};
@@ -1969,7 +2018,8 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
                 thread->state = ProcessState::runnable;
             }
             thread->cpu_ns += ran;
-            thread->fair_lag_ns = lag_after_run(thread->fair_lag_ns, nice_runtime(ran, thread->nice));
+            thread->fair_lag_ns =
+                lag_after_run(thread->fair_lag_ns, charged_runtime(ran, thread->nice, thread->sharing));
             placed = enqueue_locked(slot, *thread);
             // Off the queue it sleeps: its lag shrinks until it is queued again.
             if (placed == no_cpu)
@@ -2134,6 +2184,7 @@ void SchedulerState::install_thread(
     // creating threads yields no CPU time.
     u16 mask = cpu_affinity_any;
     i8 nice = 0;
+    SharingPolicy sharing{};
     i64 lag = 0;
     if (const auto cpu = smp::current_cpu(); cpu < cpu_count_)
     {
@@ -2141,7 +2192,8 @@ void SchedulerState::install_thread(
         {
             mask = thread_affinity(process, *creator.thread);
             lag = creator.thread->fair_lag_ns;
-            nice = creator.thread->nice;
+            nice = creator.thread->reset_on_fork && creator.thread->nice < 0 ? 0 : creator.thread->nice;
+            sharing = creator.thread->sharing;
         }
     }
     smp::CpuId placed = no_cpu;
@@ -2160,6 +2212,7 @@ void SchedulerState::install_thread(
         slot_thread.queued_cpu = no_cpu;
         slot_thread.fair_lag_ns = lag;
         slot_thread.nice = nice;
+        slot_thread.sharing = sharing;
         set_on_cpu_locked(slot, slot_thread, no_cpu);
         set_queued_locked(slot, slot_thread, no_cpu);
         store_thread_affinity(process, slot_thread, mask);
@@ -3353,7 +3406,9 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     auto& child_thread = child->leader();
     child_thread.no_new_privs = calling_thread->no_new_privs;
     child_thread.priority = calling_thread->priority;
-    child_thread.nice = calling_thread->nice;
+    child_thread.nice = calling_thread->reset_on_fork && calling_thread->nice < 0 ? 0 : calling_thread->nice;
+    child_thread.sharing = calling_thread->sharing;
+    child_thread.reset_on_fork = false;
     // Forking yields no CPU time either (install_thread).
     child_thread.fair_lag_ns = calling_thread->fair_lag_ns;
     child_thread.tls = calling_thread->tls;

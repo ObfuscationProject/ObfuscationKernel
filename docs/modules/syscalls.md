@@ -10,9 +10,46 @@ row. Holes retain the locked fallback, including separate socket decoders.
 Positioned vector calls remain locked and count in `other`. Identity reads
 use the selected thread. Realtime and monotonic reads use the clock record
 encoder directly. Linux MONOTONIC_RAW, MONOTONIC_COARSE and BOOTTIME
-use the monotonic provider. REALTIME_COARSE uses realtime. There is no
-suspend interval or clock slew to account for. CPU clocks keep their
-scheduler accounting path.
+use the monotonic provider. REALTIME_COARSE and TAI use realtime. There
+is no suspend interval, clock slew or configured TAI offset. Coarse reads
+retain the provider precision.
+
+| Linux clock | gettime and getres | clock_nanosleep |
+| --- | --- | --- |
+| MONOTONIC_RAW, REALTIME_COARSE, MONOTONIC_COARSE | Provider above | EOPNOTSUPP |
+| BOOTTIME | Monotonic | Relative and absolute |
+| TAI | Realtime with zero offset | Relative elapsed time, absolute wall time |
+| Process CPU, current or named | Process residency including exited threads | Relative and absolute |
+| Thread CPU, current or named | Live thread in the caller's group | Relative and absolute for another thread in the group, EINVAL for self |
+
+Negative CPU clock IDs select PROF (total), VIRT (user) or SCHED
+(residency). The first two report a 100 Hz accounting tick and SCHED
+reports one nanosecond. An absent target gives EINVAL, including a null
+getres destination. The deadline heap probes CPU sleeps and absolute TAI
+sleeps every one to ten milliseconds. Only a sample of the requested
+clock can expire the wait. Signal interruption uses that same sample for
+the remainder. Loss of the target gives EINVAL and loss of the wall
+provider gives EIO. Absolute CLOCK_REALTIME remains outside this adapter.
+
+| Linux scheduling calls | Result |
+| --- | --- |
+| sched_getscheduler, sched_getparam, sched_getattr | Current or named thread, 4-byte priority and 48 or 56 byte attributes |
+| sched_get_priority_min, sched_get_priority_max | 1–99 for FIFO and RR, zero for OTHER, BATCH, IDLE and DEADLINE |
+| sched_rr_get_interval, sched_rr_get_interval_time64 | 10 ms timer quantum, with the target timespec layout |
+| sched_setscheduler, sched_setparam, sched_setattr | [Time sharing](scheduler.md#time-fairness) at priority zero. Valid real-time requests give EPERM even to root. Custom slices and unsupported flags give EINVAL. |
+
+| Linux signal call | Result |
+| --- | --- |
+| rt_sigqueueinfo | Send to the process queue, using the supplied PID and the syscall signal number |
+| rt_tgsigqueueinfo | Send to the named thread, checking both IDs |
+| ppoll, ppoll_time64 | A caught signal pending after a [stop and continue](tty.md) interrupts before a readiness rescan |
+
+Queued sends copy a 128-byte record. They carry the sender words, errno,
+code and target-width value. The MIPS profiles swap errno and code. A
+nonnegative code or SI_TKILL sent to a different task gives EPERM, even
+within a thread group. The ordinary credential check still applies.
+A caller-supplied timer code cannot acknowledge a kernel timer. A full
+real-time queue gives EAGAIN. Standard signals coalesce.
 
 The Linux getrandom adapter accepts NONBLOCK, RANDOM and INSECURE.
 RANDOM with INSECURE or unknown flags gives EINVAL. All valid requests
@@ -106,8 +143,10 @@ Implemented baseline syscall groups:
   `futex`, `getrandom`, `getrlimit`, `prlimit64`, `set_tid_address`,
   `set_robust_list`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`,
   `exit`, `exit_group`, `umask`.
-- With [memory pressure](memory-pressure.md) enabled, the Linux personality
-  accepts `mlock` and `munlock` for private anonymous mappings.
+- Linux `mmap` and `mmap2` accept stack and loader hints, NONBLOCK,
+  FIXED_NOREPLACE and LOCKED. See [placement and limits](memory.md#linux-file-mappings).
+- Linux `mlock`, `mlock2`, `munlock`, `mlockall` and `munlockall`
+  enforce [RLIMIT_MEMLOCK](memory.md#memory-locking) in both pressure configurations.
 - Kernel debug: `ok_debug`.
 
 Native parents can poll [child events](process-resources.md#native-child-events)

@@ -990,6 +990,13 @@ struct ProcessResources
     u64 age_round{};
     usize age_cursor{};
     bool age_revisit{};
+    enum class LockFuture : u8
+    {
+        none,
+        populate,
+        on_fault
+    };
+    LockFuture lock_future{}; // Under mm. Neither fork nor exec inherits it.
     uptr unfunded{};
     usize unix_receive_operations{};        // Prepared UNIX receives/accepts prevent resource retirement.
     usize prepared_descriptor_operations{}; // PID-resolved TCP admission shares descriptor tokens with UNIX receive.

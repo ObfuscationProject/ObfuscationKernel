@@ -1029,7 +1029,11 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     if (number == N::brk)
     {
-        auto adjusted = native_brk(process->resources(), a[0]);
+        auto adjusted = native_brk(
+            process->resources(),
+            a[0],
+            process->credential_word(sched::ProcessControlBlock::CredentialWord::euid) == 0
+        );
         return adjusted ? static_cast<i64>(adjusted.value()) : error(adjusted.status());
     }
     if (number == N::memfd_create)
@@ -1052,6 +1056,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             return result;
         }
+        const bool privileged = process->credential_word(sched::ProcessControlBlock::CredentialWord::euid) == 0;
         fs::Node* source = nullptr;
         usize file_size = 0;
         std::optional<sched::PinnedDescription> pinned;
@@ -1096,7 +1101,9 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                     nullptr,
                     metadata.value().size,
                     handle,
-                    description->writable
+                    description->writable,
+                    {},
+                    privileged
                 );
                 return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
             }
@@ -1125,7 +1132,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             file_size,
             {},
             pinned && pinned->get()->writable,
-            source ? kernel.vfs().archive_bytes(source, linked_archive) : std::span<const std::byte>{}
+            source ? kernel.vfs().archive_bytes(source, linked_archive) : std::span<const std::byte>{},
+            privileged
         );
         return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
     }
@@ -2294,6 +2302,7 @@ InterruptedWait resume_interrupted_wait(
         }
     }
 #endif
+    std::optional<u64> reviewed;
     if (probed)
     {
         const auto cpu = smp::current_cpu();
@@ -2304,7 +2313,49 @@ InterruptedWait resume_interrupted_wait(
             return InterruptedWait::stay;
         }
 #endif
-        kernel.scheduler().begin_probe(cpu);
+        auto& scheduler = kernel.scheduler();
+        scheduler.begin_probe(cpu);
+        const auto& owner = scheduler.cpu_slot(cpu);
+        auto& thread = *owner.thread;
+        if (thread.native_deadline.armed() && thread.syscall_pending
+            && owner.process->resources().personality == Personality::linux)
+        {
+            const auto clock = linux_bootstrap::review_clock(thread.native_frame);
+            if (clock != 1)
+            {
+                const auto wait = scheduler.wait_snapshot(*owner.process, thread);
+                reviewed = linux_bootstrap::sleep_sample(scheduler, chosen.pid, clock);
+                const auto deadline = thread.native_deadline.deadline();
+                if (!reviewed)
+                {
+                    if (scheduler.complete_wait(wait.ticket, sched::WaitCompletion::cancelled))
+                    {
+                        thread.native_deadline.cancel();
+                        thread.syscall_pending = false;
+                        if (auto status = set_result(*owner.process, thread.native_frame, clock == 11 ? -5 : -22);
+                            !status)
+                        {
+                            fail_runtime(status);
+                            return InterruptedWait::failed;
+                        }
+                    }
+                }
+                else if (*reviewed >= deadline)
+                {
+                    static_cast<void>(
+                        scheduler.complete_wait(wait.ticket, sched::WaitCompletion::timeout, sched::WakeSource::timer)
+                    );
+                }
+                else
+                {
+                    static_cast<void>(scheduler.arm_wait_deadline(
+                        wait.ticket,
+                        linux_bootstrap::clock_review(now, deadline - *reviewed),
+                        sched::DeadlineAction::probe
+                    ));
+                }
+            }
+        }
     }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
@@ -2382,7 +2433,7 @@ InterruptedWait resume_interrupted_wait(
     }
     else if (
         kernel.scheduler().wait_snapshot(*owner, *selected).state == sched::ProcessState::blocked
-        && !private_sleep_signal_complete(kernel, *owner, *selected)
+        && !private_sleep_signal_complete(kernel, *owner, *selected, reviewed)
     )
     {
         return InterruptedWait::stay;
@@ -5219,6 +5270,14 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
         started = false;
         return false;
     }
+    // A secondary may have skipped housekeeping or lost the drain to CPU 0.
+    if (sched::terminal_outbox_pending.load(std::memory_order_acquire))
+    {
+        lock.take();
+        tty_drain_outbox(kernel);
+        lock.release();
+    }
+    signal_return[cpu].store(false, std::memory_order_release);
     auto picked = kernel.scheduler().pick(cpu);
     // The idle handshake: after enter_idle publishes this CPU idle, a push to
     // its queue wakes it; work already queued is taken first.
@@ -5261,6 +5320,11 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
 #if defined(OK_STEP_SIGNALS)
     const auto timer_slot = process->process_slot();
     private_timer_selected(kernel, *process, now.value());
+    if (private_jobctl_owed(timer_slot))
+    {
+        lock.take();
+        private_jobctl_retry(kernel, *process);
+    }
 #endif
     const auto put_prev = [&]
     {
@@ -6373,7 +6437,7 @@ user_entry:
                             && !resumed->wait_registration.active()
                             && kernel.scheduler().cpu_slot(cpu).thread == resumed;
 #if defined(OK_STEP_SIGNALS)
-                if (completed && route.family == F::signal && private_signal_maybe_pending(kernel, *after, *resumed))
+                if (completed && private_signal_maybe_pending(kernel, *after, *resumed))
                 {
                     completed = false;
                 }
@@ -6386,6 +6450,13 @@ user_entry:
         {
             file_io::settle_stop(kernel, *after);
         }
+    }
+    // Closing the final pin can itself hang up a PTY. Only here have all
+    // the higher-ranked gates of the dispatch been released.
+    if (sched::terminal_outbox_pending.load(std::memory_order_acquire))
+    {
+        lock.take();
+        tty_drain_outbox(kernel);
     }
     if (completed && runtime_failure && started)
     {

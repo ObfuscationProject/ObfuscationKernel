@@ -10,7 +10,15 @@ namespace
 using Kind = DeviceFileSystem::Kind;
 constexpr std::array<std::string_view, DeviceFileSystem::device_count>
     device_names{"null", "zero", "full", "tty", "console", "ptmx", "random", "urandom"};
-constexpr std::string_view fd_target = "/proc/self/fd";
+constexpr std::array<std::string_view, DeviceFileSystem::link_count> link_names{"fd", "stdin", "stdout", "stderr"};
+constexpr std::array<std::string_view, DeviceFileSystem::link_count>
+    link_targets{"/proc/self/fd", "/proc/self/fd/0", "/proc/self/fd/1", "/proc/self/fd/2"};
+
+constexpr usize link_index(Kind kind)
+{
+    return static_cast<usize>(kind) - static_cast<usize>(Kind::fd);
+}
+
 constexpr std::string_view pts_digits{"0123456789"};
 constexpr u64 directory_inode = 1, pts_directory_inode = 2, input_directory_inode = 3;
 constexpr std::string_view display_names[]{"display0", "display1", "display2", "display3"};
@@ -189,24 +197,24 @@ Status DeviceFileSystem::attach_terminals(TerminalNamespace& terminals)
 
 std::string_view DeviceFileSystem::Device::name() const
 {
-    if (kind_ == Kind::fd)
+    if (kind_ >= Kind::fd)
     {
-        return "fd";
+        return link_names[link_index(kind_)];
     }
     return device_names[static_cast<usize>(kind_)];
 }
 
 Metadata DeviceFileSystem::Device::metadata() const
 {
-    if (kind_ == Kind::fd)
+    if (kind_ >= Kind::fd)
     {
         Metadata result{
             .type = NodeType::symlink,
-            .size = fd_target.size(),
+            .size = link_targets[link_index(kind_)].size(),
             .mode = mode_for(NodeType::symlink, 0777),
             .link_count = 1
         };
-        kernel_attributes(result.attributes, 10);
+        kernel_attributes(result.attributes, kind_ == Kind::fd ? 10 : 32 + link_index(kind_));
         return result;
     }
     return device_metadata(device_inode(kind_), device_number(kind_), device_mode(kind_), 0, 0);
@@ -224,11 +232,12 @@ Result<FileBuffer> DeviceFileSystem::Device::read(usize offset, usize count) con
         return Status::unsupported("terminal nodes open through the terminal service");
     }
     FileBuffer bytes{};
-    if (kind_ == Kind::fd)
+    if (kind_ >= Kind::fd)
     {
-        while (offset < fd_target.size() && bytes.size < count)
+        const auto target = link_targets[link_index(kind_)];
+        while (offset < target.size() && bytes.size < count)
         {
-            bytes.data[bytes.size++] = static_cast<std::byte>(fd_target[offset++]);
+            bytes.data[bytes.size++] = static_cast<std::byte>(target[offset++]);
         }
         return bytes;
     }
@@ -257,7 +266,7 @@ Status DeviceFileSystem::Device::write(usize, std::span<const std::byte>)
     {
         return Status::unsupported("terminal nodes open through the terminal service");
     }
-    if (kind_ == Kind::fd)
+    if (kind_ >= Kind::fd)
     {
         return Status::denied("fixed symlink");
     }
@@ -307,9 +316,12 @@ Result<DirectoryListing> DeviceFileSystem::Directory::list(DirectoryReadIntent) 
         return status;
     }
     shm.metadata = owner_.shm_root_.metadata();
-    auto& fd = listing.entries[listing.count++];
-    static_cast<void>(fd.name.assign("fd"));
-    fd.metadata = owner_.fd_.metadata();
+    for (const auto& link : owner_.links_)
+    {
+        auto& entry = listing.entries[listing.count++];
+        static_cast<void>(entry.name.assign(link.name()));
+        entry.metadata = link.metadata();
+    }
     const Node* seat_nodes[display_node_capacity + 2]{};
     usize seat_count = 0;
     for (const auto& display : owner_.displays_)
@@ -390,9 +402,12 @@ Result<PathString> DeviceFileSystem::Directory::directory_path(const Node& root)
 
 Node* DeviceFileSystem::Directory::lookup(std::string_view child)
 {
-    if (child == "fd")
+    for (auto& link : owner_.links_)
     {
-        return &owner_.fd_;
+        if (child == link.name())
+        {
+            return &link;
+        }
     }
     for (auto& device : owner_.devices_)
     {

@@ -213,6 +213,14 @@ charges about 25 percent more virtual runtime. CPU usage is unweighted.
 The raw getpriority result is 20 minus the lowest matching nice value.
 Raising priority requires root.
 
+The Linux time-sharing policy is per thread. SCHED_OTHER uses the
+normal wake credit. SCHED_BATCH and SCHED_IDLE resume without negative
+lag or an immediate IPC handoff. IDLE pays five times the virtual charge
+of nice 19. Both still share the bounded fair queue. Fork and clone
+inherit the policy and nice value. RESET_ON_FORK clears a negative nice
+value for the child and the flag itself. Leaving IDLE requires root.
+No real-time class or bandwidth reservation is available.
+
 Playback refill can break a FIFO tie once. On the running stream's writable
 edge the node names the last writer by its non-reused thread ID. A local pick
 may prefer that thread within the same 2 ms granule. It keeps its normal
@@ -326,11 +334,19 @@ Consumers still inspect each source under its own synchronization.
   later post ordered before the final sequentially consistent load leaves
   the word set, since no reset intervenes. This excludes the store-buffering
   outcome in which both the source and notification are missed. That load
-  commits the return. PC entry publishes a running owner with a final
+  admits the repeat. PC entry publishes a running owner with a final
   compare-exchange. Earlier posts keep the interval bounded. A later
   remote post kicks the owner, including when a deadline moves forward.
   The owner clears only its own running state on return. No producer waits
   on this word.
+- A signal can also veto user entry after that admission. The backend
+  checks the terminal outbox and a separate per-CPU signal post after
+  opening the user window. A veto spills resident registers and preserves
+  the completed result. A later remote sender kicks the running owner.
+  The [signal gate and task lock](locking.md) order generation against
+  picking or parking a recipient. The hosted `test_loop_cost.py --smp`
+  model inserts posts through the return path and around sleep registration,
+  then exercises a controlling PTY on a simulated secondary CPU.
 - i386, arm32, rv32, loongarch64, mips, mips64 and ppc run one CPU.
   The check runs with interrupts masked. Local ordered 32-bit stores,
   a compiler barrier and an acquire load suffice without an atomic RMW.

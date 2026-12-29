@@ -365,10 +365,39 @@ qualify user mappings or DMA. The shared freestanding checks are also reached by
 are allocator bookkeeping checks even when run in QEMU; they do not establish
 real RAM discovery, hardware mappings or process isolation.
 
+## Memory locking
+
+Linux mlock, mlock2 and munlock round out to page boundaries. Under
+the address-space gate, each locked mapping page counts once against
+RLIMIT_MEMLOCK, including aliases at different addresses. Unmap and
+replacement release the old charge. Root bypasses the limit on explicit
+requests. A zero soft limit gives EPERM, a short limit or missing page
+gives ENOMEM. Module fault mappings cannot guarantee residency.
+
+mlockall accepts CURRENT, FUTURE or both. CURRENT covers the native
+mapping records and sparse arenas, preserving PROT_NONE. FUTURE applies
+to new mappings and heap growth. A locked tail grows resident on
+mremap and stack growth checks the charge before expansion. munlockall
+clears both current locks and the default for new mappings. Fork and
+successful exec clear memory locks. A vfork borrower shares the lender's
+address space.
+
+Ordinary locking populates before marking pages. ONFAULT with mlock2 or
+mlockall charges and marks untouched demand pages immediately but leaves
+their first access to supply the frame. Present and restored pages stay
+resident. A failed population can leave resident pages without changing
+the previous lock set.
+
 ## Linux file mappings
 
 The Linux mmap and mmap2 adapters recognize MAP_STACK, MAP_NORESERVE,
-MAP_DENYWRITE and MAP_EXECUTABLE as hints. Anonymous mappings ignore the fd
+MAP_DENYWRITE, MAP_EXECUTABLE and MAP_NONBLOCK as hints. NONBLOCK
+suppresses POPULATE. MAP_LOCKED stages resident pages even with NONBLOCK
+and charges RLIMIT_MEMLOCK under mm. A zero allowance gives EPERM and
+a short allowance gives EAGAIN for unprivileged callers. Fault-only
+module mappings cannot be locked. MAP_GROWSDOWN returns EINVAL because
+the growth fault path and guard gap belong to the initial stack alone.
+Anonymous mappings ignore the fd
 and aligned offset. MAP_FIXED_NOREPLACE checks the exact address under mm
 on each placement pass. A collision with a page record, reserved area or
 module mapping returns EEXIST. Write-only Linux requests use read/write

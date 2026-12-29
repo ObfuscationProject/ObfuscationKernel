@@ -461,6 +461,13 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
                 group = true;
                 same_session |= member.session_id() == tty.session;
             }
+        // Linux also accepts a live PID without a PGID of its own.
+        if (!group && value && caller->resources().personality == UserPersonality::linux)
+            if (const auto *member = find(static_cast<ProcessId>(value)))
+            {
+                group = true;
+                same_session = member->session_id() == tty.session;
+            }
         if (!value || !group) return Status::no_process("foreground group does not exist");
         if (!same_session) return Status::permission("foreground group belongs to another session");
         // Background callers were gated before the copy-in (SIGTTOU). Blocked
@@ -498,6 +505,17 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
         return reply;
     case Op::drain_break:
         return reply;
+    case Op::flow:
+    {
+        if (request.scalar < 0 || request.scalar > 3) return Status::invalid_argument("TCXONC action");
+        if (console) return Status::not_terminal("console has no flow-controlled transport");
+        const auto change = pty_transport_.flow(endpoint, request.scalar);
+        if (!change) return change.status();
+        owe_pty(owed, endpoint, change.value().wakes);
+        guard.reset();
+        wake_pty(endpoint, change.value().wakes);
+        return reply;
+    }
     case Op::flush:
     {
         if (request.scalar < 0 || request.scalar > 2) return Status::invalid_argument("TCFLSH queue selector");

@@ -382,12 +382,36 @@ void histories()
 }
 } // namespace
 
+void lock_compressed_pages()
+{
+    Fixture f;
+    auto& r = f.resources;
+    const auto base = f.map(2 * hw::page_size).value();
+    const auto first = native::record_at(r.native_pages, base);
+    auto age = [&]()
+    {
+        const sched::AddressSpaceGate::Hold hold(r.mm);
+        return native::age_page(r, first);
+    };
+    reinterpret_cast<u8*>(r.native_pages[first].physical_address)[77] = 18;
+    CHECK(!age() && age() && r.native_pages[first].packed());
+    CHECK(native::native_mlock(r, base, hw::page_size, true));
+    CHECK(r.native_pages[first].locked && !r.native_pages[first].packed());
+    CHECK(reinterpret_cast<u8*>(r.native_pages[first].physical_address)[77] == 18);
+    CHECK(!age() && !age() && mock::page(r.native_space, base));
+    CHECK(native::native_mlockall(r, 0, false));
+    CHECK(!age() && age() && r.native_pages[first].packed());
+    CHECK(native::native_mlockall(r, 1, false));
+    CHECK(!age() && !age() && !r.native_pages[first].packed());
+}
+
 void memory_pressure_checks()
 {
     const auto violations = test::lock_violations();
     codec_checks();
     policy_checks();
     packed_lifetime();
+    lock_compressed_pages();
     scan_checks();
     histories();
     auto& stats = native::page_pool.backing()->counters;

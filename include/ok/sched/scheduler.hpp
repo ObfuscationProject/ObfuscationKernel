@@ -243,6 +243,8 @@ struct ThreadControlBlock
     u64 wait_key{0};
     u8 priority{scheduler_default_priority};
     i8 nice{};
+    SharingPolicy sharing{};
+    bool reset_on_fork{};
     u64 dispatch_count{0};
     u64 cpu_time_ticks{0};
     u64 cpu_ns{}, user_ns{}, user_since_ns{}, start_ns{};
@@ -2872,6 +2874,8 @@ public:
 
     // Everything charged to a process, and to a CPU, up to now.
     [[nodiscard]] u64 process_cpu_ns(const ProcessControlBlock& process);
+    // A zero tid selects the process, including its exited threads.
+    [[nodiscard]] std::optional<u64> cpu_clock_ns(ProcessId pid, ThreadId tid, bool user_only);
     // Under the task's lock, as procfs reads the leader's name without the kernel lock.
     void name_thread(ProcessControlBlock& process, ThreadControlBlock& thread, std::string_view name);
 

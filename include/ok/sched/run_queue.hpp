@@ -132,6 +132,19 @@ inline constexpr i64 fair_debt_ns = 250'000'000;
     return (ran * factors[20 + nice]) >> 16;
 }
 
+enum class SharingPolicy : u8
+{
+    normal,
+    batch = 3,
+    idle = 5
+};
+
+[[nodiscard]] constexpr u64 charged_runtime(u64 ran, i8 nice, SharingPolicy policy)
+{
+    // Idle work has a fixed weight below the lowest nice weight.
+    return policy == SharingPolicy::idle ? nice_runtime(ran, 19) * 5 : nice_runtime(ran, nice);
+}
+
 // The lag after `ns` more on the CPU, or after a sleep of `ns`.
 [[nodiscard]] constexpr i64 lag_after_run(i64 lag, u64 ns)
 {

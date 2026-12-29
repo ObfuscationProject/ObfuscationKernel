@@ -132,6 +132,18 @@ remove operations require write and execute permission on the parent directory.
 Process, signal, futex, and rseq calls currently use single-process fallback
 semantics unless a richer subsystem exists behind them.
 
+## Linux personality
+
+| Area | Linux interface and limits |
+| --- | --- |
+| Mapping | [mmap and mmap2](modules/memory.md#linux-file-mappings) accept STACK, DENYWRITE, EXECUTABLE, NONBLOCK, FIXED_NOREPLACE and LOCKED. GROWSDOWN gives EINVAL. |
+| Locking | [mlock, mlock2, munlock, mlockall, munlockall](modules/memory.md#memory-locking) account against RLIMIT_MEMLOCK. |
+| Clocks | [clock_gettime, clock_getres and clock_nanosleep](modules/syscalls.md) include BOOTTIME, TAI and named CPU clocks. RAW and COARSE support queries only. |
+| Descriptors | [devfs](modules/tty.md) links /dev/stdin, /dev/stdout and /dev/stderr through /proc/self/fd. |
+| Scheduling | [Policy, parameters, priority ranges, attributes and RR interval](modules/syscalls.md) cover time sharing. FIFO and RR cannot be installed. |
+| Signals | [rt_sigqueueinfo and rt_tgsigqueueinfo](modules/syscalls.md) check the supplied code against the calling TID. A caught signal pending on continue interrupts ppoll. |
+| PTYs | [TCXONC and TIOCSPGRP](modules/tty.md) control flow and foreground selection. |
+
 ## Compatibility Goals
 
 - POSIX process model: fork, exec, wait, signals, process groups, sessions.

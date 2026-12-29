@@ -2704,6 +2704,25 @@ void check_mixed_ranges_change_together()
             .code()
         == StatusCode::no_memory
     );
+    CHECK(
+        native::native_mmap_module(
+            resources,
+            address + step,
+            step,
+            true,
+            &file,
+            &file,
+            8,
+            hw::page_read,
+            false,
+            0,
+            false,
+            true
+        )
+            .status()
+            .code()
+        == StatusCode::already_exists
+    );
     CHECK(unchanged() && areas.areas_of(&resources) == 1);
     mock::fail_update = false;
     CHECK(native::native_mprotect(resources, address, 2 * step, 3));
@@ -3071,6 +3090,133 @@ void check_areas_follow_the_records()
     CHECK(done > 2000 && up > 20 && down > 20 && refused > 100);
     CHECK(native::native_munmap(r, window, pages * hw::page_size) && r.native_pages.size() == 2);
     CHECK(mock::used_frames() == 2 && native::runtime_failure);
+}
+
+template <abi::linux_user::Profile profile>
+constexpr bool linux_map_bits()
+{
+    using P = abi::linux_user::Profile;
+    constexpr bool mips = profile == P::mips || profile == P::mips64;
+    constexpr u64 base = mips ? 0x802 : 0x22;
+    constexpr u64 hints = mips ? 0x66400 : profile == P::ppc ? 0x31840 : 0x35800;
+    constexpr u64 populate = mips ? 0x10000 : 0x8000;
+    constexpr u64 lock = mips ? 0x8000 : profile == P::ppc ? 0x80 : 0x2000;
+    constexpr auto decode = user::linux_bootstrap::mmap_flags<profile>;
+    return decode(base | hints) == 0x22 && decode(base | hints | populate) == 0x22
+           && decode(base | populate) == (0x22 | OK_MAP_POPULATE)
+           && decode(base | lock | hints) == (0x22 | native::linux_map_locked) && decode(base | 0x100010) == 0x100032
+           && !decode(base | (mips ? 0x1000 : 0x100)) && !decode(base | 0x80000) && !decode(base | 1) && !decode(0);
+}
+
+void check_linux_map_flags()
+{
+    using P = abi::linux_user::Profile;
+    []<usize... I>(std::index_sequence<I...>)
+    {
+        static_assert((linux_map_bits<static_cast<P>(I)>() && ...));
+    }(std::make_index_sequence<static_cast<usize>(P::count)>{});
+    Fixture fixture;
+    auto& r = fixture.resources;
+    r.personality = sched::UserPersonality::linux;
+    constexpr uptr at = hw::user_begin + 0x2000000, step = hw::page_size;
+    auto map = [&](uptr hint, usize bytes, uptr extra, uptr prot = 3)
+    {
+        return native::native_mmap(
+            r,
+            hint,
+            bytes,
+            prot,
+            user::linux_bootstrap::mmap_flags<P::x86_64>(0x22 | extra),
+            ~uptr{0},
+            0
+        );
+    };
+    auto page = [&]() -> const auto& { return r.native_pages[native::record_at(r.native_pages, at)]; };
+    CHECK(map(at + 1, step, 0x100000).status().code() == StatusCode::invalid_argument);
+    CHECK(map(at, step, 0x100000 | 0x39800).value() == at && page().deferred && !page().locked);
+    CHECK(map(at - step, 2 * step, 0x100010).status().code() == StatusCode::already_exists);
+    CHECK(page().deferred);
+    r.limits.other[8].current = 0;
+    CHECK(map(at, step, 0x2010).status().code() == StatusCode::permission);
+    r.limits.other[8].current = step;
+    CHECK(map(at, step + 1, 0x2010).status().code() == StatusCode::would_block);
+    CHECK(page().deferred);
+    CHECK(map(at, step, 0x12010).value() == at);
+    CHECK(page().locked && !page().deferred && page().physical_address && mock::page(r.native_space, at));
+    CHECK(native::native_madvise(r, at, step, 4).code() == StatusCode::invalid_argument);
+    CHECK(native::native_mremap(r, at, step, 2 * step, false).status().code() == StatusCode::would_block);
+    CHECK(map(at, step, 0x2010).value() == at && page().locked);
+    CHECK(map(0, step, 0x2000).status().code() == StatusCode::would_block);
+    CHECK(native::native_munmap(r, at, step));
+    r.limits.other[8].current = 49 * step;
+    CHECK(map(at, 49 * step, 0x102000, 0).value() == at);
+    CHECK(page().locked && page().physical_address && !r.memory.unbacked_bytes());
+    CHECK(native::native_munmap(r, at, 49 * step));
+}
+
+void check_memory_locks()
+{
+    Fixture fixture;
+    auto& r = fixture.resources;
+    r.personality = sched::UserPersonality::linux;
+    constexpr usize step = hw::page_size;
+    constexpr uptr at = hw::user_begin + 0x2000000;
+    auto map = [&](uptr base, usize count, u32 protection = 3)
+    { return native::native_mmap(r, base, count * step, protection, 0x100022, ~uptr{0}, 0); };
+    auto page = [&](uptr addr) -> const auto& { return r.native_pages[native::record_at(r.native_pages, addr)]; };
+    auto& limit = r.limits.other[8].current;
+    CHECK(map(at, 3).value() == at && page(at).deferred);
+    limit = 0;
+    CHECK(native::native_mlock(r, at, 1, true).code() == StatusCode::permission);
+    CHECK(native::native_mlockall(r, 2, false).code() == StatusCode::permission);
+    CHECK(native::native_mlock(r, at, 1, true, true));
+    CHECK(native::native_mlock(r, at, 1, false) && !page(at).locked);
+    limit = 2 * step;
+    CHECK(native::native_mlock(r, at + 1, step, true));
+    CHECK(page(at).locked && page(at + step).locked && !page(at + step).deferred);
+    CHECK(native::native_mlock(r, at, 2 * step, true));
+    CHECK(native::native_mlock(r, at + step, 2 * step, true).code() == StatusCode::no_memory);
+    CHECK(native::native_mlock(r, at + 2 * step, 2 * step, false).code() == StatusCode::no_memory);
+    CHECK(native::native_mlockall(r, 3, false).code() == StatusCode::no_memory);
+    CHECK(r.lock_future == sched::ProcessResources::LockFuture::none && !page(at + 2 * step).locked);
+    CHECK(native::native_mlock(r, at, 1, false));
+    mock::fail_update = true;
+    CHECK(!native::native_mlock(r, at + 2 * step, step, true));
+    mock::fail_update = false;
+    CHECK(!page(at + 2 * step).locked && page(at + 2 * step).deferred && page(at + step).locked);
+    CHECK(native::native_mlock(r, at + 2 * step, step, true, false, true));
+    CHECK(page(at + 2 * step).locked && page(at + 2 * step).deferred);
+    CHECK(
+        native::resolve_user_fault(r, {hw::TrapKind::page_fault, 0, 0, at + 2 * step}, r.mm.translation_sequence.load())
+    );
+    CHECK(page(at + 2 * step).locked && page(at + 2 * step).physical_address);
+    CHECK(native::native_mlockall(r, 0, false));
+    CHECK(native::native_mlockall(r, 6, false));
+    CHECK(map(at + 3 * step, 1) && page(at + 3 * step).deferred && page(at + 3 * step).locked);
+    CHECK(native::native_mlockall(r, 2, false));
+    CHECK(map(at + 4 * step, 1) && !page(at + 4 * step).deferred && page(at + 4 * step).locked);
+    CHECK(map(at + 5 * step, 1).status().code() == StatusCode::would_block);
+    CHECK(native::native_mlockall(r, 0, false));
+    CHECK(map(at + 5 * step, 1) && !page(at + 5 * step).locked);
+    limit = 8 * step;
+    CHECK(native::native_mlockall(r, 3, false));
+    for (const auto& p : r.native_pages)
+    {
+        CHECK(p.locked && p.physical_address && !p.deferred);
+    }
+    CHECK(native::native_munmap(r, at, 6 * step));
+    CHECK(map(at, 6));
+    CHECK(native::native_mlockall(r, 0, false));
+    for (const auto& p : r.native_pages)
+    {
+        CHECK(!p.locked);
+    }
+    CHECK(native::native_munmap(r, at, 6 * step));
+    CHECK(map(at, 50, 0) && r.memory.unbacked_bytes() == 50 * step);
+    CHECK(native::native_mlock(r, at + step, step, true));
+    CHECK(page(at + step).locked && !page(at + step).flags && page(at + step).physical_address);
+    CHECK(r.memory.unbacked_bytes() == 49 * step);
+    CHECK(native::native_munmap(r, at, 50 * step));
 }
 
 void check_linux_arena()
@@ -3656,6 +3802,8 @@ int main(int argc, char** argv)
     check_fixed_replacement();
     check_program_break();
     check_areas_follow_the_records();
+    check_linux_map_flags();
+    check_memory_locks();
     check_linux_arena();
     check_madvise();
     check_mremap_anonymous();

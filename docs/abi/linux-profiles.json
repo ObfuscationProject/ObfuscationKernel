@@ -483,7 +483,22 @@
         "inotify_init": 291,
         "inotify_init1": 332,
         "inotify_add_watch": 292,
-        "inotify_rm_watch": 293
+        "inotify_rm_watch": 293,
+        "sched_getscheduler": 157,
+        "sched_setscheduler": 156,
+        "sched_getparam": 155,
+        "sched_setparam": 154,
+        "sched_get_priority_min": 160,
+        "sched_get_priority_max": 159,
+        "sched_rr_get_interval": 161,
+        "sched_rr_get_interval_time64": 423,
+        "sched_getattr": 352,
+        "sched_setattr": 351,
+        "mlock": 150,
+        "mlock2": 376,
+        "munlock": 151,
+        "mlockall": 152,
+        "munlockall": 153
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -530,7 +545,8 @@
         "TIOCNOTTY": 21538,
         "FIONREAD": 21531,
         "TIOCGPTN": 2147767344,
-        "TIOCSPTLCK": 1074025521
+        "TIOCSPTLCK": 1074025521,
+        "TCXONC": 21514
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -544,7 +560,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 36,
@@ -1062,7 +1079,22 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval",
+        "sched_rr_get_interval_time64",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1324,7 +1356,22 @@
         "inotify_init": 253,
         "inotify_init1": 294,
         "inotify_add_watch": 254,
-        "inotify_rm_watch": 255
+        "inotify_rm_watch": 255,
+        "sched_getscheduler": 145,
+        "sched_setscheduler": 144,
+        "sched_getparam": 143,
+        "sched_setparam": 142,
+        "sched_get_priority_min": 147,
+        "sched_get_priority_max": 146,
+        "sched_rr_get_interval": 148,
+        "sched_rr_get_interval_time64": null,
+        "sched_getattr": 315,
+        "sched_setattr": 314,
+        "mlock": 149,
+        "mlock2": 325,
+        "munlock": 150,
+        "mlockall": 151,
+        "munlockall": 152
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1371,7 +1418,8 @@
         "TIOCNOTTY": 21538,
         "FIONREAD": 21531,
         "TIOCGPTN": 2147767344,
-        "TIOCSPTLCK": 1074025521
+        "TIOCSPTLCK": 1074025521,
+        "TCXONC": 21514
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -1385,7 +1433,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 36,
@@ -1862,7 +1911,21 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2124,7 +2187,22 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "sched_getscheduler": 120,
+        "sched_setscheduler": 119,
+        "sched_getparam": 121,
+        "sched_setparam": 118,
+        "sched_get_priority_min": 126,
+        "sched_get_priority_max": 125,
+        "sched_rr_get_interval": 127,
+        "sched_rr_get_interval_time64": null,
+        "sched_getattr": 275,
+        "sched_setattr": 274,
+        "mlock": 228,
+        "mlock2": 284,
+        "munlock": 229,
+        "mlockall": 230,
+        "munlockall": 231
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2171,7 +2249,8 @@
         "TIOCNOTTY": 21538,
         "FIONREAD": 21531,
         "TIOCGPTN": 2147767344,
-        "TIOCSPTLCK": 1074025521
+        "TIOCSPTLCK": 1074025521,
+        "TCXONC": 21514
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -2185,7 +2264,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 36,
@@ -2634,7 +2714,21 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2896,7 +2990,22 @@
         "inotify_init": 316,
         "inotify_init1": 360,
         "inotify_add_watch": 317,
-        "inotify_rm_watch": 318
+        "inotify_rm_watch": 318,
+        "sched_getscheduler": 157,
+        "sched_setscheduler": 156,
+        "sched_getparam": 155,
+        "sched_setparam": 154,
+        "sched_get_priority_min": 160,
+        "sched_get_priority_max": 159,
+        "sched_rr_get_interval": 161,
+        "sched_rr_get_interval_time64": 423,
+        "sched_getattr": 381,
+        "sched_setattr": 380,
+        "mlock": 150,
+        "mlock2": 390,
+        "munlock": 151,
+        "mlockall": 152,
+        "munlockall": 153
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2943,7 +3052,8 @@
         "TIOCNOTTY": 21538,
         "FIONREAD": 21531,
         "TIOCGPTN": 2147767344,
-        "TIOCSPTLCK": 1074025521
+        "TIOCSPTLCK": 1074025521,
+        "TCXONC": 21514
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -2957,7 +3067,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 36,
@@ -3470,7 +3581,22 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval",
+        "sched_rr_get_interval_time64",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3732,7 +3858,22 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "sched_getscheduler": 120,
+        "sched_setscheduler": 119,
+        "sched_getparam": 121,
+        "sched_setparam": 118,
+        "sched_get_priority_min": 126,
+        "sched_get_priority_max": 125,
+        "sched_rr_get_interval": 127,
+        "sched_rr_get_interval_time64": null,
+        "sched_getattr": 275,
+        "sched_setattr": 274,
+        "mlock": 228,
+        "mlock2": 284,
+        "munlock": 229,
+        "mlockall": 230,
+        "munlockall": 231
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3779,7 +3920,8 @@
         "TIOCNOTTY": 21538,
         "FIONREAD": 21531,
         "TIOCGPTN": 2147767344,
-        "TIOCSPTLCK": 1074025521
+        "TIOCSPTLCK": 1074025521,
+        "TCXONC": 21514
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -3793,7 +3935,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 36,
@@ -4241,7 +4384,21 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4503,7 +4660,22 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "sched_getscheduler": 120,
+        "sched_setscheduler": 119,
+        "sched_getparam": 121,
+        "sched_setparam": 118,
+        "sched_get_priority_min": 126,
+        "sched_get_priority_max": 125,
+        "sched_rr_get_interval": null,
+        "sched_rr_get_interval_time64": 423,
+        "sched_getattr": 275,
+        "sched_setattr": 274,
+        "mlock": 228,
+        "mlock2": 284,
+        "munlock": 229,
+        "mlockall": 230,
+        "munlockall": 231
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4550,7 +4722,8 @@
         "TIOCNOTTY": 21538,
         "FIONREAD": 21531,
         "TIOCGPTN": 2147767344,
-        "TIOCSPTLCK": 1074025521
+        "TIOCSPTLCK": 1074025521,
+        "TCXONC": 21514
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -4564,7 +4737,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 36,
@@ -5008,7 +5182,21 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval_time64",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5270,7 +5458,22 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "sched_getscheduler": 120,
+        "sched_setscheduler": 119,
+        "sched_getparam": 121,
+        "sched_setparam": 118,
+        "sched_get_priority_min": 126,
+        "sched_get_priority_max": 125,
+        "sched_rr_get_interval": 127,
+        "sched_rr_get_interval_time64": null,
+        "sched_getattr": 275,
+        "sched_setattr": 274,
+        "mlock": 228,
+        "mlock2": 284,
+        "munlock": 229,
+        "mlockall": 230,
+        "munlockall": 231
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5317,7 +5520,8 @@
         "TIOCNOTTY": 21538,
         "FIONREAD": 21531,
         "TIOCGPTN": 2147767344,
-        "TIOCSPTLCK": 1074025521
+        "TIOCSPTLCK": 1074025521,
+        "TCXONC": 21514
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -5331,7 +5535,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 36,
@@ -5775,7 +5980,21 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6037,7 +6256,22 @@
         "inotify_init": 4284,
         "inotify_init1": 4329,
         "inotify_add_watch": 4285,
-        "inotify_rm_watch": 4286
+        "inotify_rm_watch": 4286,
+        "sched_getscheduler": 4161,
+        "sched_setscheduler": 4160,
+        "sched_getparam": 4159,
+        "sched_setparam": 4158,
+        "sched_get_priority_min": 4164,
+        "sched_get_priority_max": 4163,
+        "sched_rr_get_interval": 4165,
+        "sched_rr_get_interval_time64": 4423,
+        "sched_getattr": 4350,
+        "sched_setattr": 4349,
+        "mlock": 4154,
+        "mlock2": 4359,
+        "munlock": 4155,
+        "mlockall": 4156,
+        "munlockall": 4157
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6084,7 +6318,8 @@
         "TIOCNOTTY": 21617,
         "FIONREAD": 18047,
         "TIOCGPTN": 1074025520,
-        "TIOCSPTLCK": 2147767345
+        "TIOCSPTLCK": 2147767345,
+        "TCXONC": 21510
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -6098,7 +6333,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 40,
@@ -6598,7 +6834,22 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval",
+        "sched_rr_get_interval_time64",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6860,7 +7111,22 @@
         "inotify_init": 5243,
         "inotify_init1": 5288,
         "inotify_add_watch": 5244,
-        "inotify_rm_watch": 5245
+        "inotify_rm_watch": 5245,
+        "sched_getscheduler": 5142,
+        "sched_setscheduler": 5141,
+        "sched_getparam": 5140,
+        "sched_setparam": 5139,
+        "sched_get_priority_min": 5144,
+        "sched_get_priority_max": 5143,
+        "sched_rr_get_interval": 5145,
+        "sched_rr_get_interval_time64": null,
+        "sched_getattr": 5310,
+        "sched_setattr": 5309,
+        "mlock": 5146,
+        "mlock2": 5319,
+        "munlock": 5147,
+        "mlockall": 5148,
+        "munlockall": 5149
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6907,7 +7173,8 @@
         "TIOCNOTTY": 21617,
         "FIONREAD": 18047,
         "TIOCGPTN": 1074025520,
-        "TIOCSPTLCK": 2147767345
+        "TIOCSPTLCK": 2147767345,
+        "TCXONC": 21510
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -6921,7 +7188,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 40,
@@ -7400,7 +7668,21 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7662,7 +7944,22 @@
         "inotify_init": 275,
         "inotify_init1": 318,
         "inotify_add_watch": 276,
-        "inotify_rm_watch": 277
+        "inotify_rm_watch": 277,
+        "sched_getscheduler": 157,
+        "sched_setscheduler": 156,
+        "sched_getparam": 155,
+        "sched_setparam": 154,
+        "sched_get_priority_min": 160,
+        "sched_get_priority_max": 159,
+        "sched_rr_get_interval": 161,
+        "sched_rr_get_interval_time64": 423,
+        "sched_getattr": 356,
+        "sched_setattr": 355,
+        "mlock": 150,
+        "mlock2": 378,
+        "munlock": 151,
+        "mlockall": 152,
+        "munlockall": 153
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7709,7 +8006,8 @@
         "TIOCNOTTY": 21538,
         "FIONREAD": 1074030207,
         "TIOCGPTN": 1074025520,
-        "TIOCSPTLCK": 2147767345
+        "TIOCSPTLCK": 2147767345,
+        "TCXONC": 536900638
       },
       "linux_tty_ioctl_crosschecks": [
         "TCGETS",
@@ -7723,7 +8021,8 @@
         "TIOCNOTTY",
         "FIONREAD",
         "TIOCGPTN",
-        "TIOCSPTLCK"
+        "TIOCSPTLCK",
+        "TCXONC"
       ],
       "termios_layout": {
         "bytes": 44,
@@ -8222,7 +8521,22 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "sched_getscheduler",
+        "sched_setscheduler",
+        "sched_getparam",
+        "sched_setparam",
+        "sched_get_priority_min",
+        "sched_get_priority_max",
+        "sched_rr_get_interval",
+        "sched_rr_get_interval_time64",
+        "sched_getattr",
+        "sched_setattr",
+        "mlock",
+        "mlock2",
+        "munlock",
+        "mlockall",
+        "munlockall"
       ],
       "linux_errno_crosschecks": [
         "EPERM",

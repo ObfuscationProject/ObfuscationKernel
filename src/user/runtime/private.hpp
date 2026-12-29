@@ -626,6 +626,9 @@ struct RepeatContext
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
 extern std::atomic<bool> secondary_admission;
+// A post forbids even the first user entry of an already selected thread.
+// Clear only before picking. A later pick synchronizes through the task lock.
+inline constinit std::array<std::atomic<bool>, smp::max_cpus> signal_return{};
 // The backend entry for the shared capture: leaves the kernel lock while this
 // CPU runs user code (src/user/runtime/smp.cpp).
 Result<hw::Trap> enter_unlocked(
@@ -880,7 +883,7 @@ struct PollWait
     sched::ProcessId pid{};
     sched::ThreadId tid{};
     sched::WaitTicket ticket{};
-    u32 console_epoch{};
+    u32 console_epoch{}, continue_generation{};
     uptr output{};
     usize count{};
     sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 8> fds{};
@@ -1608,7 +1611,8 @@ Result<uptr> native_mmap_module(
     u8 flags,
     bool read_only = false,
     u32 uid = 0,
-    bool service_picture = false
+    bool service_picture = false,
+    bool exclusive = false
 );
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
@@ -1682,7 +1686,8 @@ Result<uptr> native_mmap(
     usize file_size = 0,
     SharedFileHandle shared_file = {},
     bool writable = true,
-    std::span<const std::byte> archive = {}
+    std::span<const std::byte> archive = {},
+    bool privileged = false
 );
 
 Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size);
@@ -1696,10 +1701,11 @@ Result<uptr> native_mremap(
     uptr address,
     usize old_length,
     usize new_length,
-    bool may_move
+    bool may_move,
+    bool privileged = false
 );
 
-Result<uptr> native_brk(sched::ProcessResources& resources, uptr address);
+Result<uptr> native_brk(sched::ProcessResources& resources, uptr address, bool privileged = false);
 
 Status store(Pages& pages, uptr address, const void* data, usize count);
 
@@ -2311,7 +2317,8 @@ bool private_sleep_signal_ready(
 bool private_sleep_signal_complete(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    sched::ThreadControlBlock& thread
+    sched::ThreadControlBlock& thread,
+    std::optional<u64> reviewed = {}
 );
 
 bool private_pipe_wait_admitted(
@@ -2578,10 +2585,8 @@ bool private_signal_admit_blocked(
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target
 );
-// The step's lock-free signal hint (WP6): whether the running `thread` or its
-// process may have a signal queued. Signal state changes under the kernel
-// lock until WP7b; a stale "no" only delays a signal queued meanwhile to the
-// thread's next kernel entry (at most a tick), a stale "yes" takes the lock.
+// Queue hint for lock admission. Concurrent generation also probes the
+// registered ticket and vetoes an active owner's return.
 bool private_signal_maybe_pending(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
@@ -2760,6 +2765,8 @@ struct KernelGroupSignal
 
 KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId group, u32 signal);
 bool private_jobctl_service(Kernel& kernel);
+bool private_jobctl_owed(usize slot);
+void private_jobctl_retry(Kernel& kernel, sched::ProcessControlBlock& process);
 void private_jobctl_retire(sched::ProcessId pid);
 void private_jobctl_discard_owed(sched::ProcessId pid, u32 signal);
 // Linux is_ignored(): SIG_IGN or blocked by `thread`; native processes have
