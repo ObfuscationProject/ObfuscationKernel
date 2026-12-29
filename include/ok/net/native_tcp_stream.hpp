@@ -38,6 +38,7 @@ struct TcpSocketOptions
 {
     bool reuse_address{}, keep_alive{}, no_delay{}, reuse_port{};
     u64 send_timeout_us{}, receive_timeout_us{};
+    bool v6_only{true}, bound_device{}, loop_device{};
     friend constexpr bool operator==(const TcpSocketOptions&, const TcpSocketOptions&) = default;
 };
 
@@ -265,16 +266,21 @@ public:
         {
             return Status::invalid_argument("TCP stream is already bound or started");
         }
-        if (local.address.family != entry->family)
+        if (entry->family == Family::ipv6 && !entry->options.v6_only)
+        {
+            local.address = local.address.unmapped();
+        }
+        if (local.address.family != entry->family && (entry->options.v6_only || entry->family != Family::ipv6))
         {
             return Status::invalid_argument("TCP endpoint family differs from the stream");
         }
-        if (!local.port
-            || (!local.address.unicast() && !(wildcard && local.address.v4() && local.address.unspecified())))
+        if (!local.port || (!local.address.unicast() && !(wildcard && local.address.unspecified())))
         {
             return Status::invalid_argument("TCP bind requires a specified unicast endpoint");
         }
-        auto reserved = table_.reserved_for_bind(local, entry->uid, entry->options.reuse_port && !automatic);
+        auto reserved =
+            table_
+                .reserved_for_bind(local, entry->uid, entry->options.reuse_port && !automatic, !entry->options.v6_only);
         if (!reserved)
         {
             return reserved.status();
@@ -285,7 +291,8 @@ public:
         }
         for (const auto& other : streams_)
         {
-            if ((other.used || other.closing) && other.local.overlaps(local)
+            if ((other.used || other.closing)
+                && other.local.overlaps(local, !other.options.v6_only, !entry->options.v6_only)
                 && !(
                     entry->options.reuse_port && !automatic && other.options.reuse_port && !other.automatic
                     && other.uid == entry->uid
@@ -310,7 +317,15 @@ public:
         {
             return Status::invalid_argument("TCP stream has already started");
         }
-        auto endpoint = table_.listen(entry->local, backlog, entry->uid, entry->options.reuse_port, entry->buffers);
+        auto endpoint = table_.listen(
+            entry->local,
+            backlog,
+            entry->uid,
+            entry->options.reuse_port,
+            entry->buffers,
+            !entry->options.v6_only,
+            entry->options.bound_device ? (entry->options.loop_device ? 2 : 1) : 0
+        );
         if (!endpoint)
         {
             return endpoint.status();
@@ -334,12 +349,20 @@ public:
         {
             return Status::already_exists("TCP stream has already started");
         }
-        if (peer.address.family != entry->family)
+        if (entry->family == Family::ipv6 && !entry->options.v6_only)
+        {
+            peer.address = peer.address.unmapped();
+        }
+        if (peer.address.family != entry->family && (entry->options.v6_only || entry->family != Family::ipv6))
         {
             return Status::invalid_argument("TCP endpoint family differs from the stream");
         }
+        if (entry->options.bound_device && entry->options.loop_device != peer.address.loopback())
+        {
+            return Status::not_found("TCP route outside bound device");
+        }
         auto local = entry->local;
-        if (local.address.unspecified() && source.family == entry->family)
+        if (local.address.unspecified() && source.family == peer.address.family)
         {
             local.address = source;
         }
@@ -466,9 +489,16 @@ public:
         {
             return stale();
         }
-        if ((entry->local.port || entry->endpoint) && entry->options.reuse_port != options.reuse_port)
+        if ((entry->local.port || entry->endpoint)
+            && (entry->options.reuse_port != options.reuse_port || entry->options.v6_only != options.v6_only))
         {
             return Status::invalid_argument("TCP reuse group is fixed at bind");
+        }
+        if (entry->endpoint
+            && (options.bound_device != entry->options.bound_device
+                || options.loop_device != entry->options.loop_device))
+        {
+            return Status::invalid_argument("device binding fixed after TCP start");
         }
         entry->options = options;
         return {};
@@ -500,6 +530,7 @@ public:
         const auto options = find(listener)->options;
         streams_[selected.value()].uid = find(listener)->uid;
         const auto stream = allocate(selected.value(), state.value().local, accepted.value());
+        streams_[stream.slot].family = find(listener)->family;
         streams_[stream.slot].state = TcpSocketState::connected;
         streams_[stream.slot].options = options;
         return stream;
@@ -575,7 +606,7 @@ public:
         auto& entry = streams_[reservation.stream.slot];
         // All reservations were checked before endpoint ownership transfer.
         entry.local = reservation.endpoint.local;
-        entry.family = entry.local.address.family;
+        entry.family = find(reservation.listener)->family;
         entry.endpoint = accepted.value();
         entry.prepared = {};
         entry.prepared_listener = {};

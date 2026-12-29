@@ -2,6 +2,7 @@
 
 #include "ok/abi/linux_udp_address.hpp"
 #include "ok/abi/linux_udp_call.hpp"
+#include "ok/abi/linux_udp_control.hpp"
 #include "ok/net/native_udp.hpp"
 
 #include <bit>
@@ -61,7 +62,7 @@ concept ReceiveAccess =
 class ReceiveScratch final
 {
 public:
-    static constexpr u32 peek = 2, trunc = 32, dontwait = 64;
+    static constexpr u32 peek = 2, trunc = 32, dontwait = 64, errqueue = 8192;
     ReceiveScratch() = default;
     ReceiveScratch(const ReceiveScratch&) = delete;
     ReceiveScratch& operator=(const ReceiveScratch&) = delete;
@@ -76,7 +77,7 @@ public:
             return Status::busy("recursive Linux UDP receive scratch entry");
         }
         Scope scope{*this};
-        if (output.flags & ~(peek | trunc | dontwait))
+        if (output.flags & ~(peek | trunc | dontwait | (output.message ? errqueue : 0)))
         {
             return Status::unsupported("Linux UDP receive flag outside this profile");
         }
@@ -85,7 +86,31 @@ public:
             return Status::fault("Linux UDP receive image access expired");
         }
         net::NativeUdpService::Transfer transfer{service, payload_};
-        const auto selected = transfer.receive(original_endpoint, output.flags & peek);
+        std::optional<net::UdpError> error;
+        const auto selected = [&]() -> Result<net::NativeUdpDatagram>
+        {
+            if (!(output.flags & errqueue))
+            {
+                return transfer.receive(original_endpoint, output.flags & peek);
+            }
+            auto queued = service.pop_error(original_endpoint);
+            if (!queued)
+            {
+                return queued.status();
+            }
+            error = queued.value();
+            const auto family = service.family(original_endpoint);
+            if (!family)
+            {
+                return family.status();
+            }
+            return net::NativeUdpDatagram{
+                error->peer.named(family.value()),
+                error->port,
+                {error->payload.data(), error->quoted},
+                error->peer
+            };
+        }();
         if (!selected)
         {
             return selected.status();
@@ -175,8 +200,16 @@ public:
         }
         if (output.message)
         {
-            if (auto status = message_result<
-                    Target>(access, output, copied < actual, service, original_endpoint, packet.destination);
+            if (auto status = message_result<Target>(
+                    access,
+                    output,
+                    copied < actual,
+                    service,
+                    original_endpoint,
+                    packet.destination,
+                    packet.hops,
+                    error
+                );
                 !status)
             {
                 return status;
@@ -193,7 +226,9 @@ private:
         bool truncated,
         net::NativeUdpService& service,
         u32 endpoint,
-        net::IpAddress destination
+        net::IpAddress destination,
+        u8 hops,
+        const std::optional<net::UdpError>& error
     )
     {
         using Message = abi::linux_user::UnixMessageCodec<Target>;
@@ -202,42 +237,28 @@ private:
         const auto header = output.message;
         u32 bits = truncated ? trunc : 0;
         const auto options = service.options(endpoint);
-        if (destination.v4() && options && options.value().packet_info)
+        abi::linux_user::UdpControl<Target> records;
+        const usize limit = output.control ? static_cast<usize>(output.control_length) : 0;
+        if (error)
         {
-            constexpr usize data = Message::cmsg_header_bytes, length = data + 12;
-            constexpr usize space = (length + Message::word_bytes - 1) & ~(Message::word_bytes - 1);
-            std::array<u8, space> record{};
-            auto bytes = std::span{record};
-            const usize used = output.control_length < space ? static_cast<usize>(output.control_length) : space;
-            if (used < length || !output.control)
-            {
-                bits |= Message::control_truncated;
-            }
-            if (output.control && used >= data)
-            {
-                Message::store(bytes.first(Message::word_bytes), used < length ? used : length);
-                Message::store(bytes.subspan(data - 4, 4), 8);
-                const auto* nic = service.interface();
-                const auto address = destination.ipv4();
-                auto local = address;
-                if (!destination.loopback() && nic && nic->ipv4_address())
-                {
-                    local = *nic->ipv4_address();
-                }
-                Message::store(bytes.subspan(data, 4), destination.loopback() ? 2 : net::EthernetInterface::index);
-                for (usize i = 0; i < 4; ++i)
-                {
-                    bytes[data + 4 + i] = local[i];
-                    bytes[data + 8 + i] = address[i];
-                }
-                if (!Message::range(output.control, used)
-                    || !access.write(output.control, std::as_bytes(bytes.first(used))))
-                {
-                    return Status::fault("UDP packet information output");
-                }
-                Message::store(control, used);
-            }
+            bits |= errqueue;
+            records.error(limit, *error);
         }
+        else if (options)
+        {
+            records.packet(limit, options.value(), service.interface(), destination, hops);
+        }
+        if (records.truncated)
+        {
+            bits |= Message::control_truncated;
+        }
+        if (records.used
+            && (!Message::range(output.control, records.used)
+                || !access.write(output.control, std::as_bytes(std::span{records.bytes}.first(records.used)))))
+        {
+            return Status::fault("UDP control output");
+        }
+        Message::store(control, records.used);
         Message::store(flags, bits);
         if (auto status = access.write(header + Message::flags_offset, std::as_bytes(std::span{flags})); !status)
         {

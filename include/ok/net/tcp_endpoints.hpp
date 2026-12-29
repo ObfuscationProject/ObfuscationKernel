@@ -256,7 +256,7 @@ public:
         return reserved_for_bind(local, 0, false);
     }
 
-    [[nodiscard]] Result<bool> reserved_for_bind(Endpoint local, u32 uid, bool reuse) const
+    [[nodiscard]] Result<bool> reserved_for_bind(Endpoint local, u32 uid, bool reuse, bool dual = false) const
     {
         if (auto s = command(); !s)
         {
@@ -266,14 +266,16 @@ public:
         // selected packets, unaccepted children and full TIME_WAIT.
         for (const auto& slot : connections_)
         {
-            if (slot.used && slot.core->local().overlaps(local) && !(reuse && slot.reuse_port && slot.uid == uid))
+            if (slot.used && slot.core->local().overlaps(local, false, dual)
+                && !(reuse && slot.reuse_port && slot.uid == uid))
             {
                 return true;
             }
         }
         for (const auto& slot : listeners_)
         {
-            if (slot.used && slot.local.overlaps(local) && !(reuse && slot.reuse_port && slot.uid == uid))
+            if (slot.used && slot.local.overlaps(local, slot.dual, dual)
+                && !(reuse && slot.reuse_port && slot.uid == uid))
             {
                 return true;
             }
@@ -281,14 +283,21 @@ public:
         return false;
     }
 
-    Result<Handle> listen(Endpoint local, usize backlog, u32 uid = 0, bool reuse = false, BufferSizes sizes = {})
+    Result<Handle> listen(
+        Endpoint local,
+        usize backlog,
+        u32 uid = 0,
+        bool reuse = false,
+        BufferSizes sizes = {},
+        bool dual = false,
+        u8 device = 0
+    )
     {
         if (auto s = command(); !s)
         {
             return s;
         }
-        if ((!valid(local) && !(local.port && local.address.v4() && local.address.unspecified())) || !backlog
-            || backlog > Backlog)
+        if ((!valid(local) && !(local.port && local.address.unspecified())) || !backlog || backlog > Backlog)
         {
             return Status::invalid_argument("invalid TCP listen endpoint/backlog");
         }
@@ -296,7 +305,8 @@ public:
         for (const auto& slot : listeners_)
         {
             owned += (slot.used || slot.accept_holds) && slot.uid == uid;
-            if (slot.used && slot.local.overlaps(local) && !(reuse && slot.reuse_port && slot.uid == uid))
+            if (slot.used && slot.local.overlaps(local, slot.dual, dual)
+                && !(reuse && slot.reuse_port && slot.uid == uid))
             {
                 return Status::already_exists("TCP listener endpoint is reserved");
             }
@@ -322,6 +332,8 @@ public:
             slot.backlog = backlog;
             slot.sizes = sizes;
             slot.reuse_port = reuse;
+            slot.dual = dual;
+            slot.device = device;
             slot.next_listener = 0;
             slot.uid = uid;
             slot.references = 1;
@@ -1181,7 +1193,7 @@ private:
         for (usize i = 0; i < Listeners; ++i)
         {
             if (listeners_[i].used && listeners_[i].references && !listeners_[i].terminal
-                && listeners_[i].local.overlaps(local))
+                && listeners_[i].accepts(local))
             {
                 // Prefer a specific address, then rotate new tuples within that group.
                 if (first == Listeners
@@ -1201,7 +1213,8 @@ private:
             const usize i = (listeners_[first].next_listener + offset) % Listeners;
             const auto& candidate = listeners_[i];
             if (candidate.used && candidate.references && !candidate.terminal
-                && candidate.local == listeners_[first].local && children(i) < candidate.backlog)
+                && candidate.local == listeners_[first].local && candidate.accepts(local)
+                && children(i) < candidate.backlog)
             {
                 owner = i;
                 break;
@@ -1621,7 +1634,13 @@ private:
         usize backlog{}, accept_holds{}, next_listener{};
         BufferSizes sizes{};
         u32 references{}, uid{};
-        bool used{}, exhausted{}, terminal{}, reuse_port{};
+        bool used{}, exhausted{}, terminal{}, reuse_port{}, dual{};
+        u8 device{};
+
+        bool accepts(Endpoint destination) const
+        {
+            return (!device || device == (destination.address.loopback() ? 2 : 1)) && local.overlaps(destination, dual);
+        }
     };
 
     // Output credit can postpone Ethernet, never a local packet or timer.

@@ -494,9 +494,46 @@ void messages()
              .flags = request.flags,
              .message = request.message,
              .vectors = request.vectors,
-             .vector_count = request.vector_count}
+             .vector_count = request.vector_count,
+             .control = request.control,
+             .control_length = request.control_length}
         );
     };
+    {
+        Memory image;
+        layout(image, source_at, 128);
+        constexpr u64 control = 2600;
+        put(image, header_at + Message::control_offset, control);
+        put(image, header_at + Message::control_length_offset, 64);
+        auto req = decode(image, true, ReceiveScratch::errqueue);
+        CHECK(req);
+        CHECK(f.service.set_options(f.endpoint, {.receive_error = true}));
+        CHECK(f.service.connect(f.endpoint, udp_link.peer_ip, 41000));
+        CHECK(f.service
+                  .icmp_error(
+                      udp_link.local_ip,
+                      40000,
+                      udp_link.peer_ip,
+                      41000,
+                      {wire::IcmpErrorKind::refused, true},
+                      udp_link.peer_ip,
+                      3,
+                      3,
+                      std::span{f.data}.first(5)
+                  )
+                  .value());
+        const auto value = receive(image, req.value());
+        CHECK(
+            value && value.value() == 5 && image.bytes[first_at] == f.data[0] && image.bytes[second_at + 1] == f.data[4]
+        );
+        CHECK(get(image, header_at + Message::flags_offset, 4) == ReceiveScratch::errqueue);
+        CHECK(get(image, control + Message::cmsg_header_bytes - 4, 4) == 11);
+        CHECK(
+            get(image, control + Message::cmsg_header_bytes, 4) == tcp_errno_econnrefused[static_cast<usize>(Target)]
+        );
+        CHECK(receive(image, req.value()).status().code() == StatusCode::would_block);
+        CHECK(f.service.disconnect(f.endpoint));
+    }
     for (usize size : {usize{0}, usize{2}, usize{8}, usize{11}})
     {
         f.enqueue(size);

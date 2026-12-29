@@ -40,7 +40,8 @@ enum class InterfaceIoctl : u8
     set_metric,
     set_mtu,
     set_hardware_address,
-    count
+    count,
+    probe_lease
 };
 inline constexpr usize interface_ioctl_supported = static_cast<usize>(InterfaceIoctl::get_destination);
 // SIOCADDRT, SIOCDELRT, SIOCGIFNAME, SIOCGIFCONF, SIOCGIFFLAGS, SIOCSIFFLAGS,
@@ -61,6 +62,10 @@ inline constexpr u16 arphrd_ether = 1U;
 [[nodiscard]] constexpr std::optional<InterfaceIoctl> interface_ioctl(u64 request)
 {
     const u32 value = static_cast<u32>(request);
+    if (value == 0x89f0)
+    {
+        return InterfaceIoctl::probe_lease;
+    }
     for (usize i = 0; i < interface_ioctl_numbers.size(); ++i)
     {
         if (interface_ioctl_numbers[i] == value)

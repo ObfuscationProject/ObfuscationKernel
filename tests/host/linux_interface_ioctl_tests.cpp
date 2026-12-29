@@ -183,6 +183,10 @@ void requests()
     h.ifreq();
     CHECK(h.call(Op::get_flags) == enodev);
     CHECK(h.nic.configure(net::InterfaceConfig{mac, 1500, {}, true}));
+    CHECK(lu::interface_ioctl(0x89f0) == Op::probe_lease);
+    h.address_request({192, 0, 2, 4});
+    CHECK(h.call(Op::probe_lease, h.request, false) == eperm);
+    CHECK(h.call(Op::probe_lease) == -11);
     // Without an address: no listing, no address queries.
     auto conf = h.memory.at(h.request, L::ifconf_size);
     L::store_int(conf, 0, 1000);

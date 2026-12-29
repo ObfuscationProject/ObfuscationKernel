@@ -419,7 +419,7 @@ private:
             );
         }
         // Preserve the immediate receive path's payload, OFD, flags order.
-        if (request.flags & ~C::receive_flags_mask())
+        if (request.flags & ~(C::receive_flags_mask() | (request.message ? linux_udp::ReceiveScratch::errqueue : 0)))
         {
             return immediate(linux_udp_receive_errno<Selected>(abi::linux_user::UdpErrno::e_opnotsupp));
         }
@@ -457,7 +457,8 @@ private:
             return immediate(linux_udp_receive_errno<Selected>(abi::linux_user::UdpErrno::e_io));
         }
         if ((selected.value().flags & posix::o_NONBLOCK)
-            || (request.flags & *C::message(abi::linux_user::UdpMessage::dontwait)))
+            || (request.flags
+                & (*C::message(abi::linux_user::UdpMessage::dontwait) | linux_udp::ReceiveScratch::errqueue)))
         {
             return immediate(linux_udp_receive_errno<Selected>(abi::linux_user::UdpErrno::e_again));
         }

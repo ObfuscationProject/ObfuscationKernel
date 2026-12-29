@@ -37,9 +37,10 @@ struct Endpoint
     u16 port{};
     bool operator==(const Endpoint&) const = default;
 
-    [[nodiscard]] bool overlaps(Endpoint other) const
+    [[nodiscard]] bool overlaps(Endpoint other, bool dual = false, bool other_dual = false) const
     {
-        return port == other.port && address.overlaps(other.address);
+        return port == other.port
+               && (address.covers(other.address, dual) || (other_dual && other.address.covers(address, true)));
     }
 };
 enum class State : u8

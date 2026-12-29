@@ -117,7 +117,7 @@ i64 linux_interface_ioctl(
                 return einval;
         }
     };
-    if (static_cast<usize>(operation) >= lu::interface_ioctl_supported)
+    if (operation != Op::probe_lease && static_cast<usize>(operation) >= lu::interface_ioctl_supported)
     {
         return eopnotsupp;
     }
@@ -279,12 +279,13 @@ i64 linux_interface_ioctl(
         put_name(request);
         return reply();
     }
-    const bool change = operation == Op::set_flags || operation == Op::set_address || operation == Op::set_netmask;
+    const bool change = operation == Op::probe_lease || operation == Op::set_flags || operation == Op::set_address
+                        || operation == Op::set_netmask;
     if (change && !privileged)
     {
         return eperm;
     }
-    if ((operation == Op::set_address || operation == Op::set_netmask)
+    if ((operation == Op::probe_lease || operation == Op::set_address || operation == Op::set_netmask)
         && L::family(request, L::ifreq_union) != lu::udp_af_inet)
     {
         return einval;
@@ -361,6 +362,16 @@ i64 linux_interface_ioctl(
             }
             L::put_ipv4(request, L::ifreq_union, value);
             return reply();
+        }
+        case Op::probe_lease:
+        {
+            using State = net::EthernetInterface::LeaseState;
+            const auto state = nic.probe_lease(L::ipv4(request, L::ifreq_union));
+            if (state == State::conflict)
+            {
+                return -98;
+            }
+            return state == State::available ? 0 : state == State::probing ? -11 : einval;
         }
         case Op::set_address:
         {

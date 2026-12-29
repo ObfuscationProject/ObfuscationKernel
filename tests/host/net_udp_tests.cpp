@@ -275,7 +275,7 @@ void ipv6_sockets()
     auto peer = f.udp.peer(connected.value());
     CHECK(peer && peer.value().associated && peer.value().address == router6);
     CHECK(f.udp.binding(connected.value()).value().address == self6);
-    // Unroutable and multicast destinations are refused.
+    // An off-link unicast destination needs a route.
     wire::Ipv6 remote{0x20, 0x01, 0x0d, 0xb8};
     remote[15] = 9;
     CHECK(!f.udp.connect(connected.value(), IpAddress{remote}, 53));
@@ -299,7 +299,12 @@ void ipv4_through_interface()
     CHECK(built && built.value() == 60);
     auto eth = wire::ethernet({frame.data(), built.value()});
     CHECK(eth && eth.value().destination == router_mac);
-    CHECK(!f.udp.build_datagram(socket.value(), IpAddress{224, 0, 0, 1}, 53, payload, frame));
+    built = f.udp.build_datagram(socket.value(), IpAddress{224, 0, 0, 1}, 53, payload, frame);
+    CHECK(built && built.value() == 60);
+    eth = wire::ethernet({frame.data(), built.value()});
+    CHECK(eth && (eth.value().destination == wire::Mac{1, 0, 94, 0, 0, 1}));
+    auto multicast = wire::ipv4(eth.value().payload);
+    CHECK(multicast && multicast.value().ttl == 1 && wire::udp(multicast.value()));
 }
 
 // Port unreachable for a connected socket's datagram (Linux __udp4_lib_err):

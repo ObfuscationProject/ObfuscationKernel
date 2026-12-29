@@ -5,6 +5,7 @@
 #include "../native_lifecycle.hpp"
 #include "../signals/private_signal_scheduler_relocation.hpp"
 #include "futex_buckets.hpp"
+#include "ok/abi/linux_udp_options.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/core/native_shutdown.hpp"
 #include "ok/display/seat.hpp"
@@ -2830,6 +2831,7 @@ Status dispatch_linux_udp(
 
 class TcpImmediateRuntime final
 {
+    using IpOptions = lu::UdpIpOptions<lu::configured_native_profile()>;
     using Timeout = TcpTimeout<lu::configured_native_profile()>;
     using Access = TcpImmediateAccess<lu::configured_native_profile()>;
     using Call = lu::TcpCall;
@@ -3612,8 +3614,7 @@ private:
     // does SOL_IP (do_ip_getsockopt) and SOL_IPV6 on an IPv6 socket; there an
     // unknown option is ENOPROTOOPT. Any other level is EOPNOTSUPP on IPv4
     // (do_ip_getsockopt) and ENOPROTOOPT on IPv6 (ipv6_getsockopt).
-    // SO_BROADCAST and SO_BINDTODEVICE are named for UDP sockets of the Linux
-    // personality only (the native UAPI has no names for them).
+    // SO_BROADCAST and SO_BINDTODEVICE are Linux options.
     enum class SocketOption : u8
     {
         none,
@@ -3622,6 +3623,7 @@ private:
         reuse_address,
         reuse_port,
         packet_info,
+        v6_only,
         keep_alive,
         send_buffer,
         receive_buffer,
@@ -3677,9 +3679,9 @@ private:
                     return {OptionLevel::known, name};
                 }
             }
-            if (request.linux && protocol == OK_IPPROTO_UDP)
+            if (request.linux)
             {
-                if (option == lu::tcp_so_broadcast[profile])
+                if (protocol == OK_IPPROTO_UDP && option == lu::tcp_so_broadcast[profile])
                 {
                     return {OptionLevel::known, SocketOption::broadcast};
                 }
@@ -3689,6 +3691,10 @@ private:
                 }
             }
             return {OptionLevel::known, SocketOption::none};
+        }
+        if (request.linux && level == sol_ipv6 && family == net::Family::ipv6 && option == 26)
+        {
+            return {OptionLevel::known, SocketOption::v6_only};
         }
         if (request.linux && level == sol_ip && protocol == OK_IPPROTO_UDP && option == 8
             && family == net::Family::ipv4)
@@ -3849,6 +3855,35 @@ private:
             {
                 return get_timeout(access, request, size, stored.value().receive_timeout_us, semantic);
             }
+            if (request.linux && IpOptions::known(a[1], a[2], family.value(), false))
+            {
+                auto length = socket_option_length(access, request, semantic);
+                if (!length)
+                {
+                    return length.status();
+                }
+                usize size = std::min<usize>(length.value(), 4);
+                std::array<u8, 4> bytes{};
+                semantic =
+                    IpOptions::get(kernel.native_udp(), udp, stored.value(), a[1] == sol_ipv6, a[2], bytes, size);
+                if (semantic)
+                {
+                    return Status::fault();
+                }
+                if (size)
+                {
+                    if (auto status = access.write(a[3], std::as_bytes(std::span{bytes}.first(size))); !status)
+                    {
+                        return status;
+                    }
+                }
+                IpOptions::L::store(bytes, 0, 4, size);
+                if (auto status = access.write(a[4], std::as_bytes(std::span{bytes})); !status)
+                {
+                    return status;
+                }
+                return usize{0};
+            }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             if (name.level == OptionLevel::known && name.option == SocketOption::bind_device)
             {
@@ -3857,7 +3892,14 @@ private:
                 {
                     return length.status();
                 }
-                return copy_bound_device(access, request, length.value(), stored.value().bound_device, semantic);
+                return copy_bound_device(
+                    access,
+                    request,
+                    length.value(),
+                    stored.value().bound_device,
+                    stored.value().loop_device,
+                    semantic
+                );
             }
             return get_option(
                 access,
@@ -3870,6 +3912,8 @@ private:
                     using Udp = std::remove_cvref_t<decltype(kernel.native_udp())>;
                     switch (option)
                     {
+                        case SocketOption::v6_only:
+                            return u32{stored.value().v6_only};
                         case SocketOption::packet_info:
                             return u32{stored.value().packet_info};
                         case SocketOption::reuse_port:
@@ -3916,11 +3960,60 @@ private:
         return semantic ? Result<lu::Return>{lu::Return{0, semantic}} : translated(access, result);
     }
 
+    template <class Options>
+    static Status read_device(Access& access, const Request& request, Options& stored, bool privileged, u32& semantic)
+    {
+        const auto length = static_cast<i32>(static_cast<u32>(request.arguments[4]));
+        if (length < 0)
+        {
+            return Status::invalid_argument("negative interface name length");
+        }
+        constexpr auto device = net::EthernetInterface::name;
+        std::array<std::byte, 16> bytes{};
+        const usize count = length > 15 ? 15 : static_cast<usize>(length);
+        if (count)
+        {
+            if (auto status = access.read(request.arguments[3], std::span{bytes}.first(count)); !status)
+            {
+                return status;
+            }
+        }
+        bool bind = bytes[0] != std::byte{};
+        stored.loop_device = bytes[0] == std::byte{'l'} && bytes[1] == std::byte{'o'} && bytes[2] == std::byte{};
+        if (bind)
+        {
+            usize size = 0;
+            while (size < count && bytes[size] != std::byte{})
+            {
+                ++size;
+            }
+            bool same = size == device.size();
+            for (usize i = 0; same && i < size; ++i)
+            {
+                same = static_cast<char>(bytes[i]) == device[i];
+            }
+            // ENODEV and EPERM are 19 and 1 on every profile, MIPS included.
+            if (!same && !stored.loop_device)
+            {
+                semantic = 19;
+                return Status::fault();
+            }
+        }
+        if (stored.bound_device && !privileged)
+        {
+            semantic = 1;
+            return Status::fault();
+        }
+        stored.bound_device = bind;
+        return {};
+    }
+
     static Result<usize> copy_bound_device(
         Access& access,
         const Request& request,
         i32 length,
         bool bound,
+        bool loop,
         u32& semantic
     )
     {
@@ -3938,11 +4031,17 @@ private:
                 semantic = error(request, lu::UdpErrno::e_inval, 22);
                 return Status::fault();
             }
-            if (auto status = access.write(request.arguments[3], bytes); !status)
+            if (loop)
+            {
+                bytes[0] = std::byte{'l'};
+                bytes[1] = std::byte{'o'};
+                bytes[2] = {};
+            }
+            size = loop ? 3 : bytes.size();
+            if (auto status = access.write(request.arguments[3], std::span{bytes}.first(size)); !status)
             {
                 return status;
             }
-            size = bytes.size();
         }
         std::array<u8, 4> raw{};
         if (request.linux)
@@ -4022,9 +4121,25 @@ private:
                 }
                 return usize{0};
             }
+            if (request.linux && IpOptions::known(level, option, family.value(), true))
+            {
+                const auto count = IpOptions::input_size(level == sol_ipv6, option, length);
+                if (count > static_cast<usize>(length))
+                {
+                    return Status::invalid_argument("short IP option");
+                }
+                std::array<u8, 264> bytes{};
+                auto input = std::span{bytes}.first(count);
+                if (auto status = access.read(request.arguments[3], std::as_writable_bytes(input)); !status)
+                {
+                    return status;
+                }
+                semantic = IpOptions::set(kernel.native_udp(), udp, options.value(), level == sol_ipv6, option, input);
+                return usize{0};
+            }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             const bool socket_level = level == (request.linux ? lu::tcp_sol_socket[profile] : OK_SOL_SOCKET);
-            if (!socket_level && name.option != SocketOption::packet_info
+            if (!socket_level && name.option != SocketOption::packet_info && name.option != SocketOption::v6_only
                 && level != (request.linux ? lu::tcp_sol_udp : OK_IPPROTO_UDP))
             {
                 semantic = enoprotoopt(request);
@@ -4033,42 +4148,10 @@ private:
             auto stored = options.value();
             if (socket_level && name.option == SocketOption::bind_device)
             {
-                constexpr auto device = net::EthernetInterface::name;
-                std::array<std::byte, 16> bytes{};
-                const usize count = length > 15 ? 15 : static_cast<usize>(length);
-                if (count)
+                if (auto status = read_device(access, request, stored, privileged, semantic); !status)
                 {
-                    if (auto status = access.read(request.arguments[3], std::span{bytes}.first(count)); !status)
-                    {
-                        return status;
-                    }
+                    return status;
                 }
-                bool bind = bytes[0] != std::byte{};
-                if (bind)
-                {
-                    usize size = 0;
-                    while (size < count && bytes[size] != std::byte{})
-                    {
-                        ++size;
-                    }
-                    bool same = size == device.size();
-                    for (usize i = 0; same && i < size; ++i)
-                    {
-                        same = static_cast<char>(bytes[i]) == device[i];
-                    }
-                    // ENODEV and EPERM are 19 and 1 on every profile, MIPS included.
-                    if (!same)
-                    {
-                        semantic = 19;
-                        return Status::fault();
-                    }
-                }
-                if (stored.bound_device && !privileged)
-                {
-                    semantic = 1;
-                    return Status::fault();
-                }
-                stored.bound_device = bind;
                 if (auto status = kernel.native_udp().set_options(udp, stored); !status)
                 {
                     return status;
@@ -4104,13 +4187,16 @@ private:
             {
                 value = std::bit_cast<i32>(raw);
             }
-            if (!socket_level && name.option != SocketOption::packet_info)
+            if (!socket_level && name.option != SocketOption::packet_info && name.option != SocketOption::v6_only)
             {
                 semantic = enoprotoopt(request);
                 return Status::fault();
             }
             switch (name.option)
             {
+                case SocketOption::v6_only:
+                    stored.v6_only = value != 0;
+                    break;
                 case SocketOption::packet_info:
                     stored.packet_info = value != 0;
                     break;
@@ -4146,14 +4232,14 @@ private:
         return semantic ? Result<lu::Return>{lu::Return{0, semantic}} : translated(access, result);
     }
 
-    // An IPv6 stream is v6-only: an AF_INET record is EAFNOSUPPORT and a
-    // mapped address is `mapped` (EINVAL for bind, ENETUNREACH for connect).
+    // V6-only rejects a mapped address with a call-specific errno.
     static Result<net::tcp::Endpoint> address(
         Access& access,
         const Request& request,
         net::Family family,
         u32 mapped,
-        u32& semantic
+        u32& semantic,
+        bool v6_only
     )
     {
         const i32 length = static_cast<i32>(static_cast<u32>(request.arguments[2]));
@@ -4185,7 +4271,7 @@ private:
             {
                 semantic = error(request, lu::UdpErrno::e_afnosupport, 97);
             }
-            else if (net::wire::ipv4_mapped(endpoint.value().address))
+            else if (v6_only && net::wire::ipv4_mapped(endpoint.value().address))
             {
                 semantic = mapped;
             }
@@ -4193,7 +4279,7 @@ private:
             {
                 return Status::fault();
             }
-            return net::tcp::Endpoint{endpoint.value().address, endpoint.value().port};
+            return net::tcp::Endpoint{net::IpAddress{endpoint.value().address}.unmapped(), endpoint.value().port};
         }
         if (length < 16 || length > 128 || (!request.linux && length != 16))
         {
@@ -4774,14 +4860,19 @@ private:
             {
                 const auto stream = service.snapshot(handle);
                 const auto family = stream ? stream.value().family : net::Family::ipv4;
-                auto local =
-                    address(access, request, family, error(request, lu::UdpErrno::e_inval, 22), semantic_error);
+                auto local = address(
+                    access,
+                    request,
+                    family,
+                    error(request, lu::UdpErrno::e_inval, 22),
+                    semantic_error,
+                    !stream || stream.value().options.v6_only
+                );
                 if (!local)
                 {
                     return local.status();
                 }
-                if (!kernel.native_udp().local_address(local.value().address)
-                    && !(local.value().address.v4() && local.value().address.unspecified()))
+                if (!kernel.native_udp().local_address(local.value().address) && !local.value().address.unspecified())
                 {
                     semantic_error = error(request, lu::UdpErrno::e_addrnotavail, 99);
                     return Status::fault();
@@ -4808,9 +4899,9 @@ private:
                     return current.status();
                 }
                 const PendingBind pending{service, handle};
-                if (!current.value().local.port && current.value().family == net::Family::ipv4)
+                if (!current.value().local.port)
                 {
-                    auto bound = autobind(service, handle, {});
+                    auto bound = autobind(service, handle, current.value().local.address);
                     if (!bound)
                     {
                         return bound.status();
@@ -4879,13 +4970,16 @@ private:
                     request,
                     state.value().family,
                     error(request, lu::UdpErrno::e_netunreach, 101),
-                    semantic_error
+                    semantic_error,
+                    state.value().options.v6_only
                 );
                 if (!peer)
                 {
                     return peer.status();
                 }
-                if (!kernel.native_udp().reachable(peer.value().address))
+                if (!kernel.native_udp().reachable(peer.value().address) || peer.value().address.multicast()
+                    || (state.value().options.bound_device
+                        && state.value().options.loop_device != peer.value().address.loopback()))
                 {
                     semantic_error = error(request, lu::UdpErrno::e_netunreach, 101);
                     return Status::fault();
@@ -5002,6 +5096,7 @@ private:
                     semantic_error = tcp_error(request, lu::tcp_errno_enotconn, 107);
                     return Status::fault();
                 }
+                name.address = name.address.named(stream.value().family);
                 auto record = socket_name(request, name);
                 if (!record)
                 {
@@ -5026,6 +5121,22 @@ private:
                         request,
                         size,
                         Timeout::receive(a[2]) ? current.options.receive_timeout_us : current.options.send_timeout_us,
+                        semantic_error
+                    );
+                }
+                if (option_name(request, OK_IPPROTO_TCP, current.family).option == SocketOption::bind_device)
+                {
+                    auto length = socket_option_length(access, request, semantic_error);
+                    if (!length)
+                    {
+                        return length.status();
+                    }
+                    return copy_bound_device(
+                        access,
+                        request,
+                        length.value(),
+                        current.options.bound_device,
+                        current.options.loop_device,
                         semantic_error
                     );
                 }
@@ -5070,6 +5181,8 @@ private:
                                 return OK_IPPROTO_TCP;
                             case SocketOption::domain:
                                 return current.family == net::Family::ipv6 ? OK_AF_INET6 : OK_AF_INET;
+                            case SocketOption::v6_only:
+                                return u32{current.options.v6_only};
                             case SocketOption::none:
                             case SocketOption::packet_info:
                             case SocketOption::broadcast:
@@ -5107,7 +5220,28 @@ private:
                     return usize{0};
                 }
                 const auto name = option_name(request, OK_IPPROTO_TCP, stream.value().family);
-                if (name.level == OptionLevel::foreign || level == sol_ip || level == sol_ipv6)
+                if (name.option == SocketOption::bind_device)
+                {
+                    auto options = stream.value().options;
+                    if (auto status = read_device(
+                            access,
+                            request,
+                            options,
+                            !kernel.scheduler().find(pid)->credentials().euid,
+                            semantic_error
+                        );
+                        !status)
+                    {
+                        return status;
+                    }
+                    if (auto status = service.set_options(handle, options); !status)
+                    {
+                        return status;
+                    }
+                    return usize{0};
+                }
+                if (name.level == OptionLevel::foreign || level == sol_ip
+                    || (level == sol_ipv6 && name.option != SocketOption::v6_only))
                 {
                     semantic_error = enoprotoopt(request);
                     return Status::fault();
@@ -5144,6 +5278,9 @@ private:
                 auto options = stream.value().options;
                 switch (name.option)
                 {
+                    case SocketOption::v6_only:
+                        options.v6_only = value != 0;
+                        break;
                     case SocketOption::reuse_port:
                         options.reuse_port = value != 0;
                         break;

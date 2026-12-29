@@ -267,6 +267,7 @@ public:
                 }
                 entry = created.value();
                 entry->mac = *mac;
+                entry->router = flags.router;
                 to(*entry, NeighbourState::stale, now);
                 return true;
             }
@@ -274,6 +275,7 @@ public:
             {
                 return true;
             }
+            entry->router |= flags.router;
             if (entry->state == NeighbourState::incomplete || entry->mac != *mac)
             {
                 if (entry->state == NeighbourState::incomplete)
