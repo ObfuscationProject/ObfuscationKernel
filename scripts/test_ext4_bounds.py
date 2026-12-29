@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from hosted_closure import include_closure
+
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -22,11 +24,16 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     source = out / 'source'
+    scratch = out / 'tmp'
+    scratch.mkdir()
     files = {path for path in (root / 'include').rglob('*') if path.is_file()}
-    files.update(root / name for name in (
-        'src/fs/ext4.cpp', 'src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp', 'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp', 'src/fs/ext4/checksum.hpp', 'src/fs/ext4/credits.hpp', 'src/fs/ext4/dirent.hpp', 'src/fs/ext4/htree_hash.hpp', 'src/fs/ext4/latch.hpp', 'src/fs/ext4/metadata_cache.hpp', 'src/fs/split_sync.hpp', 'src/fs/storage_work.hpp', 'src/fs/mapped_file.hpp', 'src/fs/path_metrics.hpp', 'tests/host/filesystem_parser_bounds.cpp',
-        'tests/host/filesystem_parser_bounds_xmake.lua', 'tests/host/ext4_realtime_model.cpp',
-        'tests/host/ext4_realtime_model.hpp', 'scripts/test_ext4_bounds.py'))
+    files.update(root / name for name in include_closure(root, (
+        'src/fs/ext4.cpp', 'src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp',
+        'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp', 'src/fs/page_cache.cpp',
+        'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp',
+        'tests/host/filesystem_parser_bounds.cpp', 'tests/host/filesystem_parser_bounds_xmake.lua',
+        'tests/host/ext4_realtime_model.cpp', 'scripts/test_ext4_bounds.py', 'scripts/hosted_closure.py'),
+        include_dirs=('include', 'tests/host')))
     record = dict(status='running', scope='Hosted parser and directory I/O rejection; no guest or crash-recovery evidence',
                   sanitized=args.sanitize, source_sha256={}, commands=[])
 
@@ -34,8 +41,10 @@ def main():
         (out / 'result.json').write_text(json.dumps(record, indent=2) + '\n')
 
     def run(argv, label):
+        # Keyed xmake probe files otherwise share a per-user, per-day directory.
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', XMAKE_ROOT='y',
-                   XMAKE_GLOBALDIR=str(out / 'xmake-global'),
+                   XMAKE_GLOBALDIR=str(out / 'xmake-global'), XMAKE_CONFIGDIR=str(out / 'xmake-config'),
+                   XMAKE_TMPDIR=str(scratch), TMPDIR=str(scratch),
                    ASAN_OPTIONS='detect_leaks=0:halt_on_error=1',
                    UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
         argv = list(map(str, argv))
