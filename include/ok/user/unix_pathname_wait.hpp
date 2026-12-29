@@ -50,6 +50,10 @@ inline UnixWaitChannel unix_wait_channel(
             return {};
         case Call::sendto:
         case Call::sendmsg:
+            if (open->unix_datagram)
+            {
+                return connect_key ? UnixWaitChannel{Reason::pipe_write, connect_key - 1} : UnixWaitChannel{};
+            }
             if (open->unix_write_pipe != sched::invalid_description)
             {
                 return {Reason::pipe_write, open->unix_write_pipe};

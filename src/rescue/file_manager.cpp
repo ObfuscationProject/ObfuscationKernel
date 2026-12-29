@@ -98,6 +98,8 @@ Status append_padded(FixedString<Capacity>& out, std::string_view text, usize wi
             return "dev";
         case fs::NodeType::symlink:
             return "link";
+        case fs::NodeType::fifo:
+            return "fifo";
         case fs::NodeType::socket:
             return "socket";
     }

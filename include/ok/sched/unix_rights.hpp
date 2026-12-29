@@ -101,6 +101,16 @@ public:
         return credentials_;
     }
 
+    [[nodiscard]] usize message_size() const
+    {
+        return message_size_;
+    }
+
+    [[nodiscard]] const UnixName& sender() const
+    {
+        return sender_;
+    }
+
     [[nodiscard]] bool control_truncated() const
     {
         return truncated_;
@@ -125,7 +135,8 @@ private:
     ProcessResources* resources_{};
     u16 description_{invalid_description}, pipe_{invalid_description}, record_{invalid_description};
     u64 revision_{}, token_{};
-    usize bytes_{}, held_count_{};
+    usize bytes_{}, held_count_{}, message_size_{};
+    UnixName sender_{};
     bool peek_{}, close_on_exec_{}, truncated_{};
     std::optional<UnixPeerCredentials> credentials_{};
     std::array<u16, max_unix_rights> held_{};

@@ -186,6 +186,8 @@ struct OpenFileDescription
     u16 pipe{invalid_description};
     // AF_UNIX stream endpoints receive from pipe and transmit to unix_write_pipe.
     u16 unix_write_pipe{invalid_description};
+    bool unix_datagram{};
+    u64 fifo_peer_generation{};
     UnixPeerCredentials pair_credentials{};
     UnixOptions unix_options{};
     u8 shutdown_mask{};
@@ -887,6 +889,10 @@ struct PipeBuffer
     u16 writers{0};
     u16 closing{}; // Keep the channel reserved until all endpoint wakes finish.
     bool shut{};
+    fs::Node* fifo{};
+    u64 reader_generation{1}, writer_generation{1};
+    bool datagram{};
+    usize packet_head{};
 
     struct Writer
     {

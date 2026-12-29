@@ -26,6 +26,7 @@ enum class Kind : u8
     truncate,
     ftruncate,
     relative_lock,
+    fifo,
     copy
 };
 
@@ -40,6 +41,7 @@ struct Call
     lu::Call seek{};
     std::array<u8, 36> record{};
     linux_file_io::FileCopy copy{};
+    u32 vector_flags{};
 
     bool syncing() const
     {
@@ -68,6 +70,7 @@ struct Request
     Request* next{};
     Request* polling_next{};
     sched::WaitTicket ticket{};
+    sched::ThreadWaitReason stream_wait{};
     fs::SyncTicket sync{};
     posix::PosixService::Truncation truncation{};
 
@@ -85,6 +88,11 @@ struct Request
     {
         ::new (&call) Call{.kind = Kind::truncate, .size = size};
         description = truncation.description;
+        if (truncation.slot && scheduler.open_description(description)->pipe != sched::invalid_description)
+        {
+            call.kind = Kind::fifo;
+            return;
+        }
         writer = truncation.node ? sched::lock_file_key(0, {.node = truncation.node})
                                  : sched::lock_file_key(description, *scheduler.open_description(description));
     }
@@ -463,8 +471,9 @@ inline i64 run_sync(Kernel& kernel, Request& request, bool& complete)
     {
         return park_sync(scheduler, request, complete);
     }
+    const auto done = request.progress.done;
     release(scheduler, request);
-    return sync_result(status, persistent);
+    return done && status ? static_cast<i64>(done) : sync_result(status, persistent);
 }
 
 struct Slice
@@ -534,6 +543,33 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         request.target_truncation(scheduler, 0);
     }
     const auto& call = request.call;
+    if (call.kind == Kind::fifo)
+    {
+        const auto* endpoint = scheduler.open_description(request.description);
+        const auto reason =
+            endpoint->readable ? sched::ThreadWaitReason::pipe_read : sched::ThreadWaitReason::pipe_write;
+        const auto ticket = scheduler.register_current_wait(reason, endpoint->pipe);
+        if (!ticket)
+        {
+            release(scheduler, request);
+            return error(ticket.status());
+        }
+        const auto state = scheduler.pipe_readiness(endpoint->pipe);
+        if (state
+            && endpoint->fifo_peer_generation
+                   == (endpoint->readable ? state.value().writer_generation : state.value().reader_generation))
+        {
+            request.ticket = ticket.value();
+            request.stream_wait = reason;
+            request.admitted = false;
+            complete = false;
+            return -11;
+        }
+        scheduler.cancel_current_wait(ticket.value());
+        const auto result = kernel.posix().publish_truncate(pending);
+        release(scheduler, request);
+        return result ? static_cast<i64>(result.value()) : error(result.status());
+    }
     auto& sync = request.sync;
     if (const auto now = arch::monotonic_nanoseconds(); now)
     {
@@ -576,6 +612,11 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
             const auto done = request.progress.done;
             if (sync.accepted < sync.length || done == call.size)
             {
+                if (call.vector_flags & (linux_file_io::rwf_dsync | linux_file_io::rwf_sync))
+                {
+                    request.call.kind = Kind::sync;
+                    return run_sync(kernel, request, complete);
+                }
                 release(scheduler, request);
                 return static_cast<i64>(done);
             }
@@ -690,6 +731,7 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         using Policy = posix::PositionedWritePolicy;
         switch (call.kind)
         {
+            case Kind::linux_positioned:
             case Kind::sequential:
                 if (call.vectors.count)
                 {
@@ -699,6 +741,21 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
                         fd,
                         std::span<const PipeVector>{call.vectors.entries.data(), call.vectors.count},
                         blocked,
+                        slice,
+                        call.kind == Kind::linux_positioned ? std::optional<u64>{call.offset} : std::nullopt,
+                        call.limit
+                    );
+                }
+                if (call.kind == Kind::linux_positioned)
+                {
+                    return linux_file_io::positioned_rw<Policy::linux_append>(
+                        access,
+                        call.writing,
+                        fd,
+                        call.address,
+                        call.size,
+                        call.offset,
+                        call.limit,
                         slice
                     );
                 }
@@ -706,17 +763,6 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
             case Kind::positioned:
                 return linux_file_io::positioned_rw<
                     Policy::native>(access, call.writing, fd, call.address, call.size, call.offset, call.limit, slice);
-            case Kind::linux_positioned:
-                return linux_file_io::positioned_rw<Policy::linux_append>(
-                    access,
-                    call.writing,
-                    fd,
-                    call.address,
-                    call.size,
-                    call.offset,
-                    call.limit,
-                    slice
-                );
             case Kind::copy:
             {
                 auto& source = *scheduler.open_description(request.source);
@@ -764,6 +810,66 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
     {
         complete = false;
         return 0;
+    }
+    if (call.kind == Kind::copy && call.copy.stream)
+    {
+        if (result == -32)
+        {
+            queue_pipe_sigpipe(kernel, process, request.caller.tid);
+        }
+        if (result == -11 && !(open->flags & posix::o_NONBLOCK))
+        {
+            using Reason = sched::ThreadWaitReason;
+            const auto arm = [&]() -> Result<sched::WaitTicket>
+            {
+                if (open->native_tcp_handle)
+                {
+                    const net::ServiceScope scope;
+                    auto key = kernel.native_tcp_waits().poll_channel(open->native_tcp_handle);
+                    if (!key)
+                    {
+                        return Status::bad_descriptor("no TCP send channel");
+                    }
+                    auto ticket = scheduler.register_current_wait(Reason::tcp_stream, *key);
+                    // TCP wait tickets do not link the poll channel automatically.
+                    if (ticket && !scheduler.watch_channel(ticket.value(), Reason::tcp_stream, *key))
+                    {
+                        scheduler.cancel_current_wait(ticket.value());
+                        return Status::no_memory("TCP copy wait channel");
+                    }
+                    auto ready = kernel.native_tcp().readiness(open->native_tcp_handle);
+                    if (ticket && (!ready || ready.value().writable() || ready.value().terminal || ready.value().error))
+                    {
+                        static_cast<void>(scheduler.complete_wait(ticket.value(), sched::WaitCompletion::ready));
+                    }
+                    return ticket;
+                }
+                const auto pipe =
+                    open->unix_write_pipe != sched::invalid_description ? open->unix_write_pipe : open->pipe;
+                return scheduler.arm_pipe_wait(Reason::pipe_write, pipe, 1);
+            };
+            const auto ticket = arm();
+            if (!ticket)
+            {
+                release(scheduler, request);
+                return error(ticket.status());
+            }
+            // A signal can restart only a zero-progress call. Release position
+            // claims while parked, keeping both original descriptions pinned.
+            drop_claims(scheduler, request);
+            request.owns = request.admitted = false;
+            request.call.copy.started = false;
+            request.ticket = ticket.value();
+            request.stream_wait = open->native_tcp_handle ? Reason::tcp_stream : Reason::pipe_write;
+            complete = false;
+            return result;
+        }
+    }
+    if (result > 0 && call.writing && open->node
+        && (call.vector_flags & (linux_file_io::rwf_dsync | linux_file_io::rwf_sync)))
+    {
+        request.call.kind = Kind::sync;
+        return run_sync(kernel, request, complete);
     }
     if (blocked && caller)
     {
@@ -837,10 +943,14 @@ i64 begin(
     request.source_position = source && !call.copy.source_placed;
     request.fd = fd;
     request.call = call;
+    if (call.vector_flags)
+    {
+        linux_file_io::VectorRequest{.flags = call.vector_flags, .writing = call.writing}.configure(request.progress);
+    }
     // Sync defers a stop while it can be the only finisher, without excluding transfers.
     request.position = !call.syncing() && call.kind != Kind::positioned && call.kind != Kind::linux_positioned
-                       && call.kind != Kind::ftruncate && !(source && call.copy.target_placed);
-    request.writer = call.writing ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
+                       && call.kind != Kind::ftruncate && !(source && (call.copy.target_placed || call.copy.stream));
+    request.writer = call.writing && !call.copy.stream ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
     return run<Profile>(kernel, process, request, complete);
 }
 
@@ -905,6 +1015,31 @@ i64 linux_offset(
 
 struct FileCalls
 {
+    static i64 vectors(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        const sched::PinnedDescription& pin,
+        i32 fd,
+        const linux_file_io::VectorRequest& vector,
+        bool& complete
+    )
+    {
+        return begin(
+            kernel,
+            process,
+            pin,
+            fd,
+            {.kind = vector.position ? Kind::linux_positioned : Kind::sequential,
+             .writing = vector.writing,
+             .size = vector.size,
+             .offset = vector.position.value_or(0),
+             .limit = vector.limit,
+             .vectors = vector.vectors,
+             .vector_flags = vector.flags},
+            complete
+        );
+    }
+
     static i64 copy(
         Kernel& kernel,
         sched::ProcessControlBlock& process,
@@ -1054,7 +1189,9 @@ inline i64 resume(
                    process,
                    thread,
                    request.ticket,
-                   request.sync.mount ? sched::ThreadWaitReason::vfs_operation : sched::ThreadWaitReason::device_read
+                   request.stream_wait != sched::ThreadWaitReason::none ? request.stream_wait
+                   : request.sync.mount                                 ? sched::ThreadWaitReason::vfs_operation
+                                                                        : sched::ThreadWaitReason::device_read
                ) != sched::WaitCompletion::ready))
     {
         release(kernel.scheduler(), request);
@@ -1062,6 +1199,7 @@ inline i64 resume(
     }
     unwatch(request);
     request.ticket = {};
+    request.stream_wait = sched::ThreadWaitReason::none;
 #ifdef OK_PRIVATE_POLL_MASK
     private_condemn_pending(kernel, process, thread);
 #endif

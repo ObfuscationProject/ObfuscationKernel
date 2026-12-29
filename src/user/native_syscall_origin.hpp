@@ -2973,7 +2973,9 @@ private:
     [[nodiscard]] static bool valid_binding(const Identity& identity, const ModuleCallBinding& binding)
     {
         return binding.ticket.generation && binding.ticket.owner == identity.pid
-               && binding.ticket.thread == identity.tid && binding.fd >= 0
+               && binding.ticket.thread == identity.tid
+               && (binding.fd >= 0 || binding.reason == sched::ThreadWaitReason::pipe_read
+                   || binding.reason == sched::ThreadWaitReason::pipe_write)
                && (binding.key || binding.reason == sched::ThreadWaitReason::pipe_read
                    || binding.reason == sched::ThreadWaitReason::pipe_write);
     }

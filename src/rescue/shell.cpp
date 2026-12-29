@@ -2275,6 +2275,8 @@ Status KernelDebugShell::append_node_type(fs::NodeType type)
             return append("dev");
         case fs::NodeType::symlink:
             return append("link");
+        case fs::NodeType::fifo:
+            return append("fifo");
         case fs::NodeType::socket:
             return append("socket");
     }

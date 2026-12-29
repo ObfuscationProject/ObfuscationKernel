@@ -221,6 +221,20 @@ Status wait_for_file_requests(sched::SchedulerState& scheduler, sched::ProcessCo
     return {};
 }
 
+void interrupt_file_wait(Kernel& kernel, sched::ThreadControlBlock& thread, sched::WaitTicket ticket)
+{
+    auto& scheduler = kernel.scheduler();
+    auto* process = scheduler.find(thread.owner);
+    if (process)
+    {
+        auto& file = file_io::requests[process->thread_index(thread)];
+        if (file.caller.tid == thread.tid && file.stream_wait != sched::ThreadWaitReason::none && file.ticket == ticket)
+        {
+            file_io::release(scheduler, file);
+        }
+    }
+}
+
 void cancel_file_requests(Kernel& kernel, sched::ProcessId pid)
 {
     auto& scheduler = kernel.scheduler();
@@ -2667,13 +2681,19 @@ void bind_descriptor_wait(
 )
 {
     const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+    const auto& file = file_io::requests[process.thread_index(thread)];
+    const bool stream_wait =
+        file.caller.tid && file.stream_wait != sched::ThreadWaitReason::none && file.ticket == wait.ticket;
+    const bool packet_wait =
+        !pipe_continuation(thread).object.pool && !file.caller.tid
+        && (wait.reason == sched::ThreadWaitReason::pipe_write || wait.reason == sched::ThreadWaitReason::pipe_read);
     const bool lock_wait =
         wait.reason == sched::ThreadWaitReason::device_read && ((wait.key >> 56) == 0x46 || (wait.key >> 56) == 0x49);
     if (process.resources().personality != Personality::linux
         || (!wait.active && wait.completion != sched::WaitCompletion::ready)
         || wait.wait_class == sched::WaitClass::deferred
-        || (device_only && wait.reason != sched::ThreadWaitReason::device_read)
-        || (!lock_wait
+        || (device_only && !stream_wait && !packet_wait && wait.reason != sched::ThreadWaitReason::device_read)
+        || (!lock_wait && !stream_wait && !packet_wait
             && linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)
                    == lu::UnixPathCall::none))
     {
@@ -3568,7 +3588,9 @@ i64 free_call(
             complete,
             native
         );
-        if (!complete && (route.family == smp::KernelFamily::unix_socket || route.family == smp::KernelFamily::fd)
+        if (!complete
+            && (route.family == smp::KernelFamily::unix_socket || route.family == smp::KernelFamily::fd
+                || route.family == smp::KernelFamily::vfs)
             && !pipe_continuation(thread).object.pool)
         {
             bind_descriptor_wait(kernel, process, thread);
@@ -3995,7 +4017,7 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
                 finish(kernel, chosen.pid, 127);
             }
         }
-        else if (!file.caller.tid)
+        else if (!file.caller.tid || file.stream_wait != sched::ThreadWaitReason::none)
         {
             bind_descriptor_wait(kernel, *process, *running);
         }

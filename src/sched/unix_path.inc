@@ -69,7 +69,7 @@ bool SchedulerState::unix_socket_locked(u16 description) const
     {
         return !open->unix_endpoint && canonical_unix_description(description);
     }
-    return endpoint->state == UnixEndpointState::connected
+    return open->unix_datagram || endpoint->state == UnixEndpointState::connected
                ? canonical_unix_description(description)
                : open->pipe == invalid_description && open->unix_write_pipe == invalid_description;
 }
@@ -92,6 +92,7 @@ Result<UnixEndpointHandle> SchedulerState::reserve_unix_endpoint()
             endpoint.local_name.clear();
             endpoint.peer_name.clear();
             endpoint.owns_abstract = false;
+            endpoint.destination = {};
             endpoint.generation = next_unix_endpoint_generation_++;
             endpoint.description = invalid_description;
             endpoint.state = UnixEndpointState::unbound;
@@ -141,7 +142,12 @@ Status SchedulerState::shutdown_endpoint_status() const
     return {};
 }
 
-Result<i32> SchedulerState::create_unix_socket(ProcessResources& resources, bool close_on_exec, u32 status_flags)
+Result<i32> SchedulerState::create_unix_socket(
+    ProcessResources& resources,
+    bool close_on_exec,
+    u32 status_flags,
+    bool datagram
+)
 {
     if (status_flags & ~0x0800u)
     {
@@ -162,12 +168,31 @@ Result<i32> SchedulerState::create_unix_socket(ProcessResources& resources, bool
         cancel_descriptor_slot(resources, slot);
         return endpoint.status();
     }
+    u16 pipe = invalid_description;
+    if (datagram)
+    {
+        if (auto status = claim_pipes({&pipe, 1}); !status)
+        {
+            cancel_descriptor_slot(resources, slot);
+            unclaim_pipe(pipe);
+            static_cast<void>(release_unix_endpoint(endpoint.value()));
+            return status;
+        }
+        const PipeGuard guard(pipe_locks_[pipe]);
+        pipes_[pipe].datagram = true;
+    }
     auto description = allocate_description(
-        {.readable = true, .writable = true, .flags = 2u | status_flags, .unix_endpoint = endpoint.value()}
+        {.readable = true,
+         .writable = true,
+         .flags = 2u | status_flags,
+         .pipe = pipe,
+         .unix_datagram = datagram,
+         .unix_endpoint = endpoint.value()}
     );
     if (!description)
     {
         cancel_descriptor_slot(resources, slot);
+        unclaim_pipe(pipe);
         static_cast<void>(release_unix_endpoint(endpoint.value()));
         return description.status();
     }
@@ -176,6 +201,7 @@ Result<i32> SchedulerState::create_unix_socket(ProcessResources& resources, bool
     {
         cancel_descriptor_slot(resources, slot);
         discard_description(description.value());
+        unclaim_pipe(pipe);
         static_cast<void>(release_unix_endpoint(endpoint.value()));
         return installed;
     }
@@ -297,7 +323,9 @@ Status SchedulerState::bind_unix_abstract(u16 description, std::string_view name
     }
     for (const auto& endpoint : unix_endpoints_)
     {
-        if (endpoint.used && endpoint.owns_abstract && endpoint.local_name.view() == name)
+        if (endpoint.used && endpoint.owns_abstract && endpoint.local_name.view() == name
+            && open_description(endpoint.description)
+            && open_description(endpoint.description)->unix_datagram == open_description(description)->unix_datagram)
         {
             return Status::already_exists("abstract address in use");
         }
@@ -323,6 +351,11 @@ Result<UnixName> SchedulerState::unix_name(u16 description, bool peer) const
     if (!endpoint)
     {
         return UnixName{};
+    }
+    if (peer && open_description(description)->unix_datagram && endpoint->destination)
+    {
+        const auto* other = datagram_peer(endpoint->destination);
+        return other ? unix_endpoints_[endpoint->destination.slot].local_name : endpoint->peer_name;
     }
     if (peer && endpoint->state != UnixEndpointState::connected)
     {
@@ -431,6 +464,10 @@ Status SchedulerState::listen_unix_socket(u16 description, usize backlog, UnixPe
         {
             return Status::bad_descriptor("listen requires a pathname UNIX socket");
         }
+        if (open_description(description)->unix_datagram)
+        {
+            return Status::unsupported("datagram socket cannot listen");
+        }
         if (endpoint->state != UnixEndpointState::bound && endpoint->state != UnixEndpointState::listening)
         {
             return Status::invalid_argument("UNIX listen requires a bound socket");
@@ -467,6 +504,48 @@ const OpenFileDescription* SchedulerState::listener_description_locked(const Uni
     return open && open->references && unix_endpoint(queue.description) == &queue && !(open->shutdown_mask & 1)
                ? open
                : nullptr;
+}
+
+// A datagram association identifies an endpoint generation, never its
+// pathname or descriptor slot, either of which may already have a new owner.
+const OpenFileDescription* SchedulerState::datagram_peer(UnixEndpointHandle handle) const
+{
+    if (!handle)
+    {
+        return nullptr;
+    }
+    const auto& endpoint = unix_endpoints_[handle.slot];
+    if (!endpoint.used || endpoint.generation != handle.generation)
+    {
+        return nullptr;
+    }
+    const auto* peer = open_description(endpoint.description);
+    return peer && peer->references && peer->unix_endpoint == handle && peer->unix_datagram ? peer : nullptr;
+}
+
+Result<UnixEndpointHandle> SchedulerState::datagram_target(
+    const fs::SocketPathReference* target,
+    std::string_view abstract
+) const
+{
+    for (const auto& endpoint : unix_endpoints_)
+    {
+        if (endpoint.used
+            && (target ? endpoint.binding && endpoint.binding->same_identity(*target)
+                       : endpoint.owns_abstract && endpoint.local_name.view() == abstract))
+        {
+            const auto* peer = listener_description_locked(endpoint);
+            if (peer && peer->unix_datagram)
+            {
+                return peer->unix_endpoint;
+            }
+            if (peer && target)
+            {
+                return Status::unsupported("wrong UNIX socket type");
+            }
+        }
+    }
+    return Status::connection_refused("UNIX datagram receiver is gone");
 }
 
 Status SchedulerState::connect_unix_socket(
@@ -526,6 +605,28 @@ Status SchedulerState::connect_unix_socket(
             return Status::not_found("UNIX target identity is no longer retained");
         }
 
+        if (open_description(description)->unix_datagram)
+        {
+            if (!target && abstract.empty())
+            {
+                client->destination = {};
+                client->peer_name.clear();
+                return {};
+            }
+            auto handle = datagram_target(target, abstract);
+            if (!handle)
+            {
+                return handle.status();
+            }
+            const auto& peer = unix_endpoints_[handle.value().slot];
+            if (peer.destination && peer.destination != open_description(description)->unix_endpoint)
+            {
+                return Status::permission("UNIX receiver has another peer");
+            }
+            client->destination = handle.value();
+            client->peer_name = peer.local_name;
+            return {};
+        }
         for (auto& endpoint : unix_endpoints_)
         {
             if (endpoint.used && endpoint.state == UnixEndpointState::listening
@@ -700,6 +801,27 @@ Result<UnixSocketReadiness> SchedulerState::unix_socket_readiness(u16 descriptio
             .readable = endpoint->pending_count != 0 || (mask & 1),
             .hangup = mask == 3
         };
+    }
+    if (endpoint && open_description(description)->unix_datagram)
+    {
+        const auto* local = open_description(description);
+        const auto* remote = datagram_peer(endpoint->destination);
+        UnixSocketReadiness state{
+            .writable = true,
+            .incoming = local->pipe,
+            .outgoing = remote ? remote->pipe : local->pipe
+        };
+        {
+            const PipeGuard guard(pipe_locks_[local->pipe]);
+            state.readable = pipes_[local->pipe].rights_count || pipes_[local->pipe].shut;
+        }
+        if (remote)
+        {
+            const PipeGuard guard(pipe_locks_[remote->pipe]);
+            const auto& queue = pipes_[remote->pipe];
+            state.writable = queue.available() && queue.rights_count < max_unix_records;
+        }
+        return state;
     }
     if (endpoint && endpoint->state != UnixEndpointState::connected)
     {

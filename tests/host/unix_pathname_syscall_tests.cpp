@@ -1,4 +1,5 @@
 // Hosted real VFS/POSIX/syscall-marshaller model; no native trap execution.
+#include "ok/user/unix_message.hpp"
 #include "ok/user/unix_pathname.hpp"
 
 #include <cstdio>
@@ -225,6 +226,96 @@ void model()
         CHECK(fd >= 0);
         return static_cast<u64>(fd);
     };
+    {
+        using M = abi::linux_user::UnixMessageCodec<Profile>;
+        const auto make = [&]()
+        {
+            const auto fd = call(Call::socket, {1, C::datagram | C::nonblock});
+            CHECK(fd >= 0);
+            return static_cast<u64>(fd);
+        };
+        const auto rx = make(), tx = make();
+        CHECK(call(Call::bind, {rx, 100, length}) == 0);
+        C::store(std::span<u8>{f.memory}.subspan(150, 2), 1);
+        f.memory[152] = 0;
+        f.memory[153] = 'x';
+        CHECK(call(Call::bind, {tx, 150, 4}) == 0);
+        CHECK(call(Call::sendto, {tx, 100, 6, 0, 100, length}) == 6);
+        CHECK(call(Call::connect, {tx, 100, length}) == 0);
+        CHECK(call(Call::sendto, {tx, 0, 0}) == 0);
+        word(300, 3);
+        CHECK(call(Call::recvfrom, {rx, 400, 2, 0x22, 200, 300}) == 6 && load(300) == 4);
+        word(300, 110);
+        CHECK(call(Call::recvfrom, {rx, 400, 2, 0, 200, 300}) == 2 && f.memory[203] == 'x');
+        CHECK(f.posix.ready_events(rx, posix::ReadyEvents::readable).value().events == posix::ReadyEvents::readable);
+        CHECK(call(Call::recvfrom, {rx, 400, 32}) == 0);
+        CHECK(call(Call::recvfrom, {rx, 400, 32}) == -11);
+        CHECK(call(Call::sendto, {tx, 100, 1}) == 1);
+        CHECK(call(Call::recvfrom, {rx, f.memory.size() - 1, 32}) == 1 && f.memory.back() == f.memory[100]);
+        CHECK(call(Call::sendto, {tx, 100, sched::pipe_capacity + 1}) == -90);
+        for (usize i = 0; i < sched::max_unix_records; ++i)
+        {
+            CHECK(call(Call::sendto, {tx, 100, 1}) == 1);
+        }
+        CHECK(call(Call::sendto, {tx, 100, 1}) == -11);
+        for (usize i = 0; i < sched::max_unix_records; ++i)
+        {
+            CHECK(call(Call::recvfrom, {rx, 400, 20}) == 1);
+        }
+        auto msg = [&](bool receive)
+        {
+            return user::native::unix_message<Profile>(
+                f.posix,
+                receive,
+                receive ? rx : tx,
+                500,
+                receive ? M::cmsg_cloexec : 0,
+                [&](u64 a, std::span<u8> b) { return f.input(a, b); },
+                [&](u64 a, std::span<const u8> b) { return f.output(a, b); },
+                [&](u64 a, usize n) { return f.writable(a, n); },
+                []() -> Result<sched::UnixName> { return Status::not_found(); }
+            );
+        };
+        auto store = [&](usize at, u64 value) { C::store(std::span<u8>{f.memory}.subspan(at, M::word_bytes), value); };
+        store(500, 100);
+        word(500 + M::name_length_offset, length);
+        store(500 + M::vectors_offset, 600);
+        store(500 + M::vector_count_offset, 1);
+        store(600, 100);
+        store(600 + M::word_bytes, 7);
+        store(500 + M::control_offset, 700);
+        store(500 + M::control_length_offset, M::cmsg_header_bytes + 4);
+        store(700, M::cmsg_header_bytes + 4);
+        word(700 + M::word_bytes, M::socket_level);
+        word(704 + M::word_bytes, 1);
+        word(700 + M::cmsg_header_bytes, tx);
+        CHECK(msg(false) == 7);
+        store(500, 200);
+        store(600, 400);
+        store(600 + M::word_bytes, 3);
+        f.fault_output = true;
+        CHECK(msg(true) == -14);
+        f.fault_output = false;
+        CHECK(msg(true) == 3 && (load(500 + M::flags_offset) & 0x20));
+        CHECK(load(500 + M::name_length_offset) == 4 && f.memory[203] == 'x');
+        const auto passed = static_cast<i32>(load(700 + M::cmsg_header_bytes));
+        CHECK(passed != static_cast<i32>(tx) && f.id(passed) == f.id(tx));
+        CHECK(f.scheduler.find(f.server)->fd_table().entry(passed)->close_on_exec);
+        CHECK(f.posix.close(passed));
+        CHECK(f.posix.close(rx));
+        CHECK(call(Call::sendto, {tx, 100, 1, 0, 100, length}) == -111);
+        CHECK(f.posix.unlink(path));
+        const auto fresh = make();
+        CHECK(call(Call::bind, {fresh, 100, length}) == 0);
+        CHECK(call(Call::sendto, {tx, 100, 1}) == -111);
+        CHECK(call(Call::sendto, {tx, 100, 1}) == -107);
+        store(500, 0);
+        store(500 + M::control_length_offset, 0);
+        f.replaced_fd = static_cast<i32>(tx);
+        f.replace_input = true;
+        CHECK(msg(false) == -9 && f.replacement == static_cast<i32>(tx));
+        CHECK(f.posix.close(fresh) && f.posix.close(f.replacement) && f.posix.unlink(path));
+    }
     auto automatic = socket();
     constexpr bool mips = Profile == abi::linux_user::Profile::mips || Profile == abi::linux_user::Profile::mips64;
     for (const auto option : {mips ? 0x1028u : 38u, mips ? 0x1029u : 39u})

@@ -39,6 +39,8 @@ u8 dirent_type(fs::NodeType type)
             return 8;
         case fs::NodeType::device:
             return 2;
+        case fs::NodeType::fifo:
+            return 1;
         case fs::NodeType::socket:
             return 12;
         case fs::NodeType::symlink:
@@ -62,6 +64,16 @@ void write_native(std::span<std::byte> out, usize offset, T value)
 Status PosixService::mkdir(std::string_view path, u32 mode)
 {
     return mkdirat(at_FDCWD, path, mode);
+}
+
+Status PosixService::mkfifoat(Fd dirfd, std::string_view path, u32 mode)
+{
+    auto context = path_context(dirfd, path);
+    if (!context)
+    {
+        return context.status();
+    }
+    return vfs_->create(context.value(), path, fs::NodeType::fifo, mode & ~resources().file_mode_mask, euid(), egid());
 }
 
 Status PosixService::mkdirat(Fd dirfd, std::string_view path, u32 mode)

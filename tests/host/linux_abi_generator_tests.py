@@ -62,6 +62,21 @@ ENCODED_CONSOLE_IOCTL = """
 
 
 class LinuxAbiGeneratorTests(unittest.TestCase):
+    def test_positioned_vector_numbers(self):
+        generic = (69, 70, 286, 287)
+        expected = {
+            'i386': (333, 334, 378, 379), 'x86_64': (295, 296, 327, 328),
+            'arm32': (361, 362, 392, 393), 'aarch64': generic,
+            'rv32': generic, 'rv64': generic, 'loongarch64': generic,
+            'mips': (4330, 4331, 4361, 4362), 'mips64': (5289, 5290, 5321, 5322),
+            'ppc': (320, 321, 380, 381),
+        }
+        manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())
+        calls = ('preadv', 'pwritev', 'preadv2', 'pwritev2')
+        self.assertEqual({row['architecture']: tuple(row['syscall_numbers'][op] for op in calls)
+                          for row in manifest['profiles']}, expected)
+
+
     def test_console_ioctl_profiles_errno_and_source_pins(self):
         manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())
         self.assertEqual(len(manifest['profiles']), 10)

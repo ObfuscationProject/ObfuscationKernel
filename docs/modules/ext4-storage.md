@@ -131,7 +131,7 @@ whose contents are themselves journalled.
 | Write-through write or append | 18 for the first block or a new mapping, 1 for a later overwrite |
 | Write-back write or append | 60, 32 or 18 per page on 1, 2 or 4 KiB blocks |
 | First write to an inline file | Add 2 for the conversion allocation |
-| Create file, socket, directory or symlink | 59 including the child inode and optional block |
+| Create file, FIFO, socket, directory or symlink | 59 including the child inode and optional block |
 | Hard link | 54 |
 | Rename including replacement or cross-parent directory move | 62 including two possible inline conversions and the victim |
 | Unlink or rmdir | 8 before detached-inode cleanup |
@@ -359,7 +359,7 @@ For VFS removal both providers compare the current entry with the retained
 victim before preparing a write. A replacement makes the VFS restart the
 walk, including type and mount protection checks.
 At commit the writer checks write and search access on the parent for
-creation (including symlinks and sockets), hard links and removal. Removal
+creation (including FIFOs, symlinks and sockets), hard links and removal. Removal
 uses the current directory and victim owners for sticky directories. The
 mounted metadata provider makes the same checks for the creation and
 unlink operations it supports, before preparing the transaction.

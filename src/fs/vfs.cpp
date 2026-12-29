@@ -4490,7 +4490,7 @@ RamNode* VirtualFileSystem::take_node_locked(std::string_view name, NodeType typ
         }
         auto* buffer = node.data_;
         node.data_ = nullptr;
-        if (readonly || backed || type == NodeType::directory || type == NodeType::socket)
+        if (readonly || backed || type == NodeType::directory || type == NodeType::socket || type == NodeType::fifo)
         {
             release_file_buffer(buffer);
             buffer = nullptr;
@@ -4526,7 +4526,7 @@ RamNode* VirtualFileSystem::take_node_locked(std::string_view name, NodeType typ
 
 FileBuffer* VirtualFileSystem::allocate_file_buffer(NodeType type)
 {
-    if (type == NodeType::directory || type == NodeType::socket)
+    if (type == NodeType::directory || type == NodeType::socket || type == NodeType::fifo)
     {
         return nullptr;
     }

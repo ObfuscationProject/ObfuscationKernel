@@ -161,14 +161,36 @@ A name has at most 15 bytes, a longer one is cut. The leader's name is the one
 procfs shows for the process and `execve` sets. A new thread and a forked child
 start with their creator's name.
 
-## Copies between files
+## Linux positioned vectors
+
+`preadv`, `pwritev`, `preadv2` and `pwritev2` decode up to 16 target iovecs.
+On 32-bit profiles the two offset words are low first, including on MIPS
+and PPC. On 64-bit profiles the first word holds the offset. The v2 flags
+are in argument six. An offset of -1 in v2 uses and advances the shared
+position. Explicit offsets leave it unchanged and require a seekable file.
+
+Writes honor `O_APPEND`. `RWF_APPEND` and `RWF_NOAPPEND` override it for one
+request and conflict with each other (`EINVAL`). `RWF_DSYNC` and `RWF_SYNC`
+use the file's sync operation after writing. `RWF_HIPRI` is a hint. Other bits,
+including `RWF_NOWAIT` and `RWF_ATOMIC`, return `EOPNOTSUPP`.
+
+## File copies
 
 `sendfile`, `sendfile64` and `copy_file_range` copy between two regular files of
 any mounted filesystems. A copy is a request like `read` and `write`: it owns both
 positions and the target's writer while it waits for a commit or yields. The
 position of a descriptor, or the caller's offset in its place, moves by the bytes
-that were written. A pipe, socket or device at either end returns `EINVAL`, and
-`copy_file_range` refuses overlapping ranges of one file.
+that were written. `copy_file_range` refuses overlapping ranges of one file.
+
+The personality also accepts a pipe, [named FIFO](abi/linux-pipes.md),
+UNIX stream or TCP stream as the output. A stream has no output position.
+Supplying one returns `ESPIPE`. The input must be a regular file. A full
+nonblocking output returns `EAGAIN` before progress. A blocking copy keeps
+both descriptions pinned while waiting for room and releases its position
+claims during the wait. A caught signal can interrupt that wait with
+`EINTR` or restart it under `SA_RESTART`. After progress, a short write or
+backpressure returns the accepted prefix. The next copy starts at the
+first byte still owed.
 
 Creating a regular file by a name with a trailing slash returns `EISDIR`; `bind`,
 `mknod` and `symlink` return `ENOENT`.

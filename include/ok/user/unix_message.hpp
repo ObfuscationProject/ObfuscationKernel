@@ -25,7 +25,8 @@ i64 unix_message(
     CopyIn&& copy_in,
     CopyOut&& copy_out,
     Writable&& writable,
-    Peer&& peer
+    Peer&& peer,
+    u64* wait_key = nullptr
 )
 {
     using C = abi::linux_user::UnixMessageCodec<Profile, Native>;
@@ -34,7 +35,25 @@ i64 unix_message(
     {
         return -9;
     }
-    const u64 allowed = receive ? C::dontwait | C::peek | C::cmsg_cloexec : C::dontwait | C::nosignal;
+    const auto socket = posix.pin(static_cast<i32>(fd));
+    if (!socket)
+    {
+        return -9;
+    }
+    const bool datagram = socket->unix_datagram;
+    const auto endpoint = socket->unix_endpoint;
+    const auto original = [&]
+    {
+        // A single-threaded pin is borrowed. A copy callback can reuse its slot.
+        if (socket.referenced() || !endpoint)
+        {
+            return true;
+        }
+        const auto current = posix.pin(static_cast<i32>(fd));
+        return current && current->unix_endpoint == endpoint;
+    };
+    const u64 allowed =
+        receive ? (datagram ? 0x20u : 0u) | C::dontwait | C::peek | C::cmsg_cloexec : C::dontwait | C::nosignal;
     if (flags & ~allowed)
     {
         return -95;
@@ -62,7 +81,7 @@ i64 unix_message(
     {
         return -22;
     }
-    if (!receive && header.name && header.name_length)
+    if (!datagram && !receive && header.name && header.name_length)
     {
         return -106; // EISCONN: a stream takes no address.
     }
@@ -87,6 +106,10 @@ i64 unix_message(
         }
         vectors[index] = vector.value();
         const auto room = sched::pipe_capacity - payload_length;
+        if (datagram && !receive && vector.value().length > room)
+        {
+            return -90;
+        }
         payload_length += static_cast<usize>(vector.value().length < room ? vector.value().length : room);
     }
     std::array<std::byte, sched::pipe_capacity> payload{};
@@ -132,12 +155,36 @@ i64 unix_message(
             }
             copied += count;
         }
+        auto destination =
+            abi::linux_user::UnixPathCodec<Profile, Native>::destination(header.name, header.name_length, copy_in);
+        if (!destination)
+        {
+            return error(destination.status());
+        }
+        if (!original())
+        {
+            return -9;
+        }
         const auto result = posix.send_unix_rights(
             static_cast<i32>(fd),
             {payload.data(), payload_length},
             {rights.value().descriptors.data(), rights.value().count},
-            (flags & C::dontwait) != 0
+            (flags & C::dontwait) != 0,
+            destination.value().view(),
+            wait_key,
+            socket.get()
         );
+        if (!result && datagram)
+        {
+            if (result.status().code() == StatusCode::not_initialized)
+            {
+                return -107;
+            }
+            if (result.status().code() == StatusCode::unsupported)
+            {
+                return -91;
+            }
+        }
         return result ? static_cast<i64>(result.value()) : error(result.status());
     }
     if (!writable(address, C::header_bytes))
@@ -146,6 +193,10 @@ i64 unix_message(
     }
     const usize reserved =
         header.control_length < credential_space ? static_cast<usize>(header.control_length) : credential_space;
+    if (!original())
+    {
+        return -9;
+    }
     auto prepared = posix.prepare_unix_receive(
         static_cast<i32>(fd),
         {payload.data(), payload_length},
@@ -153,7 +204,8 @@ i64 unix_message(
         (flags & C::peek) != 0,
         (flags & C::cmsg_cloexec) != 0,
         (flags & C::dontwait) != 0,
-        C::descriptor_capacity(header.control_length - reserved)
+        C::descriptor_capacity(header.control_length - reserved),
+        socket.get()
     );
     if (!prepared)
     {
@@ -231,7 +283,9 @@ i64 unix_message(
     }
     // As Linux reports it: the whole length, of which the buffer may hold less.
     usize name_length{};
-    if (const Result<sched::UnixName> name = header.name ? peer() : Status::not_found("no name wanted");
+    if (const Result<sched::UnixName> name = header.name
+                                                 ? (datagram ? Result<sched::UnixName>{operation.sender()} : peer())
+                                                 : Status::not_found("no name wanted");
         name && !name.value().view().empty())
     {
         using Address = abi::linux_user::UnixPathCodec<Profile>;
@@ -243,12 +297,20 @@ i64 unix_message(
             return -14;
         }
     }
-    C::encode_result(header_bytes, name_length, output_length, truncated, (flags & C::cmsg_cloexec) != 0);
+    C::encode_result(
+        header_bytes,
+        name_length,
+        output_length,
+        truncated,
+        (flags & C::cmsg_cloexec) != 0,
+        operation.bytes() < operation.message_size()
+    );
     if (auto status = copy_out(address, std::span<const u8>{header_bytes}); !status)
     {
         return error(status);
     }
     const auto result = operation.commit();
-    return result ? static_cast<i64>(result.value()) : error(result.status());
+    return result ? static_cast<i64>((flags & 0x20u) ? operation.message_size() : result.value())
+                  : error(result.status());
 }
 } // namespace ok::user::native
