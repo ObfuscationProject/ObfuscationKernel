@@ -325,16 +325,9 @@ Result<AddressSpace> create_space(MappingView mappings)
     {
         return Status::not_initialized("native execution backend is not initialized");
     }
-    if (!mappings.valid() || mappings.empty())
+    if (!admit_mappings<false>(mappings, admissible))
     {
-        return Status::invalid_argument("invalid PPC native mapping directory");
-    }
-    for (const auto& page : mappings)
-    {
-        if (!admissible(page))
-        {
-            return Status::invalid_argument("invalid PPC native mapping or writable executable page");
-        }
+        return Status::invalid_argument("invalid native user mapping directory or permissions");
     }
     auto entry = spaces.acquire();
     if (!entry)
@@ -415,11 +408,13 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     {
         return Status::invalid_argument("invalid native mapping directory");
     }
+    bool changed = false;
     auto admitted = for_each_change(
         left,
         entered,
         [&](const PageMapping* before, const PageMapping* after)
         {
+            changed |= (before && before->flags) || (after && after->flags);
             if (!after)
             {
                 return Status{};
@@ -441,7 +436,10 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     );
     if (admitted)
     {
-        user_tlb.changed();
+        if (changed)
+        {
+            user_tlb.changed(space);
+        }
         stored->mappings = next;
     }
     return admitted;
@@ -494,7 +492,7 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::busy("cannot destroy an executing address space");
     }
-    user_tlb.changed();
+    user_tlb.changed(space);
     device_pages.clear(value->key, 0, 0, [](const auto&) {});
     const auto retired = spaces.release(*value);
     space = {};

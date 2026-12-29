@@ -126,15 +126,7 @@ Status prepare_native_thread(sched::ThreadControlBlock& thread)
     auto status = prepare_entry_stack(entry_stacks, thread);
     if (status)
     {
-        status = syscall_origins.prepare(thread);
-        if (status)
-        {
-            status = vfs_continuations.prepare(thread);
-            if (!status)
-            {
-                syscall_origins.retire(thread);
-            }
-        }
+        status = syscall_origins.prepare_image(thread, vfs_continuations);
         if (!status)
         {
             if (auto retired = retire_entry_stack(entry_stacks, thread); !retired)

@@ -119,6 +119,15 @@ public:
         return true;
     }
 
+    void trim(usize count)
+    {
+        while (allocated_ && Local + (allocated_ - 1) * width >= count)
+        {
+            release_file_page(pool_, pages_[--allocated_]);
+            pages_[allocated_] = nullptr;
+        }
+    }
+
     T& operator[](usize index)
     {
         return index < Local ? local_[index] : (*pages_[(index - Local) / width])[(index - Local) % width];

@@ -495,16 +495,9 @@ Result<AddressSpace> create_space(MappingView mappings)
     {
         return Status::not_initialized("native execution backend is not initialized");
     }
-    if (!mappings.valid() || mappings.empty())
+    if (!admit_mappings<false>(mappings, admissible))
     {
-        return Status::invalid_argument("invalid native mapping directory");
-    }
-    for (const auto& mapping : mappings)
-    {
-        if (!admissible(mapping))
-        {
-            return Status::invalid_argument("invalid native user-page mapping or writable executable page");
-        }
+        return Status::invalid_argument("invalid native user mapping directory or permissions");
     }
     auto entry = spaces.acquire();
     if (!entry)
@@ -530,29 +523,24 @@ Result<AddressSpace> create_space(MappingView mappings)
     value.pdpt->entries[0] = kernel_pdpt[0];
     value.pdpt->entries[pci_window.base >> 30] = kernel_pdpt[pci_window.base >> 30];
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present;
-    for (const auto& mapping : mappings)
+    auto open = [&](usize index) -> Result<u64*>
     {
-        if (!mapping.flags && !mapping.deferred)
-        {
-            continue; // PROT_NONE owns backing without a PTE.
-        }
-        auto& directory_entry = value.directory->entries[(mapping.virtual_address >> 21) & 511];
+        auto& directory_entry = value.directory->entries[index];
         if ((directory_entry & present) == 0)
         {
             auto table = allocate_table();
             if (!table)
             {
-                return fail(table.status());
+                return table.status();
             }
             directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
-            value.tables.add((mapping.virtual_address >> 21) & 511);
+            value.tables.add(index);
         }
-        if (!mapping.flags)
-        {
-            continue; // A reservation needs its table before first touch.
-        }
-        reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
-            leaf_entry(mapping);
+        return &reinterpret_cast<Table*>(directory_entry & address_mask)->entries[0];
+    };
+    if (auto status = build_leaves<false>(mappings, open, leaf_entry); !status)
+    {
+        return fail(status);
     }
     entry.value()->root = reinterpret_cast<uptr>(value.pdpt);
     return spaces.handle(*entry.value());
@@ -628,12 +616,21 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         {
             value.directory->entries[index] = reinterpret_cast<uptr>(table) | present | writable | user;
             value.tables.add(index);
+            cursor.installed();
         }
 
-        u64& leaf(uptr address)
+        LeafCursor<u64, 512> cursor{};
+
+        u64* leaf(uptr address)
         {
-            const auto directory_entry = value.directory->entries[(address >> 21) & 511];
-            return reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(address >> 12) & 511];
+            return cursor.get(
+                address,
+                [&](uptr base) -> u64*
+                {
+                    const auto entry = value.directory->entries[(base >> 21) & 511];
+                    return (entry & present) ? reinterpret_cast<Table*>(entry & address_mask)->entries : nullptr;
+                }
+            );
         }
 
         Status prepare(const PageMapping& page, bool described)
@@ -647,23 +644,24 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
                 return {}; // PROT_NONE owns backing without a PTE.
             }
             const usize index = (page.virtual_address >> 21) & 511;
-            if ((value.directory->entries[index] & present) == 0)
+            auto* entry = leaf(page.virtual_address);
+            if (!entry)
             {
                 return staged.stage(index, allocate_table);
             }
-            return !described && (leaf(page.virtual_address) & present)
+            return !described && (*entry & present)
                        ? Status::already_exists("user page has a translation no record describes")
                        : Status{};
         }
 
         void write(const PageMapping& page)
         {
-            leaf(page.virtual_address) = leaf_entry(page);
+            *leaf(page.virtual_address) = leaf_entry(page);
         }
 
         void clear(uptr address)
         {
-            leaf(address) = 0;
+            *leaf(address) = 0;
         }
 
         void settle()

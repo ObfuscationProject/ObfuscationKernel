@@ -15,15 +15,28 @@ public:
         cached_ = {};
     }
 
+    void changed(execution::AddressSpace space) noexcept
+    {
+        if (matches(space))
+        {
+            changed();
+        }
+    }
+
     [[nodiscard]] bool select(execution::AddressSpace space) noexcept
     {
-        const bool flush = !cached_.root || cached_.root != space.root || cached_.slot != space.slot
-                           || cached_.generation != space.generation;
+        const bool flush = !matches(space);
         cached_ = space;
         return flush;
     }
 
 private:
+    bool matches(execution::AddressSpace space) const noexcept
+    {
+        return cached_.root && cached_.root == space.root && cached_.slot == space.slot
+               && cached_.generation == space.generation;
+    }
+
     execution::AddressSpace cached_{};
 };
 } // namespace ok::arch::detail

@@ -5239,28 +5239,26 @@ user_entry:
                 emit_line("OK_NATIVE scope=hardware timer=preempted\n");
             }
         }
-        else if (
-            const auto module_fault =
-                trap.value().kind == hw::TrapKind::page_fault
-                    ? resolve_file_fault(process->resources(), trap.value().fault_address, translations)
-                    : ModuleFaultResult::none;
-            module_fault != ModuleFaultResult::none
-        )
+        else if (trap.value().kind == hw::TrapKind::page_fault)
         {
-            // A file mapping supplied the page or refused the access.
-            if (module_fault != ModuleFaultResult::resolved)
+            ModuleFaultResult file{};
+            if (resolve_user_fault(process->resources(), trap.value(), translations, &file))
+            {
+                smp::count_syscall_family(smp::KernelFamily::cow_fault, !lock.held(), false, false);
+            }
+            else if (file != ModuleFaultResult::resolved)
             {
                 lock.take();
-                finish_file_fault(kernel, *process, chosen.pid, module_fault);
+                if (file == ModuleFaultResult::none)
+                {
+                    emit("OK_NATIVE scope=hardware fault=contained\n");
+                    finish(kernel, chosen.pid, 0, 11);
+                }
+                else
+                {
+                    finish_file_fault(kernel, *process, chosen.pid, file);
+                }
             }
-        }
-        else if (
-            trap.value().kind == hw::TrapKind::page_fault
-            && resolve_user_fault(process->resources(), trap.value(), translations)
-        )
-        {
-            // A copy-on-write fault, resolved under mm without the kernel lock.
-            smp::count_syscall_family(smp::KernelFamily::cow_fault, !lock.held(), false, false);
         }
         else
         {

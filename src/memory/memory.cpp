@@ -469,9 +469,8 @@ Status FrameAllocator::cancel(usize count)
     return {};
 }
 
-Result<PhysicalFrame> FrameAllocator::commit()
+Result<PhysicalFrame> FrameAllocator::commit_locked()
 {
-    const Guard guard(lock_);
     if (!promised_)
     {
         return Status::fault("missing physical frame promise");
@@ -639,6 +638,11 @@ Result<PhysicalFrame> FrameAllocator::contiguous_locked(
 Status FrameAllocator::release_contiguous(PhysicalFrame first, usize count, ChargeAccount& account)
 {
     const Guard guard(lock_);
+    return release_contiguous_locked(first, count, account);
+}
+
+Status FrameAllocator::release_contiguous_locked(PhysicalFrame first, usize count, ChargeAccount& account)
+{
     if (count == 0 || !exact(first) || count > frame_count_ - first.index)
     {
         return Status::invalid_argument("contiguous frame run handle is invalid or stale");

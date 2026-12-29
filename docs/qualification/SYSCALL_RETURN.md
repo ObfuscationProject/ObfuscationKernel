@@ -144,8 +144,10 @@ invocation, including a refused re-entry, spills a live bank before capture.
 
 SMP tag lookup probes the last slot first with full space-ID and generation
 checks. Rollover and shootdown are unchanged. The single-context backends
-compare root, slot and generation and revoke the match on remap, directory
-change, device insertion or invalidation and destruction. A switch to another
+compare root, slot and generation. A translation change or destruction
+revokes the matching context. Edits confined to absent reservations leave
+it valid. Device insertion or invalidation can evict a different space's
+page and still revokes the cached match. A switch to another
 space discards the previous match. Executable synchronization remains,
 including the MIPS executable-page walk. The TLB model checks selection and
 invalidation decisions. The FP model counts transfers at the C++ boundary.

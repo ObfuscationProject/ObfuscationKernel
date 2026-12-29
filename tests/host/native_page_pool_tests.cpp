@@ -539,7 +539,44 @@ void promised_frames_survive_pressure()
     const memory::MemoryRegion region{0x100000, 1024 * 4096, memory::RegionType::usable};
     CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
     CHECK(pool.activate(frames, NativePagePool::Source::qualified_firmware, 256, 768, true));
+    std::array<memory::PhysicalFrame, 16> window;
+    CHECK(pool.reserve_user(16));
+#if defined(OK_HOSTED_LOCK_MODEL) && defined(OK_LOCK_DEBUG)
+    const smp::ScopedHostedCpu cpu(0);
+    const auto holds = []
+    {
+        return std::pair{
+            smp::lock_stat_total(smp::LockStat::frame, false),
+            smp::lock_stat_total(smp::LockStat::page_pool, false)
+        };
+    };
+    const auto before = holds();
+#endif
+    auto committed_window = pool.commit_user(window, true);
+    CHECK(committed_window && committed_window.value() == window.size());
+#if defined(OK_HOSTED_LOCK_MODEL) && defined(OK_LOCK_DEBUG)
+    const auto after = holds();
+    CHECK(after.first == before.first + 1 && after.second == before.second + 1);
+#endif
+    CHECK(!pool.reserved_count() && pool.user_count() == 16 && frames.used_frames() == 16);
+    for (const auto& token : window)
+    {
+        CHECK(pool.is_shared(token.address) && pool.reference_count(token.address) == 1);
+    }
+    usize consumed{};
+#if defined(OK_HOSTED_LOCK_MODEL) && defined(OK_LOCK_DEBUG)
+    const auto releasing = holds();
+#endif
+    CHECK(pool.release_unmapped(window, consumed) && consumed == 16);
+#if defined(OK_HOSTED_LOCK_MODEL) && defined(OK_LOCK_DEBUG)
+    const auto released = holds();
+    CHECK(released.first == releasing.first + 1 && released.second == releasing.second + 1);
+#endif
+    CHECK(!pool.charged() && !frames.used_frames());
     CHECK(pool.reserve_user(768));
+    auto limited = pool.commit_user(window, false);
+    CHECK(limited && limited.value() == 1 && !pool.is_shared(window[0].address));
+    CHECK(pool.reserved_count() == 767 && pool.undo_commit(window[0]));
     CHECK(!frames.initialize({&region, 1}, 4096, metadata.bytes));
     std::array<uptr, 256> objects{};
     for (auto& address : objects)

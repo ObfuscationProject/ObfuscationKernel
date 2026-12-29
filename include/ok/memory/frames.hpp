@@ -208,7 +208,8 @@ private:
     friend class user::native::NativePagePool;
     Status promise(usize count);
     Status cancel(usize count);
-    Result<PhysicalFrame> commit();
+    Result<PhysicalFrame> commit_locked();
+    Status release_contiguous_locked(PhysicalFrame first, usize count, ChargeAccount& account);
     Status restore(PhysicalFrame frame);
 
     using Lock = smp::FineLock<smp::LockRank::frame>;

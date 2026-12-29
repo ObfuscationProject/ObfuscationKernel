@@ -78,21 +78,29 @@ as a new charge. Shared anonymous backing is materialized at fork.
 Anonymous mremap growth reserves its tail. MADV_DONTNEED returns private
 anonymous contents to demand-zero state and skips an already cold range.
 
-A touch commits the requested page first. Up to seven following anonymous
-pages of equal mode can join the same table update. On allocation pressure
-the optional batch can shrink to the requested page. A read-only linked
+A native first touch or withheld write classifies the record under one mm
+hold. A missing record or a revoked page can need a module or file provider.
+The runtime drops mm and revalidates under the provider's lock order.
+Up to 15 following anonymous reservations of equal mode can join the
+requested page. The pool uses a single page when unpromised RAM or user
+quota headroom is smaller than the proposed window. Contiguous physical
+runs are cleared once, before the table update. A read-only linked
 archive fault maps up to 16 consecutive pages within the area, with the
 same mode and contiguous file bytes. Up to eight preceding hits may join.
 Only a miss permits copying up to three following pages. Mixed batches
 cancel the redundant reservations for hits after publication and publish
-new weak cache entries only once the table update succeeds.
+new weak cache entries only once the table update succeeds. A warm window
+retains one generation-checked prefix under the cache and pool locks.
+See [fault work counts](astra-faultcost.md) for the pressure cases.
 
 Exec prepares the program and interpreter entry pages and the initialized
 bytes of their admitted TLS templates before table creation. The initial
 stack covers the argument record, auxiliary data and at least 2 KiB of
 working space. Other stack pages and whole BSS pages use demand zero.
 File-backed bytes of writable segments and mutable files keep their
-private snapshots. Partial pages have zero padding. Private anonymous
+private snapshots. A staged file snapshot skips the preliminary clear for
+file bytes and zeroes EOF padding. A private shared-file snapshot reads
+directly into the unpublished destination. Private anonymous
 protection changes of up to 48 pages can use an in-place undo log, including
 a thread stack next to a guard region.
 
@@ -151,8 +159,11 @@ its storage for small edits. Changes of length shift the trailing records.
 A growing directory, a moving mremap and multi-owner revocation can still
 require a full candidate. A metadata clone validates resident frame
 generations in batches of up to 64 and checks that reservations carry
-empty tokens. It acquires no extra references. Areas outside the edited
-range are taken over by `updated_memory_map`.
+empty tokens. It acquires no extra references. A small anonymous edit,
+a small private protection change, a one-page replacement or a native
+unmap prepares up to three coalesced areas at the two boundaries.
+Capacity is checked before table publication. Only a change in area count
+shifts the suffix. Complex replacements still use `updated_memory_map`.
 
 Unmap validates the removed slice before the table update. After the drain,
 it releases ordinary frame references in runs of up to 64. The same path

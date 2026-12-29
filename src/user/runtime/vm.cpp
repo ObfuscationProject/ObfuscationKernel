@@ -103,6 +103,10 @@ void publish_quarantine(QuarantinedSpace& saved, const hw::AddressSpace& space, 
 QuarantinedSpace* claim_quarantine(const hw::AddressSpace& space, bool retired_only)
 {
     const RetireGuard guard(mm_retire_lock);
+    if (!quarantine_live.load(std::memory_order_relaxed))
+    {
+        return nullptr;
+    }
     for (auto& saved : quarantined_spaces)
     {
         if (saved.used && !saved.busy && (!retired_only || saved.table_retired)
@@ -468,6 +472,15 @@ Status copy_withheld_batch(sched::ProcessResources& resources, usize first, usiz
     auto& pages = resources.native_pages;
     std::array<Mapping, fault_batch> saved;
     std::array<memory::PhysicalFrame, fault_batch> old, frames;
+    std::array<u8, fault_batch> exclusive;
+    if (!pages.exact_frames() || !count || count > fault_batch || first >= pages.size() || count > pages.size() - first)
+    {
+        return Status::fault("invalid withheld range");
+    }
+    if (auto status = page_pool.inspect_private({pages.frame(first), count}, exclusive); !status)
+    {
+        return status;
+    }
     usize prepared = 0;
     const auto rollback = [&](Status status)
     {
@@ -488,14 +501,14 @@ Status copy_withheld_batch(sched::ProcessResources& resources, usize first, usiz
     {
         const usize index = first + prepared;
         auto& page = pages[index];
-        const auto* token = owned_frame(pages, page);
-        if (!token)
+        const auto* token = pages.frame(index);
+        if (token->address != page.physical_address)
         {
             return rollback(Status::fault("withheld range lost its frame"));
         }
         saved[prepared] = page;
         frames[prepared] = old[prepared] = *token;
-        if (page.image || !exclusive_frame(page_pool, token->address))
+        if (page.image || !exclusive[prepared])
         {
             auto frame = page_pool.allocate_frame();
             if (!frame)
@@ -505,10 +518,7 @@ Status copy_withheld_batch(sched::ProcessResources& resources, usize first, usiz
             frames[prepared] = frame.value();
             auto* destination = reinterpret_cast<uptr*>(frame.value().address);
             const auto* source = reinterpret_cast<const uptr*>(token->address);
-            for (usize i = 0; i < hw::page_size / sizeof(uptr); ++i)
-            {
-                destination[i] = source[i];
-            }
+            bulk::copy(destination, source, hw::page_size);
             page.physical_address = frame.value().address;
             page.image = nullptr;
         }
@@ -525,20 +535,29 @@ Status copy_withheld_batch(sched::ProcessResources& resources, usize first, usiz
         return rollback(status);
     }
     Status result{};
+    usize release = 0;
     for (usize i = 0; i < count; ++i)
     {
         const bool copied = old[i].address != frames[i].address;
         if (copied)
         {
-            if (auto released = page_pool.release_reference(old[i]); !released)
-            {
-                result = released;
-            }
+            old[release++] = old[i];
         }
         CopyOnWriteStats::bump(copied ? copy_on_write_stats.copied : copy_on_write_stats.reused);
         if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)
         {
             smp::detail::owner_add(copied ? smp::evidence_cpus[cpu].cow_copied : smp::evidence_cpus[cpu].cow_reused);
+        }
+    }
+    for (usize i = 0; i < release;)
+    {
+        usize consumed{};
+        auto status = page_pool.release_unmapped({old.data() + i, release - i}, consumed);
+        i += consumed;
+        if (!status || i < release)
+        {
+            result = status ? Status::fault("file alias in private range") : status;
+            ++i;
         }
     }
     return result;
@@ -553,7 +572,8 @@ Result<usize> resolve_withheld(
     sched::ProcessResources& resources,
     const hw::AddressSpace& space,
     uptr address,
-    usize size
+    usize size,
+    usize known = Pages::capacity
 )
 {
     usize resolved{};
@@ -576,12 +596,23 @@ Result<usize> resolve_withheld(
     const uptr first = address & ~(hw::page_size - 1);
     const uptr limit = address + size;
     uptr end = first;
-    while (end < limit && hw::user_range(space, end, 1))
+    // The common case is a complete, short write. Long requests still
+    // stop at the first inaccessible page.
+    if (limit - first <= fault_batch * hw::page_size && hw::user_range(space, first, limit - first))
     {
-        end += hw::page_size;
+        end = limit;
+    }
+    else
+    {
+        while (end < limit && hw::user_range(space, end, 1))
+        {
+            end += hw::page_size;
+        }
     }
     auto& pages = resources.native_pages;
-    for (usize index = record_at(pages, first); index < pages.size() && pages[index].virtual_address < end; ++index)
+    for (usize index = known == Pages::capacity ? record_at(pages, first) : known;
+         index < pages.size() && pages[index].virtual_address < end;
+         ++index)
     {
         const auto& page = pages[index];
         if (!page.copy_on_write)
@@ -642,7 +673,7 @@ auto retry_after_reclaim(sched::ProcessResources& caller, auto attempt)
     return result;
 }
 
-Result<bool> fault_once(sched::ProcessResources& caller, const hw::Trap& trap, u32 translations)
+Result<bool> fault_once(sched::ProcessResources& caller, const hw::Trap& trap, u32 translations, bool* file)
 {
     auto& resources = caller.vm();
     if (!smp::check_class_wait(__func__))
@@ -654,33 +685,52 @@ Result<bool> fault_once(sched::ProcessResources& caller, const hw::Trap& trap, u
     {
         return false;
     }
-    const hw::AddressSpace space = resources.native_space;
-    if (auto grown = grow_stack(resources, trap.fault_address); !grown || grown.value())
+#ifdef OK_PROCESS_COST_MODEL
+    ++process_cost.fault_holds;
+#endif
+    const auto space = resources.native_space;
+    const auto& pages = resources.native_pages;
+    const uptr address = trap.fault_address & ~uptr{hw::page_size - 1};
+    const auto index = record_at(pages, address);
+    const auto* page = index < pages.size() && pages[index].virtual_address == address ? &pages[index] : nullptr;
+    // Module areas never overlap native records. Revocation needs the provider
+    // gate before mm, so drop mm and revalidate there.
+    if (file && (!page || (page->shm & shm_revoked)))
     {
-        if (!grown && grown.status().code() != StatusCode::no_memory)
-        {
-            runtime_failure = grown.status();
-        }
-        return grown ? Result<bool>{true} : Result<bool>{grown.status()};
+        *file = true;
+        return false;
     }
-    auto populated = populate_access(resources, trap.fault_address, 1, false, true);
-    if (!populated || populated.value())
+    if (!page)
     {
+        if (auto grown = grow_stack(resources, trap.fault_address); !grown || grown.value())
+        {
+            if (!grown && grown.status().code() != StatusCode::no_memory)
+            {
+                runtime_failure = grown.status();
+            }
+            return grown ? Result<bool>{true} : Result<bool>{grown.status()};
+        }
+    }
+    else if (page->deferred && (intended_access(*page) & hw::page_read))
+    {
+        auto populated = populate_batch(resources, index, pages.size());
         return populated ? Result<bool>{true} : Result<bool>{populated.status()};
     }
-    // A write to a withheld page: copy it or regain write access.
-    auto resolved = resolve_withheld(resources, space, trap.fault_address, 1);
-    if (!resolved)
+    else if (page->copy_on_write)
     {
-        if (resolved.status().code() != StatusCode::no_memory)
+        auto resolved = resolve_withheld(resources, space, trap.fault_address, 1, index);
+        if (!resolved)
         {
-            runtime_failure = resolved.status();
+            if (resolved.status().code() != StatusCode::no_memory)
+            {
+                runtime_failure = resolved.status();
+            }
+            return resolved.status();
         }
-        return resolved.status();
-    }
-    if (resolved.value())
-    {
-        return true;
+        if (resolved.value())
+        {
+            return true;
+        }
     }
     // Another CPU changed a translation in place since this entry began: the
     // fault may have met the page unmapped while its new frame was installed,
@@ -698,16 +748,30 @@ Result<bool> fault_once(sched::ProcessResources& caller, const hw::Trap& trap, u
     // A shrink on another CPU revoked the page after resolve_shm_fault() had
     // passed it on. The repeated access faults there again, which restores the
     // page (the shrink failed, or the file grew back) or ends in SIGBUS.
-    const auto& pages = resources.native_pages;
-    const uptr address = trap.fault_address & ~(hw::page_size - 1);
-    const auto index = record_at(pages, address);
-    return index < pages.size() && pages[index].virtual_address == address && (pages[index].shm & shm_revoked);
+    return page && (page->shm & shm_revoked);
 }
 } // namespace
 
-bool resolve_user_fault(sched::ProcessResources& caller, const hw::Trap& trap, u32 translations)
+bool resolve_user_fault(
+    sched::ProcessResources& caller,
+    const hw::Trap& trap,
+    u32 translations,
+    ModuleFaultResult* file
+)
 {
-    auto result = retry_after_reclaim(caller, [&] { return fault_once(caller, trap, translations); });
+    bool slow = false;
+    auto result =
+        retry_after_reclaim(caller, [&] { return fault_once(caller, trap, translations, file ? &slow : nullptr); });
+    if (slow)
+    {
+        *file = resolve_file_fault(caller, trap.fault_address, translations);
+        if (*file == ModuleFaultResult::none)
+        {
+            result = retry_after_reclaim(caller, [&] { return fault_once(caller, trap, translations, nullptr); });
+            return result && result.value();
+        }
+        return false;
+    }
     return result && result.value();
 }
 
@@ -833,6 +897,9 @@ namespace
 // Records are in ascending address order: the first one at or above `address`.
 usize record_at(const Pages& pages, uptr address)
 {
+#ifdef OK_PROCESS_COST_MODEL
+    ++process_cost.lookups;
+#endif
     usize low = 0, high = pages.size();
     while (low < high)
     {
@@ -1655,7 +1722,7 @@ uptr mapped_until(const Pages& pages, uptr address, usize size)
 uptr first_fit(const sched::ProcessResources& resources, usize size)
 {
     uptr address = hw::user_begin + 16 * 1024 * 1024;
-    usize index = 0;
+    usize index = resources.memory.first_ending_after(address);
     while (valid_native_range(address, size))
     {
         // The areas ascend and cover every record, so a large one is one step.
@@ -1716,10 +1783,12 @@ static Status updated_memory_map(
     const Pages& pages,
     uptr begin,
     uptr end,
-    sched::MemoryMap& map,
-    usize uniform = 0
+    sched::MemoryMap& map
 )
 {
+#ifdef OK_PROCESS_COST_MODEL
+    ++process_cost.map_rebuilds;
+#endif
     memory::VmArea last{};
     auto flush = [&]
     {
@@ -1751,16 +1820,7 @@ static Status updated_memory_map(
             break;
         }
     }
-    if (uniform)
-    {
-        if (auto status = add(begin, end, uniform); !status)
-        {
-            return status;
-        }
-    }
-    for (usize record = record_at(pages, begin);
-         !uniform && record < pages.size() && pages[record].virtual_address < end;
-         ++record)
+    for (usize record = record_at(pages, begin); record < pages.size() && pages[record].virtual_address < end; ++record)
     {
         const auto& page = pages[record];
         if (auto status =
@@ -1927,7 +1987,35 @@ public:
             {
                 // Private file pages wholly beyond EOF stay inaccessible.
                 const bool beyond_eof = source && mapping_offset >= file_size - offset;
-                status = allocate(pages_, mapping_offset, beyond_eof ? u8{0} : flags, shared);
+                std::span<std::byte> bytes;
+                const bool snapshot = !shared && !beyond_eof && (source || shared_file);
+                status =
+                    allocate(pages_, mapping_offset, beyond_eof ? u8{0} : flags, shared, snapshot ? &bytes : nullptr);
+                if (status && snapshot)
+                {
+                    // Only a complete snapshot is published. Zero just its EOF padding.
+                    usize filled{};
+                    if (shared_file)
+                    {
+                        auto read = shared_files.read(shared_file, offset + mapping_offset, bytes);
+                        if (!read)
+                        {
+                            return read.status();
+                        }
+                        filled = read.value();
+                    }
+                    else
+                    {
+                        filled = file_size - offset - mapping_offset;
+                    }
+                    if (filled < bytes.size())
+                    {
+                        bulk::fill(bytes.data() + filled, 0, bytes.size() - filled);
+#ifdef OK_PROCESS_COST_MODEL
+                        process_cost.zero_bytes += bytes.size() - filled;
+#endif
+                    }
+                }
                 if (status && !source && !shared_file && !shared)
                 {
                     pages_[pages_.size() - 1].private_anonymous = true;
@@ -1938,28 +2026,7 @@ public:
                 return status;
             }
         }
-        if (shared_file && !shared)
-        {
-            std::array<std::byte, hw::page_size> page{};
-            for (usize mapping_offset = 0; mapping_offset < size; mapping_offset += hw::page_size)
-            {
-                smp::rcu_checkpoint();
-                auto read = shared_files.read(shared_file, offset + mapping_offset, page);
-                if (!read)
-                {
-                    return read.status();
-                }
-                if (read.value())
-                {
-                    if (auto status = store(pages_, mapping_offset, page.data(), read.value()); !status)
-                    {
-                        return status;
-                    }
-                }
-            }
-            return {};
-        }
-        if (!source)
+        if (shared_file || !source)
         {
             return {};
         }
@@ -2188,6 +2255,22 @@ Status edit_range(
     }
     if (auto status = saved.append(live, first, first + removed); !status)
     {
+        return status;
+    }
+    if (!over_modules && (replacement.empty() || (replacement.size() == 1 && end - begin == hw::page_size)))
+    {
+        const auto permissions = replacement.empty() ? 0 : area_permissions(replacement, replacement[0]);
+        auto status = resources.memory.edit_native(
+            page_pool,
+            begin,
+            end,
+            permissions,
+            [&] { return live.splice(resources.native_space, first, removed, replacement, saved); }
+        );
+        if (status)
+        {
+            resources.mm.translations_changed();
+        }
         return status;
     }
     sched::MemoryMap memory{&page_pool};
@@ -2744,26 +2827,23 @@ ModuleFaultResult resolve_shm_fault(sched::ProcessResources& caller, uptr addres
     using Fault = ModuleFaultResult;
     address &= ~(hw::page_size - 1);
     bool disk_fault{};
-    const auto revoked = [&]
-    {
-        const auto& pages = resources.native_pages;
-        const auto index = record_at(pages, address);
-        return index < pages.size() && pages[index].virtual_address == address && (pages[index].shm & shm_revoked);
-    };
+    auto& pages = resources.native_pages;
     {
         const sched::AddressSpaceGate::Hold hold(resources.mm);
-        if (!revoked())
+        const auto index = record_at(pages, address);
+        if (index == pages.size() || pages[index].virtual_address != address)
         {
-            const auto& pages = resources.native_pages;
-            const auto index = record_at(pages, address);
-            if (index < pages.size() && pages[index].virtual_address == address
-                && (pages[index].deferred & hw::page_execute))
+            return Fault::none;
+        }
+        if (!(pages[index].shm & shm_revoked))
+        {
+            if (pages[index].deferred & hw::page_execute)
             {
                 return populate_batch(resources, index, pages.size()) ? Fault::resolved : Fault::segmentation;
             }
             return Fault::none;
         }
-        disk_fault = ordinary(resources.native_pages[record_at(resources.native_pages, address)]);
+        disk_fault = ordinary(pages[index]);
     }
     const fs::mapped::Hold disk_hold(disk_fault);
     const ShmGate::Guard mappings(shm_gate);
@@ -2772,17 +2852,34 @@ ModuleFaultResult resolve_shm_fault(sched::ProcessResources& caller, uptr addres
         return Fault::bus_error;
     }
     const sched::AddressSpaceGate::Hold hold(resources.mm);
-    if (!revoked())
+    const auto index = record_at(pages, address);
+    if (index == pages.size() || pages[index].virtual_address != address || !(pages[index].shm & shm_revoked))
     {
         return Fault::resolved;
     }
-    const auto index = record_at(resources.native_pages, address);
-    const auto page = resources.native_pages[index];
+    const auto page = pages[index];
     const auto access = static_cast<u8>(page.shm & shm_access);
     if (!access)
     {
         return Fault::segmentation;
     }
+    // Revocation kept the intended area and token. Only the leaf changes.
+    const auto restore = [&](bool exclusive)
+    {
+        if (!owned_frame(pages, pages[index]))
+        {
+            return Fault::bus_error;
+        }
+        auto& copy = pages[index];
+        copy.shm &= ~(shm_revoked | shm_pending | shm_access);
+        settle_access(copy, access, exclusive);
+        if (!pages.publish_slice(resources.native_space, index, {&page, 1}, {}))
+        {
+            return Fault::bus_error;
+        }
+        resources.mm.translations_changed();
+        return Fault::resolved;
+    };
     if (ordinary(page))
     {
         if (!disk_fault)
@@ -2794,16 +2891,7 @@ ModuleFaultResult resolve_shm_fault(sched::ProcessResources& caller, uptr addres
         {
             return Fault::bus_error;
         }
-        auto restored = Pages::clone(resources.native_pages, page_pool);
-        if (!restored)
-        {
-            return Fault::bus_error;
-        }
-        auto& copy = restored.value()[index];
-        copy.shm &= ~(shm_revoked | shm_access);
-        settle_access(copy, access, false);
-        return replace_native_pages(resources, restored.value(), address, address + hw::page_size) ? Fault::resolved
-                                                                                                   : Fault::bus_error;
+        return restore(false);
     }
     const auto handle = shared_files.mapped_file(page.shm_slot);
     auto info = shared_files.info(handle);
@@ -2813,16 +2901,7 @@ ModuleFaultResult resolve_shm_fault(sched::ProcessResources& caller, uptr addres
     }
     if (page.shm & shm_pending)
     {
-        auto restored = Pages::clone(resources.native_pages, page_pool);
-        if (!restored)
-        {
-            return Fault::bus_error;
-        }
-        auto& copy = restored.value()[index];
-        copy.shm &= ~(shm_revoked | shm_pending | shm_access);
-        settle_access(copy, access, exclusive_frame(page_pool, copy.physical_address));
-        return replace_native_pages(resources, restored.value(), address, address + hw::page_size) ? Fault::resolved
-                                                                                                   : Fault::bus_error;
+        return restore(exclusive_frame(page_pool, page.physical_address));
     }
     // The file grew back. Take the new frame or a new private snapshot.
     const usize offset = static_cast<usize>(page.shm_page) * hw::page_size;
@@ -2850,15 +2929,10 @@ Status edit_reservations(sched::ProcessResources& resources, usize first, uptr a
     const usize count = size / hw::page_size;
     std::array<Mapping, small_reservation> records;
     auto slice = std::span{records}.first(count);
-    sched::MemoryMap memory{&page_pool};
     const auto permissions = mode
                                  ? memory::page_user | (mode & 7)
                                        | ((mode & Mapping::demand_shared) ? static_cast<usize>(memory::page_shared) : 0)
                                  : 0;
-    if (auto status = updated_memory_map(resources.memory, {}, address, address + size, memory, permissions); !status)
-    {
-        return status;
-    }
     if (mode)
     {
         if (auto status = page_pool.reserve_user(count); !status)
@@ -2881,8 +2955,17 @@ Status edit_reservations(sched::ProcessResources& resources, usize first, uptr a
             records[i] = pages[first + i];
         }
     }
-    const auto status = mode ? pages.splice_reservations(resources.native_space, first, {}, slice)
-                             : pages.splice_reservations(resources.native_space, first, slice, {});
+    const auto status = resources.memory.edit_native(
+        page_pool,
+        address,
+        address + size,
+        permissions,
+        [&]
+        {
+            return mode ? pages.splice_reservations(resources.native_space, first, {}, slice)
+                        : pages.splice_reservations(resources.native_space, first, slice, {});
+        }
+    );
     if (mode ? !status : status.ok())
     {
         if (auto cancelled = page_pool.cancel_user(count); !cancelled)
@@ -2892,7 +2975,6 @@ Status edit_reservations(sched::ProcessResources& resources, usize first, uptr a
     }
     if (status)
     {
-        resources.memory = std::move(memory);
         resources.mm.translations_changed();
     }
     return status;
@@ -3276,43 +3358,34 @@ Status protect_private(sched::ProcessResources& resources, usize first, usize co
         }
     }
     const uptr address = pages[first].virtual_address;
-    for (usize i = 0; i < count; ++i)
-    {
-        auto& page = pages[first + i];
-        saved[i] = page;
-        if (page.deferred)
+    auto status = resources.memory.edit_native(
+        page_pool,
+        address,
+        address + count * hw::page_size,
+        memory::page_user | flags,
+        [&]
         {
-            page.deferred = (page.deferred & ~7) | flags;
+            for (usize i = 0; i < count; ++i)
+            {
+                auto& page = pages[first + i];
+                saved[i] = page;
+                if (page.deferred)
+                {
+                    page.deferred = (page.deferred & ~7) | flags;
+                }
+                else
+                {
+                    settle_access(page, flags, exclusive[i]);
+                }
+            }
+            return pages.publish_slice(resources.native_space, first, std::span{saved}.first(count), {});
         }
-        else
-        {
-            settle_access(page, flags, exclusive[i]);
-        }
-    }
-    sched::MemoryMap memory{&page_pool};
-    if (auto status = updated_memory_map(
-            resources.memory,
-            pages,
-            address,
-            address + count * hw::page_size,
-            memory,
-            memory::page_user | flags
-        );
-        !status)
+    );
+    if (status)
     {
-        for (usize i = 0; i < count; ++i)
-        {
-            pages[first + i] = saved[i];
-        }
-        return status;
+        resources.mm.translations_changed();
     }
-    if (auto status = pages.publish_slice(resources.native_space, first, std::span{saved}.first(count), {}); !status)
-    {
-        return status;
-    }
-    resources.memory = std::move(memory);
-    resources.mm.translations_changed();
-    return {};
+    return status;
 }
 
 // Gives the records [first, last), which are those of [address, address +

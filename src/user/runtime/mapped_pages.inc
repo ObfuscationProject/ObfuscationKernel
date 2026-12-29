@@ -34,7 +34,7 @@ struct File
 struct Owner
 {
     sched::ProcessResources* process{};
-    u16 count{};
+    u16 count{}, next{};
 };
 
 struct Alias
@@ -42,7 +42,7 @@ struct Alias
     Owner* owner{};
     uptr address{};
     Page* page{};
-    u16 next{};
+    u16 next{}, previous{}, free_next{};
 };
 
 // Frame storage is charged separately, against the native user quota.
@@ -51,6 +51,15 @@ constinit std::array<Page, 1024> frames{};
 constexpr usize aliases_per_process = 1024;
 constinit std::array<Owner, sched::max_processes> owners{};
 constinit std::array<Alias, 4097> aliases{}; // Zero ends a list.
+constinit std::array<u16, 256> owner_heads{};
+constinit u16 used_owners{}, free_owner{}, used_aliases{}, free_alias{};
+
+u16& owner_head(const sched::ProcessResources* process)
+{
+    const auto key = reinterpret_cast<uptr>(process);
+    return owner_heads[((key >> 6) ^ (key >> 14)) % owner_heads.size()];
+}
+
 constinit smp::FineLock<smp::LockRank::page_cache> lock{};
 using Guard = decltype(lock)::Guard;
 constinit std::atomic<bool> pending{};
@@ -102,36 +111,37 @@ std::byte* bytes(Page& page)
 Result<u16> attach(Page& page, sched::ProcessResources& owner, uptr address)
 {
     const Guard guard(lock);
-    Owner* account{};
-    for (auto& entry : owners)
+    auto& head = owner_head(&owner);
+    u16 id = head;
+    while (id && owners[id - 1].process != &owner)
     {
-        if (entry.process == &owner)
-        {
-            account = &entry;
-            break;
-        }
-        if (!entry.process)
-        {
-            account = &entry;
-        }
+        id = owners[id - 1].next;
     }
-    if (!account || account->count >= aliases_per_process)
+    if ((id && owners[id - 1].count >= aliases_per_process) || (!id && !free_owner && used_owners == owners.size()))
     {
         return Status::no_memory("process file mapping alias limit reached");
     }
-    for (u16 i = 1; i < aliases.size(); ++i)
+    if (!free_alias && used_aliases == aliases.size() - 1)
     {
-        if (!aliases[i].owner)
-        {
-            account->process = &owner;
-            ++account->count;
-            ++page.file->aliases;
-            aliases[i] = {account, address, &page, page.aliases};
-            page.aliases = i;
-            return i;
-        }
+        return Status::no_memory("file mapping alias table full");
     }
-    return Status::no_memory("file mapping alias table full");
+    if (!id)
+    {
+        id = free_owner ? std::exchange(free_owner, owners[free_owner - 1].next) : ++used_owners;
+        owners[id - 1] = {&owner, 0, head};
+        head = id;
+    }
+    auto& account = owners[id - 1];
+    const auto slot = free_alias ? std::exchange(free_alias, aliases[free_alias].free_next) : ++used_aliases;
+    ++account.count;
+    ++page.file->aliases;
+    aliases[slot] = {&account, address, &page, page.aliases};
+    if (page.aliases)
+    {
+        aliases[page.aliases].previous = slot;
+    }
+    page.aliases = slot;
+    return slot;
 }
 
 Status inherit(sched::ProcessResources& child, const hw::PageMapping& page, memory::PhysicalFrame frame)
@@ -163,23 +173,38 @@ void detach(u16 slot)
     const Guard guard(lock);
     auto& alias = aliases[slot];
     auto& page = *alias.page;
-    auto* link = &page.aliases;
-    while (*link && *link != slot)
-    {
-        link = &aliases[*link].next;
-    }
-    if (!*link)
+    auto& link = alias.previous ? aliases[alias.previous].next : page.aliases;
+    if (link != slot)
     {
         runtime_failure = Status::fault("lost file mapping alias");
         return;
     }
-    *link = alias.next;
-    // A walk may already have taken this link. Keep next until slot reuse.
+    link = alias.next;
+    if (alias.next)
+    {
+        aliases[alias.next].previous = alias.previous;
+    }
     if (!--alias.owner->count)
     {
-        alias.owner->process = nullptr;
+        const auto id = static_cast<u16>(alias.owner - owners.data() + 1);
+        auto* owner_link = &owner_head(alias.owner->process);
+        while (*owner_link && *owner_link != id)
+        {
+            owner_link = &owners[*owner_link - 1].next;
+        }
+        if (!*owner_link)
+        {
+            runtime_failure = Status::fault("lost file mapping owner");
+            return;
+        }
+        *owner_link = alias.owner->next;
+        *alias.owner = {nullptr, 0, free_owner};
+        free_owner = id;
     }
+    // A concurrent walk may already have taken this link. Preserve next until reuse.
     alias.owner = nullptr;
+    alias.free_next = free_alias;
+    free_alias = slot;
     --page.file->aliases;
     page.file->through = nullptr;
     page.file->pending = true;

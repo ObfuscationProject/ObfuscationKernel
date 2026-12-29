@@ -5,8 +5,12 @@
 // tables: random directory pairs must end as a fresh build would, touch only
 // what differs, and never let an address reach two frames.
 #include "../../src/arch/installed_leaves.hpp"
+static unsigned table_visits;
+#define OK_TABLE_VISIT() ++table_visits
 #include "ok/arch/execution_spaces.hpp"
+#undef OK_TABLE_VISIT
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -666,18 +670,138 @@ int patch_update()
     MappingView before{pages}, after{pages};
     before.change = &change;
     Tables model{leaves, tables, 0};
+    table_visits = 0;
     CHECK(hw::update_tables(before, after, model));
+    CHECK(table_visits == 32 && !model.publishes);
     CHECK(!model.broken && model.prepares == 16 && model.writes == 16 && model.settles == 1);
     change.inserted = 15;
     CHECK(!hw::narrow_change(before, after));
     change.inserted = 16;
     CHECK(hw::narrow_change(before, after));
     CHECK(before.records == saved.data() && before.size() == 16 && after.size() == 16);
+    // Remove, admit cold reservations, then populate the same slice.
+    for (usize i = 0; i < saved.size(); ++i)
+    {
+        saved[i] = pages[first + i];
+    }
+    std::move(pages.begin() + first + saved.size(), pages.end(), pages.begin() + first);
+    change.inserted = 0;
+    before = pages;
+    before.change = &change;
+    table_visits = 0;
+    CHECK(hw::update_tables(before, {pages.data(), pages.size() - saved.size()}, model));
+    CHECK(table_visits == 16 && model.clears == 16 && model.settles == 2 && !model.publishes);
+    std::move_backward(pages.begin() + first, pages.end() - saved.size(), pages.end());
+    for (usize i = 0; i < saved.size(); ++i)
+    {
+        pages[first + i] = {saved[i].virtual_address, 0, 0};
+        pages[first + i].deferred = PageMapping::demand_zero | hw::page_read;
+    }
+    change = {nullptr, first, 0, saved.size()};
+    before.count -= saved.size();
+    table_visits = 0;
+    CHECK(hw::update_tables(before, pages, model));
+    CHECK(table_visits == 16 && model.settles == 2 && !model.publishes);
+    std::array<PageMapping, 16> cold;
+    for (usize i = 0; i < cold.size(); ++i)
+    {
+        cold[i] = pages[first + i];
+        pages[first + i] = saved[i];
+    }
+    change = {cold.data(), first, cold.size(), saved.size()};
+    before.count = pages.size();
+    table_visits = 0;
+    CHECK((hw::update_tables<false, false>(before, pages, model)));
+    CHECK(table_visits == 32 && model.writes == 32 && model.settles == 2 && !model.publishes && !model.broken);
+    return 0;
+}
+
+int fresh_directory()
+{
+    std::array<PageMapping, 18> pages;
+    for (usize i = 0; i < pages.size(); ++i)
+    {
+        pages[i] = {user_begin + (496 + i) * page_size, (i + 1) * page_size, 3};
+    }
+    pages[16] = {pages[16].virtual_address, 0, 0};
+    pages[16].deferred = PageMapping::demand_zero | hw::page_read;
+    pages[17].flags = 0;
+    usize checks{}, walked{}, encoded{};
+    const auto allowed = [&](const auto& page)
+    {
+        ++checks;
+        return page.flags != 7;
+    };
+    CHECK(hw::admit_mappings(pages, allowed) && checks == pages.size());
+    pages[17].flags = 7;
+    CHECK(!hw::admit_mappings(pages, allowed));
+    pages[17].flags = 0;
+    pages[17].virtual_address -= page_size;
+    CHECK(!hw::admit_mappings(pages, allowed));
+    pages[17].virtual_address += page_size;
+    CHECK(!hw::admit_mappings({}, allowed));
+    std::array<std::array<ok::u64, 512>, 2> tables{};
+    const auto open = [&](usize i) -> ok::Result<ok::u64*>
+    {
+        if (i != walked++ || i >= tables.size())
+        {
+            return Status::fault("repeated table walk");
+        }
+        return tables[i].data();
+    };
+    CHECK(
+        hw::build_leaves(
+            pages,
+            open,
+            [&](const auto& page)
+            {
+                ++encoded;
+                return page.physical_address;
+            }
+        )
+    );
+    CHECK(walked == 2 && encoded == 16 && !tables[1][0] && !tables[1][1]);
+    CHECK(tables[0][496] == page_size && tables[0][511] == 16 * page_size);
+    CHECK(!hw::build_leaves(pages, open, [](const auto&) { return 0; }));
+    return 0;
+}
+
+int leaf_walks()
+{
+    hw::LeafCursor<uptr, 512> cursor;
+    std::array<uptr, 512> words{};
+    unsigned walks{};
+    bool live{};
+    auto leaf = [&](usize page)
+    {
+        return cursor.get(
+            page * page_size,
+            [&](uptr base)
+            {
+                ++walks;
+                return live && base == 512 * page_size ? words.data() : nullptr;
+            }
+        );
+    };
+    CHECK(!leaf(512) && !leaf(513) && walks == 1);
+    cursor.installed();
+    live = true;
+    for (usize pass = 0; pass < 2; ++pass)
+    {
+        for (usize i = 0; i < 16; ++i)
+        {
+            CHECK(leaf(512 + i) == &words[i]);
+        }
+    }
+    CHECK(walks == 2 && leaf(1023) == &words[511]);
+    CHECK(!leaf(1024) && walks == 3);
     return 0;
 }
 
 int main()
 {
+    CHECK(!fresh_directory());
+    CHECK(!leaf_walks());
     CHECK(!patch_update());
     CHECK((!sparse_leaves<0, 512>() && !sparse_leaves<256, 256>() && !sparse_leaves<64, 192>()));
     if (stable_chunks())

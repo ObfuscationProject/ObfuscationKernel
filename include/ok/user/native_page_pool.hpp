@@ -199,20 +199,58 @@ public:
         return read(reserved_);
     }
 
-    Result<memory::PhysicalFrame> commit_user()
+    static constexpr usize commit_limit = 16;
+
+    // The first page is required. Do not prefetch when either reserve is tight.
+    Result<usize> commit_user(std::span<memory::PhysicalFrame> output, bool shared)
     {
         const Guard guard(lock_);
-        if (!reserved_)
+        if (output.empty() || output.size() > commit_limit || output.size() > reserved_ || !frames_)
         {
             return Status::fault("missing native user reservation");
         }
-        --reserved_;
-        auto result = acquire(memory::PageKind::native_user, true);
-        if (!result)
+        const memory::FrameAllocator::Guard physical(frames_->lock_);
+        if (output.size() > 1
+            && (frames_->free_frames() - frames_->promised_ < output.size()
+                || user_limit_ - user_count_ - reserved_ < output.size()))
         {
-            ++reserved_;
+            output = output.first(1);
         }
-        return result;
+        usize count = 0;
+        for (auto& token : output)
+        {
+            auto result = frames_->commit_locked();
+            if (!result)
+            {
+                if (!count)
+                {
+                    return result.status();
+                }
+                break;
+            }
+            token = result.value();
+            // take() just created the exact descriptor under this same lock.
+            auto& descriptor = frames_->descriptors_[token.index];
+            descriptor.kind = static_cast<u8>(memory::PageKind::native_user);
+            descriptor.references = 1;
+            descriptor.flags = shared ? shared_flag : 0;
+            ++count;
+        }
+        reserved_ -= count;
+        user_count_ += count;
+        allocations_ += count;
+        if (user_count_ + object_count_ > peak_)
+        {
+            peak_ = user_count_ + object_count_;
+        }
+        return count;
+    }
+
+    Result<memory::PhysicalFrame> commit_user()
+    {
+        memory::PhysicalFrame frame;
+        auto result = commit_user({&frame, 1}, false);
+        return result ? Result<memory::PhysicalFrame>{frame} : Result<memory::PhysicalFrame>{result.status()};
     }
 
     Status undo_commit(const memory::PhysicalFrame& frame)
@@ -410,22 +448,23 @@ public:
         {
             return index.status();
         }
-        auto first = frames_->handle_at(index.value());
+        const memory::FrameAllocator::Guard physical(frames_->lock_);
+        auto first = frames_->handle_at_locked(index.value());
         if (!first || first.value().address != address || !pages)
         {
             return Status::invalid_argument("kernel-object run is foreign or stale");
         }
         for (usize offset = 0; offset < pages; ++offset)
         {
-            auto frame = offset ? frames_->handle_at(index.value() + offset) : first;
-            const auto* descriptor = frame ? state(frame.value(), memory::PageKind::native_object) : nullptr;
-            if (!descriptor || (descriptor->flags & quarantined_flag)
-                || frame.value().address != address + offset * page_size)
+            auto frame = offset ? frames_->handle_at_locked(index.value() + offset) : first;
+            const auto* descriptor = frame ? &frames_->descriptors_[frame.value().index] : nullptr;
+            if (!descriptor || descriptor->kind != static_cast<u8>(memory::PageKind::native_object)
+                || (descriptor->flags & quarantined_flag) || frame.value().address != address + offset * page_size)
             {
                 return Status::invalid_argument("kernel-object run is foreign, stale or not wholly owned");
             }
         }
-        if (auto status = frames_->release_contiguous(first.value(), pages, runs_); !status)
+        if (auto status = frames_->release_contiguous_locked(first.value(), pages, runs_); !status)
         {
             return status;
         }
@@ -602,9 +641,14 @@ public:
     {
         const Guard guard(lock_);
         consumed = 0;
+        if (!frames_)
+        {
+            return Status::not_initialized("native page pool inactive");
+        }
+        const memory::FrameAllocator::Guard physical(frames_->lock_);
         for (const auto& frame : frames)
         {
-            if (auto status = release_reference_locked(frame, false, true); !status)
+            if (auto status = drop_reference(frame, false, true); !status)
             {
                 return status.code() == StatusCode::unsupported ? Status{} : status;
             }
@@ -826,7 +870,7 @@ private:
     }
 
     // The caller holds lock_ for every helper below.
-    Result<memory::PhysicalFrame> acquire(memory::PageKind kind, bool promised = false)
+    Result<memory::PhysicalFrame> acquire(memory::PageKind kind)
     {
         if (!frames_)
         {
@@ -837,7 +881,7 @@ private:
         {
             return Status::no_memory("native page purpose quota exhausted");
         }
-        auto frame = promised ? frames_->commit() : frames_->allocate();
+        auto frame = frames_->allocate();
         if (!frame)
         {
             return frame.status();
@@ -845,7 +889,7 @@ private:
         auto* descriptor = frames_->descriptor(frame.value());
         if (!descriptor || descriptor->kind != static_cast<u8>(memory::PageKind::unowned))
         {
-            static_cast<void>(promised ? frames_->restore(frame.value()) : frames_->release(frame.value()));
+            static_cast<void>(frames_->release(frame.value()));
             return Status::fault("native frame registry collision");
         }
         descriptor->kind = static_cast<u8>(kind);
@@ -886,13 +930,15 @@ private:
         {
             return first.status();
         }
+        const memory::FrameAllocator::Guard physical(frames_->lock_);
         for (usize index = 0; index < pages; ++index)
         {
-            const auto frame = index ? frames_->handle_at(first.value().index + index) : first;
-            auto* descriptor = frame ? frames_->descriptor(frame.value()) : nullptr;
+            const auto frame = index ? frames_->handle_at_locked(first.value().index + index) : first;
+            auto* descriptor =
+                frame && frames_->exact(frame.value()) ? &frames_->descriptors_[frame.value().index] : nullptr;
             if (!descriptor || descriptor->kind != static_cast<u8>(memory::PageKind::unowned))
             {
-                static_cast<void>(frames_->release_contiguous(first.value(), pages, runs_));
+                static_cast<void>(frames_->release_contiguous_locked(first.value(), pages, runs_));
                 return Status::fault("native frame registry collision");
             }
             // The run is private. A failed reservation releases and resets the entire run.
@@ -927,10 +973,22 @@ private:
         return frame.value();
     }
 
-    Status release_reference_locked(const memory::PhysicalFrame& frame, bool named = false, bool stop_at_file = false)
+    Status release_reference_locked(const memory::PhysicalFrame& frame, bool named = false)
     {
-        auto* descriptor = state(frame, memory::PageKind::native_user);
-        if (!descriptor || !descriptor->references)
+        if (!frames_)
+        {
+            return Status::invalid_argument("inactive native page pool");
+        }
+        const memory::FrameAllocator::Guard physical(frames_->lock_);
+        return drop_reference(frame, named, false);
+    }
+
+    // Both locks held. A file alias leaves this path before its provider is called.
+    Status drop_reference(const memory::PhysicalFrame& frame, bool named, bool stop_at_file)
+    {
+        auto* descriptor = frames_->exact(frame) ? &frames_->descriptors_[frame.index] : nullptr;
+        if (!descriptor || descriptor->kind != static_cast<u8>(memory::PageKind::native_user)
+            || !descriptor->references)
         {
             return Status::invalid_argument("native user frame reference is foreign or stale");
         }
@@ -969,7 +1027,12 @@ private:
         }
         // Keep the last reference intact if the allocator rejects its
         // canonical handle, so the failed release remains diagnosable.
-        return release_frame(frame, *descriptor);
+        const auto saved = *descriptor;
+        if (auto status = frames_->release_locked(frame); !status)
+        {
+            return status;
+        }
+        return account_release(saved);
     }
 
     Status pin_locked(const memory::PhysicalFrame& frame)
@@ -1024,6 +1087,11 @@ private:
         {
             return status;
         }
+        return account_release(descriptor);
+    }
+
+    Status account_release(const memory::PageDescriptor& descriptor)
+    {
         if (descriptor.kind == static_cast<u8>(memory::PageKind::native_user))
         {
             --user_count_;
