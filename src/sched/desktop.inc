@@ -197,16 +197,28 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& outp
     output.epoll_ = epoll;
     output.revision_ = object->snapshot();
     ++open->references;
-    auto* node = first_registration(*object, cursor);
+    const bool delivery = !cursor || cursor->delivery;
+    auto* node = delivery ? object->at(object->first) : first_registration(*object, cursor);
+    if (delivery && cursor && cursor->more)
+    {
+        // The previous batch still pins its last target. Its successor may
+        // have closed before this lock was acquired.
+        auto* last = object->at(cursor->last);
+        node = last ? object->at(last->after) : nullptr;
+    }
     while (node && output.count_ < limit)
     {
         const auto& entry = node->entry;
-        if (cursor)
+        if (delivery)
+        {
+            node = object->at(node->after);
+        }
+        else
         {
             cursor->last = node->index;
             cursor->after = node->order;
+            node = object->at(node->next);
         }
-        node = object->at(node->next);
         if (entry.disabled)
         {
             continue;
@@ -226,6 +238,10 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& outp
     if (cursor)
     {
         cursor->more = node != nullptr;
+        if (delivery && node)
+        {
+            cursor->last = node->before;
+        }
     }
     return output.count_;
 }
@@ -272,6 +288,19 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
             {
                 found->entry.edge = epoll_edge_valid | stamp;
             }
+        }
+    }
+}
+
+void SchedulerState::epoll_rotate(u16 epoll, u16 target, i32 fd)
+{
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(epoll);
+    if (auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr)
+    {
+        if (auto* node = object->find(target, fd))
+        {
+            object->rotate(*node);
         }
     }
 }

@@ -825,10 +825,12 @@ struct PollWait
     u64 installation{};
     // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
     bool epoll{};
+    bool epoll_batched{};
     u16 epoll_description{sched::invalid_description};
     u32 epoll_revision{};
     u32 epoll_capacity{};
     u8 epoll_record{}, epoll_data_offset{};
+    bool epoll_more{}; // The ready batch ended before the end of the queue.
 
     struct Report
     {
@@ -1393,11 +1395,6 @@ void prune_poll_waits(Kernel& kernel);
 Result<usize> poll_ready(Kernel& kernel, PollWait& wait);
 
 bool poll_output(const hw::AddressSpace& space, const PollWait& wait);
-// The syscall result of a completed readiness wait: the ready count, or for
-// epoll_wait the records written. epoll_reported disables EPOLLONESHOT
-// registrations that were reported.
-i64 poll_result(const PollWait& wait, usize ready);
-void epoll_reported(Kernel& kernel, const PollWait& wait);
 extern "C" int ok_platform_console_poll() __attribute__((weak));
 void emit(std::string_view text);
 void emit_number(u64 value);

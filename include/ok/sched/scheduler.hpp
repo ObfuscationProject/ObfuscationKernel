@@ -1393,7 +1393,7 @@ public:
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
     // Copy a batch for inspection. A wait takes a pinned snapshot below.
     Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor = nullptr);
-    // The enabled registrations of an epoll description, in order.
+    // A wait takes delivery order. Inspection cursors keep insertion order.
     Result<usize> epoll_registrations(u16 epoll, EpollSnapshot& output, EpollCursor* cursor = nullptr);
     [[nodiscard]] u32 epoll_revision(u16 epoll) const;
     // The part of the revision that is an edge for the sets watching `epoll`.
@@ -1401,6 +1401,7 @@ public:
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
     // EPOLLET keeps the stamp of the reported readiness sample.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp);
+    void epoll_rotate(u16 epoll, u16 target, i32 fd);
 
     // timerfd (Linux timerfd_settime/gettime/read): times are sampled
     // in nanoseconds, `next` absolute (0 disarms). settime returns the previous
