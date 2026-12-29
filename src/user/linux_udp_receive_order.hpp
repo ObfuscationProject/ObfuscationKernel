@@ -84,39 +84,22 @@ public:
         {
             return Status::fault("Linux UDP receive image access expired");
         }
-        // A pending ICMP error is reported before any queued datagram.
-        if (auto pending = service.take_error(original_endpoint); !pending)
-        {
-            return pending;
-        }
-        const auto selected = service.peek(original_endpoint);
+        net::NativeUdpService::Transfer transfer{service, payload_};
+        const auto selected = transfer.receive(original_endpoint, output.flags & peek);
         if (!selected)
         {
             return selected.status();
         }
         const auto& packet = selected.value();
         const usize actual = packet.payload.size();
-        if (actual > payload_.size())
+        if (output.source)
         {
-            return Status::io_error("Linux UDP service packet exceeds owned scratch");
-        }
-        // Finish all borrowed reads before consume, including the source fields.
-        for (usize at = 0; at < actual; ++at)
-        {
-            payload_[at] = packet.payload[at];
-        }
-        const auto source = abi::linux_user::encode_socket_name<Target>(packet.source, packet.source_port);
-        if (!source)
-        {
-            return source.status();
-        }
-        source_ = source.value();
-        if (!(output.flags & peek))
-        {
-            if (auto status = service.consume(original_endpoint); !status)
+            const auto source = abi::linux_user::encode_socket_name<Target>(packet.source, packet.source_port);
+            if (!source)
             {
-                return status;
+                return source.status();
             }
+            source_ = source.value();
         }
         const usize copied = output.count < actual ? static_cast<usize>(output.count) : actual;
         if (copied)
@@ -125,7 +108,7 @@ public:
             {
                 return Status::fault("Linux UDP receive image access expired");
             }
-            const std::span<const std::byte> bytes{payload_.data(), copied};
+            const auto bytes = packet.payload.first(copied);
             const auto status = output.message ? each_vector<Target>(
                                                      access,
                                                      output.vectors,

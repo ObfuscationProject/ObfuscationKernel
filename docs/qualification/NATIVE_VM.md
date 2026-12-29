@@ -80,11 +80,21 @@ anonymous contents to demand-zero state and skips an already cold range.
 
 A touch commits the requested page first. Up to seven following anonymous
 pages of equal mode can join the same table update. On allocation pressure
-the optional batch can shrink to the requested page. Read-only immutable
-linked archive pages fill singly, including zero padding on partial pages.
-Exec and the dynamic loader can reuse a live cached frame. Mutable provider
-pages and writable ELF segments keep their private snapshots. A cache hit
-releases its redundant reservation after successful publication.
+the optional batch can shrink to the requested page. A read-only linked
+archive fault maps up to 16 consecutive pages within the area, with the
+same mode and contiguous file bytes. Up to eight preceding hits may join.
+Only a miss permits copying up to three following pages. Mixed batches
+cancel the redundant reservations for hits after publication and publish
+new weak cache entries only once the table update succeeds.
+
+Exec prepares the program and interpreter entry pages and the initialized
+bytes of their admitted TLS templates before table creation. The initial
+stack covers the argument record, auxiliary data and at least 2 KiB of
+working space. Other stack pages and whole BSS pages use demand zero.
+File-backed bytes of writable segments and mutable files keep their
+private snapshots. Partial pages have zero padding. Private anonymous
+protection changes of up to 48 pages can use an in-place undo log, including
+a thread stack next to a guard region.
 
 Admission failure returns `ENOMEM`. Physical exhaustion or leaf allocation
 failure on first touch follows the ordinary user fault path (SIGSEGV).
@@ -143,6 +153,12 @@ require a full candidate. A metadata clone validates resident frame
 generations in batches of up to 64 and checks that reservations carry
 empty tokens. It acquires no extra references. Areas outside the edited
 range are taken over by `updated_memory_map`.
+
+Unmap validates the removed slice before the table update. After the drain,
+it releases ordinary frame references in runs of up to 64. The same path
+handles a whole retired image. A partial failure records which owners were
+consumed. If only the metadata release fails, a retry frees just that
+metadata. File aliases retain their provider's release protocol.
 
 A sibling may fault in the gap between clearing and installing a leaf.
 It retries an accessible page if `translation_sequence` changed during entry.

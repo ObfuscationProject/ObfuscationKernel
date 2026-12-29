@@ -439,6 +439,12 @@ reports, open-table refusals, the first ext4 latch, failed checks and hotplug
 failures remain available without it. Private signal diagnostics have their
 own fixture switch.
 
+Debug builds and builds with `--native_exit_reports=y` emit `OK_NATIVE_IMAGE`
+for Linux exec. Release evidence collectors that expect this marker need
+the option, including the musl frame checks, native signal, child, pipe and
+pthread validators, and journalled and ordered-data root probes. Ordinary
+release exits still report new entry refusals and quarantined stacks.
+
 Exit and explicit reports use the same network snapshot routine.
 The network service gate keeps TCP and UDP wait accounting stable while
 `net_stack` protects the copy of the transmit backlog counters and depth. Both locks are released before

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/bytes.hpp"
 #include "ok/net/native_udp.hpp"
 #include "ok/sched/wait_registration.hpp"
 
@@ -272,10 +273,7 @@ private:
             }
             auto& control = controls_[(head_ + count_) % control_capacity];
             control.length = frame.value().reply_length;
-            for (usize byte = 0; byte < control.length; ++byte)
-            {
-                control.bytes[byte] = reply_[byte];
-            }
+            bulk::copy(control.bytes.data(), reply_.data(), control.length);
             ++count_;
         }
         if (!count_ || !credit_)

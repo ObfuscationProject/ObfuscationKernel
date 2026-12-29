@@ -209,6 +209,7 @@ void count_entry(std::atomic<uptr> EntryCpu::* counter);
 struct ProcessCost
 {
     void (*after_snapshot)(sched::ProcessResources&){};
+    usize owner_batches{}, checked_frames{}, release_batches{};
     usize fork_batches{}, owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{},
         protected_pages{};
 };
@@ -1587,10 +1588,12 @@ struct ImageFrames
     uptr first{~uptr{0}}, last{};
 };
 
+Status validate_page_owners(const Pages& pages, bool creating = false, ImageFrames* range = nullptr);
 Result<hw::AddressSpace> create_page_space(const Pages& pages, ImageFrames* range = nullptr);
 bool shared_pool_page(const Pages& pages, const hw::PageMapping& page);
 
 inline constinit std::span<const std::byte> linked_archive{};
+Status prepare_image_range(Pages& pages, uptr address, usize bytes);
 Status reserve_pages(
     Pages& pages,
     uptr address,

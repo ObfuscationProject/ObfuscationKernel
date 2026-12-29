@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/types.hpp"
 #include "user_clock.hpp"
 
@@ -73,10 +74,7 @@ inline bool image(u8* page, Architecture arch, const u8* code, usize length, usi
     {
         return false;
     }
-    for (usize i = 0; i < execution::page_size; ++i)
-    {
-        page[i] = 0;
-    }
+    bulk::fill(page, 0, execution::page_size);
     static_assert(word == 4 || word == 8);
     constexpr bool wide = word == 8;
     constexpr usize header = wide ? 64 : 52, ph = wide ? 56 : 32, sym = wide ? 24 : 16;
@@ -172,10 +170,7 @@ inline bool image(u8* page, Architecture arch, const u8* code, usize length, usi
     tag(0x6ffffff0, versions);
     tag(0x6ffffffc, definition);
     tag(0x6ffffffd, 1);
-    for (usize i = 0; i < length; ++i)
-    {
-        page[text_offset + i] = code[i];
-    }
+    bulk::copy(page + text_offset, code, length);
     return true;
 }
 

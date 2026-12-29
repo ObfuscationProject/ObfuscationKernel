@@ -1,5 +1,6 @@
 #include "../single_user_tlb.hpp"
 #include "compare.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -725,7 +726,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
             count = size;
         }
         const auto* in = reinterpret_cast<const u8*>(page_at(*storage, source)->physical_address + offset);
-        __builtin_memcpy(out, in, count);
+        bulk::move(out, in, count);
         source += count;
         out += count;
         size -= count;
@@ -750,7 +751,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
             count = size;
         }
         auto* out = reinterpret_cast<u8*>(page_at(*storage, destination)->physical_address + offset);
-        __builtin_memcpy(out, in, count);
+        bulk::move(out, in, count);
         destination += count;
         in += count;
         size -= count;

@@ -1,5 +1,6 @@
 #include "ok/memory/slab.hpp"
 
+#include "ok/arch/bytes.hpp"
 #include "ok/memory/memory.hpp"
 
 #include <new>
@@ -46,11 +47,7 @@ SlabHeader& header(uptr page)
 
 void zero(uptr address, usize size)
 {
-    auto* bytes = reinterpret_cast<std::byte*>(address);
-    for (usize i = 0; i < size; ++i)
-    {
-        bytes[i] = std::byte{};
-    }
+    bulk::fill(reinterpret_cast<void*>(address), 0, size);
 }
 
 usize pages_for(usize size)

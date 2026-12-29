@@ -2,6 +2,7 @@
 #include "../riscv_common/clint.hpp"
 #include "../riscv_common/plic.hpp"
 #include "../tlb_tags.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "ok/arch/execution_spaces.hpp"
@@ -924,7 +925,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         }
         const auto offset = (source + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        __builtin_memcpy(output + i, input, chunk);
+        bulk::move(output + i, input, chunk);
         i += chunk;
     }
     return Status::success();
@@ -954,7 +955,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         }
         const auto offset = (destination + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        __builtin_memcpy(output, input + i, chunk);
+        bulk::move(output, input + i, chunk);
         i += chunk;
     }
     return Status::success();

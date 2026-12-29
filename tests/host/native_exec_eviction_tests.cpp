@@ -1183,8 +1183,68 @@ void dynamic_files(Kernel& kernel)
     make_elf();
     CHECK(kernel.vfs().create_readonly_file("/pie", main_file, 0755));
     CHECK(kernel.vfs().create_readonly_file("/ld", interpreter, 0755));
+    native::linked_archive = interpreter;
+    native::Arguments args;
+    auto dynamic = native::load(kernel, "/pie", args);
+    EXPECT(dynamic);
+    const auto& image = dynamic.value();
+    const auto* entry = image.pages.view().find(image.frame.pc);
+    const auto* stack = image.pages.view().find(image.frame.sp);
+    EXPECT(entry && entry->image == interpreter.data() && entry->flags == 5 && entry->physical_address);
+    EXPECT(stack && stack->physical_address && stack->flags == 3);
+    EXPECT(dynamic.value().retire());
+    native::linked_archive = {};
 }
 #endif
+
+void thread_cost(Kernel& kernel)
+{
+    const auto group = create(kernel);
+    auto& r = process(kernel, group.pid).resources();
+    constexpr auto page = hw::page_size;
+    constexpr usize size = 36 * page;
+    const auto charges = native::page_pool.charged();
+    const auto stack = native::native_mmap(r, 0, size, 0, 0x22, ~uptr{0}, 0);
+    EXPECT(stack);
+    native::process_cost = {};
+    const auto allocations = native::page_pool.allocations();
+    EXPECT(native::native_mprotect(r, stack.value() + 2 * page, size - 2 * page, 3));
+    const usize protection_runs = native::page_pool.allocations() - allocations;
+    EXPECT(!r.memory.allows_user_access(stack.value(), 1, memory::page_write));
+    EXPECT(r.memory.allows_user_access(stack.value() + 2 * page, size - 2 * page, memory::page_write));
+    EXPECT(native::resolve_user_access(r.native_space, stack.value() + size - 2 * page, 1, true, nullptr));
+    const auto before = native::entry_stacks.full_checks;
+    auto result = kernel.scheduler().create_thread_prepared(
+        group.pid,
+        process(kernel, group.pid).leader().context,
+        [](auto& created) { return native::prepare_native_thread(created); }
+    );
+    EXPECT(result);
+    const auto prepared = native::entry_stacks.full_checks;
+    auto& created = thread(kernel, group.pid, result.value());
+    const auto lease = created.entry_stack;
+    EXPECT(native::retire_native_thread(created));
+    const auto retired = native::entry_stacks.full_checks;
+    std::printf("cost model=thread prepare_checks=%zu retire_checks=%zu\n", prepared - before, retired - prepared);
+    EXPECT(prepared - before == 2 && retired - prepared == 1);
+    EXPECT(!native::entry_stacks.validate_inactive(lease, {group.pid, result.value()}));
+    EXPECT(native::native_munmap(r, stack.value(), size));
+    EXPECT(native::page_pool.charged() == charges);
+    const auto& cost = native::process_cost;
+    std::printf(
+        "cost model=thread_stack protect_allocations=%zu area_pages=%zu owners=%zu retirement=%zu "
+        "owner_batches=%zu released_batches=%zu\n",
+        protection_runs,
+        cost.areas,
+        cost.owners,
+        cost.retirement,
+        cost.owner_batches,
+        cost.release_batches
+    );
+    EXPECT(!protection_runs && !cost.areas && !cost.owners && !cost.retirement);
+    EXPECT(cost.owner_batches == 1 && cost.checked_frames == 2 && cost.release_batches == 1);
+    retire(kernel, group.pid);
+}
 
 void lifecycle_cost(Kernel& kernel, bool dynamic)
 {
@@ -1206,7 +1266,8 @@ void lifecycle_cost(Kernel& kernel, bool dynamic)
         auto f = sched::lookup_counts;
         std::printf(
             "cost model=%s image=%s op=%s slots=%zu leaves=%zu owners=%zu area_pages=%zu "
-            "alias_checks=%zu retirement=%zu zero_bytes=%zu image_bytes=%zu protect=%zu protected=%zu\n",
+            "alias_checks=%zu retirement=%zu zero_bytes=%zu image_bytes=%zu protect=%zu protected=%zu "
+            "owner_batches=%zu checked_frames=%zu release_batches=%zu fork_batches=%zu\n",
             cow ? "cow" : "eager",
             dynamic ? "dynamic" : "static",
             operation,
@@ -1219,26 +1280,28 @@ void lifecycle_cost(Kernel& kernel, bool dynamic)
             c.zero_bytes,
             c.image_bytes,
             c.protects,
-            c.protected_pages
+            c.protected_pages,
+            c.owner_batches,
+            c.checked_frames,
+            c.release_batches,
+            c.fork_batches
         );
         const bool fork = number == OK_SYS_FORK;
         const bool exec = number == OK_SYS_EXECVE;
         EXPECT(complete == fork);
         EXPECT(!f.leaves && f.slots <= (fork ? 6u : exec ? 0u : 9u));
         EXPECT(!c.areas && !c.aliases);
-        constexpr usize cold = 14;
-        EXPECT(
-            c.owners
-            == (fork   ? (cow ? 0 : old_pages - cold)
-                : exec ? old_pages + new_pages - 2 * cold
-                       : new_pages - cold)
-        );
+        constexpr usize cold = 15;
+        EXPECT(c.owners == (fork && !cow ? old_pages - cold : 0));
+        EXPECT(c.owner_batches == (fork ? 0u : exec ? 4u : 2u));
+        EXPECT(c.checked_frames == (fork ? 0 : exec ? old_pages + new_pages - 2 * cold : new_pages - cold));
+        EXPECT(c.release_batches == (fork ? 0u : 2u));
         EXPECT(c.fork_batches == (fork && cow ? 2u : 0u));
-        EXPECT(c.retirement == (fork ? 0 : exec ? old_pages : new_pages));
-        EXPECT(c.zero_bytes == (exec ? 2 * hw::page_size : 0));
+        EXPECT(!c.retirement);
+        EXPECT(c.zero_bytes == (exec ? hw::page_size : 0));
         EXPECT(c.image_bytes == (exec ? (dynamic ? 1056u : 528u) : 0));
         EXPECT(c.protects == (fork && cow ? 1u : 0u));
-        EXPECT(c.protected_pages == (fork && cow ? 17u : 0u));
+        EXPECT(c.protected_pages == (fork && cow ? 2u : 0u));
         return result;
     };
     const auto child = measure("fork", group.pid, OK_SYS_FORK, 0);
@@ -1281,10 +1344,66 @@ void lifecycle_cost(Kernel& kernel, bool dynamic)
     EXPECT(p.resources().personality == (dynamic ? sched::UserPersonality::linux : sched::UserPersonality::native));
     if (dynamic)
     {
-        EXPECT(console::view().find("pages=20 physical_first=") != std::string_view::npos);
+#if defined(OK_NATIVE_EXIT_REPORTS) || defined(OK_ENABLE_TEST_POINTS)
+        EXPECT(console::view().contains("OK_NATIVE_IMAGE personality=linux"));
+        EXPECT(console::view().contains("pages=20 physical_first="));
+#else
+        EXPECT(!console::view().contains("OK_NATIVE_IMAGE"));
+#endif
     }
     EXPECT(measure("exit", child, OK_SYS_EXIT_GROUP, 0) == 0);
     EXPECT(kernel.posix().wait(group.pid, child));
+    retire(kernel, group.pid);
+}
+
+void repeated_fork(Kernel& kernel, usize count)
+{
+    const auto group = create(kernel);
+    auto& r = process(kernel, group.pid).resources();
+    auto dirty = native::native_mmap(r, 0, count * hw::page_size, 3, 0x22 | posix::map_POPULATE, ~uptr{0}, 0);
+    EXPECT(dirty);
+    for (usize i = 0; i < count; ++i)
+    {
+        const auto* page = r.native_pages.view().find(dirty.value() + i * hw::page_size);
+        EXPECT(page && page->flags == 3);
+        *reinterpret_cast<usize*>(page->physical_address) = i + 1;
+    }
+    const auto charged = native::page_pool.charged();
+    for (usize round = 0; round < 2; ++round)
+    {
+        native::process_cost = {};
+        bool complete{};
+        const auto child = call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete);
+        EXPECT(child > 0 && complete);
+        const auto& copy = process(kernel, child).resources().native_pages;
+        constexpr bool cow = native::copy_on_write_fork;
+        const auto& cost = native::process_cost;
+        EXPECT(cost.protects == (cow && !round ? 1u : 0u));
+        if (cow && !round && count == 16)
+        {
+            EXPECT(cost.protected_pages == count + 2);
+        }
+        for (usize i = 0; i < copy.size(); ++i)
+        {
+            const auto& parent = r.native_pages[i];
+            if (parent.reservation())
+            {
+                EXPECT(copy[i].reservation());
+                continue;
+            }
+            EXPECT((copy[i].physical_address == parent.physical_address) == cow);
+            EXPECT(copy[i].flags == parent.flags && parent.copy_on_write == (cow && i != 0));
+            if (parent.virtual_address - dirty.value() < count * hw::page_size)
+            {
+                EXPECT(
+                    *reinterpret_cast<usize*>(copy[i].physical_address)
+                    == (parent.virtual_address - dirty.value()) / hw::page_size + 1
+                );
+            }
+        }
+        EXPECT(call(kernel, child, child, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
+        EXPECT(kernel.posix().wait(group.pid, child) && native::page_pool.charged() == charged);
+    }
     retire(kernel, group.pid);
 }
 
@@ -1343,7 +1462,8 @@ void borrowed_space(Kernel& kernel, bool replace)
 
 void cached_text(Kernel& kernel)
 {
-    constexpr usize bytes = 3 * hw::page_size;
+    constexpr usize text_pages = 24;
+    constexpr usize bytes = text_pages * hw::page_size;
     put(64 + 32, bytes, 8);
     put(64 + 40, bytes, 8);
     put(120 + 8, bytes, 8);
@@ -1354,18 +1474,75 @@ void cached_text(Kernel& kernel)
     const auto first = create(kernel), second = create(kernel);
     auto& a = process(kernel, first.pid).resources();
     auto& b = process(kernel, second.pid).resources();
-    constexpr usize headers_and_data = 2 * (native::ElfPrefix::initial_bytes + 16);
-    EXPECT(native::process_cost.image_bytes == headers_and_data);
+    constexpr usize private_data = 2 * 16;
     for (auto* r : {&a, &b})
     {
-        EXPECT(r->native_pages[0].reservation() && r->native_pages[1].reservation());
-        EXPECT(native::resolve_shm_fault(*r, hw::user_begin + 256) == native::ModuleFaultResult::resolved);
         EXPECT(r->native_pages[0].flags == 5 && r->native_pages[1].reservation());
+        EXPECT(native::resolve_shm_fault(*r, hw::user_begin + 256) == native::ModuleFaultResult::none);
+        const auto* top = r->native_pages.view().find(r->stack_end - 1);
+        EXPECT(top && top->physical_address && top->flags == 3);
     }
     const auto frame = a.native_pages[0].physical_address;
     EXPECT(frame && frame == b.native_pages[0].physical_address && native::page_pool.reference_count(frame) == 2);
     EXPECT(!std::memcmp(reinterpret_cast<void*>(frame), elf.data(), hw::page_size));
-    EXPECT(native::process_cost.image_bytes == headers_and_data + hw::page_size);
+    EXPECT(native::process_cost.image_bytes == private_data + hw::page_size);
+
+    const auto fault = [](sched::ProcessResources& r, usize i)
+    { return native::resolve_shm_fault(r, hw::user_begin + i * hw::page_size); };
+    EXPECT(!native::prepare_image_range(a.native_pages, hw::user_begin + hw::page_size, 1));
+    EXPECT(a.native_pages[1].reservation());
+    const auto cold_before = native::page_pool.reserved_count();
+    EXPECT(fault(a, 3) == native::ModuleFaultResult::resolved);
+    const auto cold = cold_before - native::page_pool.reserved_count();
+    EXPECT(cold == 4);
+    EXPECT(a.native_pages[2].reservation() && a.native_pages[6].flags == 5 && a.native_pages[7].reservation());
+    EXPECT(native::process_cost.image_bytes == private_data + 5 * hw::page_size);
+    // Roll back two misses and four retained neighbours together.
+    const auto charged = native::page_pool.reserved_count();
+    const auto users = native::page_pool.user_count();
+    mock::fail_update = true;
+    EXPECT(fault(b, 1) == native::ModuleFaultResult::segmentation);
+    mock::fail_update = false;
+    EXPECT(native::page_pool.reserved_count() == charged && native::page_pool.user_count() == users);
+    for (usize i = 1; i <= 6; ++i)
+    {
+        EXPECT(b.native_pages[i].reservation() && !b.native_pages.frame(i)->generation);
+        if (i >= 3)
+        {
+            EXPECT(native::page_pool.reference_count(a.native_pages[i].physical_address) == 1);
+        }
+    }
+    EXPECT(fault(a, 1) == native::ModuleFaultResult::resolved);
+    for (usize i = 7; i < text_pages; i += 4)
+    {
+        EXPECT(fault(a, i) == native::ModuleFaultResult::resolved);
+    }
+    const auto reads = native::process_cost.image_bytes;
+    const auto generation = b.mm.translation_sequence.load();
+    const auto warm_before = native::page_pool.reserved_count();
+    EXPECT(fault(b, 9) == native::ModuleFaultResult::resolved);
+    const auto warm = warm_before - native::page_pool.reserved_count();
+    const usize updates = b.mm.translation_sequence.load() - generation;
+    EXPECT(warm == 16 && updates == 1);
+    for (usize i = 1; i <= 16; ++i)
+    {
+        EXPECT(b.native_pages[i].physical_address == a.native_pages[i].physical_address);
+        EXPECT(
+            b.native_pages[i].flags == 5 && native::page_pool.reference_count(b.native_pages[i].physical_address) == 2
+        );
+    }
+    EXPECT(b.native_pages[17].reservation() && native::process_cost.image_bytes == reads);
+    std::printf(
+        "cost model=text cold_pages=%zu warm_pages=%zu warm_bytes=%zu updates=%zu\n",
+        cold,
+        warm,
+        native::process_cost.image_bytes - reads,
+        updates
+    );
+    EXPECT(native::native_mprotect(b, hw::user_begin + 19 * hw::page_size, hw::page_size, 0));
+    EXPECT(fault(b, 17) == native::ModuleFaultResult::resolved);
+    EXPECT(b.native_pages[18].flags == 5 && b.native_pages[19].reservation() && b.native_pages[20].reservation());
+    EXPECT(native::process_cost.image_bytes == reads);
     auto* node = kernel.vfs().lookup("/image");
     CHECK(node);
     const auto alias =
@@ -1385,12 +1562,31 @@ void cached_text(Kernel& kernel)
     EXPECT(!b.native_pages[0].image && b.native_pages[0].physical_address != frame);
     retire(kernel, first.pid);
     retire(kernel, second.pid);
+#ifdef OK_ARCH_TARGET_X86_64
+    // A static Linux template straddles two otherwise cold text pages.
+    put(7, 3, 1);
+    put(56, 3, 2);
+    put(176, 7, 4);
+    put(180, 4, 4);
+    constexpr usize tls = 4 * hw::page_size - 8;
+    put(184, tls, 8);
+    put(192, hw::user_begin + tls, 8);
+    put(208, 16, 8);
+    put(216, 3 * hw::page_size, 8);
+    put(224, 8, 8);
+    const auto linux_image = create(kernel);
+    const auto& loaded = process(kernel, linux_image.pid).resources().native_pages;
+    EXPECT(loaded[0].flags == 5 && loaded[1].reservation());
+    EXPECT(loaded[3].flags == 5 && loaded[4].flags == 5 && loaded[5].reservation());
+    retire(kernel, linux_image.pid);
+    put(7, 0, 1);
+#endif
     make_elf();
     elf[512] = std::byte{0xa5};
     const auto partial = create(kernel);
     auto& r = process(kernel, partial.pid).resources();
-    EXPECT(r.native_pages[0].reservation() && r.native_pages[0].image_size == 512);
-    EXPECT(native::resolve_shm_fault(r, hw::user_begin) == native::ModuleFaultResult::resolved);
+    EXPECT(r.native_pages[0].flags == 5 && r.native_pages[0].image_size == 512);
+    EXPECT(native::resolve_shm_fault(r, hw::user_begin) == native::ModuleFaultResult::none);
     const auto* data = reinterpret_cast<const std::byte*>(r.native_pages[0].physical_address);
     EXPECT(!std::memcmp(data, elf.data(), 512) && data[512] == std::byte{});
     retire(kernel, partial.pid);
@@ -1451,10 +1647,29 @@ int main()
 #ifdef OK_ARCH_TARGET_X86_64
     lifecycle_cost(kernel, true);
 #endif
+    thread_cost(kernel);
     lifecycle_cost(kernel, false);
+    repeated_fork(kernel, 16);
+    repeated_fork(kernel, 40);
     borrowed_space(kernel, false);
     borrowed_space(kernel, true);
     cached_text(kernel);
+#ifndef OK_NATIVE_EXIT_REPORTS
+    // A simulated entry refusal still triggers the next process exit report.
+    for (bool rejected : {false, true})
+    {
+        const auto group = create(kernel);
+        if (rejected)
+        {
+            native::count_entry(&native::EntryCpu::rejections);
+        }
+        bool complete{};
+        EXPECT(call(kernel, group.pid, group.pid, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
+        EXPECT(console::view().contains("OK_ENTRY_STACKS") == rejected);
+        EXPECT(console::view().contains("rejected=1 ") == rejected);
+        EXPECT(kernel.scheduler().reap_orphans());
+    }
+#endif
     changed_snapshot(kernel);
     refused_exec_thaws_sibling(kernel);
     exec_quiesces_sibling(kernel);

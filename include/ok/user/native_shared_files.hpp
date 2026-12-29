@@ -1,4 +1,5 @@
 #pragma once
+#include "ok/arch/bytes.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/lowest_bit.hpp"
 #include "ok/fs/attributes.hpp"
@@ -633,9 +634,11 @@ public:
                     const auto& frame = file->frames[(offset + done) / page_size];
                     const auto* bytes = reinterpret_cast<const std::byte*>(frame.address);
                     const usize within = (offset + done) % page_size;
-                    const usize chunk = count - done < page_size - within ? count - done : page_size - within;
-                    __builtin_memmove(output.data() + done, bytes + within, chunk);
-                    done += chunk;
+                    const usize length = count - done < page_size - within ? count - done : page_size - within;
+                    // settled excludes file writes. A mapped writer may still change
+                    // bytes, so sample aligned words without widening either edge.
+                    bulk::read_shared(output.data() + done, bytes + within, length);
+                    done += length;
                 }
                 return count;
             },
@@ -771,10 +774,7 @@ private:
         }
         auto* bytes = reinterpret_cast<std::byte*>(file.frames[file.pages - 1].address);
         const usize end = size < file.pages * page_size ? size % page_size : page_size;
-        for (usize offset = file.size % page_size; offset < end; ++offset)
-        {
-            bytes[offset] = std::byte{};
-        }
+        bulk::zero_shared(bytes + file.size % page_size, end - file.size % page_size);
     }
 
     static void copy_write(const Index& index, usize offset, std::span<const std::byte> input)
@@ -784,7 +784,7 @@ private:
             const usize start = offset % page_size;
             const usize amount = input.size() < page_size - start ? input.size() : page_size - start;
             auto* bytes = reinterpret_cast<std::byte*>(index[offset / page_size].address);
-            __builtin_memmove(bytes + start, input.data(), amount);
+            bulk::write_shared(bytes + start, input.data(), amount);
             offset += amount;
             input = input.subspan(amount);
         }
@@ -920,10 +920,7 @@ private:
                 break;
             }
             auto* bytes = reinterpret_cast<std::byte*>(frame.address);
-            for (usize offset = 0; offset < page_size; ++offset)
-            {
-                bytes[offset] = std::byte{};
-            }
+            bulk::fill(bytes, 0, page_size);
         }
 #if defined(OK_HOSTED_SHARED_FILE_TEST)
         if (auto staged = std::exchange(SharedFileWork::staged, nullptr))
@@ -1493,10 +1490,7 @@ private:
             auto* bytes = reinterpret_cast<std::byte*>(file.frames[pages - 1].address);
             const usize end =
                 !file.named && file.size < pages * page_size ? file.size - (pages - 1) * page_size : page_size;
-            for (usize offset = size % page_size; offset < end; ++offset)
-            {
-                bytes[offset] = std::byte{};
-            }
+            bulk::zero_shared(bytes + size % page_size, end - size % page_size);
         }
         file.size = size;
         return {};

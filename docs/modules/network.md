@@ -10,7 +10,10 @@ Layers:
 - Wire codecs (`ok/net/wire.hpp`, `tcp_wire.hpp`, `ip.hpp`, `icmp.hpp`):
   Ethernet, ARP, IPv4, IPv6 with skippable extension headers, UDP and TCP for
   both families, ICMPv4/ICMPv6 echo and errors, neighbour discovery. Families
-  are selected statically through the `AddressFamily` concept.
+  are selected statically through the `AddressFamily` concept. UDP and TCP
+  packet builders sum native words with end-around carry as they copy the
+  payload. A wrapped TCP send ring carries byte parity into the second run.
+  Receivers validate the wire checksum before changing a receive queue.
 - Neighbours and routes (`neighbour.hpp`, `route.hpp`): one RFC 4861 cache
   type for ARP and neighbour discovery, and a longest-prefix routing table
   per family.
@@ -58,7 +61,12 @@ Layers:
   sockets only sleeps on their wait queues.
 - IPv4 loopback routes all of `127.0.0.0/8` locally. A wildcard listener
   accepts on the addressed alias. An unbound client uses `127.0.0.1` and
-  a free ephemeral port. UDP copies a datagram into the receive queue.
+  a free ephemeral port. A UDP sender gathers directly into a spare slot.
+  Local delivery exchanges its index with a free queue slot. A destructive
+  Linux receive detaches the head by exchanging it with the spare before
+  publishing bytes. Reentrant sends cannot overwrite that view. Peeks
+  and nested transfers use private scratch. Native receives retain the
+  head until successful publication. NIC ingress copies borrowed bytes.
   TCP runs the ordinary handshake, data, reset and FIN state machines
   through a bounded delivery loop. Reads can reopen a small window. The
   socket call wakes waiters on changed endpoints before it returns or
@@ -83,13 +91,19 @@ Layers:
   personalities. Consume and last close return the charges. Exhaustion
   drops the incoming datagram. The kernel embeds the pool even at rest.
   The extra 32 slots cost 46 KiB of permanent payload storage (94,208
-  bytes total, up from 47,104), plus metadata. Closing every socket
+  queue bytes total, up from 47,104), plus metadata. A further 1,472
+  payload bytes in either configuration belong to the spare slot and
+  never count towards a queue's capacity. Closing every socket
   leaves that memory allocated.
   For small-memory images configure xmake with `--small_udp_pool=y`.
   This removes the extra slots and keeps two per socket (2,944 bytes
   reported by SO_RCVBUF). Use the matching SDK. Including metadata the
-  service takes 98,728 bytes by default or 50,568 with the smaller pool
+  service takes 101,280 bytes by default or 52,608 with the smaller pool
   on hosted x86-64. Alignment and pointer widths depend on the profile.
+- A single UDP poll pins the description once. A ready result or a
+  zero-timeout miss publishes revents without allocating a wait object.
+  A sleeper retains the pin through registration and checks readiness
+  again after linking its channels.
 - UDP receive wait queues retain only tickets. Under the task lock, notification
   and pruning check the live process slot and PID before reading the thread
   registration. Exec resets the leader's wait under the same lock. Linux

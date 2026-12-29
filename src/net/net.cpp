@@ -1,26 +1,9 @@
 #include "ok/net/net.hpp"
 
+#include "ok/net/wire.hpp"
+
 namespace ok::net
 {
-namespace
-{
-
-void write_be16(std::span<std::byte> out, usize offset, u16 value)
-{
-    out[offset] = static_cast<std::byte>((value >> 8) & 0xffu);
-    out[offset + 1] = static_cast<std::byte>(value & 0xffu);
-}
-
-void copy_payload(std::span<std::byte> destination, std::span<const std::byte> source)
-{
-    for (usize i = 0; i < source.size(); ++i)
-    {
-        destination[i] = source[i];
-    }
-}
-
-} // namespace
-
 Status VirtioNetDevice::probe()
 {
     probed_ = true;
@@ -109,21 +92,7 @@ Status NetworkStack::initialize(Ipv4Address local)
 
 u16 NetworkStack::checksum(std::span<const std::byte> data)
 {
-    u32 sum = 0;
-    for (usize i = 0; i < data.size(); i += 2)
-    {
-        u16 word = static_cast<u16>(std::to_integer<u16>(data[i]) << 8);
-        if (i + 1 < data.size())
-        {
-            word = static_cast<u16>(word | std::to_integer<u16>(data[i + 1]));
-        }
-        sum += word;
-        while ((sum >> 16) != 0)
-        {
-            sum = (sum & 0xffffu) + (sum >> 16);
-        }
-    }
-    return static_cast<u16>(~sum & 0xffffu);
+    return wire::checksum(data);
 }
 
 Result<IcmpEchoReply> NetworkStack::send_icmp_echo(
@@ -137,7 +106,7 @@ Result<IcmpEchoReply> NetworkStack::send_icmp_echo(
     {
         return Status::not_initialized("network stack is not initialized");
     }
-    if (payload.size() + 28 > max_packet_size)
+    if (payload.size() > max_packet_size - 28)
     {
         return Status::overflow("ICMP echo payload exceeds MTU");
     }
@@ -167,28 +136,10 @@ Status NetworkStack::send_udp(UdpEndpoint source, UdpEndpoint destination, std::
     {
         return Status::not_initialized("network stack is not initialized");
     }
-    if (payload.size() + 28 > max_packet_size)
+    if (payload.size() > max_packet_size - 28)
     {
         return Status::overflow("UDP payload exceeds MTU");
     }
-
-    std::array<std::byte, max_packet_size> packet{};
-    const auto total_length = static_cast<u16>(payload.size() + 28);
-    packet[0] = std::byte{0x45};
-    packet[8] = std::byte{64};
-    packet[9] = std::byte{17};
-    write_be16(packet, 2, total_length);
-    write_be16(packet, 6, 0x4000);
-    for (usize i = 0; i < 4; ++i)
-    {
-        packet[12 + i] = static_cast<std::byte>(source.address.octets[i]);
-        packet[16 + i] = static_cast<std::byte>(destination.address.octets[i]);
-    }
-    write_be16(packet, 10, checksum(std::span<const std::byte>(packet.data(), 20)));
-    write_be16(packet, 20, source.port);
-    write_be16(packet, 22, destination.port);
-    write_be16(packet, 24, static_cast<u16>(payload.size() + 8));
-    copy_payload(std::span<std::byte>(packet.data() + 28, payload.size()), payload);
 
     ++stats_.ipv4_tx;
     ++stats_.udp_tx;
@@ -203,7 +154,7 @@ Status NetworkStack::send_udp(UdpEndpoint source, UdpEndpoint destination, std::
     datagram.source = source;
     datagram.destination = destination;
     datagram.payload_size = payload.size();
-    copy_payload(std::span<std::byte>(datagram.payload.data(), payload.size()), payload);
+    bulk::copy(datagram.payload.data(), payload.data(), payload.size());
     if (auto status = udp_rx_.push(datagram); !status.ok())
     {
         ++stats_.dropped;
@@ -474,10 +425,7 @@ Result<usize> SocketTable::read(i32 fd, std::span<std::byte> out)
         return datagram.status();
     }
     const auto count = datagram.value().payload_size < out.size() ? datagram.value().payload_size : out.size();
-    for (usize i = 0; i < count; ++i)
-    {
-        out[i] = datagram.value().payload[i];
-    }
+    bulk::copy(out.data(), datagram.value().payload.data(), count);
     return count;
 }
 

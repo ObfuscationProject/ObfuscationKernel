@@ -30,32 +30,22 @@ inline Status prepare_entry_stack(memory::KernelEntryStackPool& pool, sched::Thr
     {
         return Status::already_exists("thread already references an entry stack");
     }
-    auto lease = pool.reserve({thread.owner, thread.tid});
+    auto lease = pool.reserve({thread.owner, thread.tid}, &thread.kernel_stack_top);
     if (!lease)
     {
         return lease.status();
     }
     thread.entry_stack = lease.value();
-    auto top = pool.top(thread.entry_stack, {thread.owner, thread.tid});
-    if (!top)
-    {
-        return top.status();
-    }
-    thread.kernel_stack_top = top.value();
     return Status::success();
 }
 
 inline Status retire_entry_stack(memory::KernelEntryStackPool& pool, sched::ThreadControlBlock& thread)
 {
-    if (auto status = validate_entry_stack(pool, thread); !status)
-    {
-        return status;
-    }
     if (!thread.entry_stack.pool)
     {
-        return Status::success();
+        return validate_entry_stack(pool, thread);
     }
-    if (auto status = pool.release(thread.entry_stack, {thread.owner, thread.tid}); !status)
+    if (auto status = pool.release(thread.entry_stack, {thread.owner, thread.tid}, &thread.kernel_stack_top); !status)
     {
         return status;
     }
@@ -175,20 +165,12 @@ inline Status prepare_entry_stacks(
     plan.leader_ = plan.saved_[0];
     if (!plan.leader_.handle.pool)
     {
-        auto reserved = pool.reserve(plan.leader_.owner);
+        auto reserved = pool.reserve(plan.leader_.owner, &plan.leader_.top);
         if (!reserved)
         {
             return reserved.status();
         }
         plan.leader_.handle = reserved.value();
-        auto top = pool.top(plan.leader_.handle, plan.leader_.owner);
-        if (!top)
-        {
-            // Preserve the charged lease for diagnosis if backing is damaged.
-            process.leader().entry_stack = plan.leader_.handle;
-            return top.status();
-        }
-        plan.leader_.top = top.value();
         plan.owns_leader_ = true;
     }
     plan.pool_ = &pool;

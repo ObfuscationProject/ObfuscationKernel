@@ -46,10 +46,7 @@ Status start_clock_pages()
             return drop_clock_frames();
         }
         auto* bytes = reinterpret_cast<u8*>(frame.address);
-        for (usize i = 0; i < hw::page_size; ++i)
-        {
-            bytes[i] = 0;
-        }
+        bulk::fill(bytes, 0, hw::page_size);
     }
     if (!vc::build(reinterpret_cast<u8*>(clock_frames[0].address), LinuxExec::architecture))
     {

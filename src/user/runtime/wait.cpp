@@ -1018,6 +1018,44 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
 
 namespace
 {
+u16 requested_events(u16 mask, const auto& poll)
+{
+    u16 events{};
+    if (mask & (OK_POLLIN | poll.read_normal))
+    {
+        events |= OK_POLLIN;
+    }
+    if (mask & (OK_POLLOUT | poll.write_normal))
+    {
+        events |= OK_POLLOUT;
+    }
+    return events;
+}
+
+u16 reported_events(u16 events, u16 requested, const auto& poll, bool epoll)
+{
+    // POLLNVAL alone must not end an epoll scan before a later batch.
+    u16 result = events & (OK_POLLERR | OK_POLLHUP | (epoll ? 0 : OK_POLLNVAL));
+    if (events & OK_POLLIN)
+    {
+        result |= requested & (OK_POLLIN | poll.read_normal);
+    }
+    if (events & OK_POLLOUT)
+    {
+        result |= requested & (OK_POLLOUT | poll.write_normal);
+    }
+    return result;
+}
+
+bool write_revents(const hw::AddressSpace& space, uptr record, u16 value, bool big_endian)
+{
+    const std::array<u8, 2> bytes{
+        static_cast<u8>(value >> (big_endian ? 8 : 0)),
+        static_cast<u8>(value >> (big_endian ? 0 : 8))
+    };
+    return uaccess::copy_to_user(space, record + offsetof(ok_pollfd, revents), bytes.data(), bytes.size()).ok();
+}
+
 Result<usize> poll_batch(Kernel& kernel, PollWait& wait)
 {
     if (wait.tcp_endpoint.generation && wait.transfer.request.operation != lu::TcpCall::connect)
@@ -1123,15 +1161,7 @@ Result<usize> poll_batch(Kernel& kernel, PollWait& wait)
         else
         {
             const auto requested = static_cast<u16>(entry.events);
-            u16 canonical{};
-            if (requested & (OK_POLLIN | wait.read_normal))
-            {
-                canonical |= OK_POLLIN;
-            }
-            if (requested & (OK_POLLOUT | wait.write_normal))
-            {
-                canonical |= OK_POLLOUT;
-            }
+            const auto canonical = requested_events(requested, wait);
             bool timer = false;
             u16 desktop_events{};
             const auto desktop = desktop_readiness(kernel, wait, i, desktop_events, timer);
@@ -1285,17 +1315,7 @@ Result<usize> poll_batch(Kernel& kernel, PollWait& wait)
                     device_ready(interrupt::EventSource::network);
                 }
             }
-            // POLLNVAL alone must not end an epoll scan before a later batch.
-            u16 result = events & (OK_POLLERR | OK_POLLHUP | (wait.epoll ? 0 : OK_POLLNVAL));
-            if (events & OK_POLLIN)
-            {
-                result |= requested & (OK_POLLIN | wait.read_normal);
-            }
-            if (events & OK_POLLOUT)
-            {
-                result |= requested & (OK_POLLOUT | wait.write_normal);
-            }
-            entry.revents = static_cast<i16>(result);
+            entry.revents = static_cast<i16>(reported_events(events, requested, wait, wait.epoll));
         }
         if (wait.select_sets)
         {
@@ -1531,16 +1551,7 @@ bool poll_output(const hw::AddressSpace& space, const PollWait& wait)
     for (usize i = 0; i < wait.count; ++i)
     {
         const auto value = static_cast<u16>(wait.fds[i].revents);
-        const std::array<u8, 2> bytes{
-            static_cast<u8>(value >> (wait.big_endian ? 8 : 0)),
-            static_cast<u8>(value >> (wait.big_endian ? 0 : 8))
-        };
-        if (!uaccess::copy_to_user(
-                space,
-                wait.output + i * sizeof(ok_pollfd) + offsetof(ok_pollfd, revents),
-                bytes.data(),
-                bytes.size()
-            ))
+        if (!write_revents(space, wait.output + i * sizeof(ok_pollfd), value, wait.big_endian))
         {
             return false;
         }

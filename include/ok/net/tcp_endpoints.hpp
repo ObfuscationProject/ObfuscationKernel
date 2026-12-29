@@ -1275,7 +1275,7 @@ public:
         {
             return {};
         }
-        std::array<std::byte, packet_capacity> packet{};
+        std::array<std::byte, packet_capacity> packet;
         for (usize n = 0; n < 32; ++n)
         {
             // Every packet in this pass shares one clock sample.
