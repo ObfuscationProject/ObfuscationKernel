@@ -44,6 +44,19 @@ struct TransferLease
 {
     TransferBuffer* slot{};
 
+    std::span<std::byte> acquire()
+    {
+        for (auto& candidate : transfer_buffers)
+        {
+            if (!candidate.busy.test_and_set(std::memory_order_acquire))
+            {
+                slot = &candidate;
+                return slot->bytes;
+            }
+        }
+        return {};
+    }
+
     ~TransferLease()
     {
         if (slot)
@@ -1884,16 +1897,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     TransferLease lease;
     if (input_size > small.size() || output_size > small.size())
     {
-        for (auto& slot : transfer_buffers)
-        {
-            if (!slot.busy.test_and_set(std::memory_order_acquire))
-            {
-                lease.slot = &slot;
-                buffer = slot.bytes;
-                break;
-            }
-        }
-        if (!lease.slot)
+        buffer = lease.acquire();
+        if (buffer.empty())
         {
             return -12;
         }
@@ -4267,11 +4272,18 @@ bool repeat_clock(const sched::ProcessControlBlock& process, uptr output, bool w
         || locked_device(*pin.get()) || pin->control.kind != fs::ControlNodeKind::none
         || pin->pipe != sched::invalid_description || pin->unix_write_pipe != sched::invalid_description
         || pin->pty_endpoint || pin->unix_endpoint || pin->unix_datagram || pin->native_udp_handle
-        || pin->native_tcp_handle || kernel.vfs().shm_file(pin->node))
+        || pin->native_tcp_handle || pin->console || pin->input_console || pin->desktop)
     {
         return {};
     }
-    const bool ram = name == S::pread64 && pin->node->ram_node();
+    // Regular RAM files, including those backed by shared pages, finish
+    // within one staged chunk. Keep the same writer claim and POSIX path.
+    const bool ram =
+        !syncing && pin->node->ram_node() && static_cast<fs::RamNode*>(pin->node)->type() == fs::NodeType::regular;
+    if (ram ? scheduler.shutdown_admission_closed() : static_cast<bool>(kernel.vfs().shm_file(pin->node)))
+    {
+        return {};
+    }
     if (!ram && (!fs::mapped::provider || !fs::mapped::provider->transfer || !pin->node->page_cache()))
     {
         return {};
@@ -4292,9 +4304,16 @@ bool repeat_clock(const sched::ProcessControlBlock& process, uptr output, bool w
         linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, pin.get()};
         if (ram)
         {
-            result = linux_file_io::linux_positioned_io<profile>(access, false, call.value());
+            result = linux_file_io::linux_positioned_io<profile>(access, writing, call.value());
 #ifdef OK_SERVICE_POINT
-            OK_SERVICE_POINT(ram_reads);
+            if (writing)
+            {
+                OK_SERVICE_POINT(ram_writes);
+            }
+            else
+            {
+                OK_SERVICE_POINT(ram_reads);
+            }
 #endif
         }
         else
@@ -4784,22 +4803,22 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
     u16 description = sched::invalid_description;
     if (family == F::pipe)
     {
-        if (!size || size > small)
+        if (!size || size > sched::pipe_capacity || !uaccess::user_bounds(output, size))
         {
             return false;
         }
         // With no sibling the fd cannot close during the pinned turn.
         auto pin = kernel.scheduler().pin_descriptor(slot.process->resources(), fd, false);
-        if (linux && pin && pin->native_tcp_handle)
+        if (size <= small && linux && pin && pin->native_tcp_handle)
         {
             description = pin.id();
             socket = name == S::write ? lu::TcpCall::write : lu::TcpCall::read;
             family = F::net;
         }
         else if (
-            !pin || pin->pipe == sched::invalid_description || pin->unix_endpoint || pin->unix_datagram
-            || pin->unix_write_pipe != sched::invalid_description || pin->pty_endpoint || pin->module_file
-            || locked_device(*pin.get()) || !(name == S::write ? pin->writable : pin->readable)
+            !pin || pin->pipe == sched::invalid_description || pin->native_tcp_handle || pin->unix_endpoint
+            || pin->unix_datagram || pin->unix_write_pipe != sched::invalid_description || pin->pty_endpoint
+            || pin->module_file || locked_device(*pin.get()) || !(name == S::write ? pin->writable : pin->readable)
         )
         {
             return false;
@@ -4975,7 +4994,16 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         const bool writing = name == S::write;
         // The sole thread owns the fd. Recovery, waits and SIGPIPE must go
         // through the observers before committing anything.
-        std::array<std::byte, small> buffer;
+        // Keep the large buffer off the entry stack. A busy pool hands
+        // the untouched call to normal capture.
+        std::array<std::byte, small> local;
+        TransferLease lease;
+        auto buffer = size <= small ? std::span<std::byte>{local} : lease.acquire();
+        if (buffer.empty())
+        {
+            --direct_budget->entries;
+            return false;
+        }
         const auto& space = process.resources().native_space;
         if (writing ? !hw::copy_from_user(space, buffer.data(), output, size)
                     : !hw::user_range(space, output, size, true))

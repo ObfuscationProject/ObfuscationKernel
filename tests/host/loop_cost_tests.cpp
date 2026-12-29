@@ -33,8 +33,8 @@ bool copy_callback();
 
 struct
 {
-    unsigned pinned_signals{}, scalar{}, paths{}, path_words{}, ram_reads{}, tty{}, udp{}, display{}, storage{},
-        clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
+    unsigned pinned_signals{}, scalar{}, paths{}, path_words{}, ram_reads{}, ram_writes{}, tty{}, udp{}, display{},
+        storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
 } services;
 } // namespace
 
@@ -163,6 +163,7 @@ std::array<u64, 9> seen_left{};
 bool mismatch{};
 uptr mask_how{1}, mask_out{};
 bool bad_return{};
+usize pipe_bytes{1};
 std::array<i32, 2> sockets{};
 bool benchmark_round{}, stream_write{}, pipe_round{}, mask_round{};
 
@@ -250,7 +251,7 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
             f.registers[11] = f.registers[5] = f.registers[6] = 0;
             f.registers[7] = info_address + 64;
         }
-        if (number == 17)
+        if (number == 17 || number == 18)
         {
             f.registers[9] = 3;
             f.registers[11] = hw::page_size;
@@ -323,7 +324,12 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
             f.registers[11] = 1;
             if (pipe_round)
             {
-                CHECK(calls == 1 || mock::last_frame.registers[14] == 1);
+                CHECK(calls == 1 || mock::last_frame.registers[14] == pipe_bytes);
+                if (pipe_bytes == hw::page_size)
+                {
+                    f.registers[10] = hw::user_begin + (calls % 2 ? 0 : hw::page_size);
+                    f.registers[11] = pipe_bytes;
+                }
                 f.registers[14] = calls % 2;
                 f.registers[9] = sockets[calls % 2];
             }
@@ -979,6 +985,96 @@ void network_turns(bool direct)
             calls = 0;
         }
     }
+}
+
+void page_transfers()
+{
+    const auto pid = create(kernel);
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(pid);
+    auto& thread = process.leader();
+    CHECK(kernel.posix().activate(pid));
+    CHECK(native::shared_files.bind(native::page_pool));
+    CHECK(scheduler.set_shared_memory_files(native::shared_files));
+    CHECK(kernel.vfs().mount_shm(native::shared_files.storage()));
+    const auto fd = kernel.posix().open("/page-cost", posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(fd && fd.value() == 3);
+    auto* entry = scheduler.open_description(process.fd_table().entry(fd.value())->description);
+    CHECK(entry && kernel.vfs().shm_file(entry->node));
+    const auto pipes = kernel.posix().pipe(posix::o_NONBLOCK);
+    CHECK(pipes && kernel.posix().activate(0));
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    const auto saved = mock::memory;
+    for (usize i = 0; i < hw::page_size; ++i)
+    {
+        mock::memory[i] = std::byte(i * 17 + 5);
+    }
+    std::memset(mock::memory.data() + hw::page_size, 0, hw::page_size);
+    const auto before = thread.io.read();
+    sockets = pipes.value();
+    pipe_bytes = hw::page_size;
+    pipe_round = true;
+    number = 1;
+    calls = captures = 0;
+    measure("pipe4k", 8, true);
+    CHECK(captures == 1 && thread.native_frame.registers[14] == pipe_bytes);
+    CHECK(!std::memcmp(mock::memory.data(), mock::memory.data() + hw::page_size, pipe_bytes));
+    const auto pipes_done = thread.io.read();
+    CHECK(pipes_done.rchar == before.rchar + 4 * hw::page_size && pipes_done.wchar == before.wchar + 4 * hw::page_size);
+    // Exhausting the scratch pool must fall back before committing anything.
+    for (auto& slot : native::transfer_buffers)
+    {
+        CHECK(!slot.busy.test_and_set());
+    }
+    std::memset(mock::memory.data() + hw::page_size, 0, hw::page_size);
+    calls = captures = 0;
+    measure("pipe4k-busy", 8, true);
+    CHECK(captures == 8 && thread.native_frame.registers[14] == pipe_bytes);
+    CHECK(!std::memcmp(mock::memory.data(), mock::memory.data() + hw::page_size, pipe_bytes));
+    for (auto& slot : native::transfer_buffers)
+    {
+        slot.busy.clear();
+    }
+    pipe_bytes = 1;
+    pipe_round = false;
+    const auto after = thread.io.read();
+    CHECK(after.rchar == before.rchar + 8 * hw::page_size && after.wchar == before.wchar + 8 * hw::page_size);
+
+    auto* bytes = mock::memory.data() + info_address - hw::user_begin;
+    std::array<std::byte, hw::page_size> expected;
+    std::memcpy(expected.data(), bytes, expected.size());
+    number = 18;
+    calls = captures = services.ram_writes = 0;
+    measure("pwrite4k", 8, true);
+    CHECK(captures == 1 && services.ram_writes == 7 && thread.native_frame.registers[14] == expected.size());
+    std::memset(bytes, 0, expected.size());
+    number = 17;
+    calls = captures = services.ram_reads = 0;
+    measure("pread4k-backed", 8, true);
+    CHECK(captures == 1 && services.ram_reads == 7 && thread.native_frame.registers[14] == expected.size());
+    CHECK(!std::memcmp(bytes, expected.data(), expected.size()));
+    const auto io = thread.io.read();
+    CHECK(io.syscr == after.syscr + 8 && io.syscw == after.syscw + 8);
+    CHECK(io.rchar == after.rchar + 8 * expected.size() && io.wchar == after.wchar + 8 * expected.size());
+    CHECK(!native::file_io::owners && !native::file_io::requests[process.thread_index(thread)].caller.tid);
+    // A fault in the second leaf preserves the original tail and file position.
+    constexpr auto prefix = hw::page_size - info_address % hw::page_size;
+    mock::forbidden = info_address + prefix;
+    std::memset(bytes, 0x55, expected.size());
+    number = 18;
+    calls = captures = 0;
+    measure("pwrite4k-short", 8, true);
+    CHECK(captures == 1 && thread.native_frame.registers[14] == prefix);
+    mock::forbidden = 0;
+    std::memset(expected.data(), 0x55, prefix);
+    CHECK(kernel.posix().activate(pid));
+    CHECK(kernel.posix().seek(fd.value(), 0, posix::SeekWhence::current).value() == 0);
+    std::array<std::byte, hw::page_size> actual;
+    CHECK(kernel.posix().pread(fd.value(), actual, 0).value() == actual.size() && actual == expected);
+    CHECK(kernel.posix().unlink("/page-cost") && kernel.posix().activate(0));
+    mock::memory = saved;
+    release(kernel, pid);
+    number = 228;
 }
 
 void polling_costs()
@@ -2245,6 +2341,7 @@ int main(int argc, char** argv)
         self_signals();
         socket_admission();
         polling_costs();
+        page_transfers();
         bounds();
         interrupt_return();
         proc_snapshot();
