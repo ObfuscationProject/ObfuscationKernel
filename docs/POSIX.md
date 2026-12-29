@@ -183,6 +183,33 @@ A name has at most 15 bytes, a longer one is cut. The leader's name is the one
 procfs shows for the process and `execve` sets. A new thread and a forked child
 start with their creator's name.
 
+## Process and system monitoring
+
+The native and Linux ABIs read the same [procfs tree](modules/procfs.md).
+Use decimal PID and TID names, `self` for the caller and `task/TID` for
+individual live threads. Read until EOF even when stat reports zero size.
+Use the final closing parenthesis to find the state in `PID/stat`. Times
+are in ticks of 1/100 second, `statm` uses pages and memory lines marked
+`kB` use 1024 bytes. The seven `PID/io` counters distinguish syscall traffic
+from the storage work visible to this kernel.
+
+Process listings, status, stat, statm, comm and cmdline are public.
+Reading io, smaps_rollup, cwd, exe, root, fd or fdinfo requires access
+to the target. Descriptor entries use decimal numbers. Read links with
+readlink and parse fdinfo flags as octal Linux flags for the target ABI,
+including the descriptor's close-on-exec bit. Socket and pipe identifiers
+match fstat. No path, socket row or wait-channel field exposes a kernel
+pointer. A descriptor retained across image replacement, exit or descriptor
+reuse can fail. Discard the sample and reopen by name.
+
+For system totals use stat, meminfo, vmstat, loadavg and uptime. The
+interrupt, network and mount tables expose the available kernel records.
+The uname fields below `sys/kernel` are read-only. Applications must
+tolerate missing files and fields, including disk and partition tables,
+softirqs and proportional memory accounting. See the
+[coverage notes](modules/procfs.md#coverage-and-limits) for units,
+unsupported metrics and the scope of counters.
+
 ## Linux positioned vectors
 
 `preadv`, `pwritev`, `preadv2` and `pwritev2` decode up to 16 target iovecs.

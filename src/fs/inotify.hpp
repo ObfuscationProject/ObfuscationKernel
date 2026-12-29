@@ -64,6 +64,7 @@ struct Watch
     Watch* next{};
     u32 mask{};
     i32 wd{};
+    bool numbered{}; // A fallback key contains a node address.
 };
 
 struct WatchPage
@@ -600,7 +601,15 @@ inline void erase(Watch& watch)
     watch = {};
 }
 
-inline Result<i32> add(Handle handle, Key key, const void* vfs, usize mount, u32 mask, u64 sequence)
+inline Result<i32> add(
+    Handle handle,
+    Key key,
+    const void* vfs,
+    usize mount,
+    u32 mask,
+    u64 sequence,
+    bool numbered = false
+)
 {
     const Lock::Guard hold(lock);
     auto* item = lookup(handle);
@@ -661,7 +670,7 @@ inline Result<i32> add(Handle handle, Key key, const void* vfs, usize mount, u32
         free = &page->marks[0];
     }
     auto& chain = bucket(key);
-    *free = {key, vfs, mount, item, chain, mask & ~(mask_add | mask_create), ++item->last};
+    *free = {key, vfs, mount, item, chain, mask & ~(mask_add | mask_create), ++item->last, numbered};
     chain = free;
     ++item->count;
     interest(key, true);

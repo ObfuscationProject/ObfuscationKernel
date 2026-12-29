@@ -447,7 +447,8 @@ sched::ProcessControlBlock* space_owner(const hw::AddressSpace& space)
     return nullptr;
 }
 
-constexpr u8 shm_named = 8, shm_shared = 16, shm_readonly = 32, shm_revoked = 64, shm_pending = 128, shm_access = 7;
+constexpr u8 shm_named = 8, shm_shared = 16, shm_readonly = 32, shm_revoked = hw::PageMapping::shm_revoked,
+             shm_pending = 128, shm_access = 7;
 
 usize record_at(const Pages& pages, uptr address);
 bool ordinary(const hw::PageMapping& page);

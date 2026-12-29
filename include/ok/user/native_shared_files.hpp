@@ -243,6 +243,19 @@ public:
         return live(handle) != nullptr;
     }
 
+    [[nodiscard]] Status describe(SharedFileHandle handle, FixedString<256>& name, u64& inode) const
+    {
+        const Guard guard(lock_);
+        const auto* file = live(handle);
+        if (!file)
+        {
+            return Status::bad_descriptor("shared file retired");
+        }
+        name = file->name;
+        inode = file->inode;
+        return {};
+    }
+
     [[nodiscard]] Result<FileInfo> info(SharedFileHandle handle) const
     {
         const Guard guard(lock_);

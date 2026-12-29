@@ -1,4 +1,5 @@
 // clang-format off: the order of these includes matters
+#include "../core/storage_accounting.hpp"
 #include "ok/user/native_signal_config.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "ok/audio/node.hpp"
@@ -236,6 +237,7 @@ Result<ProcessId> SchedulerState::create_process_with_pid(
     }
     const TableHold table{task_table_};
     publish_slot(*slot.value(), pid);
+    published_id_.store(pid, std::memory_order_relaxed);
     ++created_processes_;
     return pid;
 }
@@ -1498,6 +1500,71 @@ static u64 residency_ns(
     return total;
 }
 
+SchedulerState::TaskCounts SchedulerState::task_counts()
+{
+    TaskCounts result{};
+    for (auto& slot : slots_)
+    {
+        if (!slot.visible())
+        {
+            continue;
+        }
+        auto process = pin(slot.pid.load(std::memory_order_relaxed));
+        if (!process || process.slot() != &slot)
+        {
+            continue;
+        }
+        TaskHold hold{slot};
+        result.live += process->live_count();
+        if (process->execution() != ProcessExecution::kernel_thread && !process->job_control().stopped)
+        {
+            for (const auto& thread : process->live_threads())
+            {
+                result.runnable += thread.state == ProcessState::running || thread.state == ProcessState::runnable;
+            }
+        }
+    }
+    return result;
+}
+
+// Housekeeping has one owner. Five-second samples, exponential decay over
+// one, five and fifteen minutes in millionths.
+void SchedulerState::sample_load(u64 now)
+{
+    constexpr u64 interval = 5'000'000'000, scale = 1'000'000;
+    if (now < load_at_ || now - load_at_ < interval)
+    {
+        return;
+    }
+    const auto active = task_counts().runnable * scale;
+    const auto periods = (now - load_at_) / interval;
+    load_at_ += periods * interval;
+    constexpr std::array<u64, 3> decay{920044, 983471, 994460};
+    for (usize i = 0; i < decay.size(); ++i)
+    {
+        auto factor = scale;
+        auto step = decay[i];
+        for (auto n = periods; n; n >>= 1)
+        {
+            if (n & 1)
+            {
+                factor = factor * step / scale;
+            }
+            step = step * step / scale;
+        }
+        auto& value = load_fixed_[i];
+        value = (value * factor + active * (scale - factor)) / scale;
+        load_average_[i].store(static_cast<u32>((value + 5000) / 10000), std::memory_order_relaxed);
+    }
+}
+
+CpuUsage SchedulerState::thread_usage(const ProcessControlBlock& process, const ThreadControlBlock& thread)
+{
+    TaskHold hold{task_slot(process)};
+    const auto total = residency_ns(*this, process, &thread, accounting_now(), true);
+    return {thread.user_ns, total > thread.user_ns ? total - thread.user_ns : 0};
+}
+
 CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
 {
     TaskHold hold{task_slot(process)};
@@ -1867,6 +1934,10 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
                 return times;
             }
         );
+        auto& traffic = block_traffic[cpu];
+        slot.block().folded_io_.read_bytes += traffic.reads - traffic.start_reads;
+        slot.block().folded_io_.write_bytes += traffic.writes - traffic.start_writes;
+        slot.block().folded_io_.cancelled_write_bytes += traffic.cancelled - traffic.start_cancelled;
         slot.block().cpu_ns_ += ran;
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
@@ -1996,6 +2067,10 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadCont
     ++slot.pins;
     current.pid = process.pid();
     current.tid = thread.tid;
+    auto& traffic = block_traffic[cpu];
+    traffic.start_reads = traffic.reads;
+    traffic.start_writes = traffic.writes;
+    traffic.start_cancelled = traffic.cancelled;
     current.process = &process;
     current.thread = &thread;
     static_assert(max_task_id <= ~u32{0}); // One word per identity in CpuTimes.
@@ -2020,7 +2095,9 @@ void SchedulerState::install_thread(
 {
     if (!in_table(process))
     {
+        process.folded_io_.add(slot_thread.io.read());
         slot_thread = created;
+        slot_thread.start_ns = accounting_now();
         process.update_slot(slot_thread);
         return;
     }
@@ -2049,9 +2126,12 @@ void SchedulerState::install_thread(
         forget_wait_deadline_locked(process.thread_index(slot_thread));
         // A reused exited record may still name a stale queue entry.
         forget_queued_locked(slot, slot_thread);
+        process.folded_io_.add(slot_thread.io.read());
         slot_thread = created;
+        slot_thread.start_ns = accounting_now();
         process.update_slot(slot_thread);
         directory_.install(process.thread_index(slot_thread), created.tid);
+        published_id_.store(created.tid, std::memory_order_relaxed);
         slot_thread.on_cpu = no_cpu;
         slot_thread.queued_cpu = no_cpu;
         slot_thread.fair_lag_ns = lag;
@@ -2365,6 +2445,7 @@ void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadContro
     if (!in_table(process))
     {
         forget_queued(process, thread);
+        process.folded_io_.add(thread.io.read());
         thread = ThreadControlBlock{};
         process.update_slot(thread);
         return;
@@ -2378,6 +2459,7 @@ void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadContro
     forget_queued_locked(slot, thread);
     forget_wait_deadline_locked(process.thread_index(thread));
     directory_.erase(process.thread_index(thread));
+    process.folded_io_.add(thread.io.read());
     thread = ThreadControlBlock{};
     process.update_slot(thread);
     set_on_cpu_locked(slot, thread, no_cpu);
@@ -3222,6 +3304,7 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     ++next_task_id_;
     auto* child = &slot.value()->block();
     child->name_thread(child->leader(), source->thread_name(*calling_thread));
+    child->executable_ = source->executable_;
     child->command_line_ = source->command_line_;
     child->command_line_size_ = source->command_line_size_;
     // Native runtime materializes distinct mappings and tables before it makes
@@ -3232,6 +3315,7 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     child_resources.memory = std::move(memory);
     child_resources.mappings = parent_resources.vm().mappings;
     child_resources.cwd_node = parent_resources.cwd_node;
+    child_resources.cwd_path = parent_resources.cwd_path;
     child_resources.cwd_mount_id = parent_resources.cwd_mount_id;
     child_resources.program_break_base = parent_resources.vm().program_break_base;
     child_resources.program_break = parent_resources.vm().program_break;
@@ -3243,6 +3327,7 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     child->console_epoch_ = console_input_.inherit(source->console_epoch_);
     child->ctty_detached_ = source->ctty_detached_;
     child->set_credentials(source->credentials());
+    child->dumpable_ = source->dumpable_;
     child->set_groups(source->groups());
     child->set_execution(source->execution());
     child->set_address_space_id(next_address_space_id_++);
@@ -3387,6 +3472,7 @@ Status SchedulerState::publish_fork(ProcessId parent, ProcessId child, const Pin
         auto& slot = task_slot(*process);
         source->block().resources().nproc_exceeded = false;
         publish_slot(slot, child);
+        published_id_.store(child, std::memory_order_relaxed);
         ++created_processes_;
         TaskGuard guard{slot};
         placed = enqueue_locked(slot, process->leader());
@@ -3733,6 +3819,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     );
     process->set_address_space_id(next_address_space_id_++);
     process->has_execed_ = true;
+    __atomic_store_n(&process->dumpable_, true, __ATOMIC_RELEASE);
     // The old image cannot resume. Exec reuses the native_space storage.
     if (audio::lifecycle.exit)
     {
@@ -3984,6 +4071,11 @@ Result<i32> SchedulerState::wait_process(ProcessId parent, ProcessId child)
     const auto code = process->exit_code();
     auto usage = cpu_usage(*process, 0);
     usage += cpu_usage(*process, -1);
+    IoTotals io;
+    {
+        TaskHold hold{task_slot(*process)};
+        io = process->io_totals();
+    }
     if (auto status = reap_process(child); !status.ok())
     {
         return status;
@@ -3991,6 +4083,7 @@ Result<i32> SchedulerState::wait_process(ProcessId parent, ProcessId child)
     {
         TaskHold hold{task_slot(*parent_process)};
         parent_process->children_usage_ += usage;
+        parent_process->folded_io_.add(io);
     }
     return code;
 }

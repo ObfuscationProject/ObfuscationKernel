@@ -358,7 +358,7 @@ inline void publish_write(sched::SchedulerState& scheduler, Request& request)
     {
         auto* open = scheduler.open_description(request.description);
         const sched::DescriptionPositionGuard position(scheduler.position_lock(open));
-        open->offset = sync.offset + sync.accepted;
+        open->set_position(sync.offset + sync.accepted);
     }
     if (sync.accepted)
     {

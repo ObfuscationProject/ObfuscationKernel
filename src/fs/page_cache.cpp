@@ -1,5 +1,6 @@
 #include "ok/fs/page_cache.hpp"
 
+#include "../core/storage_accounting.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/smp/lock.hpp"
@@ -281,6 +282,7 @@ Result<memory::PhysicalFrame> FilePageCache::obtain(u64 index, memory::Allocatio
     }
     entries_[at] = {index, frame.value()};
     ++count_;
+    smp::detail::owner_add(cache_delta[smp::current_cpu()].pages);
     return frame;
 }
 
@@ -305,6 +307,10 @@ Status FilePageCache::mark_dirty(u64 index)
     if (!(descriptor->flags & uptodate_flag))
     {
         return Status::invalid_argument("only an uptodate page can become dirty");
+    }
+    if (!(descriptor->flags & dirty_flag))
+    {
+        smp::detail::owner_add(cache_delta[smp::current_cpu()].dirty);
     }
     descriptor->flags = static_cast<u8>((descriptor->flags | dirty_flag) & ~submitted_flag);
     return Status::success();
@@ -333,6 +339,10 @@ Status FilePageCache::mark_clean(u64 index)
     if (!descriptor)
     {
         return Status::not_found("file page is not cached");
+    }
+    if (descriptor->flags & dirty_flag)
+    {
+        smp::detail::owner_add(cache_delta[smp::current_cpu()].dirty, ~uptr{0});
     }
     descriptor->flags &= static_cast<u8>(~(dirty_flag | submitted_flag));
     return Status::success();
@@ -387,6 +397,8 @@ Status FilePageCache::unpin(u64 index)
 
 Status FilePageCache::remove_at(usize at)
 {
+    const auto* descriptor = memory_->frames().descriptor(entries_[at].frame);
+    const bool dirty = descriptor && (descriptor->flags & dirty_flag);
     if (auto status = memory_->frames().release(entries_[at].frame, *pages_); !status.ok())
     {
         return status;
@@ -396,6 +408,13 @@ Status FilePageCache::remove_at(usize at)
         entries_[i - 1] = entries_[i];
     }
     --count_;
+    auto& delta = cache_delta[smp::current_cpu()];
+    smp::detail::owner_add(delta.pages, ~uptr{0});
+    if (dirty)
+    {
+        smp::detail::owner_add(delta.dirty, ~uptr{0});
+        sched::block_traffic[smp::current_cpu()].cancelled += memory_->frames().page_size();
+    }
     return Status::success();
 }
 
@@ -423,6 +442,7 @@ Result<usize> FilePageCache::evict_clean()
     }
     const usize evicted = count_ - retained;
     count_ = retained;
+    smp::detail::owner_add(cache_delta[smp::current_cpu()].pages, uptr{0} - evicted);
     return status ? Result<usize>{evicted} : Result<usize>{status};
 }
 

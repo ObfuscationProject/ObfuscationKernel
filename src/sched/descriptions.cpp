@@ -1165,7 +1165,7 @@ Result<u16> SchedulerState::reserve_open(ProcessResources& resources, Descriptor
     }
 }
 
-static Status finish_open(OpenFileDescription* open, const SchedulerState::FileOpen& file)
+static Status finish_open(OpenFileDescription* open, const SchedulerState::FileOpen& file, FilePages* pool)
 {
     if (!open || !open->references || open->reservation || !file.node || open->node != file.node)
     {
@@ -1177,8 +1177,22 @@ static Status finish_open(OpenFileDescription* open, const SchedulerState::FileO
     open->large_file = file.large_file;
     open->flags = file.flags;
     open->mount_id = file.mount_id;
+    open->proc_inode = file.inode;
     open->control = file.control;
-    static_cast<void>(open->path.assign(file.path.view()));
+    // A diagnostic path must not turn an otherwise successful open into ENOMEM.
+    if (!open->path.assign(file.path) && file.path.size() < path_capacity && !open->long_path)
+    {
+        if (auto* saved = acquire_file_page<OpenFileDescription::LongPath>(pool))
+        {
+            open->long_path = saved;
+            open->path_pool = pool;
+            for (usize i = 0; i < file.path.size(); ++i)
+            {
+                (*saved)[i] = file.path[i];
+            }
+            (*saved)[file.path.size()] = 0;
+        }
+    }
     return {};
 }
 
@@ -1219,7 +1233,7 @@ Status SchedulerState::install_reserved_descriptor(
             {
                 return Status::busy("opening requires a transferred reference");
             }
-            if (auto status = finish_open(file, *opening); !status)
+            if (auto status = finish_open(file, *opening, pipe_pages_); !status)
             {
                 return status;
             }
@@ -1347,13 +1361,18 @@ Status SchedulerState::consume_resources(ProcessResources& resources)
             result = released;
         }
     }
-    resources.files.clear();
+    fs::Node* cwd;
+    usize mount_id;
+    {
+        // A procfs reader can still hold a pin on the departing process.
+        const FilesGuard files(resources.files_lock.lock());
+        resources.files.clear();
+        cwd = std::exchange(resources.cwd_node, nullptr);
+        mount_id = std::exchange(resources.cwd_mount_id, 0);
+        resources.cwd_path.clear();
+    }
     resources.memory = {};
     resources.mappings = {};
-    const auto cwd = resources.cwd_node;
-    const auto mount_id = resources.cwd_mount_id;
-    resources.cwd_node = nullptr;
-    resources.cwd_mount_id = 0;
     if (cwd)
     {
         count_resource_event(resource_drain_report_.cwd_consumed);
@@ -1584,7 +1603,7 @@ Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
 Status SchedulerState::finish_file_description(u16 id, const FileOpen& file)
 {
     const OfdGuard table(ofd_table_);
-    return finish_open(open_description(id), file);
+    return finish_open(open_description(id), file, pipe_pages_);
 }
 
 fs::notify::Alias* SchedulerState::name_description(u16 id)

@@ -3756,6 +3756,7 @@ Result<Metadata> Ext4Node::query_metadata_active() const
         return data.status();
     }
     auto metadata = fs_->metadata(data.value());
+    metadata.provider = {ProviderType::ext4, !fs_->writable_};
     if (fs_->maintained())
     {
         metadata.attributes = times;

@@ -430,6 +430,9 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
     state_ = TaskState::created;
     exit_code_ = 0;
     termination_signal_ = 0;
+    dumpable_ = true;
+    folded_io_ = {};
+    executable_.clear();
     command_named_ = false;
     return name_.assign(name);
 }
@@ -437,6 +440,11 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
 void ProcessControlBlock::set_command(std::string_view path, std::string_view arguments)
 {
     const AddressSpaceGate::Hold hold(resources_.mm);
+    executable_.clear();
+    if (path.starts_with('/'))
+    {
+        static_cast<void>(executable_.assign(path));
+    }
     if (const auto slash = path.rfind('/'); slash != std::string_view::npos)
     {
         path.remove_prefix(slash + 1);

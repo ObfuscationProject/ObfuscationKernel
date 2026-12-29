@@ -58,6 +58,12 @@ If the loan ends or the generation changes between holds, the child
 remains visible in that snapshot with both page counts zero.
 
 The scheduler allocates one process block before publishing the PID.
+The block holds the recorded executable and working directory for procfs,
+each bounded by the pathname limit. A thread owns its I/O counters.
+Retiring or reusing its slot folds those counters into the process under
+the task lock. Wait also folds a reaped child's totals into the parent.
+See [procfs accounting](procfs.md#io-and-descriptors) for the scope of
+device bytes.
 The kernel binds native signal actions, owed signals, timers, file requests
 and record lock waits to this run. The last pin returns it after reap.
 During nonleader exec the caller's pending signals move to the retained
@@ -89,6 +95,12 @@ Descriptor slots hold a stable pointer and ID in the scheduler's open-file-descr
 Two bootstrap pages cover slots 0 through 7, including stdio. Each additional native object frame holds
 four descriptions, their position locks and their [inotify](inotify.md)
 parent and basename records and the reverse epoll links. The last slot to retire returns the frame.
+An open description records the inode and an inline path for diagnostics.
+A path longer than 95 bytes can use one additional object frame until the
+last reference goes away. Failure to obtain it leaves the open usable.
+The network procfs files enter the network service before the description
+position lock. A reader of fdinfo observes the shared offset with a single
+word load so it can inspect its own descriptor without a nested lock.
 An open holds the files lock and `ofd_table` together while reserving the
 descriptor number, issuing its installation token and claiming the description
 with its initial pin. It prepares the basename in its private slot.

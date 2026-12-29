@@ -279,6 +279,7 @@ Status PosixService::chdir(std::string_view path)
         return status;
     }
     const auto mount = resolved.value().handle().mount_id;
+    auto saved = vfs_->directory_path(*node, mount);
     if (auto status = resolved.value().release(); !status.ok())
     {
         static_cast<void>(node->release());
@@ -294,6 +295,10 @@ Status PosixService::chdir(std::string_view path)
         owned.cwd_node = node;
         owned.cwd_mount_id = mount;
         owned.cwd_path.clear();
+        if (saved)
+        {
+            static_cast<void>(owned.cwd_path.assign(saved.value().view()));
+        }
     }
     // Old cleanup consumes its pin even on failure; the new cwd already owns
     // its independent pin and cannot retain a dangling previous reference.
@@ -340,6 +345,7 @@ Status PosixService::fchdir(Fd fd)
     {
         return status;
     }
+    auto saved = vfs_->directory_path(*entry->node, entry->mount_id);
     auto& owned = resources();
     fs::Node* previous{};
     {
@@ -348,6 +354,10 @@ Status PosixService::fchdir(Fd fd)
         owned.cwd_node = entry->node;
         owned.cwd_mount_id = entry->mount_id;
         owned.cwd_path.clear();
+        if (saved)
+        {
+            static_cast<void>(owned.cwd_path.assign(saved.value().view()));
+        }
         // A detached directory remains an object reference; getcwd may fail.
     }
     return previous ? previous->release() : Status::success();

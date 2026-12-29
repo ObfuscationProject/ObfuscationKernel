@@ -12,6 +12,7 @@
 #include "ok/sched/deadline.hpp"
 #include "ok/sched/description_store.hpp"
 #include "ok/sched/descriptor_reservation.hpp"
+#include "ok/sched/io_accounting.hpp"
 #include "ok/sched/job_control.hpp"
 #include "ok/sched/owed_wakes.hpp"
 #include "ok/sched/process_charges.hpp"
@@ -243,7 +244,8 @@ struct ThreadControlBlock
     i8 nice{};
     u64 dispatch_count{0};
     u64 cpu_time_ticks{0};
-    u64 cpu_ns{}, user_ns{}, user_since_ns{};
+    u64 cpu_ns{}, user_ns{}, user_since_ns{}, start_ns{};
+    ThreadIo io{};
     smp::CpuId last_cpu{0};
     // The CPU executing this thread, mirrored by that CPU's current slot.
     smp::CpuId on_cpu{no_cpu};
@@ -439,6 +441,11 @@ public:
     // each, cut at max_command_line; empty before the first exec. Fork inherits.
     void set_command(std::string_view path, std::string_view arguments);
 
+    [[nodiscard]] std::string_view executable() const
+    {
+        return executable_.view();
+    }
+
     [[nodiscard]] std::string_view command_name() const
     {
         return command_name_.view();
@@ -475,6 +482,17 @@ public:
     [[nodiscard]] u64 start_ns() const
     {
         return start_ns_;
+    }
+
+    // Under task, including retired slots and waited-for children.
+    [[nodiscard]] IoTotals io_totals() const
+    {
+        auto total = folded_io_;
+        for (const auto& thread : thread_records())
+        {
+            total.add(thread.io.read());
+        }
+        return total;
     }
 
     [[nodiscard]] u64 cpu_ns() const
@@ -554,6 +572,30 @@ public:
         groups_ = groups;
     }
 
+    // A procfs check needs one set of IDs, including both saved IDs.
+    [[nodiscard]] user::Credentials proc_credentials(bool& dumpable) const
+    {
+        for (;;)
+        {
+            const auto start = __atomic_load_n(&credentials_sequence_, __ATOMIC_ACQUIRE);
+            const user::Credentials ids{
+                __atomic_load_n(&credentials_.uid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.gid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.euid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.egid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.kernel_space, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.suid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.sgid, __ATOMIC_RELAXED)
+            };
+            dumpable = __atomic_load_n(&dumpable_, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (!(start & 1) && start == __atomic_load_n(&credentials_sequence_, __ATOMIC_RELAXED))
+            {
+                return ids;
+            }
+        }
+    }
+
     // Word stores: the process's own threads read single ids without the
     // kernel lock (credential_word, WP7b) while a sibling's setuid, under the
     // lock, replaces them.
@@ -567,6 +609,14 @@ public:
         {
             charges_->transfer(credentials_.uid, credentials.uid);
         }
+        const auto start = __atomic_load_n(&credentials_sequence_, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_sequence_, start + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (!credentials_.kernel_space
+            && (credentials.euid != credentials_.euid || credentials.egid != credentials_.egid))
+        {
+            __atomic_store_n(&dumpable_, false, __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&credentials_.uid, credentials.uid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.gid, credentials.gid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.euid, credentials.euid, __ATOMIC_RELAXED);
@@ -574,6 +624,7 @@ public:
         __atomic_store_n(&credentials_.kernel_space, credentials.kernel_space, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.suid, credentials.suid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.sgid, credentials.sgid, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_sequence_, start + 2, __ATOMIC_RELEASE);
     }
     enum class CredentialWord : u8
     {
@@ -866,17 +917,21 @@ private:
     JobControlState job_{}; // Only the scheduler stops or continues a process.
     FixedString<max_process_name> name_{};
     FixedString<max_command_name> command_name_{};
+    FixedString<path_capacity> executable_{};
     bool command_named_{false};
     std::array<char, max_command_line> command_line_{};
     u8 command_line_size_{};
     u64 start_ns_{};
     u64 cpu_ns_{};
+    IoTotals folded_io_{};
     ProcessState state_{ProcessState::created};
     bool background_{false};
     ProcessExecution execution_{ProcessExecution::kernel_thread};
     u64 address_space_id_{0};
     ProcessCharges* charges_{};
     user::Credentials credentials_{user::kernel_credentials()};
+    u32 credentials_sequence_{};
+    bool dumpable_{true};
     user::GroupList groups_{};
     u8 priority_{scheduler_default_priority};
     u16 cpu_affinity_mask_{cpu_affinity_any};
@@ -1156,6 +1211,7 @@ private:
 // Construction and dispatch are protected for use by BasicScheduler.
 class SchedulerState
 {
+    friend class ProcObserver;
     // Record the status of a last release they run.
     friend class PinnedDescription;
     friend class EpollSnapshot;
@@ -1322,6 +1378,7 @@ public:
     };
     u64 account_user_mode(UserEntry entry, u64 last_trap = 0);
     [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
+    [[nodiscard]] CpuUsage thread_usage(const ProcessControlBlock& process, const ThreadControlBlock& thread);
     // With publish=false only the builder, under the kernel lock, can address the embryo.
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
     [[nodiscard]] bool exceeds_nproc(const ProcessControlBlock& process, bool creating) const;
@@ -1423,7 +1480,8 @@ public:
         fs::notify::Alias* alias{};
         usize mount_id{};
         fs::ControlNode control{};
-        FixedString<96> path{};
+        std::string_view path{};
+        u64 inode{};
         u32 flags{};
         bool readable{}, writable{}, large_file{};
     };
@@ -2721,6 +2779,29 @@ public:
         return cpu_time(cpu).busy_ns;
     }
 
+    struct TaskCounts
+    {
+        u32 live{}, runnable{};
+    };
+
+    [[nodiscard]] TaskCounts task_counts();
+    void sample_load(u64 now);
+
+    [[nodiscard]] std::array<u32, 3> load_average() const
+    {
+        std::array<u32, 3> result{};
+        for (usize i = 0; i < result.size(); ++i)
+        {
+            result[i] = load_average_[i].load(std::memory_order_relaxed);
+        }
+        return result;
+    }
+
+    [[nodiscard]] u64 last_task_id() const
+    {
+        return published_id_.load(std::memory_order_relaxed);
+    }
+
     [[nodiscard]] u64 created_processes() const
     {
         return created_processes_;
@@ -3196,6 +3277,10 @@ private:
     usize next_slot_{};
     friend struct SchedulerIdentityTestAccess;
     u64 next_task_id_{2};
+    std::atomic<u32> published_id_{};
+    u64 load_at_{};
+    std::array<u64, 3> load_fixed_{};
+    std::array<std::atomic<u32>, 3> load_average_{};
     u64 next_address_space_id_{1};
     usize cpu_count_{1};
     std::array<CpuSlot, smp::max_cpus> cpu_slots_{};

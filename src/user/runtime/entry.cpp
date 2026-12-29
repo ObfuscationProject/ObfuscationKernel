@@ -5,6 +5,7 @@
 #include "dispatch_policy.hpp"
 #include "file_io.hpp"
 #include "immediate_poll.hpp"
+#include "io_accounting.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
@@ -2594,6 +2595,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         return false;
     }
     now = expiry.value();
+    kernel.scheduler().sample_load(now);
     kernel.posix().set_monotonic_time(now, arch::clock_resolution_ns());
 #if defined(OK_STEP_SIGNALS)
     // A picked waiter also checks its own timer key if this pass leaves a backlog.
@@ -4414,6 +4416,7 @@ bool runtime_detail::repeat_immediate(
         }
         value = moved.value();
         const bool failed = !writing && value && !hw::copy_to_user(space, output, buffer.data(), value);
+        thread.io.complete(writing, failed ? -14 : static_cast<i64>(value));
         // A wake can post work on this CPU. Settle the result exactly once,
         // even if a freeze races the wake.
         if (failed || smp::return_work[cpu].pending())
@@ -4796,6 +4799,11 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
         }();
         if (complete)
         {
+            const auto call =
+                process->resources().personality == Personality::linux
+                    ? io_call(Classified{lu::ConfiguredNativeBridge::syscall_number(running->native_frame)}.operation())
+                    : io_call(static_cast<syscall::Number>(hw::syscall(running->native_frame).number));
+            complete_io(*running, call, result);
             running->syscall_pending = false;
             running->console_wait_epoch = 0;
             if (auto status = set_result(*process, running->native_frame, result); !status)
@@ -5282,6 +5290,8 @@ user_entry:
         {
             classified = Classified{lu::NativeBridge<profile>::syscall_number(running->native_frame)};
         }
+        const auto io = linux ? io_call(classified.operation())
+                              : io_call(static_cast<syscall::Number>(hw::syscall(running->native_frame).number));
         const bool fresh = trapped_this_step && !lock.held() && !linux_udp_delay_slot;
         auto route = [&]() -> SyscallRoute
         {
@@ -5703,6 +5713,10 @@ user_entry:
             auto& current = *resumed;
             current.syscall_pending = false;
             current.console_wait_epoch = 0;
+            if (complete && !signal_frame)
+            {
+                complete_io(current, io, result);
+            }
             // A handler or sigreturn has already installed every register.
             // Captured sockets publish under their original description pin.
             const auto status = complete && !signal_frame ? set_result(*after, current.native_frame, result) : Status{};

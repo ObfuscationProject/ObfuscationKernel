@@ -61,9 +61,13 @@ working directories and saved requests borrow one of 64 buffers of 4096
 bytes each until completion or cancellation. Exhaustion returns ENOMEM.
 Providers with only a by-value file read use eight shared slots for link and
 executable reads. A process retains a directory handle and reconstructs its
-name on demand.
+name on demand for getcwd. The diagnostic path recorded at chdir or
+fchdir serves [procfs](procfs.md) without a nested namespace walk.
 Mount paths use the same 4095-byte limit. The native mount snapshot record
-can hold 255 bytes and returns ENAMETOOLONG for a longer path. Unix socket
+can hold 255 bytes and returns ENAMETOOLONG for a longer path. The internal
+snapshot also identifies the filesystem type, read-only mode supplied at
+attachment and a covered RAM root. These fields do not change the native
+mount-info record. Unix socket
 addresses still have the separate `sun_path` bound. ELF interpreter paths
 use the pathname limit. The script interpreter line remains 256 bytes.
 
@@ -339,6 +343,10 @@ returns null for providers without mapped-file support. Only writable
 durable ext4 with page memory supplied at mount currently opts in.
 A frozen mount stops exposing its caches. The cache
 stays under provider control. It never performs backing-store I/O itself.
+Procfs sums per-CPU changes in the numbers of cached and dirty pages.
+Submission alone leaves the dirty count unchanged. Cleaning or discarding
+a dirty page removes it from that count. Truncation also records the bytes
+of discarded dirty pages on the issuing CPU.
 The [shared mapping contract](memory.md#ordinary-shared-files) uses a
 native frame for each mapped page and the provider's ordinary write path
 to transfer changes to its storage cache.

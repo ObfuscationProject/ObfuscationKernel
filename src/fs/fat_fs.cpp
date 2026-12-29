@@ -2062,6 +2062,7 @@ Metadata FatNode::metadata_active() const
 {
     Metadata m;
     m.type = directory_ ? NodeType::directory : NodeType::regular;
+    m.provider = {ProviderType::vfat, fs_ && !fs_->writable_};
     m.mode = mode_for(m.type, readonly_ ? (directory_ ? 0555u : 0444u) : (directory_ ? 0755u : 0644u));
     m.size = static_cast<usize>(size_);
     m.block_size = fs_ ? fs_->info_.sectors_per_cluster * 512 : 512;

@@ -970,6 +970,7 @@ Metadata RamNode::metadata() const
     {
         smp::ScopedSpinLock guard(lock_);
         out = metadata_;
+        out.provider.type = ProviderType::ramfs;
         out.blocks = blocks_for_size(out.size);
         for (const auto field :
              {Attribute::blocks512, Attribute::access_time, Attribute::modification_time, Attribute::change_time})
@@ -2149,6 +2150,7 @@ Status VirtualFileSystem::mount_borrowed(std::string_view path, Node& root)
                         smp::ScopedSpinLock guard(lock_);
                         identities_ = identities;
                         entry.root = &root;
+                        entry.provider = root_metadata.value().provider;
                         entry.covered = covered;
                         entry.covered_mount_id = covered_mount_id;
                         set_mount_phase(entry, MountPhase::borrowed);
@@ -2258,6 +2260,7 @@ Result<VfsMountHandle> VirtualFileSystem::mount_owned(std::string_view path, Mou
             auto& entry = mounts_[index];
             static_cast<void>(entry.path.assign(path)); // Already bounded by resolution.
             entry.root = node.value();
+            entry.provider = root_metadata.value().provider;
             entry.covered = covered;
             entry.covered_mount_id = resolved.value().object.mount_id;
             entry.root_reference.emplace(std::move(root));
@@ -2770,6 +2773,8 @@ Status VirtualFileSystem::mount_snapshot(u32 slot, MountSnapshot& output) const
     if (!slot)
     {
         snapshot.state = MountSnapshotState::underlying_ram;
+        snapshot.covered = root_mount_id_ != 0;
+        snapshot.provider.type = ProviderType::ramfs;
         snapshot.path_length = 1;
         snapshot.path[0] = '/';
     }
@@ -2782,12 +2787,15 @@ Status VirtualFileSystem::mount_snapshot(u32 slot, MountSnapshot& output) const
                 break;
             case MountPhase::borrowed:
                 snapshot.state = MountSnapshotState::borrowed_provider;
+                snapshot.provider = entry.provider;
                 break;
             case MountPhase::owned:
                 snapshot.state = MountSnapshotState::owned_provider;
+                snapshot.provider = entry.provider;
                 break;
             case MountPhase::owned_ram:
                 snapshot.state = MountSnapshotState::owned_ram;
+                snapshot.provider.type = ProviderType::ramfs;
                 break;
             case MountPhase::detached:
                 snapshot.state = MountSnapshotState::detached;

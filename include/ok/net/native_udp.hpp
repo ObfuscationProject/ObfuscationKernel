@@ -10,6 +10,11 @@
 #include <span>
 #include <utility>
 
+namespace ok::sched
+{
+class ProcObserver;
+} // namespace ok::sched
+
 namespace ok::net
 {
 
@@ -106,6 +111,8 @@ struct NativeUdpDatagram
 
 class NativeUdpService final
 {
+    friend class sched::ProcObserver;
+
 public:
     static constexpr usize socket_capacity = 16;
     // Two slots per socket are guaranteed even when the burst pool is full.

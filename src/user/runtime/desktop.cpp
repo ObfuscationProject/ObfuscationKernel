@@ -675,7 +675,8 @@ i64 inotify_watch(Kernel& kernel, i32 fd, uptr address, u32 mask, bool remove)
             &kernel.vfs(),
             held.value().handle().mount_id,
             mask,
-            sequence
+            sequence,
+            info.value().attributes.inode != 0
         );
         if (added.status().code() == StatusCode::busy)
         {

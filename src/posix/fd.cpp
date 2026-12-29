@@ -540,8 +540,10 @@ Result<Fd> PosixService::openat_limited(
         alias->truncated = truncating;
     }
     entry.mount_id = mount_id;
+    entry.inode = metadata.attributes.inode;
     entry.control = control; // A cpu_online write goes to the hotplug service.
     // Diagnostic only: identity is carried by the retained node and mount.
+    PathString saved_path;
     bool known = true;
     if (path.front() != '/')
     {
@@ -549,25 +551,26 @@ Result<Fd> PosixService::openat_limited(
         if (start.node && dirfd != at_FDCWD)
         {
             const auto directory = pin(dirfd);
-            known = directory && directory->node == start.node && !directory->path.empty();
+            known = directory && directory->node == start.node && !directory->open_path().empty();
             if (known)
             {
-                entry.path = directory->path;
+                known = saved_path.assign(directory->open_path()).ok();
             }
         }
         else if (start.node)
         {
-            known = working_path(start, entry.path);
+            known = working_path(start, saved_path);
         }
-        if (known && (entry.path.empty() || entry.path.view().back() != '/'))
+        if (known && (saved_path.empty() || saved_path.view().back() != '/'))
         {
-            known = static_cast<bool>(entry.path.append('/'));
+            known = static_cast<bool>(saved_path.append('/'));
         }
     }
-    if (!known || !entry.path.append(path))
+    if (!known || !saved_path.append(path))
     {
-        entry.path.clear();
+        saved_path.clear();
     }
+    entry.path = saved_path.view();
     // Only a FIFO or deferred truncation needs the finished file before publication.
     const auto number = fd.fd();
     if ((metadata.type != fs::NodeType::fifo || path_only) && !(truncating && deferred))
@@ -1343,7 +1346,7 @@ Result<usize> PosixService::read(Fd fd, std::span<std::byte> out)
     auto result = read_held(*entry, out);
     if (result)
     {
-        entry->offset += result.value();
+        entry->set_position(entry->offset + result.value());
     }
     return result;
 }
@@ -1412,13 +1415,13 @@ Result<usize> PosixService::write_shared(FileDescriptor& entry, std::span<const 
         {
             return appended.status();
         }
-        entry.offset = appended.value().offset + appended.value().count;
+        entry.set_position(appended.value().offset + appended.value().count);
         return appended.value().count;
     }
     auto result = service->write(entry.native_shared_file, entry.offset, in);
     if (result)
     {
-        entry.offset += result.value();
+        entry.set_position(entry.offset + result.value());
     }
     return result;
 }
@@ -1535,7 +1538,7 @@ Result<usize> PosixService::write_node(FileDescriptor& entry, std::span<const st
     const auto count = entry.node->write_some(offset, in, append);
     if (count)
     {
-        entry.offset = offset + count.value();
+        entry.set_position(offset + count.value());
     }
     return fs::notify::transferred(entry, fs::notify::modify, count);
 }
@@ -2250,7 +2253,7 @@ Result<usize> PosixService::seek(Fd fd, i64 offset, SeekWhence whence)
     {
         return Status::overflow("seek offset exceeds native off_t");
     }
-    entry->offset = static_cast<usize>(next);
+    entry->set_position(static_cast<usize>(next));
     return entry->offset;
 }
 
@@ -2423,9 +2426,6 @@ FileStatus PosixService::terminal_file_status(const sched::TerminalStatus& termi
     return status;
 }
 
-// The first inode number of sockets; the slot of the open description follows.
-static constexpr u64 socket_inode_base = 0x0a120000;
-
 Result<FileStatus> PosixService::fstat(Fd fd) const
 {
     // Pinned across the provider and service queries below.
@@ -2488,7 +2488,7 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
         || entry->route.socket || entry->native_udp_handle || entry->native_tcp_handle)
     {
         fs::FileAttributes attributes{};
-        attributes.inode = socket_inode_base + pinned.id();
+        attributes.inode = sched::socket_inode_base + pinned.id();
         attributes.mark(fs::Attribute::inode);
         return FileStatus{
             .type = fs::NodeType::socket,

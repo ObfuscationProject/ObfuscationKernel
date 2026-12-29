@@ -54,6 +54,7 @@ struct PageMapping
     u16 image_start{}, image_size{};
     const std::byte* image{};
 
+    static constexpr u8 shm_revoked = 64;
     static constexpr u8 demand_zero = 8, demand_shared = 16, demand_image = 32;
 
     [[nodiscard]] constexpr bool reservation() const

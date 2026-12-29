@@ -189,7 +189,7 @@ i64 staged_rw(
         }
         if (!writing && !offset)
         {
-            entry->offset += count;
+            entry->set_position(entry->offset + count);
         }
         total += count;
         if (count < wanted)
@@ -648,7 +648,7 @@ inline void settle_source(
     if (done && !copy.source_placed)
     {
         const sched::DescriptionPositionGuard position(lock);
-        source.offset = copy.source_offset + done;
+        source.set_position(copy.source_offset + done);
     }
 }
 

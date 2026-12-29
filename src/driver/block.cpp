@@ -1,3 +1,4 @@
+#include "../core/storage_accounting.hpp"
 #include "ok/driver/driver.hpp"
 
 namespace ok::driver
@@ -118,6 +119,7 @@ Status RamBlockDriver::read_blocks(u64 first_block, std::span<std::byte> out)
     }
     ++stats_.read_operations;
     stats_.bytes_read += out.size();
+    sched::block_traffic[smp::current_cpu()].reads += out.size();
     const auto offset = static_cast<usize>(first_block) * block_sector_size;
     for (usize i = 0; i < out.size(); ++i)
     {
@@ -135,6 +137,7 @@ Status RamBlockDriver::write_blocks(u64 first_block, std::span<const std::byte> 
     }
     ++stats_.write_operations;
     stats_.bytes_written += in.size();
+    sched::block_traffic[smp::current_cpu()].writes += in.size();
     const auto offset = static_cast<usize>(first_block) * block_sector_size;
     for (usize i = 0; i < in.size(); ++i)
     {
@@ -230,6 +233,7 @@ Status VirtioBlockDriver::read_blocks(u64 first_block, std::span<std::byte> out)
     }
     ++stats_.read_operations;
     stats_.bytes_read += out.size();
+    sched::block_traffic[smp::current_cpu()].reads += out.size();
     const auto offset = static_cast<usize>(first_block) * block_sector_size;
     for (usize i = 0; i < out.size(); ++i)
     {
@@ -247,6 +251,7 @@ Status VirtioBlockDriver::write_blocks(u64 first_block, std::span<const std::byt
     }
     ++stats_.write_operations;
     stats_.bytes_written += in.size();
+    sched::block_traffic[smp::current_cpu()].writes += in.size();
     const auto offset = static_cast<usize>(first_block) * block_sector_size;
     for (usize i = 0; i < in.size(); ++i)
     {

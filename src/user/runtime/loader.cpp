@@ -778,9 +778,12 @@ struct Executable
     std::optional<fs::PathReference> reference;
     fs::Metadata metadata{};
     ElfPrefix prefix;
+    PathString location;
 
     Status open(Kernel& kernel, std::string_view path, i32 dirfd = posix::at_FDCWD, u32 flags = 0, bool by_fd = false)
     {
+        // Keep the final interpreter path separate from AT_EXECFN and argv.
+        location.clear();
         auto resolved = [&]() -> Result<fs::PathReference>
         {
             if (!by_fd)
@@ -796,11 +799,31 @@ struct Executable
             {
                 return Status::bad_descriptor("exec descriptor closed");
             }
+            static_cast<void>(location.assign(pin->open_path()));
             return fs::PathReference::retain({pin->node, pin->mount_id});
         }();
         if (!resolved)
         {
             return resolved.status();
+        }
+        if (!by_fd && !path.starts_with('/'))
+        {
+            if (dirfd == posix::at_FDCWD)
+            {
+                if (auto cwd = kernel.posix().current_directory(); cwd)
+                {
+                    location = std::move(cwd.value());
+                }
+            }
+            else if (auto directory = kernel.posix().pin(dirfd); directory)
+            {
+                static_cast<void>(location.assign(directory->open_path()));
+            }
+            if (!location.view().starts_with('/') || (!(location == "/") && !location.append('/'))
+                || !location.append(path))
+            {
+                location.clear();
+            }
         }
         auto queried = resolved.value().node()->query_metadata();
         if (!queried)
@@ -2350,6 +2373,10 @@ i64 exec_image(
     }
     // The point of no return: replacement releases the siblings' leases.
     thaw.disarm();
+    {
+        const sched::AddressSpaceGate::Hold hold(process->resources().mm);
+        process->resources().replacing_image = true;
+    }
     const auto replaced = commit_entry_stacks(
         entry_stacks,
         *process,
@@ -2428,6 +2455,10 @@ i64 exec_image(
     {
         if (!replaced.committed)
         {
+            {
+                const sched::AddressSpaceGate::Hold hold(process->resources().mm);
+                process->resources().replacing_image = false;
+            }
             // The leases are back in their TCBs: the old image continues,
             // its siblings thawed with their frames.
             kernel.scheduler().unfreeze(pid, calling_tid);
@@ -2464,7 +2495,11 @@ i64 exec_image(
                 auto status = install(*process, image.value(), inherited_mask, inherited_affinity);
                 if (status)
                 {
-                    process->set_command(command.view(), arguments.command_line(command_line));
+                    process->set_command(
+                        input.location.empty() ? path.view() : input.location.view(),
+                        arguments.command_line(command_line)
+                    );
+                    process->resources().replacing_image = false;
                 }
                 return status;
             }

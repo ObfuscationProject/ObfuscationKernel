@@ -7,6 +7,11 @@ namespace ok::user::native
 class TcpOriginalDescription;
 } // namespace ok::user::native
 
+namespace ok::sched
+{
+class ProcObserver;
+} // namespace ok::sched
+
 namespace ok::net
 {
 struct TcpStreamCapacity
@@ -67,6 +72,8 @@ struct TcpWaitObserver
 
 class NativeTcpStreamService final
 {
+    friend class sched::ProcObserver;
+
 public:
     using Table = tcp::EndpointTable<160, 32, 64, 16384, 16384, 1460, 0>;
     static constexpr usize stream_capacity = 192, user_streams = 128;

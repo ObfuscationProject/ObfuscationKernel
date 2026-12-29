@@ -15,6 +15,12 @@ satisfy `InterruptCallable`.
 The baseline registers vector `32` as the timer interrupt and increments the
 built-in timer driver.
 
+Each CPU counts successful dispatches in its own vector table.
+`handled_count` sums the CPU rows. [Procfs](procfs.md) shows the online
+CPU columns for named handlers and includes offline CPU history in the
+aggregate interrupt count. This measures calls through the dispatcher.
+It cannot establish that a hardware line fired.
+
 ## Platform interrupt lines
 
 `ok/interrupt/platform.hpp` is the platform interrupt service over the

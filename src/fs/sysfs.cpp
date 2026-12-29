@@ -112,7 +112,11 @@ Metadata CpuSysFileSystem::Directory::metadata() const
     switch (kind_)
     {
         case DirectoryKind::root:
-            return directory_metadata(root_inode, 0755, 1);
+        {
+            auto result = directory_metadata(root_inode, 0755, 1);
+            result.provider.type = ProviderType::sysfs;
+            return result;
+        }
         case DirectoryKind::devices:
             return directory_metadata(devices_inode, 0755, 1);
         case DirectoryKind::system:

@@ -3,6 +3,7 @@
 #include "../arch/shutdown_input.hpp"
 #include "../interrupt/shutdown.hpp"
 #include "../user/native_lifecycle.hpp"
+#include "network_accounting.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/smp.hpp"
 #include "ok/arch/terminal_power.hpp"
@@ -779,7 +780,11 @@ bool Kernel::flush_transmit_backlog_locked()
     }
     return transmit_backlog_.flush(
         [&](std::span<const std::byte> frame)
-        { return native_ethernet_executor_.datagram_submission(owner->network_try_transmit(*this, frame)); }
+        {
+            return native_ethernet_executor_.datagram_submission(
+                sent_frame(owner->network_try_transmit(*this, frame), frame.size())
+            );
+        }
     );
 }
 
@@ -805,7 +810,11 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
         offered = transmit_backlog_.offer(
             frame,
             [&](std::span<const std::byte> bytes)
-            { return native_ethernet_executor_.datagram_submission(owner->network_try_transmit(*this, bytes)); }
+            {
+                return native_ethernet_executor_.datagram_submission(
+                    sent_frame(owner->network_try_transmit(*this, bytes), bytes.size())
+                );
+            }
         );
         available = transmit_backlog_.available();
         queued = !transmit_backlog_.empty();
@@ -984,12 +993,17 @@ Status Kernel::poll_network()
 
         Result<usize> receive(std::span<std::byte> frame)
         {
-            return kernel.extension()->network_receive(kernel, frame);
+            auto received = kernel.extension()->network_receive(kernel, frame);
+            if (received && received.value() && received.value() <= frame.size())
+            {
+                received_frame(frame.first(received.value()));
+            }
+            return received;
         }
 
         Status try_transmit(std::span<const std::byte> frame)
         {
-            return kernel.extension()->network_try_transmit(kernel, frame);
+            return sent_frame(kernel.extension()->network_try_transmit(kernel, frame), frame.size());
         }
     } transport{*this};
 
@@ -2558,7 +2572,7 @@ Status Kernel::shutdown_drain_transmit(usize& abandoned)
                         {
                             return submission;
                         }
-                        const auto sent = active->network_try_transmit(*this, frame);
+                        const auto sent = sent_frame(active->network_try_transmit(*this, frame), frame.size());
                         if (!sent && sent.code() != StatusCode::would_block)
                         {
                             submission = sent;

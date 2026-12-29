@@ -1,3 +1,4 @@
+#include "../../src/core/storage_accounting.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/memory/physical_map.hpp"
 #include "ok/user/native_page_pool.hpp"
@@ -89,6 +90,7 @@ void lifecycle()
     CHECK(cache.next_dirty(0).value() == 2 && cache.next_dirty(3).value() == 9 && cache.next_dirty(10).value() == 100);
     CHECK(cache.mark_submitted(2) && cache.submitted(2) && cache.accounting().dirty == 3);
     CHECK(cache.mark_dirty(2) && !cache.submitted(2));
+    CHECK(fs::cache_delta[0].pages == 10 && fs::cache_delta[0].dirty == 3);
     CHECK(cache.mark_submitted(2) && cache.mark_clean(2) && !cache.submitted(2));
     CHECK(!cache.mark_submitted(2) && cache.next_dirty(0).value() == 9);
     CHECK(cache.mark_submitted(9));
@@ -108,10 +110,17 @@ void lifecycle()
         cache.truncate(10) && cache.accounting().pages == 2
         && cache.next_dirty(10).status().code() == StatusCode::not_found
     );
+    CHECK(sched::block_traffic[0].cancelled == 4096);
+    CHECK(fs::cache_delta[0].pages == 2 && fs::cache_delta[0].dirty == 1);
     CHECK(cache.clear().code() == StatusCode::busy); // Pinned and dirty pages remain.
     CHECK(cache.unpin(3) && cache.unpin(3) && cache.unpin(3).code() == StatusCode::invalid_argument);
     CHECK(cache.clear().code() == StatusCode::busy); // Page 9 is still dirty.
-    CHECK(cache.mark_clean(9) && cache.clear());
+    {
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(cache.mark_clean(9) && cache.clear());
+    }
+    CHECK(fs::cache_delta[0].pages + fs::cache_delta[1].pages == 0);
+    CHECK(fs::cache_delta[0].dirty + fs::cache_delta[1].dirty == 0);
     CHECK(pages.used() == 0 && cache.accounting().pages == 0 && cache.accounting().index_capacity == 0);
     // Only the slab's cached class pages (its documented reclamation policy) remain.
     const usize slab_after = memory().objects().accounting().pages;

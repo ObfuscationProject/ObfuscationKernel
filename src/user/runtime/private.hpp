@@ -5260,6 +5260,19 @@ private:
         }
         thread->syscall_pending = false;
         const i64 result = value.error ? -static_cast<i64>(value.error) : static_cast<i64>(value.value);
+        switch (access.operation())
+        {
+            case lu::TcpCall::read:
+            case lu::TcpCall::readv:
+                thread->io.complete(false, result);
+                break;
+            case lu::TcpCall::write:
+            case lu::TcpCall::writev:
+                thread->io.complete(true, result);
+                break;
+            default:
+                break;
+        }
         return access.linux_personality() ? set_linux_udp_result(*process, thread->native_frame, result)
                                           : set_result(*process, thread->native_frame, result);
     }

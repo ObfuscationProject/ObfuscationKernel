@@ -129,6 +129,7 @@ inline constexpr u32 access_read = 4u;
 struct Metadata
 {
     NodeType type{NodeType::regular};
+    MountTraits provider{};
     usize size{0};
     u32 mode{mode_for(NodeType::regular, 0644u)};
     u32 uid{default_uid};
@@ -1600,6 +1601,7 @@ private:
         }
 
         MountPhase phase{MountPhase::unused};
+        MountTraits provider{};
         FixedString<path_capacity> path{};
         Node* root{nullptr};
         Node* covered{nullptr};
