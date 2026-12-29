@@ -1035,6 +1035,29 @@ int main(int argc, char** argv)
         CHECK(settled.system == start.system + (outcome == Entry::refused ? 10'000'000 : 0));
     }
 
+    // A thread that never traps is charged while it runs, once, and never backwards.
+    for (auto outcome : {Entry::trapped, Entry::refused})
+    {
+        const auto start = scheduler.cpu_usage(process, 0);
+        const auto local = scheduler.thread_usage(process, thread);
+        scheduler.account_user_mode(Entry::begin);
+        for (u64 step = 1; step <= 3; ++step)
+        {
+            mock::entry_clock += 2'000'000'000;
+            const auto running = scheduler.cpu_usage(process, 0);
+            CHECK(running.user == start.user + step * 2'000'000'000 && running.system == start.system);
+            CHECK(scheduler.thread_usage(process, thread).user == local.user + step * 2'000'000'000);
+        }
+        mock::entry_clock += 3'000'000;
+        const auto pending = scheduler.cpu_usage(process, 0);
+        CHECK(pending.user == start.user + 6'000'000'000 && pending.system == start.system);
+        // An immediate trap before the last reading is part of what was read.
+        scheduler.account_user_mode(outcome, mock::entry_clock - 5'000'000);
+        const auto settled = scheduler.cpu_usage(process, 0);
+        const u64 user = outcome == Entry::trapped ? 3'000'000 : 0;
+        CHECK(settled.user == pending.user + user && settled.system == start.system + 3'000'000 - user);
+    }
+
     // A later refusal still accounts through the last successful immediate trap.
     const auto before_batch = scheduler.cpu_usage(process, 0);
     scheduler.account_user_mode(Entry::begin);

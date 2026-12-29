@@ -3049,6 +3049,8 @@ private:
     // The task-lock layer (spec 4.2). `task_slot` names the slot of a PCB in
     // the table; callers of the *_locked functions hold that slot's task lock.
     // A transition that queues a thread wakes the chosen CPU after unlocking.
+    static void settle_user_locked(ProcessControlBlock& process, const ThreadControlBlock* selected, u64 now);
+
     [[nodiscard]] ProcessSlot& task_slot(const ProcessControlBlock& process)
     {
         return slots_[process.process_slot_];

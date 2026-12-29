@@ -1501,6 +1501,25 @@ u64 SchedulerState::account_user_mode(UserEntry entry, u64 last_trap)
     return now;
 }
 
+// A thread alone on its CPU can stay in user mode for minutes without a trap.
+// A stretch this long is no refused entry, so a reader settles it up to now.
+// Later charges start there, and no reader sees the time run backwards.
+void SchedulerState::settle_user_locked(ProcessControlBlock& process, const ThreadControlBlock* selected, u64 now)
+{
+    constexpr u64 certain_ns = 100'000'000;
+    for (auto& thread : process.live_threads())
+    {
+        if ((selected && &thread != selected) || !thread.user_since_ns || now < thread.user_since_ns + certain_ns)
+        {
+            continue;
+        }
+        const auto elapsed = now - thread.user_since_ns;
+        thread.user_ns += elapsed;
+        process.user_ns_ += elapsed;
+        thread.user_since_ns = now;
+    }
+}
+
 static u64 residency_ns(
     const SchedulerState& scheduler,
     const ProcessControlBlock& process,
@@ -1588,8 +1607,11 @@ void SchedulerState::sample_load(u64 now)
 
 CpuUsage SchedulerState::thread_usage(const ProcessControlBlock& process, const ThreadControlBlock& thread)
 {
-    TaskHold hold{task_slot(process)};
-    const auto total = residency_ns(*this, process, &thread, accounting_now(), true);
+    auto& slot = task_slot(process);
+    TaskHold hold{slot};
+    const auto now = accounting_now();
+    settle_user_locked(slot.block(), &thread, now);
+    const auto total = residency_ns(*this, process, &thread, now, true);
     return {thread.user_ns, total > thread.user_ns ? total - thread.user_ns : 0};
 }
 
@@ -1649,7 +1671,9 @@ CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
     {
         return {};
     }
-    const auto total = residency_ns(*this, process, selected, accounting_now(), true);
+    const auto now = accounting_now();
+    settle_user_locked(task_slot(process).block(), selected, now);
+    const auto total = residency_ns(*this, process, selected, now, true);
     const auto user = selected ? selected->user_ns : process.user_ns_;
     return {user, total > user ? total - user : 0};
 }
