@@ -232,7 +232,10 @@ activation issues a new view epoch, invalidating old observations. A shared
 capture checks the canonical CPU slot, lease and epoch for both observers.
 The final frame is borrowed while both observers have exclusive access.
 Independent observations keep a private image and compare it on claim.
-A wait arm posts work even when the wait completes during dispatch.
+An unlocked loopback data call can use the result already published
+under its socket pin after local delivery settles the network work.
+The ordinary admission checks still apply. A wait arm posts work even
+when the wait completes during dispatch.
 Interrupts, ticks, faults, yield, exec, exit, stops, frozen traps and file
 slices end the turn. A caught self-directed Linux `kill` on a sole running
 leader and a validated signal return can keep the pick. Both close the
@@ -288,7 +291,7 @@ Consumers still inspect each source under its own synchronization.
   signal generation, deferred stops, display lease acquisition, IRQs
   (including a drain restoring pending work), events, timers, ready
   tasks, RCU requests, network updates, wall clock changes, pending storage
-  polls, mapped file drains, audio drain, timer reviews, hotplug and
+  polls, mapped file drains, audio drain, CPU timer changes, hotplug and
   shutdown invalidate CPU 0's decision. See the [publication sites and
   tests](../qualification/SYSCALL_RETURN.md#work-that-ends-a-turn).
 - Stop, exit and freeze publish run flags and inspect owners under the
@@ -577,8 +580,10 @@ the call pending without building a child, even while a file writer is
 settling its last slice before the stop report. SIGCONT makes the caller
 eligible to retry from its saved frame. Linux vfork and process-form clone
 use this same path, including the child stack supplied to CLONE_VFORK.
-A vfork borrower suspends the lender until exec commits or the child exits
-(see [process resources](process-resources.md)).
+A vfork borrower suspends the lender until exec commits or the child exits.
+If a sibling is on another CPU, the [copied child](process-resources.md)
+blocks only the caller. Dispatch checks the matching child PID even on
+explicit activation. Release queues an off-CPU caller when otherwise eligible.
 For Linux callers, an unblocked queued default stop also prevents child
 creation. The caller returns to normal signal delivery in queue order with
 a restart at the captured syscall instruction, or EINTR without a qualified
@@ -747,8 +752,11 @@ It alternates due threads and timers, taking the oldest due entry in each
 tree. Reinserted timers join the tail even at deadline zero. Both minima
 contribute to the published deadline. The pre-lock pass expires only thread
 tickets, leaving all timer slots for the locked pass. The signal gate
-serializes timer reviews, indexed by nonempty words. Before resolving a
-picked wait, the owner checks its process timer key under the signal gate.
+serializes one-shot reviews of charged CPU slices and clock changes.
+Interval timers share the process key with a one-millisecond retry for
+owed signals. Queued signals do not keep the idle CPU awake.
+Before resolving a picked wait, the owner checks its process timer key
+under the signal gate.
 A due key runs just that process’s interval and POSIX timers. A timed signal
 wait uses the same sample, so a matching signal wins at the deadline even
 when earlier insertions used up the housekeeping budget.

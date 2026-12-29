@@ -376,7 +376,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     for (const auto& page : mappings)
     {
         ok::smp::rcu_checkpoint();
-        if (!page.flags)
+        if (!page.flags && !page.deferred)
         {
             continue; // PROT_NONE has no user translation.
         }
@@ -390,6 +390,10 @@ Result<AddressSpace> create_space(MappingView mappings)
             }
             directory_entry = table_entry(*table.value());
             space.leaves.add((page.virtual_address >> 21) & 511);
+        }
+        if (!page.flags)
+        {
+            continue; // A reservation needs its table before first touch.
         }
         auto* leaf = reinterpret_cast<Table*>((directory_entry >> 10) << 12);
         leaf->entries[(page.virtual_address >> 12) & 511u] = leaf_entry(page);
@@ -553,7 +557,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return Status::invalid_argument("invalid Sv39 user mapping");
             }
-            if (page.flags == 0)
+            if (!page.flags && !page.deferred)
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }

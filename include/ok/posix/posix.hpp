@@ -368,6 +368,7 @@ public:
         // A missing target parks with the retained start until retry or cancellation.
         bool defer_create{};
         std::optional<fs::PathHandle> create_from{};
+        fs::notify::Alias alias{};
     };
 
     Result<Fd> openat_limited(
@@ -431,6 +432,11 @@ public:
     [[nodiscard]] Result<DescriptorReadiness> ready_description(u16 id, ReadyEvents requested) const;
     template <ReadinessPolicy Policy>
     [[nodiscard]] Result<DescriptorReadiness> poll_description(u16 id, ReadyEvents requested) const;
+    [[nodiscard]] Result<DescriptorReadiness> epoll_readiness(
+        u16 id,
+        const sched::PollSource& source,
+        ReadyEvents requested
+    ) const;
     Status fallocate(Fd fd, u32 mode, i64 offset, i64 length);
     Status close(Fd fd);
     Status close_range(Fd first, Fd last);
@@ -479,7 +485,8 @@ public:
     Result<fs::PathReference> resolve_node(
         Fd dirfd,
         std::string_view path,
-        fs::FinalComponent policy = fs::FinalComponent::follow
+        fs::FinalComponent policy = fs::FinalComponent::follow,
+        fs::notify::Alias* alias = nullptr
     );
     Status link(std::string_view oldpath, std::string_view newpath);
     Status linkat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags = 0);
@@ -617,6 +624,7 @@ public:
 
 private:
     using FileDescriptor = sched::OpenFileDescription;
+    static void directory_access(const FileDescriptor& entry);
     using MemoryMapping = sched::MemoryMapping;
     [[nodiscard]] sched::ProcessResources& resources();
     [[nodiscard]] const sched::ProcessResources& resources() const;
@@ -810,6 +818,10 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
         if (!emitted.value())
         {
             return written;
+        }
+        if (!written)
+        {
+            directory_access(*description);
         }
         written += emitted.value();
         description->offset = next;

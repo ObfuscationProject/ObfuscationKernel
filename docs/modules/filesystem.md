@@ -316,8 +316,13 @@ accepts names through 255 bytes in its namespace plans.
 
 Overwrites preserve bytes beyond the written range, zero-length writes preserve
 file size, reads beyond EOF return zero, and extension fills holes with zeros.
-`O_TRUNC` and whole-file replacement explicitly truncate. Native `readv`/`writev`
-use checked user buffers; `pread`/`pwrite` preserve the shared open-file offset.
+`O_TRUNC` and whole-file replacement explicitly truncate. File vector I/O
+checks the array, aggregate size and address bounds up front. Reads touch
+only the returned bytes. Writes gather at most one staging buffer per step.
+A fault at a vector or page boundary returns the transferred prefix, or
+EFAULT before progress. Only that prefix advances the shared offset.
+Positioned transfers preserve it unless the v2 caller selects the shared
+position.
 `fsync` and `fdatasync` reach the node's synchronization operation. RAM nodes
 have no persistent backing. Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
 and waits for device FLUSH. Long file transfers use [scheduler
@@ -346,7 +351,10 @@ only an uptodate page can become dirty; `next_dirty()` walks dirty pages in file
 order for write-back, which then marks them clean. `evict_clean()` releases
 unpinned clean pages, `truncate()` drops pages past a new end and refuses while
 one of them is pinned, and `clear()` (node retirement) refuses while any page is
-pinned or dirty. Calls are serialized like the allocators underneath. The hosted
+pinned or dirty. The allocator can evict clean, unpinned pages under
+pressure. Ext4 excludes this reclaim while an operation or checkpoint
+owns the mount, including between checkpoint steps. Standalone serialized
+users pin a page to keep it across an allocation. The hosted
 suite is `scripts/test_page_cache.py`; the debug test point
 `memory/discovered-ram-frames-and-objects` also drives a cache over real guest
 RAM on every profile.
@@ -461,5 +469,7 @@ Standalone VFS users keep the 48 buffers for writable regular files.
 
 ## Directory watches
 
-There is no inotify service. See [directory notifications](inotify.md)
-for the missing events, descriptor behaviour and proposed VFS changes.
+Linux [inotify](inotify.md) watches inodes and directory entries. The
+VFS carries the resolved parent and basename into an open description.
+Providers stage successful namespace changes in commit order and publish
+outside their locks. A watch holds no node or mount reference.

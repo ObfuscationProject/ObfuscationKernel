@@ -797,7 +797,7 @@ struct NestedResults
 {
     struct Entry
     {
-        u16 description{};
+        u32 generation{};
         u16 events{};
         bool timer{};
     };
@@ -805,11 +805,11 @@ struct NestedResults
     std::array<Entry, sched::max_epoll_objects> entries{};
     usize count{};
 
-    [[nodiscard]] const Entry* find(u16 description) const
+    [[nodiscard]] const Entry* find(u32 generation) const
     {
         for (usize i = 0; i < count; ++i)
         {
-            if (entries[i].description == description)
+            if (entries[i].generation == generation)
             {
                 return &entries[i];
             }
@@ -818,7 +818,7 @@ struct NestedResults
     }
 };
 
-// Poll retains descriptions and copied requests. The owner rechecks every user
+// Poll retains descriptions, epoll only the instance. The owner rechecks every user
 // range on completion, including payloads that could not yet be queued.
 struct PollWait
 {
@@ -859,6 +859,7 @@ struct PollWait
         u64 data{}, edge{}, stamp_now{};
         u32 events{};
         bool timer{}; // The last readiness pass found an expiry in this entry.
+        bool timerfd{};
         sched::EpollTicket ticket{};
     };
 
@@ -1808,10 +1809,11 @@ void display_poll_timeout(Kernel& kernel, u64 now);
 // Poll readiness of a display, input or seat description for `pid`; false when
 // the description is none of them.
 bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, u16 requested, u16& events);
+bool display_poll_events(sched::ProcessId pid, fs::DisplayNode node, u16 requested, u16& events);
 // desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
 // (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
 // instances, whose readiness wait.cpp evaluates from their registrations.
-bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopKind kind, u16& events);
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopHandle handle, u16& events);
 bool desktop_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -1887,9 +1889,9 @@ bool module_file_mmap(
     i64& result
 );
 // The device_read channel a poll of a module file watches; 0 for another description.
-[[nodiscard]] u64 module_file_wait_key(const sched::OpenFileDescription& description);
+[[nodiscard]] u64 module_file_wait_key(sched::ModuleFileHandle handle);
 // The module's ready mask for a description; false when it names no module file.
-bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, u16& events);
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, sched::ModuleFileHandle handle, u16& events);
 // Native terminal ioctls (struct ok_termios); Linux uses TtyIoctlCodec in linux_bootstrap.hpp.
 i64 tty_terminal_control(
     Kernel& kernel,
@@ -2331,6 +2333,9 @@ bool private_timer_call(
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
 bool private_timer_review_pending();
+void private_timer_accounted(usize slot, sched::ProcessId pid);
+u64 private_timer_cpu_deadline(Kernel& kernel);
+void private_timer_unignore(sched::ProcessId pid, u32 signal);
 void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info);
 void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo& info, bool shared);
 
@@ -2770,7 +2775,12 @@ i64 dispatch_batch(
     sched::ThreadControlBlock& thread,
     bool& complete
 );
-Status dispatch_linux_udp(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
+Status dispatch_linux_udp(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool* local = nullptr
+);
 
 class TcpImmediateRuntime final
 {
@@ -2784,10 +2794,15 @@ class TcpImmediateRuntime final
     using Request = TcpRequest;
 
 public:
-    Status dispatch(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+    Status dispatch(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        bool* local = nullptr
+    )
     {
         // One instance for every CPU: the network service gate serializes it.
-        const net::ServiceScope net_service{net::ServiceScope::Access::update};
+        net::ServiceScope net_service{net::ServiceScope::Access::update};
         if (busy_)
         {
             return Status::busy("TCP immediate runtime is not reentrant");
@@ -2815,6 +2830,11 @@ public:
             return admitted.status();
         }
         auto& access = admitted.value();
+        const auto call = access.operation();
+        const bool data = tcp_can_wait(call) && call != Call::connect && call != Call::accept && call != Call::accept4;
+        const SyscallOrigins::ImmediateScope proof{access.capture_, data};
+        const auto previous_deadline = kernel.native_tcp().endpoints().next_deadline();
+        local_transfer_ = false;
         // Only owned frame values and captured IDs survive copied callbacks.
         const auto saved_frame = thread.native_frame;
         const u64 pid = access.pid();
@@ -2999,6 +3019,18 @@ public:
         {
             started = false;
             return released;
+        }
+        if (operation && local_transfer_ && !thread.syscall_pending && !kernel.native_tcp().pending_closes())
+        {
+            const auto next = kernel.native_tcp().endpoints().next_deadline();
+            if (next == ~u64{0} || (previous_deadline && next >= previous_deadline && next > kernel.native_tcp().now()))
+            {
+                net_service.settled();
+                if (local)
+                {
+                    *local = true;
+                }
+            }
         }
         return operation;
     }
@@ -4194,7 +4226,7 @@ public:
     static Result<bool> transfer_ready(
         net::NativeTcpStreamService& service,
         net::TcpStreamHandle handle,
-        const net::tcp::Snapshot& t,
+        const auto& t,
         const Request& request,
         TransferProgress io,
         u32& semantic
@@ -4258,19 +4290,19 @@ private:
         }
         auto& service = kernel.native_tcp();
         const auto handle = original.handle();
-        auto stream = service.snapshot(handle);
+        auto stream = service.transfer_endpoint(handle);
         if (!stream)
         {
             return translated(access, stream.status());
         }
-        if (!stream.value().endpoint || stream.value().endpoint->kind != net::tcp::HandleKind::connection)
+        if (!stream.value() || stream.value()->kind != net::tcp::HandleKind::connection)
         {
             return lu::Return{
                 0,
                 io.send ? tcp_error(request, lu::tcp_errno_epipe, 32) : tcp_error(request, lu::tcp_errno_enotconn, 107)
             };
         }
-        const auto endpoint = *stream.value().endpoint;
+        const auto endpoint = *stream.value();
         auto pump = [&]() -> Status
         {
             auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer)
@@ -4293,7 +4325,7 @@ private:
                     io.offset = 0;
                     continue;
                 }
-                const auto protocol = service.endpoints().state(endpoint);
+                const auto protocol = service.endpoints().transfer_state(endpoint);
                 if (!protocol)
                 {
                     return protocol.status();
@@ -4302,7 +4334,7 @@ private:
                 {
                     return Status::io_error("TCP endpoint retired");
                 }
-                const auto& t = protocol.value().transport;
+                const auto& t = protocol.value();
                 if (io.peek_displaced(t.receive_consumed))
                 {
                     break; // The copied prefix belongs to the old head.
@@ -4393,7 +4425,8 @@ private:
                 }
                 io.offset += moved;
                 io.done += moved;
-                if (protocol.value().local.address.loopback() && !io.peek)
+                local_transfer_ = t.local;
+                if (t.local && !io.peek)
                 {
                     if (auto status = pump(); !status)
                     {
@@ -4463,8 +4496,10 @@ private:
     )
     {
         auto& io = transfer_;
-        io = {};
+        // Only the imported prefix of the vector array belongs to this call.
         io.request = request;
+        io.count = io.total = io.index = io.offset = io.done = io.peek_head = 0;
+        io.send = io.peek = io.wait_all = io.dont_wait = io.no_signal = false;
         if (auto status = import_tcp_transfer<lu::configured_native_profile()>(access, io); !status)
         {
             return publish(kernel, access, {0, mapped_error(access, status)});
@@ -4490,6 +4525,10 @@ private:
             if (request.linux && !io.dont_wait && !(original.flags() & net::TcpStreamOperations::nonblock)
                 && timeout != Timeout::immediate)
             {
+                if (!access.revalidate())
+                {
+                    return Status::denied("TCP wait lost its captured transfer");
+                }
                 syscall_origins.defer_tcp(thread);
                 access.reset();
                 return begin_tcp_wait(
@@ -5160,7 +5199,7 @@ private:
 
     static Status publish(Kernel& kernel, Access& access, lu::Return value)
     {
-        if (!access.live())
+        if (!access.live() || (access.original_ && !access.original_->live()))
         {
             return Status::denied("TCP result lost captured image authority");
         }
@@ -5182,7 +5221,7 @@ private:
 
     std::optional<net::PreparedTcpAccept> prepared_accept_{};
     TcpTransfer transfer_{};
-    bool busy_{};
+    bool busy_{}, local_transfer_{};
 };
 
 extern TcpImmediateRuntime tcp_immediate_runtime;

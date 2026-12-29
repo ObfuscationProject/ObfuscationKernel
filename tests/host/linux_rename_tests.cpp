@@ -346,6 +346,17 @@ void rename_profile(Kernel& kernel, sched::ProcessId pid)
     CHECK(kernel.posix().mkdir(base, 0777) && kernel.posix().chdir(base));
     Calls<P> call{kernel, pid};
     const u64 cwd = static_cast<u32>(posix::at_FDCWD);
+    using Op = lu::Operation;
+    using Flags = lu::OpenCodec<P>;
+    if constexpr (lu::Codec<P>::syscall_number(Op::inotify_init))
+    {
+        const auto legacy = call.invoke(Op::inotify_init, 0, 0, 0, 0);
+        CHECK(legacy >= 3 && kernel.posix().close(legacy));
+    }
+    const auto notify = call.invoke(Op::inotify_init1, Flags::cloexec | Flags::nonblock, 0, 0, 0);
+    CHECK(notify >= 3 && kernel.scheduler().find(pid)->fd_table().entry(notify)->close_on_exec);
+    const auto directory = call.invoke(Op::inotify_add_watch, notify, call.path(call.old_address, "."), 0xc0, 0);
+    CHECK(directory > 0);
     create_file(kernel, "source", "new-data");
     create_file(kernel, "target", "old-data");
     auto retained = kernel.posix().open("target", posix::o_RDONLY);
@@ -374,6 +385,28 @@ void rename_profile(Kernel& kernel, sched::ProcessId pid)
     CHECK(kernel.posix().read(retained.value(), {reinterpret_cast<std::byte*>(old_buffer), 8}).value() == 8);
     CHECK(std::memcmp(old_buffer, "old-data", 8) == 0);
     CHECK(kernel.posix().close(retained.value()));
+
+    // The rename and observer go through the same target register and byte codecs.
+    constexpr auto output = hw::user_begin + 2048;
+    const auto word = [](usize offset)
+    {
+        u32 value{};
+        for (usize i = 0; i < 4; ++i)
+        {
+            const auto shift = lu::Codec<P>::profile.big_endian ? 3 - i : i;
+            value |= std::to_integer<u32>(mock::memory[2048 + offset + i]) << (8 * shift);
+        }
+        return value;
+    };
+    CHECK(call.invoke(Op::ioctl, notify, lu::PipeCodec<P>::fionread, output, 0) == 0 && word(0) == 64);
+    CHECK(call.invoke(Op::read, notify, output, 64, 0) == 64);
+    CHECK(word(0) == directory && word(32) == directory && word(4) == 0x40 && word(36) == 0x80);
+    CHECK(word(8) && word(8) == word(40) && word(12) == 16 && word(44) == 16);
+    CHECK(!std::memcmp(mock::memory.data() + 2064, "source", 7));
+    CHECK(!std::memcmp(mock::memory.data() + 2096, "target", 7));
+    CHECK(call.invoke(Op::inotify_rm_watch, notify, directory, 0, 0) == 0);
+    CHECK(call.invoke(Op::read, notify, output, 16, 0) == 16 && word(4) == 0x8000);
+    CHECK(kernel.posix().close(notify));
 
     CHECK(kernel.posix().mkdir("other", 0755));
     auto current = kernel.posix().open(".", posix::o_RDONLY | posix::o_DIRECTORY);

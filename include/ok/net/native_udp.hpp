@@ -413,12 +413,15 @@ private:
         changes_ |= u32{1} << (&socket - sockets_.data());
     }
 
+    void set_port(Socket& socket, u16 port);
     void dequeue(Socket& socket);
     static Status pending_error(Socket& socket);
     Result<NativeUdpDatagram> front(const Socket& socket) const;
     Result<NativeUdpDatagram> receive_front(Socket* socket);
 
     u32 changes_{};
+    static_assert(socket_capacity <= 16);
+    std::array<u16, 16> ports_{};
 
     std::array<Socket, socket_capacity> sockets_{};
     std::array<Owner, socket_capacity> owners_{};

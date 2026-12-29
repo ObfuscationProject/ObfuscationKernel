@@ -23,7 +23,8 @@ enum class DesktopKind : u8
     epoll,
     eventfd,
     timerfd,
-    signalfd
+    signalfd,
+    inotify
 };
 
 struct DesktopHandle
@@ -91,6 +92,8 @@ struct EpollTicket
     u32 modification{};
     u16 index{};
     bool scan{};
+    u8 instance{};
+    u32 generation{};
 };
 
 struct EpollCursor
@@ -102,6 +105,7 @@ struct EpollCursor
     bool scan_only{};
     u64 cutoff{};
     u16 ready{0xffff}, scan{0xffff};
+    u32 generation{};
 };
 
 struct EpollObject
@@ -156,6 +160,15 @@ struct EpollObject
     {
         auto* page = id < max_epoll_entries ? pages[id / width] : nullptr;
         return page && !(page->free & (1u << (id % width))) ? &page->nodes[id % width] : nullptr;
+    }
+
+    EpollRegistration* current(EpollTicket ticket) const
+    {
+        auto* node = at(ticket.index);
+        return generation == ticket.generation && node && node->order == ticket.order
+                       && node->modification == ticket.modification && !node->entry.disabled
+                   ? node
+                   : nullptr;
     }
 
     auto& bucket(u16 target, i32 fd)
@@ -787,6 +800,11 @@ private:
 [[nodiscard]] constexpr u64 epoll_wait_key(DesktopHandle handle)
 {
     return 0x4a00000000000000ULL | (u64{handle.generation} << 16) | handle.slot;
+}
+
+[[nodiscard]] constexpr u64 inotify_wait_key(DesktopHandle handle)
+{
+    return 0x4e00000000000000ULL | (u64{handle.generation} << 16) | handle.slot;
 }
 
 [[nodiscard]] constexpr u64 eventfd_wait_key(DesktopHandle handle)

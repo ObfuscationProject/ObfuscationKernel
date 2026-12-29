@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_syscall_origin.hpp"
+#include "socket_access.hpp"
 
 namespace ok::user::native
 {
@@ -9,6 +10,8 @@ template <abi::linux_user::Profile Selected>
 class LinuxUdpImmediateAccess final
 {
     friend class LinuxUdpReceiveCoordinator<Selected>;
+
+    friend class runtime_detail::LinuxUdpOperationRuntimeAuthority;
 
 public:
     using Origins = SyscallOriginTable<Selected>;
@@ -41,6 +44,11 @@ public:
         return capture_.live();
     }
 
+    [[nodiscard]] bool revalidate() const
+    {
+        return capture_.revalidate();
+    }
+
     [[nodiscard]] u64 raw_syscall() const
     {
         return capture_.raw_syscall();
@@ -49,6 +57,11 @@ public:
     [[nodiscard]] LinuxUdpImmediateOperation operation() const
     {
         return capture_.operation();
+    }
+
+    void delivered_locally()
+    {
+        local_ = true;
     }
 
     void reset()
@@ -78,12 +91,22 @@ public:
         {
             return range_status;
         }
-        const auto status = uaccess::copy_from_user(space.value(), output.data(), address, output.size());
-        if (!live())
-        {
-            return lost();
-        }
-        return status;
+        return socket_access(
+            *this,
+            space.value(),
+            static_cast<uptr>(address),
+            output.size(),
+            false,
+            [&]
+            {
+                return arch::execution::copy_from_user(
+                    space.value(),
+                    output.data(),
+                    static_cast<uptr>(address),
+                    output.size()
+                );
+            }
+        );
     }
 
     [[nodiscard]] Status write(uptr address, std::span<const std::byte> input)
@@ -98,12 +121,22 @@ public:
         {
             return range_status;
         }
-        const auto status = uaccess::copy_to_user(space.value(), address, input.data(), input.size());
-        if (!live())
-        {
-            return lost();
-        }
-        return status;
+        return socket_access(
+            *this,
+            space.value(),
+            static_cast<uptr>(address),
+            input.size(),
+            true,
+            [&]
+            {
+                return arch::execution::copy_to_user(
+                    space.value(),
+                    static_cast<uptr>(address),
+                    input.data(),
+                    input.size()
+                );
+            }
+        );
     }
 
 private:
@@ -131,5 +164,6 @@ private:
     }
 
     Capture capture_;
+    bool local_{};
 };
 } // namespace ok::user::native

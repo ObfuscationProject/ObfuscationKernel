@@ -20,7 +20,7 @@ payload.
 | Implementation | Payload in 8 s | Mbit/s |
 | --- | ---: | ---: |
 | Original 16 KiB rings, no options beyond MSS | 2,605,056 bytes | 2.605 |
-| Automatic rings with scaled windows | 97,330,380 bytes | 97.330 |
+| Automatic rings with scaled windows and a 4 KiB SYN-ACK window | 97,327,576 bytes | 97.328 |
 
 At 50 ms RTT a 100 Mbit/s path holds 625,000 bytes. The original window
 allowed about 2.62 Mbit/s. A 1 MiB ring covers the path with room for
@@ -46,18 +46,24 @@ or other kernel users.
 
 Default rings use 1,280 pages with 54 more for control blocks. The previous
 single allocation took nine pages per connection, or 1,440 pages for a
-full table. The native service object on hosted x86-64 grows from 64,344
-to 78,992 bytes. It includes the owner accounts and slot records.
+full table. The native service object on hosted x86-64 occupies 85,464
+bytes including the owner accounts and slot records.
 
-The 4 MiB UID limit accommodates 128 pairs of default rings and leaves
-2 MiB in the 6 MiB ring budget for other owners. Even with 160 control
-blocks, rings and control storage use less than half the model's object
-allowance. The slab may refuse a contiguous request much earlier.
-Resizing requires space for both allocations. Tests inject second-ring
-failure and growth failures with live wrapped data, then check the bytes,
-remaining capacity and release. Under table pressure, a failed replacement
-leaves the FIN-WAIT-2 orphan intact. A different owner can take over
-same-sized rings only within its own limit.
+The 4 MiB UID and 6 MiB table base accounts cover default pairs and
+pinned sizes. Automatic excess shares a 2 MiB allowance. The model
+fills all 160 slots with two receive rings already at 1 MiB, including
+128 connections for their UID. See [TCP buffer accounting](../modules/network.md#tcp-buffers-and-wire-options)
+for the commitment and replacement limits. The slab may refuse a
+contiguous request much earlier.
+
+Tests inject second-ring failure and growth failures with live wrapped
+data, then check the bytes, remaining capacity and release. Under memory
+pressure an empty grown ring yields first. A UID at its limit then gives
+up its oldest eligible FIN-WAIT-2 orphan. The model checks that a failed
+restore leaves the far edge of the previous offer unacknowledged and a
+retransmission completes the original stream. TIME-WAIT still answers
+duplicate FINs after returning the rings. An open reader can drain the
+bytes preceding FIN.
 
 ### Transport checks
 
@@ -82,20 +88,28 @@ same-sized rings only within its own limit.
   beyond transmitted data and simulate reneging at timeout. The duplex
   model drops, duplicates and reorders data and ACKs in both directions.
 - Listener tests select a reuse group in turn and check that each child
-  retains the sizes in force at its SYN. Runtime tests cover setsockopt,
+  retains the sizes in force at its SYN. Five half-open children of a
+  listener with two 1 MiB settings each hold two 4 KiB rings. A retried
+  final ACK delivers its payload after a failed promotion. MSS tests
+  exercise offers on both sides of the 88-byte floor and a tiny path MTU
+  report. Runtime tests cover setsockopt,
   getsockopt, descriptor waits, loopback and accept under pressure.
   With the model link offline, shutdown preflight succeeds before opening
   endpoints, refuses live TCP connections and succeeds after reclamation.
 
 ## SDK and guest checks
 
-The exported C++ layouts affected are `tcp::Snapshot`, `tcp::EndpointState`,
+The original window changes affected `tcp::Snapshot`, `tcp::EndpointState`,
 `tcp::Connection`, `tcp::EndpointTable` (including connection and listener
 slots), `tcp::Executor` (packet scratch space), `NativeTcpStreamService`
 (including stream slots) and the embedding `Kernel`. The SDK's native send
 and receive capacity constants retain the 16 KiB starting sizes.
 No UAPI number, NIC frame record or module ABI number changes here.
 At merge, coordinate the module ABI bump and rebuild SDK consumers.
+
+The reclamation changes affect `tcp::BufferOwner`, `tcp::BufferPool`,
+`tcp::EndpointTable` and its connection slots, `NativeTcpStreamService`
+and the embedding `Kernel`.
 
 Run all ten profiles. Check a standalone debug boot with 64 MiB, including
 the TCP model in `run_network_storage_roadmap_tests`. Measure free frames

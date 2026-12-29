@@ -23,7 +23,7 @@ for a known shape; `FrameMetadataStorage<Frames, Ranges>` is a correctly aligned
 static buffer for models and fixed arenas. Storage smaller than the requirement
 returns `StatusCode::no_memory`; no usable tail is silently discarded and no
 arbitrary region is chosen. Every check precedes the first metadata write, so a
-failed initialization preserves the previous allocator. A live allocation
+failed initialization preserves the previous allocator. A live allocation or promise
 prevents reinitialization with `StatusCode::busy`.
 
 Each successful allocation returns a `PhysicalFrame` containing its address,
@@ -53,9 +53,23 @@ belong to the frame's current owner, which changes them under its own lock. The
 used count is an atomic word read without the lock. This does not enforce
 mapping references or protect against a malicious kernel caller fabricating a
 complete valid handle. Callers must retire all translations, references and I/O
-pins before releasing a physical frame. Reclamation, reserves and OOM policy
-remain required by the
-[Kernel allocation contract](../DEVELOPMENT.md#kernel-allocation-contract).
+pins before releasing a physical frame.
+
+The frame lock protects one count of outstanding user promises. A new
+promise needs both native user quota and an unpromised free frame. Commit
+exchanges one promise for one frame under that lock. Rollback reverses the
+exchange. Both single-frame and contiguous allocations leave promises
+intact, in addition to any reserve requested by the caller. The physical
+free count includes promised frames until commit.
+
+On physical pressure the allocator drops the frame lock, reclaims clean
+unpinned pages from idle file caches and retries once if it freed pages.
+This path never enters the filesystem or starts write-back. It covers
+slab and large objects, file data and metadata caches, process and thread
+storage, entry stacks and registries, retirement storage, secondary CPU
+stacks, module images, staging and module pages. Through the native pool
+it also covers table pages, kernel object runs and leases, shared memory
+files, ordinary mapped files, clock pages, user frames and private copies.
 
 `MemoryManager::initialize(map, page_size, direct_offset)` is the boot form: it
 carves the metadata from the top of the highest usable range of a normalized
@@ -140,8 +154,10 @@ The native user runtime also provides a [bounded anonymous VM slice](../qualific
 and [copy-on-write fork](../qualification/NATIVE_COW_FORK.md), with eager fork copies
 behind `--native_cow_fork=n`.
 In kernel builds its page pool draws from the kernel allocator; hosted model
-builds keep a host-backed arena. The firmware pool may use free frames
-beyond the object reserve while the user quota stays fixed. Wait objects,
+builds use host storage. The firmware pool sets the user quota once to
+free frames at activation less the greater of 256 frames and one sixteenth
+of free frames. Kernel objects can borrow unused, unpromised capacity
+beyond that reserve. Wait objects,
 their leases and generation numbers share demand-allocated pages. Each
 pool keeps only a pointer index and accounting when empty. Hardware
 mappings and acceptance tests are distinct from the software VM models.
@@ -179,17 +195,31 @@ the memory layer is safe for callers that do not hold the big kernel lock
 | 68 | `object_pool` | one `ObjectPool`'s pages, slot generations and counters |
 | 70 | `page_pool` | `NativePagePool` quotas, counters and the reference, pin, file location and flag fields of native descriptors. Object runs are reserved under it and zeroed after |
 | 72 | `slab` | the slab allocator |
+| 73 | `reclaim` | cache registration, provider exclusion and clean eviction |
 | 74 | `frame` | the frame allocator |
 
 Each process's address space has a class B gate, `ProcessResources::mm` (rank
 `mm`): VM records, the program break, the memory limits and the publication of
 `native_space` (a seqcount) change under it. Writers hold the gate during
 `remap`, `protect`, `update_space` and `destroy_space`. Anonymous mmap reserves
-user quota and directory records. First touch commits a frame under mm,
-then tries up to seven contiguous neighbours with the same access. Each
+user quota, physical backing and directory records. A hardware fault
+commits a frame under mm, then tries up to seven contiguous neighbours
+with the same access. Kernel copies populate only pages in the requested
+transfer, including for linked images. Each
 translation is published only after zeroing. A failed table update restores
 both records and charges. Eager file fills run outside mm, followed by
 a placement and quota recheck under mm.
+
+Fork promises separate frames for deferred private pages. A shared
+anonymous reservation is backed once before sharing. Resident private
+pages shared by copy-on-write need no second charge at fork. Reserving a
+full duplicate would reject large processes that exec without writing
+most of their address space. A write reuses an exclusive anonymous frame
+or charges a new copy then. If a copy cannot be funded, the old mapping
+and the other process's data remain intact. A user fault follows the
+faulting process's SIGSEGV path. A kernel copy reports a fault or the
+prefix transferred. The [hosted pressure checks](../qualification/astra-memfix.md)
+describe the limits of the 64 MiB model.
 
 Read-only segments of immutable linked archive files and their read-only
 private file mappings use a weak cache keyed by archive address and the
@@ -222,7 +252,9 @@ to a copy-on-write page. `ok/user/uaccess.hpp` resolves the page under mm and
 retries, with a final attempt holding mm.
 
 On i386, x86_64, aarch64, arm32, rv32 and rv64, each space tracks the
-directory slots that own leaf pages. The index includes leaves added by
+directory slots that own leaf pages. Deferred mappings acquire any missing
+leaf tables at admission and leave their entries absent until touch.
+The index includes leaves added by
 mapping updates and device faults. Unmapping the last page keeps its leaf
 installed. Retirement visits these slots after translation users have left.
 ARM32 tracks a group of four coarse tables per backing page. On x86_64 each

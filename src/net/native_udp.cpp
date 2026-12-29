@@ -281,6 +281,7 @@ Status NativeUdpService::close(u32 handle)
         dequeue(*socket);
     }
     --owners_[socket->owner].sockets;
+    set_port(*socket, 0);
     *socket = {};
     socket->generation = generation;
     mark_changed(*socket);
@@ -306,10 +307,26 @@ Status NativeUdpService::select_address(Socket& socket, const IpAddress& address
     return {};
 }
 
+void NativeUdpService::set_port(Socket& socket, u16 port)
+{
+    const auto bit = u32{1} << (&socket - sockets_.data());
+    if (socket.bound)
+    {
+        ports_[socket.port % ports_.size()] &= ~bit;
+    }
+    socket.port = port;
+    socket.bound = port != 0;
+    if (port)
+    {
+        ports_[port % ports_.size()] |= bit;
+    }
+}
+
 bool NativeUdpService::port_used(const IpAddress& address, u16 port, const Socket* joining) const
 {
-    for (const auto& socket : sockets_)
+    for (u32 mask = ports_[port % ports_.size()]; mask; mask &= mask - 1)
     {
+        const auto& socket = sockets_[lowest_bit(mask)];
         if (socket.used && socket.bound && socket.port == port && socket.bound_address.overlaps(address)
             && !(joining && joining->options.reuse_port && socket.options.reuse_port && joining->owner == socket.owner))
         {
@@ -367,8 +384,7 @@ Status NativeUdpService::bind(u32 handle, IpAddress address, u16 port)
         return state;
     }
     socket->bound_address = address;
-    socket->port = port;
-    socket->bound = true;
+    set_port(*socket, port);
     socket->port_locked = true;
     return Status::success();
 }
@@ -410,8 +426,7 @@ Status NativeUdpService::bind_ephemeral(u32 handle, IpAddress address)
         return state;
     }
     socket->bound_address = address;
-    socket->port = port.value();
-    socket->bound = true;
+    set_port(*socket, port.value());
     return Status::success();
 }
 
@@ -439,8 +454,7 @@ Status NativeUdpService::autobind(u32 handle)
     {
         return port.status();
     }
-    socket->port = port.value();
-    socket->bound = true;
+    set_port(*socket, port.value());
     return Status::success();
 }
 
@@ -491,8 +505,7 @@ Status NativeUdpService::connect(u32 handle, IpAddress address, u16 port)
     {
         return state;
     }
-    socket->port = local_port;
-    socket->bound = true;
+    set_port(*socket, local_port);
     socket->peer_address = address;
     socket->peer_port = port;
     socket->associated = true;
@@ -523,8 +536,7 @@ Status NativeUdpService::disconnect(u32 handle)
     socket->peer_port = 0;
     if (!socket->port_locked)
     {
-        socket->bound = false;
-        socket->port = 0;
+        set_port(*socket, 0);
     }
     return Status::success();
 }
@@ -680,8 +692,7 @@ Result<usize> NativeUdpService::build(
     {
         if (!socket->bound)
         {
-            socket->port = source_port;
-            socket->bound = true;
+            set_port(*socket, source_port);
         }
         auto result = queue(source.value(), destination, {source_port, port, true, payload}, staged);
         if (!result)
@@ -732,8 +743,7 @@ Result<usize> NativeUdpService::build(
         {
             socket->address = link_.local_ip;
         }
-        socket->port = source_port;
-        socket->bound = true;
+        set_port(*socket, source_port);
     }
     if (!v6)
     {
@@ -746,6 +756,9 @@ Result<usize> NativeUdpService::build(
     put_mac(frame, 0, link_.peer_mac);
     put_mac(frame, 6, link_.local_mac);
     wire::be16(frame, 12, 0x0800);
+#ifdef OK_NET_POINT
+    OK_NET_POINT(cleared, frame_size - 14 - packet_size);
+#endif
     bulk::fill(frame.data() + 14 + packet_size, 0, frame_size - 14 - packet_size);
     return frame_size;
 }
@@ -861,8 +874,12 @@ Result<NativeUdpFrame> NativeUdpService::queue(
     std::array<u8, socket_capacity> candidates;
     usize count{};
     unsigned specificity = 0;
-    for (usize index = 0; index < sockets_.size(); ++index)
+    for (u32 mask = ports_[udp.destination_port % ports_.size()]; mask; mask &= mask - 1)
     {
+#ifdef OK_NET_POINT
+        OK_NET_POINT(scans, 1);
+#endif
+        const auto index = lowest_bit(mask);
         const auto& socket = sockets_[index];
         if (!socket.used || !socket.bound || socket.port != udp.destination_port
             || !socket.address.overlaps(destination)

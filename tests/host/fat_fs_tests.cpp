@@ -1,3 +1,4 @@
+#include "../../src/fs/inotify.hpp"
 #include "ok/fs/fat_fs.hpp"
 
 #include <cstdio>
@@ -129,6 +130,17 @@ static void orphan_model(Disk& disk, fs::FatFileSystem& volume, unsigned seed)
     CHECK(info.variant == fs::FatVariant::fat32 && info.sectors_per_cluster == 1 && info.fat_count == 2);
     disk.model = true;
     const bool partial = seed != 0;
+    namespace n = fs::notify;
+    n::Handle watch;
+    if (!partial)
+    {
+        watch = n::create(nullptr, {}, 1, false).value();
+        CHECK(
+            n::add(watch, n::identify(*root, root->metadata()), &volume, 1, n::created | n::deleted, n::detach_sequence)
+                .value()
+            == 1
+        );
+    }
     std::mt19937 random(seed);
     constexpr fs::InitialNodeAttributes file{fs::NodeType::regular, 0644, 0, 0};
     for (usize iteration = 0; iteration < fs::FatFileSystem::max_nodes + 1; ++iteration)
@@ -142,6 +154,11 @@ static void orphan_model(Disk& disk, fs::FatFileSystem& volume, unsigned seed)
         const usize clusters = (size + 511) / 512;
         auto old = root->create_child_retained("orphan.txt", file);
         CHECK(old && old.value()->write(0, {data.data(), size}));
+        if (watch)
+        {
+            const auto key = n::identify(*old.value(), old.value()->metadata());
+            CHECK(n::add(watch, key, &volume, 1, n::delete_self, n::detach_sequence).value() == 2);
+        }
         CHECK(root->remove("orphan.txt", false));
         CHECK(volume.sync().code() == StatusCode::busy);
         auto fresh = root->create_child_retained("orphan.txt", file);
@@ -159,6 +176,30 @@ static void orphan_model(Disk& disk, fs::FatFileSystem& volume, unsigned seed)
         CHECK(old.value()->release().code() == StatusCode::io_error);
         CHECK(!disk.fail_read && disk.writes == writes);
         CHECK(!old.value()->retain());
+        if (watch)
+        {
+            // The last reference is gone even when orphan reclamation fails.
+            const std::array<u32, 5> masks{n::created, n::deleted, n::created, n::delete_self, n::ignored};
+            usize index = 0;
+            auto count = n::read(
+                watch,
+                256,
+                [](u64) { return Status::success(); },
+                [&](const std::byte* record, usize size)
+                {
+                    CHECK(index < masks.size());
+                    u32 mask = std::to_integer<u32>(record[4]) | (std::to_integer<u32>(record[5]) << 8);
+                    CHECK(mask == masks[index]);
+                    CHECK(record[0] == std::byte(index < 3 ? 1 : 2));
+                    CHECK(index < 3 ? size == 32 && !std::memcmp(record + 16, "orphan.txt", 11) : size == 16);
+                    ++index;
+                    return true;
+                }
+            );
+            CHECK(count && count.value() == 128 && index == masks.size());
+            n::release(watch);
+            watch = {};
+        }
         if (partial)
         {
             // Fail a mirror write or the read of the next mirror after an update.

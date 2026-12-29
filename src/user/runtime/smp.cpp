@@ -158,6 +158,7 @@ static void prepare_user_timer(Kernel& kernel, smp::CpuId cpu)
     bool service = !scheduler.run_queue(cpu).empty() || interrupt::platform_irq_pending();
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
     service |= private_timer_review_pending();
+    shot.earlier(private_timer_cpu_deadline(kernel));
 #endif
     if (!cpu)
     {

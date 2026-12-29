@@ -263,11 +263,21 @@ struct RegularMoveParents final
             }
         }
     }
+    const notify::MountedChange move{
+        notify::MountedChange::Kind::move,
+        {this, parent.inode_},
+        original_name.view(),
+        false,
+        {this, file ? file->inode_ : 0},
+        {this, target->inode_},
+        replacement.view()
+    };
     auto status =
         file ? node_mutation_operation<MutationTerminalVerification::operation>(
                    *file,
                    [&](const NodeMutationContext& source)
-                   { return regular_move_admitted(source, parent, *target, original_name.view(), replacement, check); }
+                   { return regular_move_admitted(source, parent, *target, original_name.view(), replacement, check); },
+                   &move
                )
              : Status::fault("mounted regular move retained source is not an original Node");
     const auto released = retained.value()->release();

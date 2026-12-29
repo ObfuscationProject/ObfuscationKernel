@@ -342,7 +342,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     for (const auto& page : mappings)
     {
-        if (!page.flags)
+        if (!page.flags && !page.deferred)
         {
             continue; // PROT_NONE has no user translation.
         }
@@ -374,6 +374,10 @@ Result<AddressSpace> create_space(MappingView mappings)
         if ((root_entry & 3u) != 1u)
         {
             return fail(Status::invalid_argument("user mapping overlaps privileged platform section"));
+        }
+        if (!page.flags)
+        {
+            continue; // A reservation needs its table before first touch.
         }
         auto* leaf = reinterpret_cast<LeafTable*>(root_entry & ~uptr{1023});
         leaf->entries[(page.virtual_address >> 12) & 255u] = leaf_entry(page);
@@ -511,7 +515,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return Status::invalid_argument("invalid ARM user mapping");
             }
-            if (page.flags == 0)
+            if (!page.flags && !page.deferred)
             {
                 return {}; // PROT_NONE has no user translation.
             }

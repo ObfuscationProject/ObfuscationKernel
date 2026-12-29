@@ -530,6 +530,52 @@ void shared_allocator_form_respects_other_owners()
     CHECK(frames.free_frames() == 8);
 }
 
+void promised_frames_survive_pressure()
+{
+    static memory::FrameMetadataStorage<1024> metadata;
+    memory::FrameAllocator frames;
+    memory::ChargeAccount direct;
+    NativePagePool pool;
+    const memory::MemoryRegion region{0x100000, 1024 * 4096, memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, NativePagePool::Source::qualified_firmware, 256, 768, true));
+    CHECK(pool.reserve_user(768));
+    CHECK(!frames.initialize({&region, 1}, 4096, metadata.bytes));
+    std::array<uptr, 256> objects{};
+    for (auto& address : objects)
+    {
+        auto run = pool.allocate_object_run(1, 4096, false);
+        CHECK(run);
+        address = run.value();
+    }
+    CHECK(!pool.allocate_object_run(1, 4096, false) && !pool.allocate_kernel_page());
+    CHECK(!frames.allocate() && !frames.allocate(direct) && !frames.allocate_contiguous(2, direct));
+    CHECK(!direct.used() && frames.free_frames() == pool.reserved_count());
+    auto first = pool.commit_user();
+    CHECK(first && pool.undo_commit(first.value()) && !frames.allocate());
+    CHECK(pool.cancel_user(1) && !pool.allocate_object_run(2, 4096, false));
+    auto loan = pool.allocate_kernel_page();
+    CHECK(loan && !pool.reserve_user(1) && !pool.allocate_frame());
+    CHECK(pool.release_kernel_page(loan.value()) && pool.reserve_user(1));
+    std::array<memory::PhysicalFrame, 768> committed{};
+    for (auto& page : committed)
+    {
+        auto frame = pool.commit_user();
+        CHECK(frame);
+        page = frame.value();
+    }
+    CHECK(!pool.reserved_count() && !frames.free_frames());
+    for (auto frame : committed)
+    {
+        CHECK(pool.release_reference(frame));
+    }
+    for (auto address : objects)
+    {
+        CHECK(pool.release_object_run(address, 1));
+    }
+    CHECK(!pool.charged() && !frames.used_frames());
+}
+
 void object_runs_are_aligned_zeroed_and_reserve_bounded()
 {
     alignas(4 * NativePagePool::page_size) static std::array<std::byte, 12 * NativePagePool::page_size> storage{};
@@ -642,6 +688,7 @@ int main()
 #if defined(OK_HOSTED_LOCK_MODEL)
     concurrent_references();
 #endif
+    promised_frames_survive_pressure();
     object_runs_are_aligned_zeroed_and_reserve_bounded();
     original_registry_checks();
     object_reserve_and_lease_checks();

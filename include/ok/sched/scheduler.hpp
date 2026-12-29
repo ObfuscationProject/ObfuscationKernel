@@ -218,6 +218,8 @@ struct ThreadControlBlock
     // A parked module read borrows no reference across a wait.
     ModuleFileHandle module_read{};
     i32 module_fd{-1};
+    // A copied vfork parks only this caller until the matching child releases it.
+    u32 vfork_child{};
 
     // A parked connect can outlive the descriptor installation.
     struct UnixConnect
@@ -1086,7 +1088,28 @@ private:
     bool referenced_{};
 };
 
-// Holds the instance and its enabled targets until a wait takes ownership.
+// Values usable after dropping ofd_table. A watch never owns the target.
+struct PollSource
+{
+    DesktopHandle desktop;
+    ModuleFileHandle module_file;
+    private_pty::Handle pty_endpoint;
+    net::TcpStreamHandle native_tcp_handle;
+    u32 native_udp_handle;
+    user::native::SharedFileHandle native_shared_file;
+    fs::DisplayNode display;
+    u64 fifo_peer_generation;
+    u32 flags, pid_target;
+    u16 process_job, pipe, unix_write_pipe;
+    bool child_events, readable, writable, input_console, console, node, unix_endpoint;
+
+    [[nodiscard]] bool process_local() const
+    {
+        return child_events || process_job;
+    }
+};
+
+// Inspection can pin the set. Delivery and channel walks copy only tickets and entries.
 class EpollSnapshot final
 {
 public:
@@ -1108,17 +1131,6 @@ public:
     [[nodiscard]] EpollTicket ticket(usize i) const
     {
         return tickets_[i];
-    }
-
-    void transfer_targets(FileBuffer<u16, descriptor_ceiling, 8>& descriptions)
-    {
-        static_assert(max_epoll_entries <= max_process_fds);
-
-        for (usize i = 0; i < count_; ++i)
-        {
-            descriptions[i] = entries_[i].description;
-        }
-        count_ = 0;
     }
 
 private:
@@ -1407,10 +1419,13 @@ public:
     void discard_desktop_object(DesktopHandle handle);
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
-    // Copy a batch for inspection. A wait takes a pinned snapshot below.
+    // Copy a batch for inspection.
     Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor = nullptr);
     // A wait takes delivery order. Inspection cursors keep insertion order.
     Result<usize> epoll_registrations(u16 epoll, EpollSnapshot& output, EpollCursor* cursor = nullptr);
+    // A caller without a ticket already holds the description.
+    [[nodiscard]] std::optional<PollSource> poll_source(u16 id, EpollTicket ticket = {}) const;
+    [[nodiscard]] bool epoll_current(EpollTicket ticket) const;
     [[nodiscard]] u32 epoll_revision(u16 epoll) const;
     // The part of the revision that is an edge for the sets watching `epoll`.
     [[nodiscard]] u32 epoll_edges(u16 epoll) const;
@@ -1447,7 +1462,11 @@ public:
         u64 stamp{};
     };
 
-    [[nodiscard]] Result<TimerfdReadiness> timerfd_readiness(u16 description, TimerfdTime sample);
+    [[nodiscard]] Result<TimerfdReadiness> timerfd_readiness(
+        u16 description,
+        TimerfdTime sample,
+        DesktopHandle expected = {}
+    );
     // signalfd: the mask a signalfd description selects (SIGKILL and SIGSTOP
     // never; the caller sanitizes).
     Status signalfd_set_mask(u16 description, SignalMask mask);
@@ -1486,6 +1505,7 @@ public:
     Status signal_job(ProcessId pid, i32 fd, u32 signal);
     Result<JobStatus> job_status(ProcessId pid, i32 fd);
     [[nodiscard]] JobStatus job_status(const OpenFileDescription& pinned) const;
+    [[nodiscard]] JobStatus job_status(JobId job) const;
 
     [[nodiscard]] bool job_work_pending() const
     {
@@ -1616,6 +1636,7 @@ public:
     Result<usize> read_pty_description(u16 description, std::span<std::byte> output);
     Result<usize> write_pty_description(u16 description, std::span<const std::byte> input);
     Result<private_pty::Readiness> pty_description_readiness(u16 description) const;
+    Result<private_pty::Readiness> pty_readiness(private_pty::Handle endpoint) const;
 
     [[nodiscard]] private_pty::Audit pty_audit() const
     {
@@ -2478,6 +2499,7 @@ public:
     // An exec claim ends: the group thaws, and every other thread that may
     // run is queued again (exec failure, spec 4.8 unfreeze).
     void unfreeze(ProcessId pid, ThreadId claimer);
+    void resume_vfork(ProcessId parent, ThreadId caller, ProcessId child);
     // Exec's commit check: a pending exit beats the exec; the claim becomes
     // an exit claim and the request is returned.
     [[nodiscard]] std::optional<ExitRequest> exec_superseded(ProcessId pid, ThreadId claimer);

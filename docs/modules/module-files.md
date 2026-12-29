@@ -195,7 +195,10 @@ handle and binds the retained description to dispatch.
   forwarding and native handlers borrow the route pin through
   `PosixService::FileBinding`. A parked poll retains its own references and
   links channels before checking readiness. Epoll waits enter under the
-  kernel lock because the set can change.
+  kernel lock because the set can change. Each epoll probe copies the
+  module file handle under the description lock and acquires the file
+  for the callback by slot and generation. The registration and waiter
+  hold no reference to the watched description.
 - **The handlers** take a reference on the file (under `module_files`), drop
   the lock and call the module with no kernel lock held: no BKL, no class A
   lock, no class B gate. The module serializes itself with its own mutexes

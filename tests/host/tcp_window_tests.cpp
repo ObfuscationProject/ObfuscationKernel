@@ -303,6 +303,111 @@ void selective_recovery()
     }
 }
 
+void minimum_mss()
+{
+    for (u16 offered : {1, 87, 88, 89})
+    {
+        Connection<16384, 4096, 1460> c;
+        CHECK(c.active_open(left, right, iss, 0));
+        take(c, 0);
+        const std::array option{std::byte{2}, std::byte{4}, std::byte{}, static_cast<std::byte>(offered)};
+        input(c, peer({0, 0, irs, iss + 1, tcp_syn | tcp_ack, 60000}, {}, option), 1);
+        take(c, 1);
+        const auto expected = std::max<u16>(88, offered);
+        CHECK(c.snapshot().peer_mss == expected && c.write(pattern(4096)));
+        CHECK(seen(take(c, 2)).payload.size() == expected);
+        CHECK(c.icmp_error({IcmpErrorKind::mtu, false, 41}, iss + 1, 3).value());
+        CHECK(seen(take(c, c.snapshot().retransmit_deadline)).payload.size() == expected);
+    }
+}
+
+struct CountedStorage : HostedTcpStorage::Allocator
+{
+    usize calls{}, live{}, fail{};
+
+    Result<void*> allocate(usize size, memory::ChargeAccount& account)
+    {
+        if (++calls == fail)
+        {
+            return Status::no_memory();
+        }
+        auto block = HostedTcpStorage::Allocator::allocate(size, account);
+        live += block ? size : 0;
+        return block;
+    }
+
+    Status release(void* ptr, usize size, memory::ChargeAccount& account)
+    {
+        live -= size;
+        return HostedTcpStorage::Allocator::release(ptr, size, account);
+    }
+};
+
+using Table = ok::net::NativeTcpStreamService::Table;
+constexpr usize core_bytes = sizeof(Connection<Table::send_bytes, Table::receive_bytes, 1460, NewReno, true>);
+
+Tcp transmit(Table& table)
+{
+    Packet p;
+    auto plan = table.prepare(p.bytes, table.now());
+    CHECK(plan && plan.value());
+    p.length = plan.value()->length;
+    CHECK(table.complete(plan.value()->ticket, true, table.now()));
+    return seen(p);
+}
+
+IngressResult deliver(Table& table, const Packet& p)
+{
+    auto source = [](Endpoint, Endpoint) -> Result<u32> { return iss; };
+    auto result = table.ingest(p.view(), table.now(), source);
+    CHECK(result && result.value().matched);
+    return result.value();
+}
+
+void half_open()
+{
+    CountedStorage storage;
+    Table table{{95}};
+    CHECK(table.attach_storage(storage));
+    const auto listener = table.listen(left, 64, 42, false, {buffer_limit, buffer_limit});
+    CHECK(listener);
+    constexpr std::array scale{std::byte{3}, std::byte{3}, std::byte{5}};
+    for (u16 i = 0; i < 5; ++i)
+    {
+        Packet p;
+        p.length = build_tcp(
+                       p.bytes,
+                       right.address.ipv4(),
+                       left.address.ipv4(),
+                       1,
+                       64,
+                       {static_cast<u16>(right.port + i), left.port, irs, 0, tcp_syn, 1000},
+                       scale,
+                       {}
+        )
+                       .value();
+        CHECK(deliver(table, p).allocated);
+        const auto reply = transmit(table);
+        CHECK(reply.fields.window == buffer_page && byte(reply.options, 7) == 4);
+    }
+    CHECK(storage.live == 5 * (core_bytes + 2 * buffer_page));
+    CHECK(table.connect({left.address, 32002}, right, 2, 0, 42));
+    CHECK(table.set_buffer(listener.value(), false, 4096));
+    const auto before = storage.live;
+    const auto data = pattern(1000);
+    const auto final = peer({0, 0, irs + 1, iss + 1, tcp_ack, 500}, data);
+    storage.fail = storage.calls + 2;
+    CHECK(deliver(table, final).dropped && storage.live == before);
+    CHECK(!table.accept(listener.value()));
+    CHECK(!deliver(table, final).dropped);
+    auto child = table.accept(listener.value());
+    CHECK(child);
+    const auto state = table.state(child.value()).value().transport;
+    CHECK(state.send_capacity == buffer_limit && state.receive_capacity == buffer_limit);
+    std::array<std::byte, 1000> out{};
+    CHECK(table.read(child.value(), out).value() == data.size() && std::equal(out.begin(), out.end(), data.begin()));
+}
+
 void listener_buffers()
 {
     using namespace ok::net;
@@ -358,7 +463,7 @@ void listener_buffers()
         auto reply = p.parsed();
         CHECK(reply.fields.destination_port == port && reply.options.size() == 12);
         CHECK(byte(reply.options, 9) == (i == 1 ? 4 : 0));
-        CHECK(reply.fields.window == (i == 1 ? 65535 : i == 0 ? 4096 : 8192));
+        CHECK(reply.fields.window == buffer_page);
         CHECK(!deliver(tcp_ack, {}));
         if (!i)
         {
@@ -379,27 +484,8 @@ void listener_buffers()
 
 void buffer_pressure()
 {
-    struct Allocator : HostedTcpStorage::Allocator
-    {
-        usize calls{}, live{}, fail{3};
-
-        Result<void*> allocate(usize size, memory::ChargeAccount& account)
-        {
-            if (++calls == fail)
-            {
-                return Status::no_memory();
-            }
-            auto block = HostedTcpStorage::Allocator::allocate(size, account);
-            live += block ? size : 0;
-            return block;
-        }
-
-        Status release(void* ptr, usize size, memory::ChargeAccount& account)
-        {
-            live -= size;
-            return HostedTcpStorage::Allocator::release(ptr, size, account);
-        }
-    } storage;
+    CountedStorage storage;
+    storage.fail = 3;
 
     {
         ok::net::NativeTcpStreamService service{TableIdentity{84}};
@@ -510,13 +596,12 @@ void buffer_pressure()
     }
     CHECK(!storage.live);
 
-    // A replacement must own both rings before an orphan loses its slot.
+    // A refused UID cannot take an orphan. Its trimmed rings are reusable.
     {
         EndpointTable<3, 1, 1, 4096, 4096, 536, 0> table{{85}};
         CHECK(table.attach_storage(storage));
         constexpr BufferSizes large{buffer_limit, buffer_limit};
         auto original = table.connect(left, right, iss, 0, 7, large);
-        const auto original_bytes = storage.live;
         CHECK(original);
         const auto transmit = [&]
         {
@@ -532,22 +617,263 @@ void buffer_pressure()
         transmit();
         CHECK(table.ingest(ack(iss + 2).view(), 3, source));
         CHECK(table.pools().retiring == 1);
+        const auto original_bytes = storage.live;
+        CHECK(original_bytes < 3 * buffer_page);
         CHECK(table.connect({left.address, 32002}, right, iss, 3, 8, large));
         CHECK(table.connect({left.address, 32003}, right, iss, 3, 8));
         const Endpoint other{left.address, 32004};
         const auto charged = storage.live;
         CHECK(!table.connect(other, right, iss, 3, 8, large));
-        storage.fail = storage.calls + 2;
-        CHECK(!table.connect(other, right, iss, 3, 9));
-        CHECK(storage.calls == storage.fail && storage.live == charged);
+        const auto calls = storage.calls;
+        CHECK(storage.live == charged);
         CHECK(table.pools().retiring == 1 && table.local_reserved(left).value());
-        auto reused = table.connect(other, right, iss, 3, 9, large);
+        auto reused = table.connect(other, right, iss, 3, 9);
         CHECK(reused && reused.value().generation != original.value().generation);
-        CHECK(storage.calls == storage.fail && !table.local_reserved(left).value());
+        CHECK(storage.calls == calls && !table.local_reserved(left).value());
         CHECK(table.release(reused.value(), 3) && table.status());
         CHECK(storage.live == charged - original_bytes);
     }
     CHECK(!storage.live);
+}
+
+Handle download(Table& table, u16 port, usize capacity)
+{
+    auto opened = table.connect({left.address, port}, right, iss, table.now(), 7);
+    CHECK(opened && transmit(table).fields.flags == tcp_syn);
+    constexpr std::array scale{std::byte{3}, std::byte{3}, std::byte{4}};
+    const auto block = pattern(1024);
+    u32 seq = irs;
+    const auto push = [&](u8 flags, Bytes options, Bytes data)
+    {
+        Packet p;
+        p.length = build_tcp(
+                       p.bytes,
+                       right.address.ipv4(),
+                       left.address.ipv4(),
+                       1,
+                       64,
+                       {right.port, port, seq, iss + 1, flags, 60000},
+                       options,
+                       data
+        )
+                       .value();
+        CHECK(!deliver(table, p).dropped);
+        seq += data.size() + ((flags & tcp_syn) != 0);
+    };
+    push(tcp_syn | tcp_ack, scale, {});
+    transmit(table);
+    std::array<std::byte, 1024> bytes{};
+    for (usize i = Table::receive_bytes; i < capacity; i += block.size())
+    {
+        push(tcp_ack, {}, block);
+        CHECK(table.read(opened.value(), bytes).value() == block.size());
+    }
+    if (capacity > Table::receive_bytes)
+    {
+        CHECK(transmit(table).fields.window == std::min<usize>(capacity >> 4, 65535));
+    }
+    CHECK(table.state(opened.value()).value().transport.receive_capacity == capacity);
+    return opened.value();
+}
+
+void idle_buffers()
+{
+    CountedStorage storage;
+    Table table{{96}};
+    CHECK(table.attach_storage(storage));
+    const auto h = download(table, left.port, 32768);
+    const auto state = [&] { return table.state(h).value().transport; };
+    const u32 seq = state().receive_next;
+    const auto data = pattern(32768);
+    CHECK(table.write(h, data).value() == Table::send_bytes);
+    while (state().send_buffered)
+    {
+        const auto packet = transmit(table);
+        CHECK(!packet.payload.empty());
+        CHECK(!deliver(
+                   table,
+                   peer({0, 0, seq, packet.fields.sequence + static_cast<u32>(packet.payload.size()), tcp_ack, 60000})
+        )
+                   .dropped);
+    }
+    CHECK(state().send_capacity > Table::send_bytes);
+    table.take_changed([](Handle) {});
+    CHECK(table.next_deadline() == Table::buffer_idle_ms);
+    CHECK(table.tick(Table::buffer_idle_ms - 1) && state().receive_capacity == 32768);
+    CHECK(table.tick(Table::buffer_idle_ms));
+    CHECK(state().receive_capacity == Table::receive_bytes && state().send_capacity == Table::send_bytes);
+    CHECK(storage.live == core_bytes + Table::receive_bytes + Table::send_bytes);
+    CHECK(!table.set_buffer(h, false, Table::receive_bytes));
+    const u32 acked = state().send_next;
+    CHECK(deliver(table, peer({0, 0, seq - 1, acked, tcp_ack, 60000})).dropped);
+    CHECK(transmit(table).fields.window == 2048);
+    // The far edge survives both page return and a failed attempt to restore it.
+    const auto last = peer({0, 0, seq + 32767, acked, tcp_ack, 60000}, Bytes{data}.last(1));
+    storage.fail = storage.calls + 1;
+    CHECK(deliver(table, last).dropped && !state().out_of_order && state().receive_next == seq);
+    CHECK(!deliver(table, last).dropped && state().out_of_order == 1);
+    CHECK(table.tick(2 * Table::buffer_idle_ms) && state().receive_capacity == 32768);
+    for (u32 offset = 0; offset < 32767; offset += 1024)
+    {
+        CHECK(!deliver(
+                   table,
+                   peer(
+                       {0, 0, seq + offset, acked, tcp_ack, 60000},
+                       Bytes{data}.subspan(offset, std::min(1024u, 32767 - offset))
+                   )
+        )
+                   .dropped);
+    }
+    std::array<std::byte, 32768> output{};
+    CHECK(table.read(h, output).value() == data.size() && std::equal(data.begin(), data.end(), output.begin()));
+    CHECK(table.release(h, table.now()));
+    CHECK(storage.live == core_bytes + Table::receive_bytes + Table::send_bytes);
+    CHECK(transmit(table).fields.flags & tcp_fin);
+    const auto fin = peer({0, 0, seq + 32768, acked + 1, tcp_ack | tcp_fin, 60000});
+    CHECK(!deliver(table, fin).dropped && storage.live == core_bytes);
+    CHECK(transmit(table).fields.acknowledgment == seq + 32769);
+    CHECK(!deliver(table, fin).dropped && transmit(table).fields.acknowledgment == seq + 32769);
+    CHECK(table.local_reserved(left).value());
+    CHECK(table.tick(table.now() + Table::retirement_ms) && !storage.live);
+}
+
+void time_wait_reader()
+{
+    CountedStorage storage;
+    Table table{{97}};
+    CHECK(table.attach_storage(storage));
+    auto h = download(table, left.port, Table::receive_bytes);
+    CHECK(table.shutdown_write(h) && (transmit(table).fields.flags & tcp_fin));
+    auto data = pattern(200);
+    CHECK(!deliver(table, peer({0, 0, irs + 1, iss + 2, tcp_ack | tcp_fin, 60000}, data)).dropped);
+    CHECK(table.state(h).value().transport.state == State::time_wait);
+    CHECK(!table.state(h).value().transport.send_capacity);
+    std::array<std::byte, 200> result{};
+    CHECK(table.read(h, result).value() == data.size() && std::equal(data.begin(), data.end(), result.begin()));
+    CHECK(storage.live == core_bytes && !table.state(h).value().transport.receive_capacity);
+    CHECK(table.read(h, result).value() == 0 && transmit(table).fields.acknowledgment == irs + 202);
+}
+
+void growth_reserve()
+{
+    CountedStorage storage;
+    Table table{{98}};
+    CHECK(table.attach_storage(storage));
+    const auto first = download(table, left.port, buffer_limit);
+    const auto second = download(table, left.port + 1, buffer_limit);
+    for (usize i = 2; i < Table::connection_slots; ++i)
+    {
+        const Endpoint local{left.address, static_cast<u16>(left.port + i)};
+        const auto uid = i < Table::user_connections ? 7 : 8;
+        CHECK(table.connect(local, right, iss, 0, uid));
+    }
+    CHECK(table.pools().connections == Table::connection_slots);
+    CHECK(table.state(first).value().transport.receive_capacity == buffer_limit);
+    CHECK(table.state(second).value().transport.receive_capacity == buffer_limit);
+}
+
+void memory_reclaim()
+{
+    CountedStorage storage;
+    Table table{{99}};
+    CHECK(table.attach_storage(storage));
+    for (u16 i = 0; i < 2; ++i)
+    {
+        auto h = download(table, left.port + i, Table::receive_bytes);
+        CHECK(table.release(h, table.now()) && (transmit(table).fields.flags & tcp_fin));
+        Packet p;
+        p.length = build_tcp(
+                       p.bytes,
+                       right.address.ipv4(),
+                       left.address.ipv4(),
+                       1,
+                       64,
+                       {right.port, static_cast<u16>(left.port + i), irs + 1, iss + 2, tcp_ack, 60000},
+                       {},
+                       {}
+        )
+                       .value();
+        CHECK(!deliver(table, p).dropped);
+        CHECK(table.tick(table.now() + 1));
+    }
+    const auto idle = download(table, left.port + 2, 32768);
+    storage.fail = storage.calls + 1;
+    CHECK(table.connect({left.address, 33000}, right, iss, 2, 7));
+    CHECK(table.pools().retiring == 2 && table.state(idle).value().transport.receive_capacity == Table::receive_bytes);
+    // Exhaust just the UID account with free slots remaining.
+    CHECK(table.connect({left.address, 33001}, right, iss, 2, 7, {buffer_limit, buffer_limit}));
+    CHECK(table.connect({left.address, 33002}, right, iss, 2, 7, {buffer_limit, buffer_limit - 4 * 32768}));
+    CHECK(table.connect({left.address, 33003}, right, iss, 2, 7));
+    CHECK(table.pools().retiring == 1 && !table.local_reserved(left).value());
+    CHECK(table.local_reserved({left.address, static_cast<u16>(left.port + 1)}).value());
+}
+
+// A direct exchange may not put bytes behind credit whose ring was returned.
+void local_restore()
+{
+    CountedStorage storage;
+    Table table{{99}};
+    CHECK(table.attach_storage(storage));
+    constexpr IpAddress address{127, 0, 0, 1};
+    auto source = [](Endpoint, Endpoint) -> Result<u32> { return iss; };
+    u64 now = 1;
+    const auto pump = [&] { CHECK(table.loopback(now, source)); };
+    const auto listener = table.listen({address, 8000}, 1, 42);
+    const auto sender = table.connect({address, 8001}, {address, 8000}, irs, now, 42);
+    CHECK(listener && sender);
+    pump();
+    const auto accepted = table.accept(listener.value());
+    CHECK(accepted);
+    const auto receiver = accepted.value();
+    const auto state = [&] { return table.state(receiver).value().transport; };
+    const auto data = pattern(Table::send_bytes);
+    std::array<std::byte, 2 * Table::send_bytes> output{};
+    const auto exchange = [&]
+    {
+        CHECK(table.write(sender.value(), data).value() == data.size());
+        // Slow start may need several rounds.
+        for (usize got = 0, round = 0; got < data.size(); ++round)
+        {
+            CHECK(round < 8);
+            pump();
+            const auto part = table.read(receiver, std::span{output}.subspan(got));
+            got += part ? part.value() : 0;
+        }
+        CHECK(std::equal(data.begin(), data.end(), output.begin()));
+        pump();
+    };
+    for (usize i = 0; i < 64 && state().receive_capacity < 65536; ++i)
+    {
+        ++now;
+        exchange();
+    }
+    const auto grown = state().receive_capacity;
+    CHECK(grown >= 65536);
+    // Use restarts the idle period of both ends.
+    for (usize i = 0; i < 3; ++i)
+    {
+        now += Table::buffer_idle_ms / 2;
+        exchange();
+        CHECK(state().receive_capacity >= grown);
+    }
+    table.take_changed([](Handle) {});
+    CHECK(table.next_deadline() == now + Table::buffer_idle_ms);
+    now += Table::buffer_idle_ms;
+    CHECK(table.tick(now));
+    CHECK(state().receive_capacity == Table::receive_bytes);
+    // Two sends exceed the small ring, but not the credit offered before.
+    const auto offered = [&] { return table.state(sender.value()).value().transport.congestion_window; };
+    const auto window = offered();
+    for (usize i = 0; i < 2; ++i)
+    {
+        CHECK(table.write(sender.value(), data).value() == data.size());
+        pump();
+    }
+    CHECK(state().receive_buffered == 2 * data.size() && state().receive_capacity >= 2 * data.size());
+    CHECK(offered() >= window); // Restoring the ring lost nothing.
+    CHECK(table.read(receiver, output).value() == output.size());
+    CHECK(std::equal(data.begin(), data.end(), output.begin()));
+    CHECK(std::equal(data.begin(), data.end(), output.begin() + data.size()));
 }
 
 void wrapped_copy()
@@ -1866,6 +2192,13 @@ void delayed_path()
 
 int main()
 {
+    minimum_mss();
+    half_open();
+    idle_buffers();
+    local_restore();
+    time_wait_reader();
+    growth_reserve();
+    memory_reclaim();
     listener_buffers();
     buffer_pressure();
     scaled_windows();

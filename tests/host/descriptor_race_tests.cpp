@@ -1927,7 +1927,8 @@ void description_pages()
     CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
     CHECK(pool.activate(frames, FilePages::Source::linker_reserved, 1));
     scheduler.bind_pipe_pages(pool);
-    for (u16 id = 3; id < 16; ++id)
+    constexpr u16 first = 4, end = 2 * first;
+    for (u16 id = 3; id < end; ++id)
     {
         auto made = scheduler.allocate_description({});
         CHECK(made && made.value() == id);
@@ -1936,26 +1937,26 @@ void description_pages()
     // No frame is left: the kernel's own caller gets a system entry.
     CHECK(scheduler.allocate_description({}).value() == 4032 && pool.object_count() == 1);
     scheduler.discard_description(4032);
-    auto* held = scheduler.open_description(8);
+    auto* held = scheduler.open_description(first);
     auto* lock = scheduler.position_lock(held);
-    CHECK(lock && scheduler.retain_description(8));
-    for (u16 id = 9; id < 16; ++id)
+    CHECK(lock && scheduler.retain_description(first));
+    for (u16 id = first + 1; id < end; ++id)
     {
         scheduler.discard_description(id);
     }
     CHECK(scheduler.position_lock(held) == lock && pool.object_count() == 1);
-    CHECK(scheduler.release_description(8));
-    CHECK(!scheduler.open_description(8) && !pool.object_count());
+    CHECK(scheduler.release_description(first));
+    CHECK(!scheduler.open_description(first) && !pool.object_count());
     auto next = scheduler.allocate_description({});
-    CHECK(next && next.value() == 8 && !scheduler.open_description(8)->references);
-    for (u16 id = 3; id <= 8; ++id)
+    CHECK(next && next.value() == first && !scheduler.open_description(first)->references);
+    for (u16 id = 3; id <= first; ++id)
     {
         scheduler.discard_description(id);
     }
     CHECK(!pool.object_count() && scheduler.open_tables_usage().descriptions.used == 3);
     // An ordinary caller has the last frame: the system entries need none.
     DescriptionStore store;
-    for (u16 id = 3; id < 16; ++id)
+    for (u16 id = 3; id < end; ++id)
     {
         CHECK(store.claim(&pool, false, {}).value() == id);
     }
@@ -1969,11 +1970,11 @@ void description_pages()
     store.retire(4050);
     CHECK(store.claim(&pool, true, {}).value() == 4050);
     // A frame comes back: ordinary entries serve everybody again.
-    for (u16 id = 8; id < 16; ++id)
+    for (u16 id = first; id < end; ++id)
     {
         store.retire(id);
     }
-    CHECK(!pool.object_count() && store.claim(&pool, true, {}).value() == 8);
+    CHECK(!pool.object_count() && store.claim(&pool, true, {}).value() == first);
 }
 
 void description_capacity()
@@ -2415,6 +2416,7 @@ void announced_description_races()
             barrier.arrive_and_wait();
             EpollSnapshot first{};
             CHECK(list(first) == 1 && first[0].data == i);
+            CHECK(scheduler.poll_source(reader, first.ticket(0)));
             barrier.arrive_and_wait();
             if (i % 3 == 0)
             {
@@ -2428,6 +2430,7 @@ void announced_description_races()
                 }
                 CHECK(scheduler.epoll_control(ep.value(), i % 3 == 1 ? 1 : 3, reader, fd, once, i + 1));
                 // A delayed commit may not disable a modified or reused slot.
+                CHECK(!scheduler.poll_source(reader, first.ticket(0)));
                 finish(first);
             }
             barrier.arrive_and_wait();
@@ -2447,6 +2450,61 @@ void announced_description_races()
         sibling.join();
         EpollSnapshot empty{};
         CHECK(list(empty) == 0);
+    }
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
+void close_across_delivery()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    auto& scheduler = f.scheduler;
+    auto& files = f.resources(pid);
+    const auto install = [&](DesktopKind kind, i32 fd)
+    {
+        auto object = scheduler.create_desktop_object(kind, 1);
+        CHECK(object);
+        auto id = scheduler.allocate_description({.desktop = object.value()});
+        CHECK(id && scheduler.install_descriptor(files, fd, id.value()));
+        return id.value();
+    };
+    const auto set = install(DesktopKind::epoll, 3);
+    const auto target = install(DesktopKind::eventfd, 4);
+    CHECK(scheduler.epoll_control(set, 1, target, 4, 0x40000001, 1));
+    {
+        const FreePaths free_paths;
+        EpollSnapshot old{};
+        EpollCursor cursor{.delivery = true};
+        CHECK(scheduler.epoll_registrations(set, old, &cursor).value() == 1);
+        const auto ticket = old.ticket(0);
+        CHECK(scheduler.poll_source(target, ticket));
+        Barrier start{2};
+        std::thread sibling(
+            [&]
+            {
+                const smp::ScopedHostedCpu second{1};
+                start.arrive_and_wait();
+                CHECK(scheduler.close_descriptor(files, 4));
+                CHECK(!scheduler.epoll_current(ticket));
+                CHECK(install(DesktopKind::eventfd, 4) == target);
+                // A nested instance can also retire. Its first watch reuses order and index.
+                CHECK(scheduler.close_descriptor(files, 3));
+                CHECK(install(DesktopKind::epoll, 3) == set);
+                CHECK(scheduler.epoll_control(set, 1, target, 4, 0x40000001, 2));
+            }
+        );
+        start.arrive_and_wait();
+        static_cast<void>(scheduler.poll_source(target, ticket));
+        sibling.join();
+        CHECK(!scheduler.poll_source(target, ticket));
+        scheduler.epoll_finish(set, ticket, old[0].edge, true, false, 0);
+        EpollSnapshot replacement{};
+        EpollCursor fresh{.delivery = true};
+        CHECK(scheduler.epoll_registrations(set, replacement, &fresh).value() == 1);
+        CHECK(replacement[0].data == 2 && replacement.ticket(0).generation != ticket.generation);
+        CHECK(replacement.ticket(0).index == ticket.index && replacement.ticket(0).order == ticket.order);
     }
     CHECK(scheduler.drain_all_resources());
     expect_clean_checks();
@@ -2547,6 +2605,7 @@ int main()
     rights_collection_cost();
     retained_provider_counts();
     announced_description_races();
+    close_across_delivery();
     watched_description_reuse();
     descriptor_reservation_versus_pty();
     shared_udp_description();

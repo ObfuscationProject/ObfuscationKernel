@@ -178,6 +178,30 @@ void SchedulerState::unfreeze(ProcessId pid, ThreadId claimer)
     }
 }
 
+void SchedulerState::resume_vfork(ProcessId parent, ThreadId caller, ProcessId child)
+{
+    auto* slot = visible_slot(parent);
+    if (!slot)
+    {
+        return;
+    }
+    smp::CpuId placed = no_cpu;
+    {
+        TaskGuard guard{*slot};
+        auto* thread = find_thread(parent, caller);
+        if (!thread || thread->vfork_child != child)
+        {
+            return;
+        }
+        thread->vfork_child = 0;
+        if (thread->on_cpu == no_cpu)
+        {
+            placed = enqueue_locked(*slot, *thread);
+        }
+    }
+    notify_cpu(placed);
+}
+
 std::optional<ExitRequest> SchedulerState::exec_superseded(ProcessId pid, ThreadId claimer)
 {
     auto* slot = visible_slot(pid);

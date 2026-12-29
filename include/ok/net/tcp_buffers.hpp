@@ -68,6 +68,7 @@ struct BufferOwner
 {
     u32 uid{};
     memory::ChargeAccount bytes{4 * buffer_limit};
+    memory::ChargeAccount growth{2 * buffer_limit};
 };
 
 using Ring = std::span<std::byte>;
@@ -75,27 +76,85 @@ using Ring = std::span<std::byte>;
 class BufferPool final
 {
 public:
-    Result<Ring> acquire(Storage& storage, BufferOwner& owner, usize size)
+    // 128 default pairs already use the full UID budget. Reserve the excess
+    // separately so automatic sizing cannot displace a default connection.
+    struct Charge
     {
-        if (auto status = owner.bytes.charge(size); !status)
+        usize base{}, growth{};
+    };
+
+    bool full(usize bytes) const
+    {
+        return bytes > total_.limit() - total_.used();
+    }
+
+    bool release_credit(BufferOwner& owner, usize bytes)
+    {
+        return uncharge(owner, {0, bytes});
+    }
+
+    Result<Ring> acquire(Storage& storage, BufferOwner& owner, usize size, Charge next, Charge old = {0, 0})
+    {
+        const auto base = excess(next.base, old.base);
+        const auto growth = excess(next.growth, old.growth);
+        if (growth
+            && (owner.bytes.used() + owner.growth.used() + growth > owner.bytes.limit()
+                || total_.used() + growth_.used() + growth > total_.limit()))
+        {
+            return Status::no_memory("TCP automatic growth budget exhausted");
+        }
+        if (auto status = reserve(owner.bytes, total_, base); !status)
         {
             return status;
         }
-        auto allocation = storage.allocate(size, total_);
+        if (auto status = reserve(owner.growth, growth_, growth); !status)
+        {
+            uncharge(owner, {base, 0});
+            return status;
+        }
+        auto allocation = storage.allocate(size, physical_);
         if (!allocation)
         {
-            owner.bytes.uncharge(size);
+            uncharge(owner, {base, growth});
             return allocation.status();
         }
         return Ring{static_cast<std::byte*>(allocation.value()), size};
     }
 
-    bool release(Storage& storage, BufferOwner& owner, Ring ring)
+    bool release(Storage& storage, BufferOwner& owner, Ring ring, Charge old, Charge next = {0, 0})
     {
-        return storage.release(ring.data(), ring.size(), total_) && owner.bytes.uncharge(ring.size());
+        return storage.release(ring.data(), ring.size(), physical_)
+               && uncharge(owner, {excess(old.base, next.base), excess(old.growth, next.growth)});
     }
 
 private:
-    memory::ChargeAccount total_{6 * buffer_limit};
+    static usize excess(usize a, usize b)
+    {
+        return a > b ? a - b : 0;
+    }
+
+    static Status reserve(memory::ChargeAccount& owner, memory::ChargeAccount& table, usize size)
+    {
+        if (auto status = owner.charge(size); !status)
+        {
+            return status;
+        }
+        if (auto status = table.charge(size); !status)
+        {
+            owner.uncharge(size);
+            return status;
+        }
+        return {};
+    }
+
+    bool uncharge(BufferOwner& owner, Charge charge)
+    {
+        return owner.bytes.uncharge(charge.base) && total_.uncharge(charge.base) && owner.growth.uncharge(charge.growth)
+               && growth_.uncharge(charge.growth);
+    }
+
+    memory::ChargeAccount total_{6 * buffer_limit}, growth_{2 * buffer_limit};
+    // The service gate permits one additional ring during a replacement.
+    memory::ChargeAccount physical_{9 * buffer_limit};
 };
 } // namespace ok::net::tcp

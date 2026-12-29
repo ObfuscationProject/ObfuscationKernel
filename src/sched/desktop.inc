@@ -38,6 +38,11 @@ Result<DesktopHandle> SchedulerState::create_desktop_object(DesktopKind kind, u6
 
 void SchedulerState::discard_desktop_object(DesktopHandle handle)
 {
+    if (handle.kind == DesktopKind::inotify)
+    {
+        fs::notify::release(handle);
+        return;
+    }
     const OfdGuard table(ofd_table_);
     desktop_objects_.release(handle);
 }
@@ -365,9 +370,41 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& outp
     const OfdGuard table(ofd_table_);
     auto* open = open_description(epoll);
     auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
+    const bool delivery = cursor && (cursor->delivery || cursor->scan_only);
+    if (delivery && cursor->generation && (!object || object->generation != cursor->generation))
+    {
+        // A nested instance closed. Never follow its description into a new set.
+        cursor->more = false;
+        return usize{0};
+    }
     if (!object)
     {
         return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
+    }
+    output.owner_ = this;
+    output.revision_ = object->snapshot();
+    if (delivery)
+    {
+        cursor->generation = object->generation;
+        auto* node = object->candidate(*cursor);
+        while (node && output.count_ < output.tickets_.size())
+        {
+            output.tickets_[output.count_] = {
+                node->order,
+                node->modification,
+                node->index,
+                node->scan,
+                static_cast<u8>(open->desktop.slot),
+                object->generation
+            };
+            output.entries_[output.count_++] = node->entry;
+            // Save the turn and both successors before close or DEL can free this page.
+            cursor->after = node->turn;
+            (node->scan ? cursor->scan : cursor->ready) = node->after;
+            node = object->candidate(*cursor);
+        }
+        cursor->more = node != nullptr;
+        return output.count_;
     }
     const auto limit = cursor ? usize{8} : object->count;
     if (!output.entries_.ensure(pipe_pages_, limit))
@@ -378,31 +415,18 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& outp
     {
         return Status::overflow("epoll reference limit exceeded");
     }
-    output.owner_ = this;
     output.epoll_ = epoll;
-    output.revision_ = object->snapshot();
     ++open->references;
-    const bool delivery = cursor && (cursor->delivery || cursor->scan_only);
-    auto* node = delivery ? object->candidate(*cursor) : first_registration(*object, cursor);
+    auto* node = first_registration(*object, cursor);
     while (node && output.count_ < limit)
     {
         const auto& entry = node->entry;
-        if (delivery)
+        if (cursor)
         {
-            output.tickets_[output.count_] = {node->order, node->modification, node->index, node->scan};
-            cursor->after = node->turn;
-            (node->scan ? cursor->scan : cursor->ready) = node->after;
-            node = object->candidate(*cursor);
+            cursor->last = node->index;
+            cursor->after = node->order;
         }
-        else
-        {
-            if (cursor)
-            {
-                cursor->last = node->index;
-                cursor->after = node->order;
-            }
-            node = object->at(node->next);
-        }
+        node = object->at(node->next);
         if (entry.disabled)
         {
             continue;
@@ -424,6 +448,61 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& outp
         cursor->more = node != nullptr;
     }
     return output.count_;
+}
+
+namespace
+{
+const EpollRegistration* current_watch(const DesktopObjects& objects, EpollTicket ticket)
+{
+    auto* set = const_cast<DesktopObjects&>(objects).epoll({DesktopKind::epoll, ticket.instance, ticket.generation});
+    return set ? set->current(ticket) : nullptr;
+}
+} // namespace
+
+bool SchedulerState::epoll_current(EpollTicket ticket) const
+{
+    const OfdGuard table(ofd_table_);
+    return current_watch(desktop_objects_, ticket);
+}
+
+std::optional<PollSource> SchedulerState::poll_source(u16 id, EpollTicket ticket) const
+{
+    const OfdGuard table(ofd_table_);
+    if (ticket.generation)
+    {
+        const auto* watch = current_watch(desktop_objects_, ticket);
+        if (!watch || watch->entry.description != id)
+        {
+            return {};
+        }
+    }
+    const auto* open = open_description(id);
+    if (!open || !open->references || open->reservation)
+    {
+        return {};
+    }
+    return PollSource{
+        .desktop = open->desktop,
+        .module_file = open->module_file,
+        .pty_endpoint = open->pty_endpoint,
+        .native_tcp_handle = open->native_tcp_handle,
+        .native_udp_handle = open->native_udp_handle,
+        .native_shared_file = open->native_shared_file,
+        .display = open->node ? open->node->display_node() : fs::DisplayNode{},
+        .fifo_peer_generation = open->fifo_peer_generation,
+        .flags = open->flags,
+        .pid_target = open->pid_target,
+        .process_job = open->process_job,
+        .pipe = open->pipe,
+        .unix_write_pipe = open->unix_write_pipe,
+        .child_events = open->child_events,
+        .readable = open->readable,
+        .writable = open->writable,
+        .input_console = open->input_console,
+        .console = open->console,
+        .node = open->node != nullptr,
+        .unix_endpoint = static_cast<bool>(open->unix_endpoint)
+    };
 }
 
 u32 SchedulerState::epoll_revision(u16 epoll) const
@@ -482,8 +561,8 @@ void SchedulerState::epoll_finish(u16 epoll, EpollTicket ticket, u64 sampled, bo
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(epoll);
     auto* object = open ? desktop_objects_.epoll(open->desktop) : nullptr;
-    auto* node = object ? object->at(ticket.index) : nullptr;
-    if (!node || node->order != ticket.order || node->modification != ticket.modification)
+    auto* node = object ? object->current(ticket) : nullptr;
+    if (!node)
     {
         return;
     }
@@ -679,11 +758,17 @@ Result<u64> SchedulerState::timerfd_read(
     return count;
 }
 
-Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(u16 description, TimerfdTime sample)
+Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(
+    u16 description,
+    TimerfdTime sample,
+    DesktopHandle expected
+)
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(description);
-    auto* timer = open && open->references ? desktop_objects_.timerfd(open->desktop) : nullptr;
+    auto* timer = open && open->references && (!expected || open->desktop == expected)
+                      ? desktop_objects_.timerfd(open->desktop)
+                      : nullptr;
     if (!timer)
     {
         return Status::bad_descriptor("descriptor is not a timerfd");

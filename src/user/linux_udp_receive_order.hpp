@@ -91,6 +91,13 @@ public:
             return selected.status();
         }
         const auto& packet = selected.value();
+        if constexpr (requires { access.delivered_locally(); })
+        {
+            if (packet.destination.loopback())
+            {
+                access.delivered_locally();
+            }
+        }
         const usize actual = packet.payload.size();
         if (output.source)
         {

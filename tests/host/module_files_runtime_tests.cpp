@@ -790,14 +790,21 @@ void window_waits(Kernel& kernel)
             });
         CHECK(!native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_DESIGNATE_SHELL, ua(0)));
         pid = client.value();
-        CHECK(posix.activate(pid));
         std::array<u16, sched::max_open_descriptions> occupied{};
         usize held = 0;
-        while (auto slot = scheduler.allocate_description({}))
+        // Exhaust ordinary slots without exhausting the designated client's UID quota.
+        for (u32 i = 0; i < 2; ++i)
         {
-            CHECK(scheduler.retain_description(slot.value()));
-            occupied[held++] = slot.value();
+            const auto uid = user::default_user_uid + 1 + i;
+            scheduler.find(peers[i])->set_credentials({uid, uid, uid, uid});
+            CHECK(posix.activate(peers[i]));
+            while (auto slot = scheduler.allocate_description({}))
+            {
+                CHECK(scheduler.retain_description(slot.value()));
+                occupied[held++] = slot.value();
+            }
         }
+        CHECK(posix.activate(pid));
         auto panel = posix.open("/dev/windows", posix::o_RDWR);
         CHECK(panel);
         put(0, ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_SHELL, number, {}});
@@ -894,7 +901,18 @@ void window_waits(Kernel& kernel)
         const auto object = native::poll_object(pid, thread.tid);
         const auto wait = native::poll_objects.resolve(object);
         CHECK(wait && !wait.value()->unwatched && wait.value()->ticket.index == process.thread_index(thread));
+        const auto watched = process.fd_table().entry(fd)->description;
         CHECK(posix.close(fd));
+        if (epoll)
+        {
+            // Only the child watch survives. Reuse the fd before the manager's hangup.
+            CHECK(!scheduler.open_description(watched));
+            const auto instance = wait.value()->epoll_description;
+            std::array<sched::EpollEntry, 2> entries{};
+            CHECK(scheduler.epoll_registrations(instance, entries).value() == 1);
+            CHECK(native::desktop_eventfd(kernel, pid, 1, false, true, false) == fd);
+            CHECK(scheduler.epoll_control(instance, 1, process.fd_table().entry(fd)->description, fd, OK_POLLIN, 43));
+        }
         scheduler.put_prev(0);
         pid = manager.value();
         CHECK(posix.activate(pid));
@@ -908,7 +926,8 @@ void window_waits(Kernel& kernel)
         CHECK(resumed && *resumed == 1 && complete && !native::poll_objects.resolve(object));
         if (epoll)
         {
-            CHECK(get<u32>(128) == (OK_POLLIN | OK_POLLHUP) && get<u64>(132) == 42);
+            CHECK(get<u32>(128) == OK_POLLIN && get<u64>(132) == 43);
+            CHECK(posix.close(fd));
         }
         else
         {

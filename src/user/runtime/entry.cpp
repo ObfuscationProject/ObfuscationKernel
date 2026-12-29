@@ -1322,6 +1322,10 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -22;
             }
+            if (!uaccess::user_bounds(vectors[i].base, vectors[i].length))
+            {
+                return -14;
+            }
             total += vectors[i].length;
         }
         if (description->pty_endpoint)
@@ -1410,13 +1414,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         if (!writing && description->input_console)
         {
             return tty_console_read(kernel, *process, *caller, *description, {vectors.data(), a[2]}, complete, a, true);
-        }
-        for (usize i = 0; i < a[2]; ++i)
-        {
-            if (!uaccess::user_range(space, vectors[i].base, vectors[i].length, !writing))
-            {
-                return -14;
-            }
         }
         if (writing && description->console)
         {
@@ -2733,7 +2730,7 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
 #endif
 }
 
-// A UNIX socket or file lock wait uses the same restart origin as a module.
+// UNIX socket, file lock and inotify waits share the module restart origin.
 // With a restart origin a signal ends it with EINTR or restarts it
 // under SA_RESTART as it does a module's file call. Without an origin the wait
 // stays uninterruptible; a kill ends it.
@@ -2751,13 +2748,14 @@ void bind_descriptor_wait(
     const bool packet_wait =
         !pipe_continuation(thread).object.pool && !file.caller.tid
         && (wait.reason == sched::ThreadWaitReason::pipe_write || wait.reason == sched::ThreadWaitReason::pipe_read);
-    const bool lock_wait =
-        wait.reason == sched::ThreadWaitReason::device_read && ((wait.key >> 56) == 0x46 || (wait.key >> 56) == 0x49);
+    const auto tag = wait.key >> 56;
+    const bool descriptor_wait = wait.reason == sched::ThreadWaitReason::device_read
+                                 && (tag == 0x46 || tag == 0x49 || tag == (sched::inotify_wait_key({}) >> 56));
     if (process.resources().personality != Personality::linux
         || (!wait.active && wait.completion != sched::WaitCompletion::ready)
         || wait.wait_class == sched::WaitClass::deferred
         || (device_only && !stream_wait && !packet_wait && wait.reason != sched::ThreadWaitReason::device_read)
-        || (!lock_wait && !stream_wait && !packet_wait
+        || (!descriptor_wait && !stream_wait && !packet_wait
             && linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)
                    == lu::UnixPathCall::none))
     {
@@ -2789,6 +2787,7 @@ struct SyscallRoute
     bool free{};
     bool bail_out{};
     bool clock64{};
+    bool socket_published{};
     std::optional<smp::FreeSyscall> named{};
     i32 fd{-1};
     std::optional<sched::PinnedDescription> pinned{};
@@ -3574,17 +3573,22 @@ i64 free_file_call(
 
 // The provider publishes once while the capture is live. Both paths
 // already hold the signal gate when TCP can arm a wait or raise SIGPIPE.
-void dispatch_captured_socket(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+void dispatch_captured_socket(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool* local = nullptr
+)
 {
     if (syscall_origins.has_tcp_immediate(thread))
     {
-        if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread); !status)
+        if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread, local); !status)
         {
             runtime_failure = status;
             started = false;
         }
     }
-    else if (const auto status = dispatch_linux_udp(kernel, process, thread); !status)
+    else if (const auto status = dispatch_linux_udp(kernel, process, thread, local); !status)
     {
         static_cast<void>(linux_udp_receive_invariant(status));
     }
@@ -3693,7 +3697,7 @@ i64 free_call(
             signals.emplace();
         }
         complete = false;
-        dispatch_captured_socket(kernel, process, thread);
+        dispatch_captured_socket(kernel, process, thread, &route.socket_published);
         return 0;
     }
     std::optional<net::ServiceScope> net_service;
@@ -4027,8 +4031,14 @@ bool retain_call(const sched::ProcessControlBlock& process, const hw::UserFrame&
     {
         return false;
     }
-    return op != O::exit && op != O::exit_group && op != O::execve && op != O::execveat && op != O::sched_yield
-           && op != O::rt_sigreturn && op != O::sigreturn;
+    // A vfork caller must pass through put_prev even if it has return budget left.
+    if (op == O::clone)
+    {
+        const auto call = lu::NativeBridge<lu::configured_native_profile()>::decode_call(frame, 1);
+        return call && !(call.value().arguments[0] & 0x4000); // CLONE_VFORK
+    }
+    return op != O::vfork && op != O::exit && op != O::exit_group && op != O::execve && op != O::execveat
+           && op != O::sched_yield && op != O::rt_sigreturn && op != O::sigreturn;
 }
 
 struct RetainedEntry
@@ -4663,10 +4673,16 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
         return false;
     }
     RetainedEntry retained{running->entry_stack, {chosen.pid, chosen.tid}, cpu};
+#if defined(OK_STEP_SIGNALS)
+    const auto timer_slot = process->process_slot();
+#endif
     const auto put_prev = [&]
     {
         retained.end();
         static_cast<void>(kernel.posix().activate(0));
+#if defined(OK_STEP_SIGNALS)
+        private_timer_accounted(timer_slot, chosen.pid);
+#endif
     };
     if (resume_needs_lock(kernel, *picked, *process, *running) && lock.take_for(chosen.pid))
     {
@@ -5643,13 +5659,16 @@ user_entry:
         {
             bind_descriptor_wait(kernel, *after, *resumed, true);
         }
-        if (after && resumed && resumed->native_active && (complete || signal_frame))
+        const bool published = route.free && route.socket_published;
+        if (after && resumed && resumed->native_active && (complete || signal_frame || published))
         {
             auto& current = *resumed;
             current.syscall_pending = false;
             current.console_wait_epoch = 0;
             // A handler or sigreturn has already installed every register.
-            if (auto status = signal_frame ? Status{} : set_result(*after, current.native_frame, result); !status.ok())
+            // Captured sockets publish under their original description pin.
+            const auto status = complete && !signal_frame ? set_result(*after, current.native_frame, result) : Status{};
+            if (!status.ok())
             {
                 lock.take();
                 runtime_failure = status;
