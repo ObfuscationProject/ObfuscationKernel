@@ -59,6 +59,11 @@ public:
     static constexpr u32 sock_cloexec = data.socket[3];
     static constexpr u32 sock_type_mask = data.socket[4];
     static constexpr usize sockaddr_input_limit = udp_sockaddr_input_limit;
+    static constexpr bool mips_socket = Selected == Profile::mips || Selected == Profile::mips64;
+    // MIPS encodes SIOCATMARK as _IOR('s', 7, int).
+    static constexpr u32 siocatmark = mips_socket ? 0x40047307 : 0x8905;
+    static constexpr u32 so_oobinline = mips_socket ? 0x100 : 10;
+    static constexpr u32 msg_oob = 1;
 
     [[nodiscard]] static constexpr std::optional<u32> syscall_number(UdpCall call)
     {

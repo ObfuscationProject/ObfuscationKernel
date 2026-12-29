@@ -150,7 +150,7 @@ class ImmediatePoll
                               kernel.native_udp_executor().readiness(kernel.native_udp(), file.native_udp_handle),
                               file.readable,
                               file.writable,
-                              both
+                              both | posix::ReadyEvents::read_hangup
                           );
                 net::service_gate.leave();
                 return ready;

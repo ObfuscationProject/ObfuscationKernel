@@ -16,6 +16,7 @@
 #include "ok/smp/hotplug.hpp"
 #include "private.hpp"
 #include "step_lock.hpp"
+#include "sysv.hpp"
 
 extern "C" ok::Status ok_boot_filesystem(ok::fs::VirtualFileSystem&) __attribute__((weak));
 extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService&) __attribute__((weak));
@@ -1186,6 +1187,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             }
             cancel_pipe_waits(kernel, pid, calling_tid);
             cancel_lock_waits(kernel, pid, calling_tid);
+            sysv_cancel(pid, calling_tid);
             cancel_pty_waits(kernel, pid, calling_tid);
             for (const auto& entry : child_waits)
             {
@@ -2833,8 +2835,9 @@ void bind_descriptor_wait(
         !pipe_continuation(thread).object.pool && !file.caller.tid
         && (wait.reason == sched::ThreadWaitReason::pipe_write || wait.reason == sched::ThreadWaitReason::pipe_read);
     const auto tag = wait.key >> 56;
-    const bool descriptor_wait = wait.reason == sched::ThreadWaitReason::device_read
-                                 && (tag == 0x46 || tag == 0x49 || tag == (sched::inotify_wait_key({}) >> 56));
+    const bool descriptor_wait =
+        wait.reason == sched::ThreadWaitReason::device_read
+        && (ipc::sysv::wait_key(wait.key) || tag == 0x46 || tag == 0x49 || tag == (sched::inotify_wait_key({}) >> 56));
     if (process.resources().personality != Personality::linux
         || (!wait.active && wait.completion != sched::WaitCompletion::ready)
         || wait.wait_class == sched::WaitClass::deferred

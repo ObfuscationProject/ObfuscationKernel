@@ -2328,7 +2328,14 @@ Status Ext4FileSystem::save_inode(u32 ino, const Inode& data, bool accepting_pag
     return status;
 }
 
-Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner, bool writing, u32* run) const
+Result<u32> Ext4FileSystem::map(
+    const Inode& node,
+    u32 logical,
+    u32 owner,
+    bool writing,
+    u32* run,
+    u32* reservation
+) const
 {
     if (!(r32(node.data() + 32) & extents_flag))
     {
@@ -2373,6 +2380,10 @@ Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner, bool 
                         if (writing)
                         {
                             return Status::unsupported("write into an unwritten ext4 extent");
+                        }
+                        if (reservation)
+                        {
+                            *reservation = physical + logical - start;
                         }
                         return u32{0}; // Unwritten extent reads as zeros.
                     }
@@ -4408,7 +4419,8 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, Wr
     {
         const auto position = offset + done;
         const auto logical = static_cast<u32>(position / fs_->block_size_);
-        auto mapped = fs_->map(node, logical, ino_);
+        u32 reservation{};
+        auto mapped = fs_->map(node, logical, ino_, false, nullptr, &reservation);
         if (!mapped)
         {
             return mapped.status();
@@ -4420,7 +4432,15 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, Wr
         {
             return status;
         }
-        if (!physical && fs_->durable())
+        if (reservation && fs_->durable())
+        {
+            if (auto status = fs_->extent_punch(ino_, node, logical, logical + 1, reservation); !status)
+            {
+                return status;
+            }
+            physical = reservation;
+        }
+        else if (!physical && fs_->durable())
         {
             if (auto status = fs_->reserve_blocks(8); !status)
             {
@@ -4516,6 +4536,195 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, Wr
     }
     mutation.committed = true;
     return Status::success();
+}
+
+Status Ext4Node::allocate_range(usize offset, usize end, u32 mode)
+{
+    if (!fs_ || !ino_)
+    {
+        return Status::not_found("ext4 node was removed");
+    }
+    if (offset >= end)
+    {
+        return Status::invalid_argument("empty ext4 allocation range");
+    }
+    if (mode != 0 && mode != 1 && mode != 3 && mode != 16 && mode != 17)
+    {
+        return Status::unsupported("unsupported ext4 allocation mode");
+    }
+    if (end > 0xffffffffu)
+    {
+        return Status::overflow("ext4 file too large");
+    }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
+    if (cache_.bound() && mapped::operations && (!mapped::operations->present || mapped::operations->present(*this)))
+    {
+        return Status::unsupported("ext4 range has live mapped pages");
+    }
+    return fs_->operation(this, [&] { return fs_->change_range(*this, offset, end, mode); });
+}
+
+Status Ext4FileSystem::change_range(Ext4Node& owner, usize offset, usize end, u32 mode)
+{
+    if (!durable())
+    {
+        return Status::unsupported("ext4 range changes require a journal");
+    }
+    // Place delayed allocations before reading the inode. No pressure commit is allowed
+    // between the first bitmap change and the final inode image.
+    if (transaction_count_ || report_.dirty_pages)
+    {
+        if (auto status = data_flush(); !status)
+        {
+            return status;
+        }
+    }
+    undo_begin();
+    const auto ino = owner.ino_;
+    auto record = inode(ino);
+    if (!record)
+    {
+        return record.status();
+    }
+    auto& node = record.value();
+    if ((r16(node.data()) & mode_type_mask) != mode_regular)
+    {
+        return Status::invalid_argument("not a regular file");
+    }
+    if (auto status = writable(node); !status)
+    {
+        return status;
+    }
+    const bool punch = mode & 2, zero = mode & 16;
+    const u32 old = file_size(node.data());
+    const bool grow = !(mode & 1) && end > old;
+    TimestampEvent event;
+    const TimestampTarget target{&node, Ext4TimestampFields::modification | Ext4TimestampFields::change};
+    if (auto status = prepare_event(event, {&target, 1}); !status)
+    {
+        return status;
+    }
+
+    if (owner.cache_.bound())
+    {
+        if (auto status = cache_truncate(owner, ino, node, 0); !status)
+        {
+            return status;
+        }
+    }
+    if (auto status = inline_expand(ino, node); !status)
+    {
+        return status;
+    }
+    const auto first = static_cast<u32>(offset / block_size_);
+    const auto last = static_cast<u32>((end - 1) / block_size_);
+    const auto clear = [&](u32 block, usize begin, usize stop) -> Status
+    {
+        Block data{};
+        if (begin || stop != block_size_)
+        {
+            if (auto status = read_block(block, data); !status)
+            {
+                return status;
+            }
+            bulk::fill(data.data() + begin, 0, stop - begin);
+        }
+        // An overwrite must be reversible even after earlier blocks succeeded.
+        return write_block(block, data);
+    };
+    if (grow && old % block_size_)
+    {
+        const auto tail = map(node, old / block_size_, ino);
+        if (!tail)
+        {
+            return tail.status();
+        }
+        if (tail.value())
+        {
+            if (auto status = clear(tail.value(), old % block_size_, block_size_); !status)
+            {
+                return status;
+            }
+        }
+    }
+    if (punch)
+    {
+        const u32 begin = first + (offset % block_size_ != 0);
+        const auto stop = static_cast<u32>(end / block_size_);
+        if (begin < stop)
+        {
+            if (auto status = extent_punch(ino, node, begin, stop); !status)
+            {
+                return status;
+            }
+        }
+    }
+    for (u32 logical = first; logical <= last; ++logical)
+    {
+        const usize begin = logical == first ? offset % block_size_ : 0;
+        const usize stop = logical == last ? (end - 1) % block_size_ + 1 : block_size_;
+        if (punch && !begin && stop == block_size_)
+        {
+            // Only the two partial edges need a read-modify-write.
+            if (logical < last)
+            {
+                logical = last - 1;
+            }
+            continue;
+        }
+        u32 reservation{};
+        auto block = map(node, logical, ino, false, nullptr, &reservation);
+        if (!block)
+        {
+            return block.status();
+        }
+        if (!block.value() && !reservation && !punch)
+        {
+            auto fresh = allocate(false);
+            if (!fresh)
+            {
+                return fresh.status();
+            }
+            const bool unwritten = !grow && u64{logical} * block_size_ >= old;
+            if (auto status = extent_insert(ino, node, logical, fresh.value(), unwritten); !status)
+            {
+                return status;
+            }
+            if (unwritten)
+            {
+                continue;
+            }
+            // Even a partial allocation must expose only initialized bytes.
+            if (auto status = write_data_block(fresh.value(), Block{}); !status)
+            {
+                return status;
+            }
+        }
+        else if (block.value() && (zero || punch))
+        {
+            if (auto status = clear(block.value(), begin, stop); !status)
+            {
+                return status;
+            }
+        }
+    }
+    if (grow)
+    {
+        w32(node.data() + 4, static_cast<u32>(end));
+    }
+    if (auto status = save_inode(ino, node); !status)
+    {
+        return status;
+    }
+    if (!journal_fits(transaction_count_))
+    {
+        return Status::no_space("ext4 range exceeds journal space");
+    }
+    return journal_commit();
 }
 
 Status Ext4Node::truncate_active(usize size)

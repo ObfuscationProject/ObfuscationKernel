@@ -1888,7 +1888,21 @@ Result<usize> copy_linux_udp_received(Kernel& kernel, memory::ObjectHandle objec
          .control = operation.control,
          .control_length = operation.control_length}
     );
-    return access.live() ? received : Result<usize>{Status::denied("Linux UDP receive lost borrowed completion")};
+    if (!access.live())
+    {
+        return Status::denied("Linux UDP receive lost borrowed completion");
+    }
+    // Only blocking receives see EOF, and only after errors and queued data.
+    if (!received && received.status().code() == StatusCode::would_block)
+    {
+        const auto ready = kernel.native_udp().readiness(endpoint);
+        const auto* file = kernel.scheduler().open_description(resolved.value()->retained_description);
+        if (ready && ready.value().read_shutdown && file && !(file->flags & posix::o_NONBLOCK))
+        {
+            return usize{0};
+        }
+    }
+    return received;
 } // The access destructor runs here, before any result/origin/object/OFD retirement.
 
 Status complete_linux_udp_receive(Kernel& kernel, memory::ObjectHandle object, i64 target_result)

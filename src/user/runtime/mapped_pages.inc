@@ -968,6 +968,7 @@ void drain_mapped_files()
 
 Status shutdown_mapped_files(bool& data_lost)
 {
+    sysv_shutdown();
     const fs::mapped::Hold hold;
     // Final orphan releases can supply blocks to earlier files in the table.
     for (auto& file : disk::files)

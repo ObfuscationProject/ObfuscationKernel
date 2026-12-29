@@ -60,10 +60,13 @@ OPERATIONS += ['sched_getscheduler', 'sched_setscheduler', 'sched_getparam', 'sc
                'sched_get_priority_min', 'sched_get_priority_max', 'sched_rr_get_interval',
                'sched_rr_get_interval_time64', 'sched_getattr', 'sched_setattr']
 OPERATIONS += ['mlock', 'mlock2', 'munlock', 'mlockall', 'munlockall']
+OPERATIONS += ['shmget', 'shmat', 'shmdt', 'shmctl', 'semget', 'semop', 'semtimedop', 'semtimedop_time64', 'semctl',
+               'msgget', 'msgsnd', 'msgrcv', 'msgctl', 'ipc']
 ERRORS += ['ESRCH']
 ERRORS += ['ENOTTY']
 CONSOLE_IOCTLS = ['TIOCSCTTY', 'TIOCGSID', 'TIOCGPGRP', 'TIOCSPGRP']
 ERRORS += ['ENXIO', 'ENOSPC']
+ERRORS += ['ENOMSG', 'EIDRM', 'E2BIG', 'EFBIG', 'ERANGE']
 # Order is the generated TtyIoctlOperation order.
 TTY_IOCTLS = {'TCGETS': 'get_attributes', 'TCSETS': 'set_now', 'TCSETSW': 'set_drain', 'TCSETSF': 'set_flush',
               'TCSBRK': 'drain_break', 'TCFLSH': 'flush', 'TIOCGWINSZ': 'get_window', 'TIOCSWINSZ': 'set_window',

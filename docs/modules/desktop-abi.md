@@ -411,6 +411,8 @@ F_OFD_GETLK, F_OFD_SETLK and F_OFD_SETLKW use the wide record and require
 zero in l_pid. They share the conflict table with classic locks. A conflict
 owned by a description reports PID -1. Duplicate and inherited descriptors
 share the owner until final release. An OFD wait skips deadlock detection.
+An F_UNLCK probe with F_OFD_GETLK returns F_UNLCK without releasing locks.
+F_OFD_SETLKW uses the same signal interruption and restart handling as F_SETLKW.
 
 Blocking calls retain the original open description in one per-thread
 continuation. A wake retries the saved operation. F_SETLKW uses the original

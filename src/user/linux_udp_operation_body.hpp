@@ -399,6 +399,8 @@ private:
                 return error<Target>(Error::e_netunreach);
             case StatusCode::no_space:
                 return error<Target>(Error::e_nobufs);
+            case StatusCode::broken_pipe:
+                return -static_cast<i64>(abi::linux_user::tcp_errno_epipe[static_cast<usize>(Target)]);
             case StatusCode::connection_refused:
                 return -static_cast<i64>(abi::linux_user::tcp_errno_econnrefused[static_cast<usize>(Target)]);
             default:
@@ -564,19 +566,17 @@ private:
                 {
                     return error<Target>(Error::e_io);
                 }
-                if (request.domain == static_cast<i32>(C::af_inet6) && !backend.service().configured())
+                if (request.domain == static_cast<i32>(C::af_inet6) && !backend.service().interface())
                 {
                     return error<Target>(Error::e_afnosupport);
                 }
-                if (!activated
-                    && (backend.service().configured() || !backend.service().interface()
-                        || request.domain != static_cast<i32>(C::af_inet)))
+                if (!activated && (backend.service().configured() || !backend.service().interface()))
                 {
                     return status_error<Target>(activated);
                 }
             }
             const auto* nic = backend.service().interface();
-            if (request.domain == static_cast<i32>(C::af_inet6) && (!nic || !nic->configured() || !nic->config().ipv6))
+            if (request.domain == static_cast<i32>(C::af_inet6) && (!nic || (nic->configured() && !nic->config().ipv6)))
             {
                 return error<Target>(Error::e_afnosupport);
             }
@@ -678,7 +678,7 @@ private:
                 {
                     return error<Target>(Error::e_afnosupport);
                 }
-                const net::IpAddress address{peer.value().address};
+                const auto address = net::IpAddress{peer.value().address}.destination();
                 if ((net::wire::ipv4_mapped(peer.value().address)
                      && backend.service().options(endpoint).value().v6_only)
                     || !backend.service().reachable(address.unmapped()))
@@ -698,11 +698,12 @@ private:
             {
                 return error<Target>(Error::e_afnosupport);
             }
-            if (const auto refused = destination_error<Target>(backend, endpoint, peer.value().address))
+            const auto address = net::IpAddress{peer.value().address}.destination();
+            if (const auto refused = destination_error<Target>(backend, endpoint, address))
             {
                 return refused;
             }
-            const auto connected = backend.service().connect(endpoint, peer.value().address, peer.value().port);
+            const auto connected = backend.service().connect(endpoint, address, peer.value().port);
             return connected ? 0 : status_error<Target>(connected);
         }
         const auto selected = original.acquire(process, request.fd);
@@ -933,11 +934,11 @@ private:
                 {
                     return error<Target>(Error::e_inval);
                 }
-                if (const auto refused = destination_error<Target>(backend, endpoint, value.address))
+                destination = net::IpAddress{value.address}.destination();
+                if (const auto refused = destination_error<Target>(backend, endpoint, destination))
                 {
                     return refused;
                 }
-                destination = value.address;
                 port = value.port;
             }
             else
@@ -1184,11 +1185,8 @@ private:
                     {
                         return {.error = error<Target>(Error::e_inval)};
                     }
-                    return {
-                        v4.value().address,
-                        v4.value().port,
-                        destination_error<Target>(backend, endpoint, v4.value().address)
-                    };
+                    const auto address = net::IpAddress{v4.value().address}.destination();
+                    return {address, v4.value().port, destination_error<Target>(backend, endpoint, address)};
                 }
                 return {.error = error<Target>(Error::e_netunreach)};
             }
@@ -1227,7 +1225,7 @@ private:
         {
             return {.error = error<Target>(Error::e_inval)};
         }
-        const net::IpAddress address{value.value().address};
+        const auto address = net::IpAddress{value.value().address}.destination();
         if (!backend.service().reachable(address.unmapped()))
         {
             return {.error = error<Target>(Error::e_netunreach)};

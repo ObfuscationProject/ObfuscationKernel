@@ -5090,8 +5090,9 @@ bool private_linux_udp_signal_select(
     const auto* description = kernel.scheduler().open_description(out.binding.description);
     // Actual data and terminal results keep normal receive priority. Sequence
     // changes without remaining data do not make a stolen readiness wake final.
-    if (!ready || ready.value().receive.readable() || ready.value().receive.terminal || ready.value().executor.failed
-        || !description || (description->flags & posix::o_NONBLOCK))
+    if (!ready || ready.value().receive.readable() || ready.value().receive.read_shutdown
+        || ready.value().receive.terminal || ready.value().executor.failed || !description
+        || (description->flags & posix::o_NONBLOCK))
     {
         return false;
     }

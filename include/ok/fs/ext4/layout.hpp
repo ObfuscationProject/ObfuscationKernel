@@ -323,6 +323,7 @@ public:
     Result<usize> append(std::span<const std::byte> data) override;
     Result<usize> write_some(usize& offset, std::span<const std::byte> data, bool at_end) override;
     Status truncate(usize size) override;
+    Status allocate_range(usize offset, usize end, u32 mode) override;
     Status sync() override;
     FilePageCache* page_cache() override;
     // OK_SYS_SYNC_PERSISTENT: only a writable durable volume admits it. The
@@ -697,7 +698,14 @@ private:
     Result<u64> allocated_sectors(const Inode& record) const;
     Status save_inode(u32 ino, const Inode& data, bool accepting_page = false);
     // A nonzero owner verifies extent block checksums with its inode seed.
-    Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0, bool writing = false, u32* run = nullptr) const;
+    Result<u32> map(
+        const Inode& inode,
+        u32 logical,
+        u32 owner = 0,
+        bool writing = false,
+        u32* run = nullptr,
+        u32* reservation = nullptr
+    ) const;
     Status append(Inode& inode, u32 logical, u32 physical);
 
     // Durable profile (src/fs/ext4_journal.cpp, ext4_extent_tree.cpp, ext4_htree.cpp).
@@ -855,6 +863,7 @@ private:
     bool lazy_pending_{};
     Status journal_quiesce(SyncTicket* ticket = nullptr);
     void journal_abort();
+    bool journal_fits(usize count) const;
     Status journal_reserve(usize blocks, u32 allocations = 0);
     // Blocks freed by the batch are reusable only after it commits: commits
     // first when only they could satisfy `count` more allocations.
@@ -875,8 +884,10 @@ private:
     Status write_directory_block(u32 ino, const Inode& owner, u32 physical, Block& block);
     Status verify_directory_block(u32 ino, const Inode& owner, u32 logical, const Block& block) const;
     void seal_extent_block(u32 ino, const Inode& owner, Block& block) const;
-    Status extent_insert(u32 ino, Inode& inode, u32 logical, u32 physical);
-    Status extent_insert_tree(u32 ino, Inode& inode, u32 logical, u32 physical, usize position);
+    Status extent_insert(u32 ino, Inode& inode, u32 logical, u32 physical, bool unwritten = false);
+    Status extent_insert_tree(u32 ino, Inode& inode, u32 logical, u32 physical, usize position, bool unwritten);
+    Status extent_punch(u32 ino, Inode& inode, u32 first, u32 end, u32 initialize = 0);
+    Status change_range(Ext4Node& owner, usize offset, usize end, u32 mode);
     Status extent_truncate(u32 ino, Inode& inode, u32 keep, bool can_yield = false);
     Status continue_truncate(bool can_yield);
     Status orphan_add(u32 ino, Inode& record);

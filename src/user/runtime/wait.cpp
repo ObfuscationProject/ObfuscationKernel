@@ -630,7 +630,7 @@ void description_channels(
                         kernel,
                         wait,
                         entries[i].description,
-                        static_cast<u16>(entries[i].events & 0x3c7u),
+                        static_cast<u16>(entries[i].events & 0x23c7u),
                         scan,
                         depth + 1,
                         entries.ticket(i)
@@ -1115,7 +1115,7 @@ namespace
 {
 u16 requested_events(u16 mask, const auto& poll)
 {
-    u16 events{};
+    u16 events = mask & static_cast<u16>(posix::ReadyEvents::read_hangup);
     if (mask & (OK_POLLIN | poll.read_normal))
     {
         events |= OK_POLLIN;

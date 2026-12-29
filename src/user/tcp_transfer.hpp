@@ -22,7 +22,7 @@ struct TcpTransfer
     std::array<PipeVector, 64> vectors{};
     usize count{}, total{}, index{}, offset{}, done{};
     u64 peek_head{};
-    bool send{}, peek{}, wait_all{}, dont_wait{}, no_signal{};
+    bool send{}, peek{}, wait_all{}, dont_wait{}, no_signal{}, urgent{};
 
     [[nodiscard]] bool peek_displaced(u64 consumed) const
     {
@@ -61,10 +61,12 @@ Status import_tcp_transfer(Access& access, TcpTransfer& io)
     const u32 peek = request.linux ? *Constants::message(lu::UdpMessage::peek) : OK_MSG_PEEK;
     const u32 nosignal = request.linux ? *Constants::message(lu::UdpMessage::nosignal) : OK_MSG_NOSIGNAL;
     const u32 waitall = request.linux ? *Constants::message(lu::UdpMessage::waitall) : 0;
-    if (flags & ~(dontwait | (io.send ? nosignal : peek | waitall)))
+    const u32 urgent = request.linux ? Constants::msg_oob : 0;
+    if (flags & ~(dontwait | urgent | (io.send ? nosignal : peek | waitall)))
     {
         return Status::unsupported("unsupported TCP message flags");
     }
+    io.urgent = flags & urgent;
     io.dont_wait = flags & dontwait;
     io.no_signal = flags & nosignal;
     io.peek = flags & peek;

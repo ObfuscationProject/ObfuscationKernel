@@ -287,6 +287,7 @@ public:
         mounts,
         filesystems,
         net,
+        sysvipc,
         sys,
         kernel,
         vm,
@@ -307,6 +308,16 @@ public:
         osrelease,
         kernel_version,
         domainname,
+        shmmax,
+        shmall,
+        shmmni,
+        sem_limits,
+        msgmax,
+        msgmnb,
+        msgmni,
+        ipc_shm,
+        ipc_sem,
+        ipc_msg,
         memory,
         dev,
         tcp,
@@ -451,7 +462,7 @@ private:
         [[nodiscard]] bool directory() const
         {
             return kind_ == Kind::root || kind_ == Kind::pid || kind_ == Kind::task || kind_ == Kind::fd
-                   || kind_ == Kind::fdinfo || kind_ == Kind::net || kind_ == Kind::sys
+                   || kind_ == Kind::fdinfo || kind_ == Kind::net || kind_ == Kind::sysvipc || kind_ == Kind::sys
                    || (kind_ >= Kind::kernel && kind_ <= Kind::eth0) || kind_ == Kind::pressure;
         }
 

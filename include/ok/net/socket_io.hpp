@@ -37,7 +37,7 @@ public:
     )
     {
         const auto* sender = service.find(handle);
-        if (!sender || !sender->bound || sender->refused || !port || !destination.loopback()
+        if (!sender || !sender->bound || sender->write_shutdown || sender->refused || !port || !destination.loopback()
             || (sender->options.bound_device && !sender->options.loop_device) || sender->mtu
             || sender->family != destination.family || bytes.size() > NativeUdpService::datagram_capacity)
         {

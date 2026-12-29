@@ -49,7 +49,8 @@ i64 tcp_batch_message(
 )
 {
     using Message = lu::UnixMessageCodec<P>;
-    if ((!receive && (request.address || request.control_length)) || (request.flags & ~(receive ? 0x42u : 0x4040u)))
+    if ((!receive && (request.address || request.control_length))
+        || (request.flags & ~(lu::UdpConstants<P>::msg_oob | (receive ? 0x42u : 0x4040u))))
     {
         return -95;
     }
@@ -58,6 +59,10 @@ i64 tcp_batch_message(
     if (!snapshot || !snapshot.value().endpoint || snapshot.value().endpoint->kind != net::tcp::HandleKind::connection)
     {
         return receive ? -107 : -32;
+    }
+    if (request.flags & lu::UdpConstants<P>::msg_oob)
+    {
+        return receive ? -22 : -95;
     }
     const auto pump = [&]()
     {
@@ -307,6 +312,18 @@ i64 batch_messages(
         {
             return status.code() == StatusCode::message_size ? -90 : -5;
         }
+        // The batch forces DONTWAIT internally. Honor the caller's blocking
+        // mode once all queued datagrams and pending errors are exhausted.
+        if (receive && result == -static_cast<i64>(*lu::UdpConstants<P>::errno_number(lu::UdpErrno::e_again))
+            && !(flags & (Message::dontwait | linux_udp::ReceiveScratch::errqueue)) && !(pin->flags & posix::o_NONBLOCK)
+            && !(done && (flags & 0x10000u)))
+        {
+            const auto state = kernel.native_udp().readiness(pin->native_udp_handle);
+            if (state && state.value().read_shutdown)
+            {
+                return 0;
+            }
+        }
         // The immediate UDP adapter has already translated the profile's errno.
         if constexpr (P == lu::Profile::mips || P == lu::Profile::mips64)
         {
@@ -342,7 +359,7 @@ i64 batch_messages(
         const i64 moved = one(header, options);
         if (moved < 0)
         {
-            if (moved == -32 && !(flags & Message::nosignal))
+            if (moved == -32 && !pin->native_udp_handle && !(flags & Message::nosignal))
             {
                 queue_pipe_sigpipe(kernel, process, thread.tid);
             }

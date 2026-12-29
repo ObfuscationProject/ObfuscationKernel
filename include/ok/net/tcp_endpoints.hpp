@@ -1390,17 +1390,25 @@ public:
                 return status;
             }
             const auto bytes = Bytes{packet.data(), sent.length};
-            auto ip = wire::ipv4(bytes);
-            if (!ip)
+            IpAddress from, to;
+            auto parse = [&]<class Family>(const auto& ip) -> Result<wire::Tcp>
             {
-                return ip.status();
-            }
-            auto segment = wire::tcp(ip.value());
+                if (!ip)
+                {
+                    return ip.status();
+                }
+                from = ip.value().source;
+                to = ip.value().destination;
+                return wire::tcp<Family>(ip.value());
+            };
+            auto segment = wire::ip_version(bytes) == 6
+                               ? parse.template operator()<wire::Ipv6Family>(wire::ipv6(bytes))
+                               : parse.template operator()<wire::Ipv4Family>(wire::ipv4(bytes));
             if (!segment)
             {
                 return segment.status();
             }
-            auto delivered = ingest_tcp(bytes, ip.value().source, ip.value().destination, segment.value(), now, iss);
+            auto delivered = ingest_tcp(bytes, from, to, segment.value(), now, iss);
             if (!delivered)
             {
                 return delivered.status();
@@ -1437,7 +1445,9 @@ public:
             {
                 continue;
             }
-            auto reply = wire::build_tcp(packet, ip.value().destination, ip.value().source, 0, 64, reset, {}, {});
+            auto reply = to.v6()
+                             ? wire::build_tcp<wire::Ipv6Family>(packet, to.ipv6(), from.ipv6(), 0, 64, reset, {}, {})
+                             : wire::build_tcp(packet, to.ipv4(), from.ipv4(), 0, 64, reset, {}, {});
             if (!reply)
             {
                 return reply.status();

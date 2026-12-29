@@ -122,6 +122,15 @@ void named_files(Fixture& f)
     CHECK(stat.value().mode == (fs::mode_regular | 0600) && stat.value().uid == 1200 && stat.value().gid == 1300);
     auto usage = service.statfs(fd, "");
     CHECK(usage && usage.value().blocks == 32 && usage.value().free_blocks == 30);
+    CHECK(service.fallocate(fd, 3, 0, 8192));
+    CHECK(service.fstat(fd).value().blocks == 0 && service.statfs(fd, "").value().free_blocks == 32);
+    auto filler = service.open("/dev/shm/filler", create, 0600);
+    CHECK(filler && service.ftruncate(filler.value(), 31 * 4096));
+    CHECK(service.fallocate(fd, 1, 0, 8192).code() == StatusCode::no_space);
+    CHECK(service.fstat(fd).value().blocks == 0 && service.statfs(fd, "").value().free_blocks == 1);
+    CHECK(service.close(filler.value()) && service.unlink("/dev/shm/filler"));
+    CHECK(service.fallocate(fd, 1, 4096, 4096));
+    CHECK(service.fstat(fd).value().blocks == 8 && service.statfs(fd, "").value().free_blocks == 31);
     CHECK(service.write(fd, bytes("one")).value() == 3);
     CHECK(service.pwrite(fd, bytes("across"), 4093).value() == 6);
     const auto child = service.fork();
@@ -337,6 +346,41 @@ void large_ram_filesystem(LargeFixture& f)
 
 int main()
 {
+    test(
+        [](Fixture& f)
+        {
+            const auto fd = f.file();
+            auto& service = f.service;
+            CHECK(service.fallocate(fd, 0, 0, 8192));
+            CHECK(service.pwrite(fd, bytes("abcdef"), 4093).value() == 6);
+            const auto frame = f.store.page(f.handle(fd), 0).value();
+            CHECK(f.store.retain_alias(frame));
+            CHECK(service.fallocate(fd, 3, 4094, 4));
+            CHECK(reinterpret_cast<const std::byte*>(frame.address)[4094] == std::byte{});
+            CHECK(f.store.release_alias(frame));
+            std::array<std::byte, 6> result{};
+            CHECK(service.pread(fd, result, 4093).value() == 6 && !std::memcmp(result.data(), "a\0\0\0\0f", 6));
+            CHECK(service.fallocate(fd, 3, 4096, 8192));
+            CHECK(service.fstat(fd).value().size == 8192 && service.fstat(fd).value().blocks == 8);
+            CHECK(
+                service.pread(fd, result, 4096).value() == 6 && result == decltype(result){} && f.pool.user_count() == 1
+            );
+            const auto restored = f.store.page(f.handle(fd), 1);
+            CHECK(restored && f.pool.user_count() == 2);
+            CHECK(f.pool.pin(restored.value()));
+            CHECK(service.fallocate(fd, 3, 4096, 4096) && f.pool.user_count() == 2);
+            CHECK(f.pool.unpin(restored.value()));
+            CHECK(service.fallocate(fd, 3, 4096, 4096) && f.pool.user_count() == 1);
+            CHECK(service.pwrite(fd, bytes("z"), 4097).value() == 1 && f.pool.user_count() == 2);
+            CHECK(service.pread(fd, result, 4096).value() == 6 && !std::memcmp(result.data(), "\0z\0\0\0\0", 6));
+            CHECK(service.fallocate(fd, 3, 4096, 4096) && service.ftruncate(fd, 6000) && service.ftruncate(fd, 8192));
+            CHECK(service.fallocate(fd, 16, 0, 1).code() == StatusCode::unsupported);
+            CHECK(service.fcntl(fd, posix::f_ADD_SEALS, 8));
+            CHECK(service.fallocate(fd, 3, 4093, 1).code() == StatusCode::permission);
+            CHECK(service.pread(fd, result, 4093).value() == 6 && result[0] == std::byte{'a'});
+            CHECK(service.close(fd));
+        }
+    );
     test(named_files);
     test<LargeFixture>(large_ram_filesystem);
     test(ram_files_end_with_their_filesystem);

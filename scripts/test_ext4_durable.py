@@ -723,6 +723,11 @@ def main():
     for report in tmp.glob('*ext4_extent_tree*.su'):
         check_inline_frame(report)
     print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
+    for block_size in ('1024', '4096'):
+        image = tmp / f'ranges-{block_size}.img'
+        mkfs(image, block_size, PROFILES['csum-htree'], '16M')
+        print(run([app, image, 'ranges'], mode='batched').stdout.strip(), flush=True)
+        fsck_clean(image, 'file ranges after commit replay')
     work = tmp / 'storage-work.img'
     mkfs(work, '4096', PROFILES['csum-htree'], '32M', 16384)
     print(run([app, work, 'directory-work'], mode='batched').stdout.strip(), flush=True)

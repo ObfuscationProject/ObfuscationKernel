@@ -2,8 +2,8 @@
 
 The kernel network stack is freestanding and bounded. It uses the kernel
 object allocator for every TCP connection. The OS owns the NIC driver and
-passes Ethernet frames across the extension's network calls. IPv4 loopback
-works before any link is configured.
+passes Ethernet frames across the extension's network calls. IPv4 and IPv6 loopback
+work before any link is configured.
 
 Layers:
 
@@ -64,6 +64,9 @@ Layers:
   transmit credit.
   Poll and select over TCP streams follow `tcp_poll`, and a poll over
   sockets only sleeps on their wait queues.
+- Linux TCP and UDP resolve an unspecified destination to 127.0.0.1 or ::1
+  before route selection. Bind addresses keep their wildcard semantics.
+  A connected TCP sendto uses its established peer.
 - IPv4 loopback routes all of `127.0.0.0/8` locally. A wildcard listener
   accepts on the addressed alias. An unbound client uses `127.0.0.1` and
   a free ephemeral port. A UDP sender gathers directly into a spare slot.
@@ -106,6 +109,14 @@ Layers:
   pumps loopback before releasing the gate. A missing page, wait,
   outstanding TCP deadline or unsupported argument goes through capture.
   After a commit the return path publishes the result exactly once.
+- Linux UDP shutdown affects the endpoint across duplicates and reconnects.
+  It records the requested directions even when returning ENOTCONN.
+  Read shutdown wakes receivers. Pending errors and queued datagrams still
+  take precedence, including datagrams arriving after shutdown. An empty
+  blocking receive returns zero. Nonblocking receive returns EAGAIN.
+  Write shutdown gives EPIPE without SIGPIPE after any pending refusal.
+  Poll and epoll report IN and requested RDHUP on read shutdown, and HUP
+  with both directions shut. Write shutdown leaves OUT ready.
 - UDP reserves the bound address and port across the enabled families.
   A wildcard continues to reserve its addresses even while connected.
   Distinct specific addresses can share a port. A port-indexed bitmap
@@ -484,7 +495,9 @@ control local delivery and interface selection. Zero hops gives local
 delivery only when loopback is enabled.
 
 Overlapping UDP binds require mutual SO_REUSEADDR or compatible
-SO_REUSEPORT. Unicast retains a single winner. Multicast queues a copy
+SO_REUSEPORT. Unicast prefers a matching connected peer and a specific
+local address over a wildcard. For equal matches, SO_REUSEADDR alone
+selects the most recently bound socket. Multicast queues a copy
 for each matching member that accepts the source and has capacity,
 including multiple mDNS readers on port 5353.
 
@@ -694,8 +707,8 @@ after the netlink header. Each returned RTM_NEWNDUSEROPT contains a
 lifetime in seconds, and a source router attribute. The OS resolver must
 refresh this snapshot. RDNSS has no group notifications.
 
-A Linux IPv6 socket requires IPv6 configured after the activation attempt.
-Otherwise creation returns EAFNOSUPPORT. SO_BINDTODEVICE restricts TCP
+Linux IPv6 sockets can use ::1 before link configuration. An interface
+configured with IPv6 disabled still gives EAFNOSUPPORT at creation. SO_BINDTODEVICE restricts TCP
 and UDP to eth0 or lo. Set TCP device selection before starting the stream.
 An empty name clears the binding. Changing an existing binding requires
 root. SO_RCVTIMEO accepts the target's legacy timeval and time64 forms.
@@ -719,7 +732,7 @@ enabled the error queue.
 
 Set SO_REUSEPORT before binding. Each overlapping owner must opt in and
 have the same effective UID at socket creation. UDP hashes the source
-address and port among equally specific receivers. Broadcasts reach
+address and port among equally specific unconnected group members. Broadcasts reach
 every matching socket. A peer keeps the same receiver while the eligible
 group stays unchanged. TCP rotates new SYNs among listeners with backlog
 space in the most specific group. When all are full the SYN is dropped
@@ -731,6 +744,12 @@ unique. There is no BPF selection.
 Linux FIONREAD samples the stream receive queue or the first UDP datagram
 without consuming data. A TCP listener returns EINVAL. Connected Unix
 streams use the incoming pipe's byte count.
+
+Linux TCP SIOCATMARK reports zero on empty and ordinary receive queues.
+SO_OOBINLINE is stored with the socket and inherited on accept. The
+transport rejects URG segments and has no urgent queue. MSG_OOB receive
+returns EINVAL on a connected stream. MSG_OOB send returns EOPNOTSUPP
+without transmitting any bytes. There is no urgent notification.
 
 Linux TCP_CORK holds a short tail until uncork, write shutdown or a 200 ms
 deadline. Enabling TCP_NODELAY flushes a held tail. TCP_QUICKACK requests

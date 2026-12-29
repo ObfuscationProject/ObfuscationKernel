@@ -54,6 +54,7 @@ struct NativeUdpReadiness
     bool local_writable{};
     // Errors wait in the queue of IP_RECVERR: news for poll, never the end of a receive.
     bool queued_error{};
+    bool read_shutdown{}, write_shutdown{};
 
     [[nodiscard]] bool readable() const
     {
@@ -62,7 +63,7 @@ struct NativeUdpReadiness
 
     [[nodiscard]] bool may_wait(u64 observed) const
     {
-        return !readable() && !error && !terminal && sequence == observed;
+        return !readable() && !read_shutdown && !error && !terminal && sequence == observed;
     }
 };
 
@@ -192,6 +193,7 @@ public:
     // A broadcast peer needs the broadcast option (denied otherwise).
     Status connect(u32 handle, IpAddress address, u16 port);
     Status disconnect(u32 handle);
+    Result<bool> shutdown(u32 handle, u32 how);
     // Returns the frame length, or 0 for local delivery or a packet held
     // by the interface for neighbour resolution. An
     // IPv4 source is the socket's address, else the interface's current one,
@@ -510,7 +512,7 @@ private:
         Family family{Family::ipv4};
         u32 generation{};
         u32 moves{};
-        bool cached{}, changed{};
+        bool cached{}, changed{}, read_shutdown{}, write_shutdown{};
         u16 port{};
         IpAddress bound_address{}, address{};
         IpAddress peer_address{};
@@ -519,7 +521,7 @@ private:
         u64 path_until{};
         u16 mtu{}, last_port{};
         std::array<UdpError, 4> errors{};
-        u8 error_head{}, error_count{};
+        u8 error_head{}, error_count{}, bind_order{};
         NativeUdpOptions options{};
         usize head{}, count{};
         std::array<u8, burst_capacity> queue{};

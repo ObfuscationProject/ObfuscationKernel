@@ -413,6 +413,7 @@ void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid)
 {
     cancel_file_requests(kernel, pid);
     cancel_lock_waits(kernel, pid);
+    sysv_cancel(pid);
     cancel_pipe_waits(kernel, pid);
     cancel_pty_waits(kernel, pid);
 }

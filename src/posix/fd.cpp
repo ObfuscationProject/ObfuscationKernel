@@ -2202,14 +2202,21 @@ Status PosixService::fallocate(Fd fd, u32 mode, i64 offset, i64 length)
         {
             return service->punch(handle, offset, end);
         }
-        return service ? service->allocate_to(handle, end, mode) : Status::unsupported("missing shared file service");
+        return service ? service->allocate_to(handle, end, mode, offset)
+                       : Status::unsupported("missing shared file service");
     }
     if (!file->node)
     {
         return Status::unsupported("no file storage");
     }
+    if (!file->node->ram_node())
+    {
+        return file->node->allocate_range(static_cast<usize>(offset), static_cast<usize>(end), mode);
+    }
+    // Punching beyond the backing buffer cannot expose or reserve any bytes.
+    const usize stop = (mode & punch) && end > fs::max_file_data ? fs::max_file_data : static_cast<usize>(end);
     return vfs_
-        ->allocate_ram(file->node, end, mode & keep, mode & (punch | zero) ? static_cast<usize>(offset) : ~usize{0});
+        ->allocate_ram(file->node, stop, mode & keep, mode & (punch | zero) ? static_cast<usize>(offset) : ~usize{0});
 }
 
 Result<usize> PosixService::seek(Fd fd, i64 offset, SeekWhence whence)
@@ -2513,7 +2520,7 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
             .gid = metadata.value().gid,
             .link_count = 0,
             .block_size = user::native::SharedMemoryFiles::page_size,
-            .blocks = metadata.value().size / 512,
+            .blocks = metadata.value().allocated * (user::native::SharedMemoryFiles::page_size / 512),
             .attributes = attributes,
             .provider = FileStatusProvider::volatile_shared_file
         };

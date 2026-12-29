@@ -19,6 +19,17 @@
 #include "native_child_exit_runtime_fixture.hpp"
 #include "ok/fs/devfs.hpp"
 
+namespace ok::user::native
+{
+struct SharedMemoryFilesFaultProbe
+{
+    static void fail_after(usize count)
+    {
+        shared_files.refuse_allocation_after_ = count;
+    }
+};
+} // namespace ok::user::native
+
 namespace
 {
 using N = syscall::Number;
@@ -395,7 +406,9 @@ void resume_parked_connect(Kernel& kernel, bool reinstall)
 }
 
 // File locks share the descriptor wait binding and its signal decision.
-void parked_lock(Kernel& kernel, bool record, bool restart)
+#include "linux_sysv_runtime.hpp"
+
+void parked_lock(Kernel& kernel, bool record, bool restart, bool ofd = false)
 {
     const auto pid = create(kernel);
     activate(kernel, pid, pid);
@@ -419,7 +432,7 @@ void parked_lock(Kernel& kernel, bool record, bool restart)
         expect(kernel.scheduler().flock(key, id, 2, false).ok());
     }
     caught(kernel, pid, 10, restart);
-    enter(kernel, pid, pid, record ? 72 : 73, fd, record ? 7 : 1, record ? read_at : 0);
+    enter(kernel, pid, pid, record ? 72 : 73, fd, ofd ? 38 : record ? 7 : 1, record ? read_at : 0);
     expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
     const auto target = process.fd_table().entry(fd)->description;
     expect(kernel.scheduler().open_description(target)->references == 2);
@@ -462,7 +475,7 @@ void parked_lock(Kernel& kernel, bool record, bool restart)
 }
 
 // A sibling can replace the descriptor or change the shared offset while the caller sleeps.
-void resume_parked_lock(Kernel& kernel, bool record, bool replace)
+void resume_parked_lock(Kernel& kernel, bool record, bool replace, bool ofd = false)
 {
     const auto pid = create(kernel);
     activate(kernel, pid, pid);
@@ -495,7 +508,7 @@ void resume_parked_lock(Kernel& kernel, bool record, bool replace)
     {
         CHECK(s.flock(key, reader, 2, false));
     }
-    enter(kernel, pid, pid, record ? 72 : 73, fd, record ? 7 : 2, record ? read_at : 0);
+    enter(kernel, pid, pid, record ? 72 : 73, fd, ofd ? 38 : record ? 7 : 2, record ? read_at : 0);
     expect(thread.syscall_pending && bound(kernel, pid));
     if (replace)
     {
@@ -528,7 +541,9 @@ void resume_parked_lock(Kernel& kernel, bool record, bool replace)
         CHECK(s.record_lock(conflict, true, false));
         expect(
             replace ? !conflict.owner
-                    : conflict.owner == &process.resources() && conflict.first == 25 && conflict.last == 29
+                    : (ofd ? conflict.owner == s.open_description(id) && conflict.pid == ~u64{}
+                           : conflict.owner == &process.resources())
+                          && conflict.first == 25 && conflict.last == 29
         );
     }
     else
@@ -821,6 +836,7 @@ usize family_rows(usize number_slot, std::array<int, 3> slots)
     const auto command = native::RecordLockCodec<P>::narrow ? native::RecordLockCodec<P>::get64 + 2 : 7;
     const auto fcntl = C::syscall_number(lu::Operation::fcntl64) ? lu::Operation::fcntl64 : lu::Operation::fcntl;
     expect(A::family(frame_of(fcntl, command)) == A::Family::module_call);
+    expect(A::family(frame_of(fcntl, 38)) == A::Family::module_call);
     expect(A::family(frame_of(lu::Operation::ioctl, 0xc0106443)) == A::Family::module_call);
     expect(
         A::family(frame_of(
@@ -858,12 +874,18 @@ int main()
         + family_rows<lu::Profile::rv64>(17, {10, 11, 12}) + family_rows<lu::Profile::rv32>(17, {10, 11, 12})
         + family_rows<lu::Profile::loongarch64>(11, {4, 5, 6}) + family_rows<lu::Profile::mips>(2, {4, 5, 6})
         + family_rows<lu::Profile::mips64>(2, {4, 5, 6}) + family_rows<lu::Profile::ppc>(0, {3, 4, 5});
+    sysv_runtime(kernel);
     for (bool record : {false, true})
     {
         parked_lock(kernel, record, false);
         parked_lock(kernel, record, true);
         resume_parked_lock(kernel, record, true);
         resume_parked_lock(kernel, record, false);
+    }
+    for (bool restart : {false, true})
+    {
+        parked_lock(kernel, true, restart, true);
+        resume_parked_lock(kernel, true, restart, true);
     }
     retire_parked_lock(kernel, true);
     retire_parked_lock(kernel, false);

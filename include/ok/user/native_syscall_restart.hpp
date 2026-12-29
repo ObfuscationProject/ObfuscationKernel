@@ -95,7 +95,7 @@ struct RestartAdapter
             || number == abi::linux_user::DesktopCodec<Selected>::flock
             || ((Codec::syscall_number(abi::linux_user::Operation::fcntl) == number
                  || Codec::syscall_number(abi::linux_user::Operation::fcntl64) == number)
-                && (command == 7 || command == 14 || command == 35)))
+                && (command == 7 || command == 14 || command == 35 || command == 38)))
         {
             return Family::module_call;
         }
@@ -124,7 +124,10 @@ struct RestartAdapter
             return Family::module_call;
         }
         using Operation = abi::linux_user::Operation;
-        if (Codec::syscall_number(Operation::sendfile) == number
+        if (Codec::syscall_number(Operation::semop) == number || Codec::syscall_number(Operation::semtimedop) == number
+            || Codec::syscall_number(Operation::semtimedop_time64) == number
+            || Codec::syscall_number(Operation::msgsnd) == number || Codec::syscall_number(Operation::msgrcv) == number
+            || Codec::syscall_number(Operation::ipc) == number || Codec::syscall_number(Operation::sendfile) == number
             || Codec::syscall_number(Operation::sendfile64) == number
             || Codec::syscall_number(Operation::copy_file_range) == number
             || Codec::syscall_number(Operation::open) == number || Codec::syscall_number(Operation::openat) == number

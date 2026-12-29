@@ -306,7 +306,7 @@ Status NativeUdpService::close(u32 handle)
 
 bool NativeUdpService::local_writable(const IpAddress& address) const
 {
-    return address.loopback() || (!configured_ && interface_ && address.v4());
+    return address.loopback() || (!configured_ && interface_);
 }
 
 Status NativeUdpService::select_address(Socket& socket, const IpAddress& address)
@@ -325,16 +325,36 @@ Status NativeUdpService::select_address(Socket& socket, const IpAddress& address
 
 void NativeUdpService::set_port(Socket& socket, u16 port)
 {
+    if (socket.port == port)
+    {
+        return;
+    }
     const auto bit = u32{1} << (&socket - sockets_.data());
     if (socket.bound)
     {
-        ports_[socket.port % ports_.size()] &= ~bit;
+        auto& bucket = ports_[socket.port % ports_.size()];
+        bucket &= ~bit;
+        // Compact ranks on removal so slot reuse cannot reverse bind order.
+        for (u32 mask = bucket; mask; mask &= mask - 1)
+        {
+            auto& other = sockets_[lowest_bit(mask)];
+            if (other.port == socket.port && other.bind_order > socket.bind_order)
+            {
+                --other.bind_order;
+            }
+        }
     }
     socket.port = port;
     socket.bound = port != 0;
     if (port)
     {
-        ports_[port % ports_.size()] |= bit;
+        auto& bucket = ports_[port % ports_.size()];
+        socket.bind_order = 0;
+        for (u32 mask = bucket; mask; mask &= mask - 1)
+        {
+            socket.bind_order += sockets_[lowest_bit(mask)].port == port;
+        }
+        bucket |= bit;
     }
 }
 
@@ -552,6 +572,32 @@ Status NativeUdpService::connect(u32 handle, IpAddress address, u16 port)
     return Status::success();
 }
 
+Result<bool> NativeUdpService::shutdown(u32 handle, u32 how)
+{
+    auto* socket = find(handle);
+    if (!socket)
+    {
+        return Status::bad_descriptor("stale UDP socket handle");
+    }
+    if (how > 2)
+    {
+        return Status::invalid_argument("invalid UDP shutdown direction");
+    }
+    if (auto state = status(); !state)
+    {
+        return state;
+    }
+    // Linux sets the bits even when the caller gets ENOTCONN.
+    if (!advance_readiness())
+    {
+        return status();
+    }
+    socket->read_shutdown |= how != 1;
+    socket->write_shutdown |= how != 0;
+    mark_changed(*socket);
+    return socket->associated;
+}
+
 Status NativeUdpService::disconnect(u32 handle)
 {
     auto* socket = find(handle);
@@ -587,9 +633,9 @@ Result<IpAddress> NativeUdpService::local_source(const IpAddress& address, const
     {
         if (address.unspecified())
         {
-            return IpAddress{127, 0, 0, 1};
+            return unspecified(destination.family).destination();
         }
-        if (!address.loopback())
+        if (!address.loopback() || address.family != destination.family)
         {
             return Status::invalid_argument("UDP loopback source required");
         }
@@ -741,6 +787,10 @@ Result<usize> NativeUdpService::build(
     if (auto pending = pending_error(*socket); !pending)
     {
         return pending;
+    }
+    if (socket->write_shutdown)
+    {
+        return Status::broken_pipe("UDP send side is shut down");
     }
     const bool v6 = destination.v6();
     const usize header = v6 ? 48 : 28;
@@ -1057,7 +1107,8 @@ usize NativeUdpService::recipient(const IpAddress& source, const IpAddress& dest
         {
             continue;
         }
-        const unsigned score = !socket.address.unspecified() + socket.associated + (socket.peer_port != 0);
+        const unsigned score = 16 * socket.associated + 8 * (socket.peer_port != 0) + 4 * !socket.address.unspecified()
+                               + 2 * socket.options.bound_device + (socket.family == destination.family);
         if (score > specificity)
         {
             count = 0;
@@ -1066,11 +1117,6 @@ usize NativeUdpService::recipient(const IpAddress& source, const IpAddress& dest
         if (score == specificity)
         {
             candidates[count++] = static_cast<u8>(index);
-            // An exclusive reservation covers every matching specific address.
-            if (!socket.options.reuse_port && !socket.options.reuse_address && !destination.unspecified())
-            {
-                break;
-            }
         }
     }
     if (!count)
@@ -1078,8 +1124,26 @@ usize NativeUdpService::recipient(const IpAddress& source, const IpAddress& dest
         return socket_capacity;
     }
     usize best = candidates[0];
-    if (count > 1)
+    for (usize i = 1; i < count; ++i)
     {
+        if (sockets_[candidates[i]].bind_order > sockets_[best].bind_order)
+        {
+            best = candidates[i];
+        }
+    }
+    // SO_REUSEADDR alone delivers to the newest equally specific bind.
+    const auto& winner = sockets_[best];
+    if (count > 1 && winner.options.reuse_port && !winner.associated)
+    {
+        usize group{};
+        for (usize i = 0; i < count; ++i)
+        {
+            const auto& member = sockets_[candidates[i]];
+            if (member.options.reuse_port && member.owner == winner.owner)
+            {
+                candidates[group++] = candidates[i];
+            }
+        }
         // Keep a peer on one receiver while the eligible group is unchanged.
         u32 hash = 2166136261u;
         for (const auto byte : source.bytes)
@@ -1087,7 +1151,7 @@ usize NativeUdpService::recipient(const IpAddress& source, const IpAddress& dest
             hash = (hash ^ byte) * 16777619u;
         }
         hash = (hash ^ udp.source_port) * 16777619u;
-        best = candidates[(hash ^ (hash >> 16)) % count];
+        best = candidates[(hash ^ (hash >> 16)) % group];
     }
     return best;
 }
@@ -1354,7 +1418,9 @@ Result<NativeUdpReadiness> NativeUdpService::readiness(u32 handle) const
         readiness_sequence_.terminal(),
         socket->refused,
         local_writable(socket->address),
-        socket->error_count != 0
+        socket->error_count != 0,
+        socket->read_shutdown,
+        socket->write_shutdown
     };
 }
 

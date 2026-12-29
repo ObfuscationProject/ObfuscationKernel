@@ -46,7 +46,7 @@ struct TcpSocketOptions
     bool cork{}, quick_ack{};
     u32 user_timeout_ms{};
     tcp::KeepAlive keep{};
-    bool v6_only{true}, bound_device{}, loop_device{};
+    bool v6_only{true}, bound_device{}, loop_device{}, oob_inline{};
     friend constexpr bool operator==(const TcpSocketOptions&, const TcpSocketOptions&) = default;
 };
 
