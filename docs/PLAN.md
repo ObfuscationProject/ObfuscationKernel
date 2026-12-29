@@ -618,8 +618,9 @@ Status on `feat/display-input-uapi` (module ABI 88 over `feat/module-loader`'s
   checks the lock (`check_bkl("display.*")`); each wake carries an owed-wake
   mark for the exact poll audit. Devices attach only through the module
   loader's BKL paths.
-- Remaining: mapping a PCIe window on the Arm and RISC-V virt boards so OS
-  PCI drivers (xHCI) reach their devices; zero-copy scanout; device detach;
+- The kernel PCI service reads ECAM, windows and INTx routes from the Arm
+  and RISC-V virt device trees. Guest and OS xHCI validation remain open.
+- Remaining work includes zero-copy scanout, device detach and
   retiring the `src/driver` model drivers (virtio-gpu, PS/2, USB HID) once
   the debug suite's coverage fields move to the module evidence.
 

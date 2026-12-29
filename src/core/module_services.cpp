@@ -8,6 +8,7 @@
 #include "ok/core/module_loader.hpp"
 
 #if defined(OK_KERNEL_FREESTANDING)
+#include "../driver/pci_internal.hpp"
 #include "ok/arch/arch.hpp"
 #include "ok/arch/dma.hpp"
 #include "ok/arch/kernel_mappings.hpp"
@@ -278,6 +279,12 @@ Result<KernelMapping> native_module_ioremap(
     {
         return slot.status();
     }
+#if defined(OK_KERNEL_FREESTANDING)
+    if (pci::reserved(physical, size))
+    {
+        return Status::denied("map PCI BARs through the claimed function");
+    }
+#endif
     return mappings().map_device<Mappings>(slot.value(), physical, size, attribute);
 }
 

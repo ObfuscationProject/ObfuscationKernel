@@ -170,6 +170,9 @@ module that unloads with a live mapping is defunct, like one holding memory.
 The `kernel_mappings` lock (rank 69, class A) guards the bitmap and the 128
 records; entries are written outside it.
 
+Use [the PCI mapping calls](drivers.md#native-pci-attachment) for BARs.
+Generic ioremap refuses PCI apertures and BARs, even for a subpage alias.
+
 ## Row 6: DMA through an identity domain
 
 - Bus address = physical address.
@@ -208,7 +211,11 @@ changes `DmaTraits`, not the callers.
 Coherent buffers work as follows:
 
 - `native_module_dma_allocate_coherent(context, size, mask)` takes the
-  smallest page run that holds `size`. It zeroes the run, then writes it back
+  smallest page run that holds `size`. The next-fit scan filters candidate
+  starts against the mask with the direct-map offset removed. It wraps once
+  before failing, without charging rejected candidates. The PCI service can
+  own the run through `native_module_pci_allocate_coherent` and retire it
+  with the function. The allocator zeroes the run, then writes it back
   and invalidates it whole, so no dirty line can later overwrite what the
   uncached alias or the device writes. It returns the CPU alias, the bus
   address and the head.

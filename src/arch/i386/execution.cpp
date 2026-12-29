@@ -109,7 +109,7 @@ extern "C" void ok_i386_execution_enter(UserFrame*, u32*);
 extern "C" void ok_i386_syscall_entry();
 extern "C" void ok_i386_trap_239();
 extern "C" void ok_i386_trap_255();
-extern "C" const uptr ok_i386_execution_vectors[48];
+extern "C" const uptr ok_i386_execution_vectors[96];
 extern "C" void ok_platform_console_write_char(char);
 
 void outb(u16 port, u8 value)
@@ -194,6 +194,18 @@ void complete_irq(uptr vector, interrupt::TimerWake wake = interrupt::TimerWake:
     {
         lapic::end_of_interrupt();
         pc_timer().fired(wake);
+        return;
+    }
+    if (vector >= 64 && vector < 96)
+    {
+        if (interrupt::platform_irqs_started())
+        {
+            ok_interrupt_top_half(static_cast<interrupt::IrqLine>(vector - 32));
+        }
+        else
+        {
+            lapic::end_of_interrupt();
+        }
         return;
     }
     if (vector < 32 || vector >= 48)
@@ -454,7 +466,7 @@ Status initialize()
     {
         install_gate(i, reinterpret_cast<uptr>(ok_i386_trap_255));
     }
-    for (usize i = 0; i < 48; ++i)
+    for (usize i = 0; i < 96; ++i)
     {
         install_gate(i, ok_i386_execution_vectors[i]);
     }
@@ -988,7 +1000,7 @@ extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
         saved->vector == 128                                                                    ? TrapKind::syscall
         : saved->vector == 32 || saved->vector == lapic::timer_vector                           ? TrapKind::timer
         : saved->vector == 14                                                                   ? TrapKind::page_fault
-        : (saved->vector > 32 && saved->vector < 48) || saved->vector == lapic::spurious_vector ? TrapKind::interrupt
+        : (saved->vector > 32 && saved->vector < 96) || saved->vector == lapic::spurious_vector ? TrapKind::interrupt
                                                                                                 : TrapKind::exception,
         static_cast<u32>(saved->vector),
         saved->error,
@@ -1004,7 +1016,7 @@ extern "C" void ok_i386_execution_kernel_trap(const SavedTrap* saved)
     {
         return;
     }
-    if ((saved->vector >= 32 && saved->vector < 48) || saved->vector == lapic::timer_vector)
+    if ((saved->vector >= 32 && saved->vector < 96) || saved->vector == lapic::timer_vector)
     {
         ok_interrupt_wake();
         complete_irq(saved->vector);

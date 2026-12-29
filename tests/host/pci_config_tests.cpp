@@ -99,7 +99,10 @@ void bounds()
 {
     port.write({31, 7}, 252, 0x12345678);
     CHECK(port.read({31, 7}, 252) == 0x12345678 && Pair::selected == 0x8000fffc);
+    port.write({31, 7, 0x45}, 252, 0);
+    CHECK(Pair::selected == 0x8045fffc);
     const usize before = Pair::accesses;
+    CHECK(port.read({0, 0, 0, 1}, 0) == ~u32{0});
     CHECK(port.read({32, 0}, 0) == ~u32{0} && port.read({0, 8}, 0) == ~u32{0});
     CHECK(port.read({0, 0}, 256) == ~u32{0} && port.read({0, 0}, 2) == ~u32{0});
     port.write({32, 0}, 0, 0);
@@ -113,6 +116,15 @@ void command()
     port.write({4, 0}, 4, 0xf9000407);
     port.update({4, 0}, 4, 0x400, 0x2);
     CHECK(port.read({4, 0}, 4) == 0x7);
+    CHECK(!port.reserve({4, 0}));
+    port.write({4, 0}, 4, 0);
+    CHECK(port.reserve({4, 0}));
+    port.write({4, 0}, 4, 7);
+    port.update({4, 0}, 4, 0, 4);
+    CHECK(!port.read({4, 0}, 4));
+    port.write({4, 0}, 4, 2, true);
+    CHECK(port.read({4, 0}, 4) == 2);
+    port.release({4, 0});
     port.write({4, 0}, 0x40, 0xf0000001);
     port.update({4, 0}, 0x40, 1, 0x10);
     CHECK(port.read({4, 0}, 0x40) == 0xf0000010);

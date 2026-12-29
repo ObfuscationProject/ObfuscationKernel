@@ -134,7 +134,7 @@ extern "C" void ok_x86_trap_239();
 extern "C" void ok_x86_trap_240();
 extern "C" void ok_x86_trap_255();
 extern "C" void ok_x86_trap_unexpected();
-extern "C" const uptr ok_x86_execution_vectors[ioapic::vector_base + ioapic::max_lines];
+extern "C" const uptr ok_x86_execution_vectors[ioapic::vector_base + 64];
 extern "C" void ok_platform_console_write_char(char);
 
 void outb(u16 port, u8 value)
@@ -218,10 +218,10 @@ using arch::x86::pc_timer;
 
 [[nodiscard]] bool platform_vector(uptr vector)
 {
-    return vector >= ioapic::vector_base && vector < ioapic::vector_base + ioapic::max_lines;
+    return vector >= ioapic::vector_base && vector < ioapic::vector_base + 64;
 }
 
-// Vectors 32..63 are platform lines (ioapic.hpp): the PIT tick, which reaches
+// Vectors 32..95 are platform lines (ioapic.hpp): the PIT tick, which reaches
 // the boot CPU only, and lines whose top half the interrupt service runs once
 // it has started; before that they are only acknowledged. The 8259 pair
 // completes at its own ports, the I/O APIC at this CPU's local APIC. The
@@ -243,7 +243,7 @@ void complete_irq(uptr vector, interrupt::TimerWake wake = interrupt::TimerWake:
         ok_interrupt_top_half(static_cast<interrupt::IrqLine>(vector - ioapic::vector_base));
         return;
     }
-    if (apic)
+    if (apic || vector >= 64)
     {
         lapic::end_of_interrupt();
     }
@@ -567,7 +567,7 @@ Status initialize()
     {
         install_gate(i, reinterpret_cast<uptr>(ok_x86_trap_unexpected));
     }
-    for (usize i = 0; i < ioapic::vector_base + ioapic::max_lines; ++i)
+    for (usize i = 0; i < ioapic::vector_base + 64; ++i)
     {
         install_gate(i, ok_x86_execution_vectors[i], i == 8 ? 1 : i == 2 ? 2 : i == 18 ? 3 : 0);
     }

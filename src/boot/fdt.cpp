@@ -2,6 +2,7 @@
 
 #include "fdt_rtc.hpp"
 #include "ok/boot/cpu_topology.hpp"
+#include "pci.hpp"
 
 #include <string_view>
 
@@ -1003,6 +1004,9 @@ struct PowerNode
     bool address_seen{}, size_seen{}, ranges_seen{}, reg_seen{}, gpios_seen{}, phandle_seen{};
     bool regmap_seen{}, offset_seen{}, value_seen{}, mask_seen{}, width_seen{}, method_seen{}, status_seen{};
     bool compatible_seen{}, enabled{true};
+    u32 start_bus{}, end_bus{255}, domain{}, irq_cells{}, msi_parent{};
+    usize map_offset{}, map_size{}, map_mask{};
+    bool ecam{}, v2m{}, domain_seen{}, bus_seen{}, irq_seen{};
     bool ls7a{}, mpc_i2c{}, ds1338{};
     bool psci_02{}, syscon_poweroff{}, syscon_reboot{}, gpio_poweroff{}, gpio_controller{}, guts{}, has_rstcr{};
 };
@@ -1090,6 +1094,36 @@ public:
             node.phandle = handle;
             node.phandle_seen = true;
             return Status::success();
+        }
+        if (name == "#interrupt-cells")
+        {
+            return cell(node.irq_seen, node.irq_cells);
+        }
+        if (name == "linux,pci-domain")
+        {
+            return cell(node.domain_seen, node.domain);
+        }
+        if (name == "msi-parent" && size >= 4)
+        {
+            node.msi_parent = be32(value.data());
+        }
+        if (name == "bus-range" && size == 8)
+        {
+            if (auto status = set_once(node.bus_seen); !status)
+            {
+                return status;
+            }
+            node.start_bus = be32(value.data());
+            node.end_bus = be32(value.data() + 4);
+        }
+        if (name == "interrupt-map-mask" && size == 16)
+        {
+            node.map_mask = offset;
+        }
+        if (name == "interrupt-map")
+        {
+            node.map_offset = offset;
+            node.map_size = size;
         }
         if (name == "regmap")
         {
@@ -1183,6 +1217,8 @@ public:
             );
             node.guts =
                 list_any(value, [](std::string_view s) { return s.starts_with("fsl,") && s.ends_with("-guts"); });
+            node.ecam = list_any(value, [](std::string_view s) { return s == "pci-host-ecam-generic"; });
+            node.v2m = list_any(value, [](std::string_view s) { return s == "arm,gic-v2m-frame"; });
             node.ls7a = list_any(value, [](std::string_view s) { return s == "loongson,ls7a-rtc"; });
             node.mpc_i2c = list_any(value, [](std::string_view s) { return s == "fsl-i2c"; });
             node.ds1338 = list_any(value, [](std::string_view s) { return s == "pericom,pt7c4338"; });
@@ -1193,6 +1229,143 @@ public:
     Status complete()
     {
         return Status::success();
+    }
+
+    Status pci(PciHost& output) const
+    {
+        for (usize index = 1; index < count_; ++index)
+        {
+            const auto& n = nodes_[index];
+            if (!n.enabled || !n.ecam)
+            {
+                continue;
+            }
+            const auto& parent = nodes_[static_cast<usize>(n.parent)];
+            auto reg = register_range(n, 1u << 20);
+            if (!reg || !reg.value().address || (reg.value().address & 0xfffff) || n.address_cells != 3
+                || n.size_cells != 2 || !n.ranges_size || !parent.address_cells || parent.address_cells > 2
+                || n.domain > 65535 || n.start_bus > n.end_bus || n.end_bus > 255)
+            {
+                return malformed();
+            }
+            PciHost host{};
+            host.segment = static_cast<u16>(n.domain);
+            host.ecam = reg.value().address;
+            host.first_bus = static_cast<u8>(n.start_bus);
+            host.last_bus = static_cast<u8>(n.end_bus);
+            if (host.config_size() > reg.value().size)
+            {
+                return malformed();
+            }
+
+            const usize stride = 4 * (5 + parent.address_cells);
+            if (n.ranges_size % stride)
+            {
+                return malformed();
+            }
+            for (usize at = 0; at < n.ranges_size; at += stride)
+            {
+                const auto* row = blob_.data() + n.ranges_offset + at;
+                const u32 space = (be32(row) >> 24) & 3;
+                const u64 bus = be64(row + 4), length = be64(row + stride - 8);
+                auto cpu = cells(row + 12, parent.address_cells);
+                if (!space || !cpu || !fits({bus, length}, space == 3 ? 2 : 1)
+                    || !fits({cpu.value(), length}, parent.address_cells) || host.count == host.ranges.size())
+                {
+                    return malformed();
+                }
+                for (i32 up = n.parent; up > 0; up = nodes_[static_cast<usize>(up)].parent)
+                {
+                    const auto& bridge = nodes_[static_cast<usize>(up)];
+                    if (!bridge.ranges_seen)
+                    {
+                        return malformed();
+                    }
+                    cpu = translate(
+                        {cpu.value(), length},
+                        blob_.subspan(bridge.ranges_offset, bridge.ranges_size),
+                        bridge.address_cells,
+                        nodes_[static_cast<usize>(bridge.parent)].address_cells,
+                        bridge.size_cells,
+                        true
+                    );
+                    if (!cpu)
+                    {
+                        return cpu.status();
+                    }
+                }
+                host.ranges[host.count++] = {bus, cpu.value(), length, space == 3, space == 1};
+            }
+
+            if (n.map_size)
+            {
+                if (!n.map_mask || n.irq_cells != 1)
+                {
+                    return malformed();
+                }
+                const auto* mask = blob_.data() + n.map_mask;
+                host.address_mask = be32(mask);
+                host.pin_mask = be32(mask + 12);
+                usize at = 0;
+                while (at < n.map_size)
+                {
+                    if (n.map_size - at < 20 || host.route_count == host.routes.size())
+                    {
+                        return malformed();
+                    }
+                    const auto* row = blob_.data() + n.map_offset + at;
+                    auto target = by_phandle(be32(row + 16));
+                    if (!target)
+                    {
+                        return target.status();
+                    }
+                    const auto& chip = nodes_[target.value()];
+                    const u32 ac = chip.address_seen ? chip.address_cells : 0;
+                    const u32 ic = chip.irq_cells;
+                    if (!chip.enabled || ac > 2 || (ic != 1 && ic != 3))
+                    {
+                        return malformed();
+                    }
+                    at += 4 * (5 + ac + ic);
+                    if (at > n.map_size)
+                    {
+                        return malformed();
+                    }
+                    const auto* spec = row + 20 + 4 * ac;
+                    // GIC SPI numbers omit the 32 private IDs. PLIC IDs are absolute.
+                    if (ic == 3 && (be32(spec) || be32(spec + 4) >= 224))
+                    {
+                        return malformed();
+                    }
+                    const u32 line = ic == 3 ? 32 + be32(spec + 4) : be32(spec);
+                    if (!line || line >= 256)
+                    {
+                        return malformed();
+                    }
+                    host.routes[host.route_count++] =
+                        {be32(row), be32(row + 12), static_cast<u16>(line), ic == 3 && (be32(spec + 8) & 3) != 0};
+                }
+            }
+            if (n.msi_parent)
+            {
+                auto found = by_phandle(n.msi_parent);
+                if (found)
+                {
+                    const auto& frame = nodes_[found.value()];
+                    if (frame.enabled && frame.v2m)
+                    {
+                        auto range = register_range(frame, 0x44);
+                        if (range)
+                        {
+                            host.v2m = range.value().address;
+                        }
+                    }
+                }
+            }
+            output = host;
+            return {};
+        }
+        return Status::not_found("no PCI ECAM host");
     }
 
     Status power(FdtPowerMap& output) const
@@ -1653,6 +1826,15 @@ Status parse_fdt_cpus(std::span<const std::byte> blob, FdtCpuFlavor flavor, CpuT
     }
     output = visitor.map();
     return Status::success();
+}
+
+Status parse_fdt_pci(std::span<const std::byte> blob, PciHost& output)
+{
+    if (auto status = read_platform(blob); !status)
+    {
+        return status;
+    }
+    return platform.pci(output);
 }
 
 Status parse_fdt_power(std::span<const std::byte> blob, FdtPowerMap& output)

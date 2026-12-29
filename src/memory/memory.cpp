@@ -557,17 +557,23 @@ Result<PhysicalFrame> FrameAllocator::allocate_contiguous(
     usize count,
     ChargeAccount& account,
     usize alignment,
-    usize reserve
+    usize reserve,
+    uptr maximum_start
 )
 {
-    return with_reclaim(count, &account, [&] { return contiguous_locked(count, account, alignment, reserve); });
+    return with_reclaim(
+        count,
+        &account,
+        [&] { return contiguous_locked(count, account, alignment, reserve, maximum_start); }
+    );
 }
 
 Result<PhysicalFrame> FrameAllocator::contiguous_locked(
     usize count,
     ChargeAccount& account,
     usize alignment,
-    usize reserve
+    usize reserve,
+    uptr maximum_start
 )
 {
     if (frame_count_ == 0)
@@ -605,6 +611,10 @@ Result<PhysicalFrame> FrameAllocator::contiguous_locked(
             while (first <= end - count && (!pass || first < next_run_))
             {
                 const auto address = range.base + (first - range.first_index) * page_size_;
+                if (address > maximum_start)
+                {
+                    break;
+                }
                 if (alignment && address % alignment)
                 {
                     first += (alignment - address % alignment) / page_size_;

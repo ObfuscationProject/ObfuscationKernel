@@ -432,6 +432,14 @@ void dma()
             .code()
         == StatusCode::invalid_argument
     );
+    // The next-fit hint now points above the only eligible page.
+    auto low = memory.allocate_pages(2, 0, AllocationContext::kernel);
+    CHECK(low);
+    const auto ceiling = low.value().address + page - 1;
+    CHECK(memory.put_pages(low.value()));
+    auto bounded = memory.dma_allocate_coherent<RecordingCache>(2, page, ceiling);
+    CHECK(bounded && bounded.value().bus <= ceiling - (page - 1));
+    CHECK(memory.dma_free_coherent<RecordingCache>(bounded.value()));
     CHECK(memory.dma_allocate_coherent<RecordingCache>(2, page, 0xfff).status().code() == StatusCode::unsupported);
     CHECK(memory.clean(2)); // The refused buffer's run went back.
 }

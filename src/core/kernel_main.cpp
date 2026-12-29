@@ -1,3 +1,4 @@
+#include "../driver/pci_internal.hpp"
 #include "ok/arch/arch.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
@@ -363,6 +364,17 @@ extern "C" [[noreturn]] void kernel_main()
     {
         ok::arch::discover_terminal_power([](std::string_view text) { platform_write(text); });
         ok::arch::discover_realtime_source([](std::string_view text) { platform_write(text); });
+        status = ok::pci::initialize();
+#if defined(OK_ENABLE_TEST_POINTS)
+        if (status && ok::pci::guest_check())
+        {
+            platform_write("OK_PCI config=virtio-blk bar=assigned master=off\n");
+        }
+        else
+        {
+            platform_write("OK_PCI config=unverified\n");
+        }
+#endif
     }
     if (status.ok())
     {

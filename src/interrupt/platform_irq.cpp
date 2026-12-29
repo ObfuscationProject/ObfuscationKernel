@@ -12,10 +12,12 @@
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/smp/return_work.hpp"
+#include "pci_irq.hpp"
 #include "seat_wake.hpp"
 #include "shutdown.hpp"
 
 #if defined(OK_KERNEL_FREESTANDING) && (defined(__x86_64__) || defined(__i386__))
+#include "../arch/x86_common/pci_irq.hpp"
 #include "../arch/x86_common/timer.hpp"
 #endif
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
@@ -54,9 +56,9 @@ namespace
 // controller driver keep the model chip and never idle on interrupts.
 #if defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
 // The I/O APIC, or the 8259 pair when the MADT describes none.
-using PlatformIrqChip = arch::x86::PcIrqChip;
+using PlatformIrqChip = arch::x86::PcMessages<arch::x86::PcIrqChip>;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__i386__)
-using PlatformIrqChip = Pic8259<X86PortIo>;
+using PlatformIrqChip = arch::x86::PcMessages<Pic8259<X86PortIo>>;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__))
 using PlatformIrqChip = arch::arm::GicV2;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv)
@@ -519,7 +521,7 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     }
     if (estat & PlatformIrqChip::hwi0)
     {
-        if (const u32 line = PlatformIrqChip::claim(); line < 32)
+        if (const u32 line = PlatformIrqChip::claim(); line < 256)
         {
             ok_interrupt_top_half(static_cast<IrqLine>(line));
         }
@@ -687,10 +689,74 @@ Status bind_line(
     {
         return Status::not_initialized("platform interrupts are not started");
     }
+#if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || defined(__i386__))
+    if (line >= 32)
+    {
+        return Status::denied("reserved local APIC vector");
+    }
+#endif
     return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}), callback, binding);
 }
 
 } // namespace
+
+Result<Message> pci_message([[maybe_unused]] const boot::PciHost& host, [[maybe_unused]] usize index)
+{
+#if defined(OK_PLATFORM_IRQ_WAIT)
+    bool apic = false;
+    u32 typer = 0;
+#if defined(__x86_64__) || defined(__i386__)
+    apic = arch::x86::local_hz != 0;
+#elif defined(__aarch64__) || defined(__arm__)
+    if (host.v2m && host.v2m < 0x10000000 && !(host.v2m & 4095))
+    {
+        typer = *reinterpret_cast<volatile u32*>(static_cast<uptr>(host.v2m) + 8);
+    }
+#endif
+    return controller_message<arch::configured_architecture()>(index, apic, host.v2m, typer);
+#else
+    return Status::unsupported("hosted interrupt model");
+#endif
+}
+
+Status bind_pci_irq(
+    PlatformLine source,
+    smp::CpuId cpu,
+    IrqHandler handler,
+    void* data,
+    MessageTarget* message,
+    u32 generation
+)
+{
+    if (!platform_irqs_started())
+    {
+        return Status::not_initialized("PCI needs platform interrupts");
+    }
+    if (!smp::check_class_wait("PCI IRQ attachment may need to undo a binding"))
+    {
+        return Status::denied("cannot bind PCI IRQ in this context");
+    }
+    if (auto status =
+            router.bind(source.line, source.trigger, handler, data, cpu, 0, message, message != nullptr, generation);
+        !status)
+    {
+        return status;
+    }
+    if (message)
+    {
+        if (auto status = retarget_platform_irq(source.line, cpu); !status)
+        {
+            static_cast<void>(router.unbind(source.line, handler, data, message));
+            return status;
+        }
+    }
+    return {};
+}
+
+Status unbind_pci_irq(IrqLine line, IrqHandler handler, void* context, MessageTarget* message)
+{
+    return router.unbind(line, handler, context, message);
+}
 
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
 {
@@ -970,7 +1036,8 @@ namespace
     asm volatile("mrs %0, isr_el1" : "=r"(status));
     return (status & 0x80) != 0;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
-    return arch::x86::lapic::reg(arch::x86::lapic::request_32_63) != 0;
+    return arch::x86::lapic::reg(arch::x86::lapic::request_32_63) != 0
+           || arch::x86::lapic::reg(arch::x86::lapic::request_64_95) != 0;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv) && __riscv_xlen == 64
     uptr pending;
     asm volatile("csrr %0, mip" : "=r"(pending));
@@ -1102,7 +1169,7 @@ void service_slice_interrupts()
             ok_interrupt_top_half(static_cast<IrqLine>(source));
         }
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__loongarch64)
-        if (const u32 line = PlatformIrqChip::claim(); line < 32)
+        if (const u32 line = PlatformIrqChip::claim(); line < 256)
         {
             ok_interrupt_top_half(static_cast<IrqLine>(line));
         }
@@ -1285,9 +1352,9 @@ bool platform_irq_bound(IrqLine line)
     return router.bound(line);
 }
 
-usize platform_irq_handlers_within(uptr begin, usize size)
+usize platform_irq_handlers_within(uptr begin, usize size, u32 exiting)
 {
-    return router.handlers_within(begin, size);
+    return router.handlers_within(begin, size, exiting);
 }
 
 Result<PlatformLine> virtio_mmio_line(usize slot)
@@ -1338,6 +1405,17 @@ Result<PlatformLine> pci_intx_line(u8 device, u8 pin, u8 interrupt_line)
     }
 #endif
     return PlatformLine{interrupt_line, IrqTrigger::level};
+#elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__) || defined(__riscv))
+    static_cast<void>(interrupt_line);
+    static_cast<void>(intx);
+    if (const auto* h = boot::pci_hosts.find(0, 0))
+    {
+        if (const auto* route = h->route(0, device, 0, pin))
+        {
+            return PlatformLine{route->line, route->edge ? IrqTrigger::edge : IrqTrigger::level};
+        }
+    }
+    return Status::not_found("PCI pin absent from firmware interrupt map");
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__loongarch64)
     // GPEX swizzles INTx onto PCH-PIC inputs 16..19.
     static_cast<void>(interrupt_line);

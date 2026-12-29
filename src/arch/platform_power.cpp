@@ -5,7 +5,9 @@
 // what it found. Nothing here writes a power register.
 //
 // Clock discovery reuses these ACPI and FDT handoffs.
+#include "../boot/pci.hpp"
 #include "ok/arch/pci_config.hpp"
+#include "ok/arch/pci_window.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/boot/acpi.hpp"
@@ -367,6 +369,54 @@ void discover_terminal_power(PowerReportWrite write) noexcept
         write(report.reason);
     }
     write("\n");
+}
+
+void discover_pci_hosts()
+{
+    auto& table = boot::pci_hosts;
+#if defined(__arm__) || defined(__aarch64__) || defined(__riscv)
+    std::string_view reason;
+    if (boot::parse_fdt_pci(fdt_blob(reason), table.hosts[0]))
+    {
+        table.count = 1;
+    }
+#else
+#if defined(__x86_64__) || defined(__i386__)
+    const boot::PhysicalReader reader{&identity_window, nullptr};
+    u64 rsdp = 0;
+    if (boot::find_acpi_rsdp(reader, rsdp))
+    {
+        static_cast<void>(boot::parse_acpi_mcfg(reader, rsdp, table));
+    }
+#endif
+    if (!table.count)
+    {
+        table.count = 1;
+#if defined(__loongarch__)
+        table.hosts[0].ecam = 0x20000000;
+        table.hosts[0].last_bus = 127;
+#endif
+    }
+    for (usize i = 0; i < table.count; ++i)
+    {
+        auto& host = table.hosts[i];
+        for (const auto w :
+             {pci_driver_window<configured_architecture()>(), pci_driver_spare_window<configured_architecture()>()})
+        {
+            if (w.size)
+            {
+                host.ranges[host.count++] = {w.base, w.base, w.size};
+            }
+        }
+#if defined(__x86_64__) || defined(__i386__)
+        host.ranges[host.count++] = {0xc000, 0xc000, 0x3000, false, true};
+#if defined(__x86_64__)
+        // Firmware BARs can lie above the two legacy direct windows.
+        host.ranges[host.count++] = {0xe0000000, 0xe0000000, 0x1ec00000};
+#endif
+#endif
+    }
+#endif
 }
 
 void discover_realtime_source([[maybe_unused]] void (*write)(std::string_view text)) noexcept

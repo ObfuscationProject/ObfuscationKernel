@@ -28,18 +28,8 @@ Built-in drivers:
 - `KeyboardDriver`: decodes PS/2 set-1 scancodes into key events and ASCII
   characters in polling or interrupt mode.
 - `Ps2MouseDriver`: queues PS/2 mouse packets for pointer/button input.
-- `ok/arch/pci_config.hpp`: the only way to the PCI configuration registers of
-  bus 0, for the kernel and for native modules (`pci_config_read`,
-  `pci_config_write`, `pci_config_update`). The PC, Malta and e500 boards have
-  one address and data register pair for all CPUs, so the kernel serializes
-  every access (lock rank `pci_config`). `scripts/test_pci_config.py` refuses
-  another user of the pair in the kernel's sources. On big-endian Malta
-  the GT-64120 takes a little-endian selector. It converts downstream data
-  itself, so the kernel swaps data only for the bridge at bus 0, slot 0,
-  on both reads and writes. The LoongArch rescue keyboard and mouse use
-  the same service for discovery, BAR setup, command, capabilities and INTx
-  pin reads. Only the service maps ECAM. The driver accesses the Virtio
-  registers in the assigned BARs directly.
+- The native PCI service enumerates hardware and provides exclusive
+  function claims, BAR mappings, DMA and interrupts to modules.
 - `PciBusDriver`: records PCIe configuration-space style device identities and
   exposes enumeration to the kernel. The initial model publishes an emulated
   xHCI controller so bus/device probing is testable before real MMIO access is
@@ -55,35 +45,173 @@ variants. The current x86 boot image uses polling for the early keyboard path;
 the mode field is already part of `KernelConfig` so interrupt-backed drivers can
 be enabled without changing the generic kernel entry.
 
-## PCI attachment
+## Native PCI attachment
 
-The kernel serializes each bus 0 configuration operation, including a masked
-read-modify-write. The caller owns exclusion across a whole attachment.
-Use aligned dword offsets below 256 and CPU-order values. At offset 4,
-`pci_config_update` clears the status half of the value before applying
-the masks. Keep status bits zero in command writes to preserve latched events.
+Use `ok/driver/pci.hpp` for hardware. The built-in `PciBusDriver` and
+`OkDriverRegistry` remain separate diagnostic models. All new module calls
+are free functions in `ok`. They return `Status` or `Result<T>`. PCI
+management is serialized across CPUs. Contention returns `busy`, including
+reentry from an IRQ callback. Run attach, reset and detach in task context.
 
-`pci_driver_slot` supplies a candidate one-MiB bus window, or zero if none
-exists. The PC profiles also offer a spare. The address grants no ownership
-and proves no BAR size. Distribution drivers must check foreign decoders
-without writing them. For a nonzero firmware BAR, its alignment bounds its
-possible extent even when it starts in its own slot. Only a known placement
-whose size was checked can rely on the slot limit.
+### Inventory and configuration
 
-The LoongArch rescue input probe saves the command and BAR0, BAR1, BAR4
-and BAR5. It skips unreadable commands and unsupported BAR types.
-It checks that decoding and bus mastering are off before BAR
-writes, then verifies BAR1 and both halves of BAR4 with the saved
-attributes, and checks the final command before MMIO. On failed placement,
-capability, kind or queue setup it verifies rollback, restoring the
-command only after confirming any changed BARs. These failures precede
-queue publication. A failed rollback retains the slot and saved values
-for retry at shutdown. Other probes skip claimed slots.
+Walk `native_module_pci_device(index)` from zero until `not_found`. Each
+`PciDevice` gives vendor, device, a 24-bit class/subclass/interface code,
+revision, header type and `address`. Name functions by segment, bus, slot
+and function. The aggregate order is `{slot, function, bus, segment}`, so
+`{slot, function}` still selects segment zero, bus zero. The inventory
+holds 256 functions. A capacity error stops discovery. An all-ones ID or
+a changed identity retires the entry with `no_device`. Skip that index
+and release any resources. There is no insertion or replacement scan.
 
-Distribution drivers own rollback across discovery and attachment. The
-kernel PCI service has no saved configuration to restore if a later
-initialization step fails. Restoring a command that enables DMA requires
-a quiescent device. If a halt cannot be confirmed, keep bus mastering disabled.
+`arch::pci_config_read`, `pci_config_write` and `pci_config_update` take
+aligned dword offsets and CPU-order values. Invalid reads return all ones.
+Configuration mechanism 1 and the Malta and e500 pairs accept offsets below
+256. ECAM accepts offsets below 4096. The kernel holds the `pci_config`
+lock over each complete operation. At offset 4 an update preserves latched
+status unless explicitly set. Legacy writes and updates are ignored on
+managed bridges and claimed functions. Use the operations below to
+control decoding, DMA and interrupts on a claim. Keep using the serialized
+read for class-specific configuration. `native_module_pci_capability`
+takes the address, ID and optional extended-list flag. It bounds and
+checks links, with at most 48 conventional or 960 extended headers.
+
+| Profiles | Configuration and memory | Interrupts |
+| --- | --- | --- |
+| i386, x86_64 | ACPI MCFG when present, otherwise mechanism 1. Two 32 MiB direct windows, plus the upper PCI hole through the x86_64 mapping window | Firmware INTx line and ISA overrides where available. Local APIC messages on vectors 64 through 95 when enabled |
+| aarch64, arm32 | QEMU virt FDT ECAM, bus range and translated memory ranges | FDT interrupt map, GICv2m when the host names a frame |
+| rv64, rv32 | QEMU virt FDT ECAM and translated memory ranges | FDT interrupt map to the PLIC |
+| loongarch64 | Virt ECAM and the driver window at 0x50000000 | PCH-PIC INTx and PCH-MSI through EIOINTC on CPU 0 |
+| mips, mips64 | GT-64120 pair, Malta memory window at 0x10000000 | PIIX4 to the 8259 pair |
+| ppc | e500 pair, outbound window at 0xc0000000 | MPIC INTx |
+
+The GT-64120 takes a little-endian selector and converts downstream data.
+On big-endian Malta only the host bridge data at bus 0, slot 0 needs a
+software swap. On Arm the high ECAM is accessible through a supervisor
+aperture on aarch64 and a temporary LPAE translation on arm32. Both FDT
+range widths are parsed. A 32-bit profile places memory BARs in reachable
+low space, including BARs that support 64-bit addressing.
+
+Boot walks multifunction slots and bridge subtrees, then checks remaining
+buses in each host range. Valid sibling bus ranges are reserved before
+numbering other bridges. Provisional subordinate limits shrink after
+discovery. The kernel sizes endpoint BARs with decoding and bus mastering
+off, reserves aligned nonconflicting firmware placements inside supported
+ranges first and allocates the rest. It programs I/O, memory and
+prefetchable bridge windows including upper registers. Only prefetchable
+memory can cross a type-1 bridge above 4 GiB. A bridge can forward DMA
+while its endpoints still have bus mastering off.
+
+### Ownership and DMA
+
+1. Pass the original `NativeModuleContext` and address to
+   `native_module_pci_claim`. The slot and generation own the whole
+   function. The kernel programs both halves of wide BARs, verifies
+   readback and enables decoding with INTx masked and mastering off.
+   A failed rollback retains the claim for cleanup.
+2. Query `native_module_pci_bar` with index 0 through 5. `PciBar` reports
+   the PCI address, translated CPU physical address, byte size and I/O,
+   width and prefetch flags. The high half has no independent resource.
+   `native_module_pci_map` takes the same index, byte offset, length and
+   optional attribute. It maps a contained memory subrange, uncached by
+   default. Write combining requires a prefetchable BAR. The returned
+   `KernelMapping` reports the actual attribute. Use
+   `native_module_pci_unmap` with that handle. Generic
+   `native_module_ioremap` denies pages intersecting PCI memory ranges,
+   BARs or ECAM. Legacy `pci_driver_slot` hints confer no ownership.
+3. `native_module_pci_allocate_coherent` takes size and inclusive address
+   mask. Pair it with `native_module_pci_free_coherent`. These allocations
+   belong to the claim. The frame search wraps its hint and considers only
+   runs whose requested bytes fit the mask before charging the owner.
+   DMA bus addresses equal CPU physical RAM addresses. There is no IOMMU
+   or bounce buffer. For streaming DMA use the existing
+   [direction-specific map, sync and unmap calls](module-services.md).
+   The driver owns streaming buffers and must stop transfers and return
+   them to the CPU before freeing them. Malta uses cache maintenance on
+   streaming buffers and the uncached alias for coherent allocations.
+4. Use `native_module_pci_master` to enable bus mastering only after the
+   queues and completions are ready. Stop submissions and remove vectors
+   before `native_module_pci_reset`. PCIe FLR disables mastering, waits
+   up to 100 ms for pending transactions, issues the reset, waits 100 ms
+   and programs the claimed BARs again. Reinitialize the device and
+   explicitly enable mastering again. Unsupported FLR returns `unsupported`.
+
+### Interrupts and retirement
+
+`native_module_pci_intx` walks toward the root, rotating the pin by the
+downstream slot at each bridge. It resolves the resulting root pin
+through the firmware map or board wiring. `interrupt::pci_intx_line`
+remains the bus-zero helper.
+
+After platform IRQ startup call `native_module_pci_irq` with context,
+address, `PciInterrupt` kind, index, logical CPU, handler and data. The
+result is a platform line usable with `wait_for_line`. Use index zero for
+`intx` or single-message `msi`, and the table entry number for `msix`.
+Allocate MSI-X entries independently. The table must fit its assigned BAR.
+Each message owns one exclusive line. INTx allows four handlers on a line,
+which share the route and must each check their own device status. All
+handlers run through the deferred router with the existing delivery and
+service counters. No module callback runs in the trap.
+
+Use `native_module_pci_mask`, `native_module_pci_route` and
+`native_module_pci_free_irq` with the same index. Masking changes the
+source on that function. A single-message MSI uses its enable bit.
+For shared INTx a route change affects the line. Select one interrupt
+mode per function. If messages are unavailable, try INTx. The current
+Arm and RISC-V controller backends are GICv2 and PLIC. There is no
+GICv3 ITS or IMSIC trap and routing backend on these profiles.
+
+Stop producers and device queues before `native_module_pci_release`,
+exit or the shutdown stop callback. The kernel masks sources, disables
+mastering, checks pending PCIe transactions, removes handlers and waits
+out snapshots, unmaps MSI-X and driver mappings, returns claim-owned
+coherent runs and restores BARs with mastering off. On removal it skips
+further device access and retires software resources. The service holds
+128 mapping, 128 vector and 128 coherent buffer records across owners,
+subject to controller and module memory limits. A busy teardown retains
+the remaining resources. Failed init and successful exit invoke cleanup
+before the loader checks for residual handlers and memory. An unsafe
+unload retains the image. Shutdown restores bridge registers from the
+leaves upward after module stop.
+
+The LoongArch rescue keyboard and mouse retain their separate bus-zero
+probe. Their slot range at 0x40000000 is also reserved against generic
+MMIO mapping. They verify decode-off, BAR programming and rollback before queue
+publication. A failed rollback retains the slot for shutdown. Their live
+mastering functions cannot be acquired through a module claim.
+
+### SDK changes in this worktree
+
+The module ABI number is unchanged. Rebuild all users of the headers.
+No `BlockDevice` or module descriptor layout changes here.
+
+- `arch::PciFunction` appends `u8 bus` and `u16 segment`. The existing
+  three `arch::pci_config_*` exports take this changed value by copy.
+  Their linkage names are unchanged. `pci_config_available()` is true
+  for all ten builds, with actual presence determined at boot.
+- New `PciDevice` fields in order are `address`, `u16 vendor, device`,
+  `u32 class_code`, `u8 revision, header`. New `PciBar` fields are
+  `u64 bus, physical, size`, then `bool io, wide, prefetch`.
+  `PciInterrupt` has underlying type `u8` and values 0, 1, 2 in the
+  order INTx, MSI, MSI-X. `KernelMapping`, `DmaCoherentBuffer`,
+  `NativeModuleContext` and `PlatformLine` keep their layouts.
+- The complete set of new exports has prefix `ok::native_module_pci_`
+  and suffixes `device`, `capability`, `intx`, `claim`, `release`, `bar`,
+  `map`, `unmap`, `allocate_coherent`, `free_coherent`, `master`, `reset`,
+  `irq`, `mask`, `route`, `free_irq`. No export was removed.
+- Other header changes include the `pci_message` lock rank 95, the
+  router's per-line exclusive flag and per-handler PCI generation.
+  `IrqRouter::bind` accepts exclusivity and generation. `handlers_within`
+  and `platform_irq_handlers_within` accept the generation entering exit.
+  There is a defaulted maximum start address in `FrameAllocator::allocate_contiguous`
+  and `ModuleMemory::allocate_pages`. These methods are internal to
+  the kernel and add no module imports.
+
+`scripts/test_pci_config.py` exercises synthetic registers, device trees,
+interrupt snapshots and removal. The debug boot marker
+`OK_PCI config=virtio-blk bar=assigned master=off` records a temporary
+claim, configuration readback and restoration of the QEMU test disk.
+It does not establish device DMA, interrupt delivery or OS driver behavior.
 
 ## Driver ABI
 
@@ -110,9 +238,8 @@ existing PCI shim and its tests live there as a behavior model, consuming the
 exported native Kernel SDK. The native fake PCI driver is a test fixture under
 `tests/kernel/roadmap`, not part of the public driver interface.
 
-The ABI is still in-kernel and fixed-capacity. It is stable enough for 0.1.x
-driver bring-up tests, but external driver loading, relocation, signing,
-hotplug, real MSI/MSI-X routing, and full DMA isolation are future work.
+This registry is an in-kernel, fixed-capacity model. Loadable drivers use
+the [native module loader](native-module-loader.md) and the PCI service above.
 
 After boot creates the scheduler idle process, `DriverManager` registers every
 built-in driver as a background kernel daemon process named
@@ -132,8 +259,7 @@ The PCIe/USB driver plan keeps discovery separate from transport:
 - Device drivers bind by stable IDs and class codes through `DriverManager`.
 - USB host controller drivers expose controller-independent device, endpoint,
   keyboard, and mouse report objects.
-- Real xHCI MMIO rings, MSI/MSI-X, DMA mapping, and hotplug handling are future
-  transport implementations behind the existing driver interfaces.
+- The distribution supplies the xHCI transport and USB class drivers.
 
 ## Display And GUI
 

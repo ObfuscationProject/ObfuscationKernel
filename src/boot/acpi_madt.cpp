@@ -1,6 +1,7 @@
 #include "ok/boot/acpi.hpp"
 #include "ok/boot/cpu_topology.hpp"
 #include "ok/time/rtc.hpp"
+#include "pci.hpp"
 
 #include <string_view>
 
@@ -546,6 +547,50 @@ bool sleep_type_s5(std::span<const std::byte> dsdt, u8& a, u8& b)
 }
 
 } // namespace
+
+Status parse_acpi_mcfg(PhysicalReader reader, u64 rsdp, PciHosts& output)
+{
+    std::span<const std::byte> table;
+    if (auto status = find_table(reader, rsdp, "MCFG", table); !status)
+    {
+        return status;
+    }
+    if (table.size() < 60 || (table.size() - 44) % 16 || (table.size() - 44) / 16 > output.hosts.size())
+    {
+        return invalid("invalid MCFG length");
+    }
+    // Validate every allocation before publishing any of them.
+    for (usize i = 44; i < table.size(); i += 16)
+    {
+        const auto* p = table.data() + i;
+        const u64 base = le64(p);
+        const u8 start = static_cast<u8>(p[10]), end = static_cast<u8>(p[11]);
+        if (!base || (base & 0xfffff) || start > end || base > ~u64{0} - (((u64{end} + 1) << 20) - 1))
+        {
+            return invalid("invalid MCFG aperture");
+        }
+        for (usize j = 44; j < i; j += 16)
+        {
+            const auto* prev = table.data() + j;
+            if (le16(prev + 8) == le16(p + 8) && start <= static_cast<u8>(prev[11]) && end >= static_cast<u8>(prev[10]))
+            {
+                return invalid("overlapping MCFG buses");
+            }
+        }
+    }
+    output.count = 0;
+    for (usize i = 44; i < table.size(); i += 16)
+    {
+        const auto* p = table.data() + i;
+        auto& h = output.hosts[output.count++];
+        h = {};
+        h.segment = le16(p + 8);
+        h.first_bus = static_cast<u8>(p[10]);
+        h.last_bus = static_cast<u8>(p[11]);
+        h.ecam = le64(p) + (u64{h.first_bus} << 20);
+    }
+    return {};
+}
 
 Status parse_acpi_power(PhysicalReader reader, u64 rsdp_address, AcpiPowerControl& output)
 {

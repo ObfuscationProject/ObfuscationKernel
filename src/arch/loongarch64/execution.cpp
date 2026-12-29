@@ -1,4 +1,5 @@
 #include "../single_user_tlb.hpp"
+#include "eiointc.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
@@ -480,13 +481,11 @@ void complete_irq(Trap& trap)
     {
         return;
     }
-    u32 pending;
-    asm volatile("iocsrrd.w %0, %1" : "=r"(pending) : "r"(uptr{0x1800}) : "memory");
-    if (pending == 0)
+    const auto line = loongarch::Eiointc::claim();
+    if (line >= 256)
     {
         return;
     }
-    const u32 line = static_cast<u32>(__builtin_ctz(pending));
     trap.vector = line;
     if (interrupt::platform_irqs_started())
     {
@@ -494,7 +493,7 @@ void complete_irq(Trap& trap)
     }
     else
     {
-        asm volatile("iocsrwr.w %0, %1" : : "r"(1u << line), "r"(uptr{0x1800}) : "memory");
+        asm volatile("iocsrwr.w %0, %1" : : "r"(1u << (line % 32)), "r"(uptr{0x1800} + 4 * (line / 32)) : "memory");
     }
 }
 
