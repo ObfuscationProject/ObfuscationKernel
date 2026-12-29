@@ -618,6 +618,8 @@ struct RepeatContext
     std::optional<i64> repeat_socket(lu::TcpCall operation, u16 description);
 #if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
     std::optional<bool> repeat_signal_frame(lu::Operation op);
+    std::optional<i64> repeat_mapping(lu::Operation op);
+    bool repeat_private_fault(const hw::Trap& trap);
 #endif
     bool repeat_other(const hw::Trap& trap, u64& last_trap, lu::Operation op);
     bool repeat_immediate(const hw::Trap& trap, u64& last_trap);
@@ -827,6 +829,7 @@ using PrivateSignalWaitState = SignalWaitState<lu::configured_native_profile()>;
 void emit(std::string_view text);
 void emit_number(u64 value);
 void private_signal_wait_trace_retire(const PrivateSignalWaitState::Record& r, std::string_view cause);
+Status retire_signal_stack(sched::ThreadControlBlock& thread);
 void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, memory::KernelEntryStackHandle lease);
 #endif
 Status cancel_native_vfs_thread(const sched::ThreadControlBlock& thread);

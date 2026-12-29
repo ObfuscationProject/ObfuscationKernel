@@ -1075,6 +1075,9 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 return -9;
             }
             pinned.emplace(kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(fd), true));
+#ifdef OK_SERVICE_POINT
+            OK_SERVICE_POINT(mapping_pins);
+#endif
             const auto* description = pinned->get();
             if (!description || !description->used)
             {
@@ -3992,6 +3995,8 @@ struct ReturnBudget
     unsigned stalled{};
     std::optional<i64> committed{};
     bool file_pending{};
+    bool handled_fault{};
+    u32 translations{};
     smp::FreeSyscall transfer{smp::FreeSyscall::count};
     smp::KernelFamily committed_family{smp::KernelFamily::pipe};
     Classified classified{};
@@ -4565,9 +4570,20 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
     using O = lu::Operation;
     using S = smp::FreeSyscall;
     auto* direct_budget = budgets[cpu];
-    if (!direct_budget || direct_budget->entries >= ReturnBudget::max_entries
-        || !RestartAdapter<profile>::syscall_trap(trap) || !trap.kernel_stack_pointer)
+    if (!direct_budget || direct_budget->entries >= ReturnBudget::max_entries || !trap.kernel_stack_pointer)
     {
+        return false;
+    }
+    if (!RestartAdapter<profile>::syscall_trap(trap))
+    {
+#if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
+        if (trap.kind == hw::TrapKind::page_fault && trap.vector == 14 && slot.pid == pid && slot.tid == tid
+            && slot.process && slot.thread && slot.process->resources().personality == Personality::linux)
+        {
+            checked_owner = false;
+            return repeat_other(trap, last_trap, O::count);
+        }
+#endif
         return false;
     }
     using Bridge = lu::NativeBridge<profile>;
@@ -4717,9 +4733,20 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         {
             return false;
         }
-        if (op == O::count && profile != lu::Profile::mips
-            && (number == lu::tcp_sendto_numbers[static_cast<usize>(profile)]
-                || number == lu::tcp_recvfrom_numbers[static_cast<usize>(profile)]))
+#if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
+        if (trap.kind == hw::TrapKind::page_fault)
+        {
+            family = F::cow_fault;
+        }
+        else if ((op == O::mmap || op == O::munmap || op == O::mprotect) && !dispatch_policy::bkl_required<profile>(op))
+        {
+            family = F::mm;
+        }
+        else
+#endif
+            if (op == O::count && profile != lu::Profile::mips
+                && (number == lu::tcp_sendto_numbers[static_cast<usize>(profile)]
+                    || number == lu::tcp_recvfrom_numbers[static_cast<usize>(profile)]))
         {
             socket = lu::tcp_call<profile>(static_cast<u32>(number));
             family = F::net;
@@ -4879,7 +4906,8 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         }
     }
     if (!checked_io
-        && (family == F::file_io || family == F::pipe || family == F::poll || family == F::fd || family == F::net))
+        && (family == F::file_io || family == F::pipe || family == F::poll || family == F::fd || family == F::net
+            || family == F::mm || family == F::cow_fault))
     {
         // Only this caller can create a sibling or install a continuation.
         // Both require leaving this backend invocation.
@@ -5001,6 +5029,53 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         return false;
     }
     u64 value = name == S::getpid ? pid : name == S::gettid ? tid : 0;
+#if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
+    if (family == F::mm || family == F::cow_fault)
+    {
+        if (!owns_image() || process.departed() || smp::return_work[cpu].pending())
+        {
+            --direct_budget->entries;
+            return false;
+        }
+        spill();
+        if (family == F::cow_fault)
+        {
+            if (!repeat_private_fault(trap))
+            {
+                --direct_budget->entries;
+                return false;
+            }
+            if (!runtime_failure || smp::return_work[cpu].pending())
+            {
+                direct_budget->handled_fault = true;
+                return false;
+            }
+            last_trap = direct_budget->sample;
+            count_entry(&EntryCpu::faults);
+            smp::count_syscall_family(family, true, false, false);
+        }
+        else
+        {
+            const auto result = repeat_mapping(op);
+            if (!result)
+            {
+                --direct_budget->entries;
+                return false;
+            }
+            if (*result < 0 || !runtime_failure || smp::return_work[cpu].pending()
+                || !linux_bootstrap::complete<profile>(frame, *result))
+            {
+                direct_budget->committed = *result;
+                direct_budget->committed_family = family;
+                direct_budget->entries = ReturnBudget::max_entries;
+                return false;
+            }
+        }
+        // A subsequent fault must compare with the generation it entered.
+        direct_budget->translations = process.resources().mm.translation_sequence.load(std::memory_order_acquire);
+        return family == F::cow_fault || finished_repeat(direct_budget, cpu, last_trap, family, name);
+    }
+#endif
     if (family == F::futex && !mismatch)
     {
         if (!process.sole_caller())
@@ -5809,7 +5884,8 @@ user_entry:
         OK_RETURN_POINT(translations);
 #endif
         // Before the entry: a fault on a translation changed meanwhile resumes.
-        const auto translations = process->resources().vm().mm.translation_sequence.load(std::memory_order_acquire);
+        budget.handled_fault = false;
+        budget.translations = process->resources().vm().mm.translation_sequence.load(std::memory_order_acquire);
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(capture);
 #endif
@@ -5831,6 +5907,7 @@ user_entry:
         {
             budgets[cpu] = nullptr;
         }
+        const auto translations = budget.translations;
         const auto capture = trap ? trap.value().kernel_stack_pointer : 0;
 #if defined(OK_ENABLE_TEST_POINTS) || defined(OK_LOCK_DEBUG)
         const bool captured = capture != 0 && view.contains(capture);
@@ -6112,7 +6189,8 @@ user_entry:
                 linux ? linux_fault<profile>(cause, running->native_frame, instruction) : sched::PendingSignalInfo{};
             const bool paging = !fault.signal && cause.kind == hw::TrapKind::page_fault;
             auto file = ModuleFaultResult::none;
-            if (paging && resolve_user_fault(process->resources(), cause, translations, &file))
+            if (paging
+                && (budget.handled_fault || resolve_user_fault(process->resources(), cause, translations, &file)))
             {
                 smp::count_syscall_family(smp::KernelFamily::cow_fault, !lock.held(), false, false);
             }

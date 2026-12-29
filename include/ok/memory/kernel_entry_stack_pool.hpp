@@ -464,6 +464,19 @@ public:
 
     Status release(KernelEntryStackHandle handle, KernelEntryStackOwner owner, const uptr* expected_top = nullptr)
     {
+        return release_with(handle, owner, expected_top, [] {});
+    }
+
+    // Once detached the lease cannot reactivate. Its retiring owner can
+    // finish using the row outside the pool lock, before the full scrub.
+    template <class Retire>
+    Status release_with(
+        KernelEntryStackHandle handle,
+        KernelEntryStackOwner owner,
+        const uptr* expected_top,
+        Retire retire
+    )
+    {
         {
             const Guard guard(lock_);
             if (auto status = validate_inactive_locked(handle, owner); !status)
@@ -487,10 +500,12 @@ public:
             {
                 indexes_.set_active(handle.slot, false);
             }
-            if (prepare_)
-            {
-                rows_.set(handle.slot, 0);
-            }
+        }
+        retire();
+        if (prepare_)
+        {
+            const Guard guard(lock_);
+            rows_.set(handle.slot, 0);
         }
         const auto base = records_[handle.slot].lower - canary_bytes;
         scrub(base, provider_ ? run_pages() * page_size : slot_stride);
@@ -702,7 +717,7 @@ private:
         {
             return Status::not_found("entry stack handle is stale");
         }
-        if (owner.pid != record.pid || owner.tid != record.tid)
+        if (!owner.pid || !owner.tid || owner.pid != record.pid || owner.tid != record.tid)
         {
             return Status::denied("entry stack handle belongs to another thread");
         }

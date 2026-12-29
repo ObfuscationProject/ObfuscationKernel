@@ -5,6 +5,7 @@
 // tables: random directory pairs must end as a fresh build would, touch only
 // what differs, and never let an address reach two frames.
 #include "../../src/arch/installed_leaves.hpp"
+#include "../../src/arch/x86_64/root_tables.hpp"
 static unsigned table_visits;
 #define OK_TABLE_VISIT() ++table_visits
 #include "ok/arch/execution_spaces.hpp"
@@ -24,7 +25,8 @@ static unsigned table_visits;
 namespace
 {
 long live_pages = 0;
-bool refuse{};
+bool refuse{}, fragmented{};
+unsigned acquired{}, released{};
 
 } // namespace
 
@@ -32,7 +34,7 @@ namespace ok::arch::execution
 {
 Result<uptr> allocate_table_pages(usize pages, usize)
 {
-    if (refuse)
+    if (refuse || (fragmented && pages > 1))
     {
         return Status::no_memory("mock refusal");
     }
@@ -42,6 +44,7 @@ Result<uptr> allocate_table_pages(usize pages, usize)
         return Status::no_memory("mock table pages");
     }
     std::memset(run, 0, pages * page_size);
+    ++acquired;
     live_pages += static_cast<long>(pages);
     return reinterpret_cast<uptr>(run);
 }
@@ -49,6 +52,7 @@ Result<uptr> allocate_table_pages(usize pages, usize)
 Status release_table_pages(uptr address, usize pages)
 {
     std::free(reinterpret_cast<void*>(address));
+    ++released;
     live_pages -= static_cast<long>(pages);
     return Status::success();
 }
@@ -879,9 +883,52 @@ int leaf_publication()
     return 0;
 }
 
+int roots()
+{
+    using namespace ok;
+    using namespace ok::arch::execution;
+    using Page = std::array<std::byte, page_size>;
+    ok::arch::execution::x86_tables::RootTables<Page> root;
+    unsigned singles{};
+    auto get = [&]() -> Result<Page*>
+    {
+        if (++singles == 3)
+        {
+            return Status::no_memory("partial failure");
+        }
+        return reinterpret_cast<Page*>(allocate_table_pages(1).value());
+    };
+    auto put = [](Page*& page, Status& status)
+    {
+        if (page)
+        {
+            status = release_table_pages(reinterpret_cast<uptr>(page), 1);
+            page = nullptr;
+        }
+    };
+    Status result{};
+    CHECK(root.acquire(get, ~uptr{}) && root.contiguous && live_pages == 3 && acquired == 1 && !singles);
+    CHECK(reinterpret_cast<uptr>(root.pdpt) == reinterpret_cast<uptr>(root.pml4) + page_size);
+    CHECK(reinterpret_cast<uptr>(root.directory) == reinterpret_cast<uptr>(root.pdpt) + page_size);
+    root.release(result, put);
+    CHECK(result && !live_pages && released == 1 && !root.pml4);
+    // Return an out-of-window run before trying the independent pages.
+    CHECK(!root.acquire(get, 1) && !root.contiguous && live_pages == 2 && released == 2);
+    root.release(result, put);
+    CHECK(result && !live_pages && released == 4);
+    fragmented = true;
+    const auto previous = acquired;
+    CHECK(root.acquire(get) && !root.contiguous && live_pages == 3 && acquired == previous + 3);
+    root.release(result, put);
+    CHECK(result && !live_pages && released == 7);
+    fragmented = false;
+    return 0;
+}
+
 int main()
 {
     CHECK(!leaf_publication());
+    CHECK(!roots());
     CHECK(!fresh_directory());
     CHECK(!leaf_walks());
     CHECK(!patch_update());
