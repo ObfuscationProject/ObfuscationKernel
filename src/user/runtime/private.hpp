@@ -4203,7 +4203,7 @@ private:
                         semantic = tcp_error(request, lu::tcp_errno_epipe, 32);
                         return Status::fault();
                     }
-                    const auto room = net::NativeTcpStreamService::Table::send_bytes - t.send_buffered;
+                    const auto room = t.send_capacity - t.send_buffered;
                     if (!room)
                     {
                         return Status::would_block("TCP send buffer full");
@@ -4813,7 +4813,7 @@ private:
             if (request.operation == Call::getsockopt)
             {
                 // SO_ERROR takes the pending error, else a remembered soft
-                // ICMP error. The buffers are the connection's fixed ones.
+                // ICMP error.
                 auto stream = service.snapshot(handle);
                 if (!stream)
                 {
@@ -4838,7 +4838,6 @@ private:
                     semantic_error,
                     [&](SocketOption option) -> Result<u32>
                     {
-                        using Table = net::NativeTcpStreamService::Table;
                         switch (option)
                         {
                             case SocketOption::type:
@@ -4861,9 +4860,9 @@ private:
                             case SocketOption::no_delay:
                                 return u32{current.options.no_delay};
                             case SocketOption::send_buffer:
-                                return static_cast<u32>(Table::send_bytes);
+                                return service.buffer_size(handle, true);
                             case SocketOption::receive_buffer:
-                                return static_cast<u32>(Table::receive_bytes);
+                                return service.buffer_size(handle, false);
                             case SocketOption::accept_connection:
                                 return u32{
                                     current.endpoint && current.endpoint->kind == net::tcp::HandleKind::listener
@@ -4887,8 +4886,6 @@ private:
                 // sk_setsockopt and do_tcp_setsockopt check the length and copy
                 // an int before naming the option; other levels are
                 // ENOPROTOOPT without reading (ip_setsockopt, ipv6_setsockopt).
-                // SO_REUSEADDR, SO_KEEPALIVE and TCP_NODELAY are remembered;
-                // the fixed buffers ignore SO_SNDBUF and SO_RCVBUF.
                 auto stream = service.snapshot(handle);
                 if (!stream)
                 {
@@ -4962,7 +4959,15 @@ private:
                         break;
                     case SocketOption::send_buffer:
                     case SocketOption::receive_buffer:
+                    {
+                        const auto size = value > 0 ? static_cast<u32>(value) : 0u;
+                        if (auto status = service.set_buffer(handle, name.option == SocketOption::send_buffer, size);
+                            !status)
+                        {
+                            return status;
+                        }
                         return usize{0};
+                    }
                     default:
                         semantic_error = enoprotoopt(request);
                         return Status::fault();

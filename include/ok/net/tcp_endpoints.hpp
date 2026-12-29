@@ -134,7 +134,8 @@ class EndpointTable final
 {
     static_assert(Connections > 0 && Connections <= 65535 && Listeners > 0 && Listeners <= 65535);
     static_assert(Backlog > 0 && Backlog <= Connections);
-    using Core = Connection<SendBytes, ReceiveBytes, SegmentBytes>;
+    static constexpr bool dynamic = Inline == 0;
+    using Core = Connection<SendBytes, ReceiveBytes, SegmentBytes, NewReno, dynamic>;
 
 public:
     static_assert(Inline <= Connections);
@@ -143,10 +144,10 @@ public:
     static constexpr usize user_listeners = Listeners > 16 ? 16 : Listeners;
     static constexpr u64 retirement_ms = 240000;
     static constexpr usize connection_slots = Connections, listener_slots = Listeners;
-    // Each connection's fixed send and receive buffers (SO_SNDBUF, SO_RCVBUF).
+    // Initial capacities before an explicit size or automatic growth.
     static constexpr usize send_bytes = SendBytes, receive_bytes = ReceiveBytes;
     // An IPv6 header, a SYN's options and one segment.
-    static constexpr usize packet_capacity = 40 + 24 + SegmentBytes;
+    static constexpr usize packet_capacity = 40 + 60 + SegmentBytes;
 
     explicit EndpointTable(TableIdentity identity, EndpointLimits limits = {})
         : identity_{identity.value}
@@ -164,16 +165,7 @@ public:
     template <class Allocator>
     Status attach_storage(Allocator& allocator)
     {
-        if (storage_)
-        {
-            return Status::busy("TCP storage already bound");
-        }
-        storage_ = &allocator;
-        acquire_ = [](void* context, memory::ChargeAccount& account)
-        { return static_cast<Allocator*>(context)->allocate(sizeof(Core), account); };
-        release_ = [](void* context, Core* core, memory::ChargeAccount& account)
-        { return static_cast<Allocator*>(context)->release(core, sizeof(Core), account); };
-        return {};
+        return storage_.attach(allocator);
     }
 
     EndpointTable(const EndpointTable&) = delete;
@@ -302,7 +294,7 @@ public:
         return false;
     }
 
-    Result<Handle> listen(Endpoint local, usize backlog, u32 uid = 0, bool reuse = false)
+    Result<Handle> listen(Endpoint local, usize backlog, u32 uid = 0, bool reuse = false, BufferSizes sizes = {})
     {
         if (auto s = command(); !s)
         {
@@ -341,6 +333,7 @@ public:
             ++slot.generation;
             slot.local = local;
             slot.backlog = backlog;
+            slot.sizes = sizes;
             slot.reuse_port = reuse;
             slot.next_listener = 0;
             slot.uid = uid;
@@ -389,7 +382,7 @@ public:
         return {};
     }
 
-    Result<Handle> connect(Endpoint local, Endpoint peer, u32 iss, u64 now, u32 uid = 0)
+    Result<Handle> connect(Endpoint local, Endpoint peer, u32 iss, u64 now, u32 uid = 0, BufferSizes sizes = {})
     {
         if (auto s = command_time(now); !s)
         {
@@ -410,7 +403,7 @@ public:
         }
         const usize i = selected.value();
         auto& slot = connections_[i];
-        if (auto status = acquire_core(i, uid); !status)
+        if (auto status = acquire_core(i, uid, sizes); !status)
         {
             return status;
         }
@@ -423,6 +416,37 @@ public:
         allocate(slot);
         now_ = now;
         return connection_handle(i);
+    }
+
+    Status set_buffer(Handle handle, bool send, u32 size)
+    requires dynamic
+    {
+        if (auto s = command(); !s)
+        {
+            return s;
+        }
+        size = buffer_size(size);
+        if (auto* parent = listener(handle))
+        {
+            (send ? parent->sizes.send : parent->sizes.receive) = size;
+            return {};
+        }
+        auto* slot = connection(handle);
+        if (!slot)
+        {
+            return stale();
+        }
+        if (selected(handle.slot) || !ensure_connection(handle.slot))
+        {
+            return Status::busy("TCP buffer is in use");
+        }
+        if (auto s = resize(*slot, send, size); !s)
+        {
+            return s;
+        }
+        (send ? slot->sizes.send : slot->sizes.receive) = size;
+        bump(*slot);
+        return {};
     }
 
     Status retain(Handle handle)
@@ -776,7 +800,7 @@ public:
             if (!out.error && !s.write_shutdown && !s.prepared
                 && (s.state == State::established || s.state == State::close_wait))
             {
-                out.writable_bytes = SendBytes - s.send_buffered;
+                out.writable_bytes = s.send_capacity - s.send_buffered;
             }
         }
         return out;
@@ -822,6 +846,10 @@ public:
         callback_ = false;
         if (result && result.value() && !peek_only)
         {
+            if constexpr (!Send)
+            {
+                received_bytes(*slot, result.value());
+            }
             bump(*slot);
         }
         return result;
@@ -902,6 +930,10 @@ public:
         }
         const auto before = slot->core->snapshot();
         auto result = slot->core->read(bytes);
+        if (result && result.value())
+        {
+            received_bytes(*slot, result.value());
+        }
         if (result && changed(before, slot->core->snapshot()))
         {
             bump(*slot);
@@ -1079,6 +1111,16 @@ private:
             {
                 return received.status();
             }
+            if constexpr (dynamic)
+            {
+                const auto& core = *slot->core;
+                if (!slot->sizes.send && before.send_buffered > core.tx_size_ && core.sending()
+                    && before.send_buffered >= core.tx_.size() / 2 && core.cc_.window() >= core.tx_.size() / 2
+                    && !core.write_shutdown_)
+                {
+                    grow(*slot, true);
+                }
+            }
             if (changed(before, slot->core->snapshot()))
             {
                 bump(*slot);
@@ -1139,7 +1181,7 @@ private:
         }
         now_ = now;
         auto& slot = connections_[available.value()];
-        if (auto status = acquire_core(available.value(), listener_slot.uid); !status)
+        if (auto status = acquire_core(available.value(), listener_slot.uid, listener_slot.sizes); !status)
         {
             return IngressResult{true, false, true};
         }
@@ -1460,6 +1502,10 @@ private:
     struct ConnectionSlot
     {
         Core* core{};
+        BufferOwner* owner{};
+        BufferSizes sizes{};
+        usize drained{};
+        u64 interval{}, retry_send{}, retry_receive{};
         u32 uid{};
         u64 generation{}, sequence{}, parent_generation{}, queue_order{}, retire_deadline{};
         u64 accept_operation{}, accept_queue_order{};
@@ -1473,6 +1519,7 @@ private:
         Endpoint local{};
         u64 generation{}, sequence{};
         usize backlog{}, accept_holds{}, next_listener{};
+        BufferSizes sizes{};
         u32 references{}, uid{};
         bool used{}, exhausted{}, terminal{}, reuse_port{};
     };
@@ -1604,45 +1651,188 @@ private:
         return nullptr;
     }
 
-    Status acquire_core(usize index, u32 uid)
+    BufferOwner& owner_for(u32 uid)
+    requires dynamic
+    {
+        BufferOwner* free{};
+        for (auto& owner : owners_)
+        {
+            if (!owner.bytes.used())
+            {
+                free = &owner;
+            }
+            else if (owner.uid == uid)
+            {
+                return owner;
+            }
+        }
+        // One extra entry covers a replacement before orphan eviction.
+        free->uid = uid;
+        return *free;
+    }
+
+    Status resize(ConnectionSlot& slot, bool send, usize size)
+    requires dynamic
+    {
+        auto& core = *slot.core;
+        auto& ring = send ? core.tx_ : core.rx_;
+        if (size == ring.size())
+        {
+            return {};
+        }
+        if (size < (send ? core.tx_size_ : core.receive_extent()))
+        {
+            return Status::busy("TCP ring still holds data or advertised credit");
+        }
+        auto fresh = buffers_.acquire(storage_, *slot.owner, size);
+        if (!fresh)
+        {
+            return fresh.status();
+        }
+        auto old = core.replace_ring(send, fresh.value());
+        if (!buffers_.release(storage_, *slot.owner, old))
+        {
+            retired_ = true;
+            return Status::io_error("TCP ring release failed");
+        }
+        return {};
+    }
+
+    void grow(ConnectionSlot& slot, bool send)
+    requires dynamic
+    {
+        auto& core = *slot.core;
+        auto& retry = send ? slot.retry_send : slot.retry_receive;
+        const auto size = send ? core.tx_.size() : core.rx_.size();
+        const usize limit = core.scaled_ ? buffer_limit : 65536;
+        if (now_ >= retry && size < limit && !resize(slot, send, Core::min(size * 2, limit)))
+        {
+            // Do not retry a failed contiguous allocation on every packet.
+            retry = deadline(now_, 1000);
+        }
+    }
+
+    void received_bytes(ConnectionSlot& slot, usize count)
+    {
+        if constexpr (dynamic)
+        {
+            const auto& core = *slot.core;
+            if (slot.sizes.receive || core.eof_ || core.state_ == State::closed)
+            {
+                return;
+            }
+            // A reader draining half a window within one RTT can use more space.
+            if (now_ > slot.interval)
+            {
+                slot.drained = 0;
+                slot.interval = deadline(now_, core.srtt8_ ? (core.srtt8_ + 7) / 8 : 100);
+            }
+            slot.drained += count;
+            if (slot.drained >= core.rx_.size() / 2)
+            {
+                slot.drained = 0;
+                grow(slot, false);
+            }
+        }
+    }
+
+    Status acquire_core(usize index, u32 uid, BufferSizes sizes)
     {
         if (index >= Connections)
         {
             return Status::invalid_argument("invalid TCP slot");
         }
         auto& slot = connections_[index];
-        slot.uid = uid;
-        // Defer eviction until a passive open has its ISS. Reuse the
-        // orphan's storage so pressure cannot force a second allocation.
-        if (slot.used)
-        {
-            reclaim(slot, true);
-            return {};
-        }
         if (index < Inline)
         {
             slot.core = &inline_cores_[index];
-            return {};
         }
-        if (!storage_)
+        else if (!slot.used)
         {
-            return Status::no_memory("TCP connection storage unavailable");
+            auto block = storage_.allocate(sizeof(Core), charge_);
+            if (!block)
+            {
+                return block.status();
+            }
+            slot.core = ::new (block.value()) Core{};
         }
-        auto memory = acquire_(storage_, charge_);
-        if (!memory)
+        if constexpr (dynamic)
         {
-            return memory.status();
+            auto& owner = owner_for(uid);
+            const auto tx = sizes.send ? buffer_size(sizes.send) : SendBytes;
+            const auto rx = sizes.receive ? buffer_size(sizes.receive) : ReceiveBytes;
+            auto& core = *slot.core;
+            if (slot.used && core.tx_.size() == tx && core.rx_.size() == rx)
+            {
+                // Reuse an orphan without another allocation, including across UIDs.
+                if (slot.owner != &owner)
+                {
+                    if (auto s = owner.bytes.charge(tx + rx); !s)
+                    {
+                        return s;
+                    }
+                    slot.owner->bytes.uncharge(tx + rx);
+                }
+            }
+            else
+            {
+                auto first = buffers_.acquire(storage_, owner, tx);
+                auto second = first ? buffers_.acquire(storage_, owner, rx) : Result<Ring>{first.status()};
+                if (!second)
+                {
+                    if (first && !buffers_.release(storage_, owner, first.value()))
+                    {
+                        retired_ = true;
+                    }
+                    if (!slot.used)
+                    {
+                        release_core(slot);
+                    }
+                    return second.status();
+                }
+                release_rings(slot);
+                core.tx_ = first.value();
+                core.rx_ = second.value();
+            }
+            // A small fixed receive ring can advertise every byte exactly.
+            core.offer_shift_ = sizes.receive && rx <= 65535 ? 0 : Core::local_shift;
+            slot.owner = &owner;
+            slot.sizes = sizes;
+            slot.drained = slot.interval = slot.retry_send = slot.retry_receive = 0;
         }
-        slot.core = ::new (memory.value()) Core{};
+        if (slot.used)
+        {
+            reclaim(slot, true);
+        }
+        slot.uid = uid;
         return {};
+    }
+
+    void release_rings(ConnectionSlot& slot)
+    requires dynamic
+    {
+        if (slot.owner)
+        {
+            const bool tx = buffers_.release(storage_, *slot.owner, slot.core->tx_);
+            const bool rx = buffers_.release(storage_, *slot.owner, slot.core->rx_);
+            if (!tx || !rx)
+            {
+                retired_ = true;
+            }
+            slot.owner = nullptr;
+        }
     }
 
     void release_core(ConnectionSlot& slot)
     {
+        if constexpr (dynamic)
+        {
+            release_rings(slot);
+        }
         if (static_cast<usize>(&slot - connections_.data()) >= Inline)
         {
             slot.core->~Core();
-            if (!release_(storage_, slot.core, charge_))
+            if (!storage_.release(slot.core, sizeof(Core), charge_))
             {
                 slot.exhausted = true;
                 retired_ = true;
@@ -1933,9 +2123,9 @@ private:
     const u64 identity_{};
     const EndpointLimits limits_{};
     std::array<Core, Inline> inline_cores_{};
-    void* storage_{};
-    Result<void*> (*acquire_)(void*, memory::ChargeAccount&){};
-    Status (*release_)(void*, Core*, memory::ChargeAccount&){};
+    Storage storage_{};
+    BufferPool buffers_{};
+    std::array<BufferOwner, dynamic ? Connections + 1 : 0> owners_{};
     memory::ChargeAccount charge_{Connections * ((sizeof(Core) + 4095) / 4096) * 4096};
     std::array<ConnectionSlot, Connections> connections_{};
     std::array<ListenerSlot, Listeners> listeners_{};

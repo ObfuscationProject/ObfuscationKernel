@@ -5,6 +5,7 @@
 #include "ok/fs/storage.hpp"
 #include "ok/net/interface.hpp"
 #include "ok/net/native_udp.hpp"
+#include "ok/net/tcp_endpoints.hpp"
 #include "ok/net/wire.hpp"
 #include "ok/syscall/linux.hpp"
 #include "roadmap_tests.hpp"
@@ -450,6 +451,83 @@ Status test_network_wire_bytes()
         return Status::fault("network wire ARP truncation was not rejected");
     }
     return Status::success();
+}
+
+// The debug image uses its boot allocator, with no NIC or user process.
+Status test_tcp_window(Kernel& kernel)
+{
+    auto& storage = kernel.memory().objects();
+    if (!storage.initialized())
+    {
+        return {};
+    }
+    namespace wire = net::wire;
+    net::tcp::EndpointTable<1, 1, 1, 4096, 4096, 536, 0> table{{47}};
+    constexpr net::tcp::Endpoint local{{192, 0, 2, 1}, 31000}, peer{{192, 0, 2, 2}, 80};
+    if (auto status = table.attach_storage(storage); !status)
+    {
+        return status;
+    }
+    auto connection = table.connect(local, peer, 99, 0, 7);
+    if (!connection)
+    {
+        return connection.status();
+    }
+    std::array<std::byte, 96> bytes{};
+    const auto send = [&]() -> Result<wire::Tcp>
+    {
+        const auto next = table.prepare(bytes, 0);
+        if (!next || !next.value() || !table.complete(next.value()->ticket, true, 0))
+        {
+            return Status::fault("TCP model output failed");
+        }
+        auto ip = wire::ipv4(wire::Bytes{bytes}.first(next.value()->length));
+        return ip ? wire::tcp(ip.value()) : Result<wire::Tcp>{ip.status()};
+    };
+    const auto input = [&](u32 seq, u8 flags, wire::Bytes options, wire::Bytes data) -> Status
+    {
+        auto size = wire::build_tcp(
+            bytes,
+            peer.address.ipv4(),
+            local.address.ipv4(),
+            1,
+            64,
+            {peer.port, local.port, seq, 100, flags, 8192},
+            options,
+            data
+        );
+        auto iss = [](net::tcp::Endpoint, net::tcp::Endpoint) -> Result<u32> { return 100; };
+        if (!size || !table.ingest(wire::Bytes{bytes}.first(size.value()), 0, iss))
+        {
+            return Status::fault("TCP model ingress failed");
+        }
+        return {};
+    };
+    auto syn = send();
+    if (!syn || syn.value().fields.window != 4096 || syn.value().options.size() != 12)
+    {
+        return Status::fault("TCP SYN window or options differ");
+    }
+    constexpr std::array options{std::byte{3}, std::byte{3}, std::byte{5}, std::byte{4}, std::byte{2}};
+    if (!input(100, wire::tcp_syn | wire::tcp_ack, options, {}) || !table.set_buffer(connection.value(), false, 8192))
+    {
+        return Status::fault("TCP model negotiation or growth failed");
+    }
+    auto ack = send();
+    if (!ack || ack.value().fields.window != 512 || !input(105, wire::tcp_ack, {}, as_bytes("test")))
+    {
+        return Status::fault("TCP scaled window differs");
+    }
+    auto report = send();
+    auto state = table.state(connection.value());
+    if (!report || !state || state.value().transport.peer_window != 262144 || state.value().transport.out_of_order != 4
+        || report.value().options.size() != 12 || wire::byte(report.value().options, 2) != 5
+        || wire::tcp_detail::be32(report.value().options, 4) != 105
+        || wire::tcp_detail::be32(report.value().options, 8) != 109)
+    {
+        return Status::fault("TCP selective acknowledgment differs");
+    }
+    return {};
 }
 
 Status test_network_device_and_protocols(Kernel& kernel)
@@ -1131,6 +1209,10 @@ Status test_storage(Kernel& kernel)
 Status run_network_storage_roadmap_tests(Kernel& kernel, KernelTestReport& report)
 {
     if (auto status = test_network_wire_bytes(); !status.ok())
+    {
+        return status;
+    }
+    if (auto status = test_tcp_window(kernel); !status.ok())
     {
         return status;
     }
