@@ -272,6 +272,7 @@ Status PosixService::chdir(std::string_view path)
         previous = owned.cwd_node;
         owned.cwd_node = node;
         owned.cwd_mount_id = mount;
+        owned.cwd_path.clear();
     }
     // Old cleanup consumes its pin even on failure; the new cwd already owns
     // its independent pin and cannot retain a dangling previous reference.
@@ -325,6 +326,7 @@ Status PosixService::fchdir(Fd fd)
         previous = owned.cwd_node;
         owned.cwd_node = entry->node;
         owned.cwd_mount_id = entry->mount_id;
+        owned.cwd_path.clear();
         // A detached directory remains an object reference; getcwd may fail.
     }
     return previous ? previous->release() : Status::success();

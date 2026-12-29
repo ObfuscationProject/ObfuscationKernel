@@ -627,6 +627,7 @@ private:
     [[nodiscard]] Result<HeldResolveContext> path_context(Fd dirfd, std::string_view path);
     // The cwd as a retained start (none for a process without one).
     [[nodiscard]] Result<HeldResolveContext> cwd_context(fs::ResolveContext context = {});
+    [[nodiscard]] bool working_path(fs::PathHandle start, FixedString<96>& output);
     [[nodiscard]] Status copy_descriptor(Fd source, Fd target, u32 flags);
     [[nodiscard]] static bool file_backed(const FileDescriptor& entry, bool writing);
     // Reads preview the current offset. Writes also commit the new offset.

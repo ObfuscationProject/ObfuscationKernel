@@ -132,10 +132,6 @@ inline constexpr std::array converted_families{
             return Family::clock;
         case O::read:
         case O::write:
-        case O::preadv:
-        case O::pwritev:
-        case O::preadv2:
-        case O::pwritev2:
         case O::pread64:
         case O::pwrite64:
         case O::lseek:
