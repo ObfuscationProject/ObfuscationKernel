@@ -333,7 +333,9 @@ static void racing(void)
                 continue;
             }
             const int name = atoi(e->name + 1);
-            CHECK(e->wd == dir && name >= seen);
+            /* A close leaves the name before it queues its event, so a move can
+             * overtake it, as on Linux. Nothing else may use an old name. */
+            CHECK(e->wd == dir && name <= moves && (name >= seen || (e->mask & IN_CLOSE)));
             if (e->mask & IN_MOVED_TO)
             {
                 seen = name;
