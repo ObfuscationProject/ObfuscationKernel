@@ -9,7 +9,7 @@ namespace
 inline constexpr u32 at_REMOVEDIR = 0x0200;
 inline constexpr u32 rename_NOREPLACE = 1;
 
-FileStatus file_status(const fs::Metadata& metadata)
+FileStatus file_status(const fs::Metadata& metadata, usize mount_id)
 {
     return FileStatus{
         .type = metadata.type,
@@ -21,6 +21,7 @@ FileStatus file_status(const fs::Metadata& metadata)
         .block_size = metadata.block_size,
         .blocks = metadata.blocks,
         .attributes = metadata.attributes,
+        .mount_id = mount_id,
     };
 }
 
@@ -769,7 +770,7 @@ Result<FileStatus> PosixService::statat(Fd dirfd, std::string_view path, u32 fla
             {
                 return queried.status();
             }
-            return file_status(queried.value());
+            return file_status(queried.value(), held.value().start.mount_id);
         }
         // A process without an explicit cwd pin still uses the namespace root.
         path = "/";
@@ -779,16 +780,18 @@ Result<FileStatus> PosixService::statat(Fd dirfd, std::string_view path, u32 fla
     {
         return context.status();
     }
+    usize mount{};
     auto queried = vfs_->stat_at(
         context.value(),
         path,
-        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow
+        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow,
+        &mount
     );
     if (!queried)
     {
         return queried.status();
     }
-    return file_status(queried.value());
+    return file_status(queried.value(), mount);
 }
 
 Result<usize> PosixService::getdents64(Fd fd, std::span<std::byte> out)

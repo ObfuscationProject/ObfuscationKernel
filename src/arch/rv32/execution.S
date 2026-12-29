@@ -76,8 +76,15 @@ ok_rv32_enter_native:
     la t0, ok_rv32_native_trap
     csrw mtvec, t0
     csrw mscratch, sp
+    sw a4, 236(sp)
     csrw satp, a1
+    beqz a4, .Lfenced
+    bltz a4, .Lfull_fence
+    sfence.vma zero, a4
+    j .Lfenced
+.Lfull_fence:
     sfence.vma zero, zero
+.Lfenced:
     fence.i
     li t0, 0x2004000
     lw t1, 0(t0)
@@ -320,7 +327,10 @@ ok_rv32_native_trap:
     sw t1, 0(t0)
     lw t0, 76(sp)
     csrw satp, t0
+    lw t0, 236(sp)
+    bgez t0, .Lkeep_user_tlb
     sfence.vma zero, zero
+.Lkeep_user_tlb:
     lw t0, 60(sp)
     li t1, 0x6000
     and t0, t0, t1

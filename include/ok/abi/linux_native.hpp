@@ -43,6 +43,14 @@ public:
                                                                    ? ThreadPointerRoute::mips_rdhwr_emulation
                                                                    : ThreadPointerRoute::restored_register;
 
+    [[nodiscard]] static u64 syscall_number(const Frame& frame)
+    {
+        constexpr usize slot = Selected == Profile::i386     ? 7
+                               : Selected == Profile::x86_64 ? 14
+                                                             : profile.number_register;
+        return word(frame.registers[slot]);
+    }
+
     [[nodiscard]] static RegisterFile snapshot(const Frame& frame)
     {
         RegisterFile result{};
@@ -193,7 +201,12 @@ public:
 
     [[nodiscard]] static Status encode_return(Frame& frame, Return value)
     {
-        auto registers = snapshot(frame);
+        // The result replaces both result registers. Only PPC merges condition bits.
+        RegisterFile registers{};
+        if constexpr (Selected == Profile::ppc)
+        {
+            registers.condition = ppc_condition(frame);
+        }
         if (auto status = UserCodec::encode_return(registers, value); !status.ok())
         {
             return status;

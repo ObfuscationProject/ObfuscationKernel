@@ -71,9 +71,14 @@ int main()
             CHECK(!pages.push_back({0x40002000, second.address, 1}, first));
             CHECK(!pages.push_back({0x40001000, first.address, 1}, first));
             CHECK(pages.size() == 2 && f.pool.user_count() == 2 && f.pool.object_count() == 2);
+            arch::execution::PageMapping cold{0x40002000, 0, 0};
+            cold.deferred = arch::execution::PageMapping::demand_zero | 3;
+            CHECK(!pages.push_back(cold, {.index = 1}));
+            CHECK(pages.push_back(cold, {}));
             auto copied = MappingPages::clone(pages, f.pool);
             CHECK(copied);
             CHECK(copied.value().exact_frames() && copied.value().frame(0)->address == second.address);
+            CHECK(copied.value()[2].reservation() && !copied.value().frame(2)->owner);
             CHECK(
                 copied.value().frame(1)->generation == first.generation && f.pool.reference_count(first.address) == 1
             );

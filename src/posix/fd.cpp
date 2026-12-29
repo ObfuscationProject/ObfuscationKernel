@@ -2346,7 +2346,7 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
     // open description is the socket here, so its slot tells sockets apart, and
     // dup and fork keep the number.
     if (scheduler_->is_unix_socket(pinned.id()) || entry->unix_write_pipe != sched::invalid_description
-        || entry->native_udp_handle || entry->native_tcp_handle)
+        || entry->route.socket || entry->native_udp_handle || entry->native_tcp_handle)
     {
         fs::FileAttributes attributes{};
         attributes.inode = socket_inode_base + pinned.id();
@@ -2425,6 +2425,7 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
         .block_size = metadata.block_size,
         .blocks = metadata.blocks,
         .attributes = metadata.attributes,
+        .mount_id = entry->mount_id,
     };
 }
 

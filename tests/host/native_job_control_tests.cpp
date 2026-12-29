@@ -1498,13 +1498,19 @@ void stopped_fork(
             mock::entry_trap = {hw::TrapKind::timer};
         }
     }
-    expect(!caller.syscall_pending && process.children().size() == 1 && mock::space_generation == spaces + 1);
+    const bool borrowed = operation == lu::Operation::vfork || (flags & 0x4100) == 0x4100;
+    expect(
+        !caller.syscall_pending && process.children().size() == 1
+        && mock::space_generation == spaces + (borrowed ? 0 : 1)
+    );
+    expect(kernel.scheduler().frozen(pid) == borrowed);
     const auto child = process.children()[0];
     const auto& created = *kernel.scheduler().find(child);
     expect(registers[14] == child && created.process_group_id() == pid && created.leader().dispatch_count > 0);
     expect(created.leader().native_frame.registers[14] == 0);
     expect(created.leader().native_frame.sp == (stack ? stack : caller.native_frame.sp));
     release(kernel, child);
+    expect(!kernel.scheduler().frozen(pid));
     release(kernel, pid);
     drain(shell);
     release(kernel, shell);
@@ -1764,6 +1770,12 @@ void process_jobs(Kernel& kernel)
     expect(!scheduler.job_work_pending());
     CHECK(kernel.posix().activate(0));
     expect(native::deliver_pending_exits(kernel) == members.size());
+    // A lender visited before its borrower takes the kill at its next pick.
+    expect(!scheduler.frozen(leader));
+    if (query().live)
+    {
+        expect(native::deliver_pending_exit(kernel, leader));
+    }
     expect(query().live == 0);
     for (auto member : members)
     {

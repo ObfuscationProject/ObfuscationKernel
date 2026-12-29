@@ -167,9 +167,21 @@ the memory layer is safe for callers that do not hold the big kernel lock
 Each process's address space has a class B gate, `ProcessResources::mm` (rank
 `mm`): VM records, the program break, the memory limits and the publication of
 `native_space` (a seqcount) change under it. Writers hold the gate during
-`remap`, `protect`, `update_space` and `destroy_space`. mmap stages its frames,
-shared-file aliases and file bytes before taking mm, then builds its candidate
-from the current records so it keeps any changes a sibling made meanwhile.
+`remap`, `protect`, `update_space` and `destroy_space`. Anonymous mmap reserves
+user quota and directory records. First touch commits a frame under mm,
+then tries up to seven contiguous neighbours with the same access. Each
+translation is published only after zeroing. A failed table update restores
+both records and charges. Eager file fills run outside mm, followed by
+a placement and quota recheck under mm.
+
+Read-only segments of immutable linked archive files and their read-only
+private file mappings use a weak cache keyed by archive address and the
+portion of the page backed by file bytes. Each miss reads just that portion
+and zeroes any padding. A hit takes a generation-checked reference while
+holding the cache lock. The cache owns no extra frames and a private write
+always copies away from it. The loader still reads the ELF admission prefix.
+Mutable files, including durable ext4 files, retain eager snapshots. A pin
+on a writable cache page does not guarantee immutable executable bytes.
 
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
@@ -317,7 +329,7 @@ page. A private memfd snapshot remains independent.
 
 Writable durable ext4 mounts with a bound page cache accept MAP_SHARED
 on regular files, including read-only mappings. Other providers still
-refuse ordinary shared mappings. MAP_PRIVATE keeps its previous eager
+refuse ordinary shared mappings. On ext4 MAP_PRIVATE keeps its eager
 snapshot semantics, including its previous treatment of EOF. A descriptor
 must allow reading. Shared write permission, whether requested at mmap
 or later by mprotect, requires a writable description at mmap. Ext4

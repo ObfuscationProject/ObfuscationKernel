@@ -169,7 +169,8 @@ Result<u16> SchedulerState::claim_description_locked(OpenFileDescription descrip
 {
     smp::check_held(ofd_table_, "SchedulerState::claim_description_locked");
     OK_PATH_COUNT(description_slots);
-    auto id = descriptions_.claim(pipe_pages_, window_service || user::is_system_uid(caller_uid()), description);
+    const auto uid = caller_uid();
+    auto id = descriptions_.claim(pipe_pages_, window_service || user::is_system_uid(uid), description, uid);
     if (!id)
     {
         if (id.status().code() != StatusCode::already_exists)
@@ -948,6 +949,10 @@ SchedulerState::SocketProvider SchedulerState::socket_provider(const ProcessReso
             return SocketProvider::other;
         }
         return open->native_tcp_handle ? SocketProvider::tcp : SocketProvider::udp;
+    }
+    if (open->route.socket)
+    {
+        return SocketProvider::route;
     }
     return unix_socket_locked(slot->description) ? SocketProvider::unix_socket : SocketProvider::other;
 }

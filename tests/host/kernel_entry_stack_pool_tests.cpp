@@ -327,7 +327,8 @@ void guard_failure(bool suffix, unsigned path)
         check(view.ok(), "activate before corruption");
         active = view.value();
     }
-    const usize index = suffix ? Pool::canary_bytes + Pool::usable_bytes + 731 : 511;
+    const usize index = path == 1 ? (suffix ? Pool::canary_bytes + Pool::usable_bytes : Pool::canary_bytes - 1)
+                                  : (suffix ? Pool::canary_bytes + Pool::usable_bytes + 731 : 511);
     backing[index] ^= std::byte{1};
     if (path == 1)
     {
@@ -378,6 +379,50 @@ void guard_failure(bool suffix, unsigned path)
         pool.accounting().leased_slots == 1 && pool.accounting().releases == 1,
         "quarantine accounting does not pretend to reclaim"
     );
+}
+
+void transition_coverage(bool suffix, bool migrate)
+{
+    Pool pool;
+    constexpr Owner owner{11, 12};
+    check(pool.activate(backing).ok(), "transition arena");
+    const auto lease = pool.reserve(owner).value();
+    const auto view = pool.activate_entry(lease, owner, 0).value();
+    const auto repeat = [&] { return pool.can_repeat(lease, owner, 0, view); };
+    auto stale = lease;
+    ++stale.generation;
+    check(
+        repeat() && !pool.can_repeat(lease, owner, 1, view) && !pool.can_repeat(stale, owner, 0, view)
+            && !pool.can_repeat(lease, {11, 13}, 0, view),
+        "repeat checks CPU, generation and identity"
+    );
+    const auto edge = suffix ? Pool::canary_bytes + Pool::usable_bytes : Pool::canary_bytes - 1;
+    for (usize i = 0; i < 32; ++i)
+    {
+        auto& byte = backing[suffix ? edge + i : edge - i];
+        byte ^= std::byte{1};
+        check(!repeat(), "every inner byte vetoes repeat");
+        byte ^= std::byte{1};
+    }
+    backing[suffix ? edge + 32 : edge - 32] ^= std::byte{1};
+#ifdef OK_ENABLE_TEST_POINTS
+    check(!repeat(), "debug repeat scans the whole lane");
+    status(pool.deactivate_entry(lease, owner, 0), StatusCode::fault, "debug transition detects distant corruption");
+    static_cast<void>(migrate);
+#else
+    check(repeat() && pool.deactivate_entry(lease, owner, 0) && !repeat(), "bounded repeat and revocation");
+    check(pool.activate_entry(lease, owner, 0).ok() && !repeat(), "local activation checks only edges, epoch advances");
+    check(pool.deactivate_entry(lease, owner, 0).ok(), "local deactivation checks only edges");
+    if (migrate)
+    {
+        status(pool.activate_entry(lease, owner, 1).status(), StatusCode::fault, "migration checks full lanes");
+    }
+    else
+    {
+        status(pool.release(lease, owner), StatusCode::fault, "release checks full lanes");
+    }
+#endif
+    check(pool.accounting().quarantined_slots == 1, "distant corruption quarantined");
 }
 
 void counter_exhaustion()
@@ -480,6 +525,11 @@ int main()
     initialization_and_owner_checks();
     capacity_and_storage();
     guard_coverage();
+    for (bool suffix : {false, true})
+    {
+        transition_coverage(suffix, false);
+        transition_coverage(suffix, true);
+    }
     for (unsigned path = 0; path < 4; ++path)
     {
         guard_failure(false, path);

@@ -357,15 +357,40 @@ bool tty_drain_outbox(Kernel& kernel)
     // A free call leaves the outbox to the housekeeping drain (CPU 0's next
     // pass), which also wakes a master writer stopped at a full outbox
     // (WP7a); the drain's signals are signal state (WP7b).
-    if (smp::in_kernel_free())
+    if (smp::in_kernel_free() || !sched::terminal_outbox_pending.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+#ifdef OK_SERVICE_POINT
+    OK_SERVICE_POINT(tty);
+#endif
+    auto& scheduler = kernel.scheduler();
+    static_assert(sched::SchedulerState::terminal_count <= 32);
+    u32 ready{};
+    {
+        const sched::TtyLock::Guard tty(scheduler.tty_lock());
+        // A send can append to a different outbox. Leave that post for the next pass.
+        sched::terminal_outbox_pending.store(false, std::memory_order_release);
+        for (usize i = 0; i < sched::SchedulerState::terminal_count; ++i)
+        {
+            if (scheduler.terminal_storage(i).outbox_count)
+            {
+                ready |= 1u << i;
+            }
+        }
+    }
+    if (!ready)
     {
         return false;
     }
     const SignalHold signal_hold;
-    auto& scheduler = kernel.scheduler();
     bool drained = false;
     for (usize index = 0; index < sched::SchedulerState::terminal_count; ++index)
     {
+        if (!(ready & (1u << index)))
+        {
+            continue;
+        }
         auto& terminal = scheduler.terminal_storage(index);
         // The master writer's wake (outbox room), owed from the first take
         // until the wake below returned (spec 4.10).
@@ -398,7 +423,7 @@ bool tty_drain_outbox(Kernel& kernel)
         drained = true;
 #ifdef OK_PRIVATE_POLL_MASK
         // Each send may run exit and stop paths that queue again; stay bounded.
-        for (usize sent = 0; entry && sent < 4 * sched::terminal_outbox_capacity; ++sent, entry = take())
+        for (usize sent = 0; entry && sent < 4 * sched::terminal_outbox_capacity; ++sent)
         {
             const auto signal = tty_native_signal(entry->signal);
             if (entry->group)
@@ -408,6 +433,10 @@ bool tty_drain_outbox(Kernel& kernel)
             else
             {
                 static_cast<void>(send_kernel_process_signal(kernel, entry->target, signal));
+            }
+            if (sent + 1 < 4 * sched::terminal_outbox_capacity)
+            {
+                entry = take();
             }
         }
 #else

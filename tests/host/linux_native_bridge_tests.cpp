@@ -86,6 +86,7 @@ void profile(usize number_slot, std::array<usize, 6> slots, usize return_slot)
         CHECK(!Bridge::decode_call(frame, 6, std::span(stack).first(23)));
     }
     const auto snapshot = Bridge::snapshot(frame);
+    CHECK(Bridge::syscall_number(frame) == snapshot.integer[Bridge::profile.number_register]);
     if constexpr (Selected == Profile::i386)
     {
         CHECK(snapshot.integer[4] == frame.sp && snapshot.integer[5] == 0x102);

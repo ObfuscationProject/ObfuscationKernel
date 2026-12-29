@@ -304,11 +304,12 @@ Status NativeUdpService::select_address(Socket& socket, const IpAddress& address
     return {};
 }
 
-bool NativeUdpService::port_used(const IpAddress& address, u16 port) const
+bool NativeUdpService::port_used(const IpAddress& address, u16 port, const Socket* joining) const
 {
     for (const auto& socket : sockets_)
     {
-        if (socket.used && socket.bound && socket.port == port && socket.bound_address.overlaps(address))
+        if (socket.used && socket.bound && socket.port == port && socket.bound_address.overlaps(address)
+            && !(joining && joining->options.reuse_port && socket.options.reuse_port && joining->owner == socket.owner))
         {
             return true;
         }
@@ -355,7 +356,7 @@ Status NativeUdpService::bind(u32 handle, IpAddress address, u16 port)
     {
         return Status::invalid_argument("unsupported local UDP address or port");
     }
-    if (socket->bound || port_used(address, port))
+    if (socket->bound || port_used(address, port, socket))
     {
         return Status::already_exists("UDP port is already bound");
     }
@@ -578,7 +579,8 @@ Result<usize> NativeUdpService::build_datagram(
     IpAddress destination,
     u16 port,
     wire::Bytes payload,
-    std::span<std::byte> frame
+    std::span<std::byte> frame,
+    IpAddress requested_source
 )
 {
     auto* socket = find(handle);
@@ -638,7 +640,7 @@ Result<usize> NativeUdpService::build_datagram(
         }
         source_port = available.value();
     }
-    auto source = local_source(socket->address, destination);
+    auto source = local_source(requested_source.unspecified() ? socket->address : requested_source, destination);
     if (!source)
     {
         return source.status();
@@ -827,7 +829,8 @@ Result<NativeUdpFrame> NativeUdpService::queue(
     const wire::Udp& udp
 )
 {
-    usize best = sockets_.size();
+    std::array<u8, socket_capacity> candidates{};
+    usize count{};
     unsigned specificity = 0;
     for (usize index = 0; index < sockets_.size(); ++index)
     {
@@ -840,15 +843,31 @@ Result<NativeUdpFrame> NativeUdpService::queue(
             continue;
         }
         const unsigned score = !socket.address.unspecified() + socket.associated + (socket.peer_port != 0);
-        if (best == sockets_.size() || score > specificity)
+        if (score > specificity)
         {
-            best = index;
+            count = 0;
             specificity = score;
         }
+        if (score == specificity)
+        {
+            candidates[count++] = static_cast<u8>(index);
+        }
     }
-    if (best == sockets_.size())
+    if (!count)
     {
         return NativeUdpFrame{NativeUdpFrameKind::unbound};
+    }
+    usize best = candidates[0];
+    if (count > 1)
+    {
+        // Keep a peer on one receiver while the eligible group is unchanged.
+        u32 hash = 2166136261u;
+        for (const auto byte : source.bytes)
+        {
+            hash = (hash ^ byte) * 16777619u;
+        }
+        hash = (hash ^ udp.source_port) * 16777619u;
+        best = candidates[(hash ^ (hash >> 16)) % count];
     }
     auto& socket = sockets_[best];
     const bool shared = socket.count >= queue_capacity;
@@ -870,6 +889,7 @@ Result<NativeUdpFrame> NativeUdpService::queue(
     socket.queue[(socket.head + socket.count) % burst_capacity] = index;
     auto& queued = messages_[index];
     queued.source = source;
+    queued.destination = destination;
     queued.source_port = udp.source_port;
     queued.size = udp.payload.size();
     for (usize i = 0; i < queued.size; ++i)
@@ -983,6 +1003,10 @@ Status NativeUdpService::set_options(u32 handle, NativeUdpOptions options)
     {
         return Status::bad_descriptor("stale UDP socket handle");
     }
+    if (socket->bound && socket->options.reuse_port != options.reuse_port)
+    {
+        return Status::invalid_argument("UDP reuse group is fixed at bind");
+    }
     socket->options = options;
     return Status::success();
 }
@@ -999,7 +1023,12 @@ Result<NativeUdpDatagram> NativeUdpService::peek(u32 handle) const
         return status().ok() ? Status::would_block("UDP receive queue is empty") : status();
     }
     const auto& message = messages_[socket->queue[socket->head]];
-    return NativeUdpDatagram{message.source, message.source_port, {message.bytes.data(), message.size}};
+    return NativeUdpDatagram{
+        message.source,
+        message.source_port,
+        {message.bytes.data(), message.size},
+        message.destination
+    };
 }
 
 Status NativeUdpService::consume(u32 handle)

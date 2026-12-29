@@ -753,7 +753,8 @@ latch keeps it; a second run (`namespace-latch`) checks the
 `namespace_mutation` site in a fresh process. These are failure models, not physical power-loss tests.
 
 `python3 scripts/test_ext4_gate_concurrency.py` is a model test of the operation
-gate with host threads standing in for CPUs: concurrent read, write and fsync
+gate with host threads standing in for CPUs. It checks an overlapping writer
+by reading back both writers' bytes, concurrent read, write and fsync
 from two CPUs, a waiter marked SPINNING, busy only on same-CPU reentry, a
 release deferred to another CPU's operation, and the `fs_provider` rank. It also
 runs the VFS/ext4 callback lock control and release integration tests. Each is

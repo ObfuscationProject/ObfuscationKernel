@@ -167,6 +167,14 @@ private:
     std::atomic<u32> value_;
 };
 
+struct RouteDump
+{
+    u32 sequence{};
+    u16 type{};
+    u8 family{};
+    bool socket{};
+};
+
 struct OpenFileDescription
 {
     bool used{false};
@@ -200,7 +208,8 @@ struct OpenFileDescription
     // A kernel control attribute this description opened; writes to a
     // cpu_online one go to the CPU hotplug service (docs/modules/sysfs.md).
     fs::ControlNode control{};
-    UnixEndpointHandle unix_endpoint{};       // One pathname endpoint owner per canonical OFD.
+    UnixEndpointHandle unix_endpoint{}; // One pathname endpoint owner per canonical OFD.
+    RouteDump route{};
     u32 native_udp_handle{0};                 // Zero is not a UDP socket; final OFD release retires the handle.
     net::TcpStreamHandle native_tcp_handle{}; // One stream owner per shared OFD.
     user::native::SharedFileHandle native_shared_file{}; // One volatile file owner per canonical OFD.
@@ -562,7 +571,7 @@ struct ResourceLimit
 inline constexpr u64 default_stack_limit = 8 * 1024 * 1024;
 
 // The limits a process has of its own and the kernel enforces: RLIMIT_AS,
-// RLIMIT_DATA, RLIMIT_STACK and RLIMIT_NOFILE. Mappings are eager, so every
+// RLIMIT_NPROC, RLIMIT_DATA, RLIMIT_STACK and RLIMIT_NOFILE. Mappings are eager, so every
 // mapped user page is the process's charge against the address space limit;
 // the data limit bounds the brk heap, the stack limit the growth of the
 // initial stack, and the open files limit the descriptor numbers handed out.
@@ -570,13 +579,14 @@ inline constexpr u64 default_stack_limit = 8 * 1024 * 1024;
 // holds mm (memory) or files_lock (open files); a reader holds one of them.
 struct ResourceLimits
 {
+    ResourceLimit tasks{};
     ResourceLimit address_space{};
     ResourceLimit data{};
     ResourceLimit stack{default_stack_limit, ~u64{0}};
     ResourceLimit open_files{max_process_fds, max_process_fds};
 
     // Common UAPI resource numbers (x86_64 Linux): RLIMIT_DATA 2,
-    // RLIMIT_STACK 3, RLIMIT_NOFILE 7, RLIMIT_AS 9.
+    // RLIMIT_STACK 3, RLIMIT_NPROC 6, RLIMIT_NOFILE 7, RLIMIT_AS 9.
     [[nodiscard]] ResourceLimit* find(uptr resource)
     {
         switch (resource)
@@ -585,6 +595,8 @@ struct ResourceLimits
                 return &data;
             case 3:
                 return &stack;
+            case 6:
+                return &tasks;
             case 7:
                 return &open_files;
             case 9:
@@ -790,8 +802,23 @@ struct ProcessResources
     uptr next_mapping_address{0x2000'0000};
     u32 file_mode_mask{0022};
     ResourceLimits limits{};
+    bool nproc_exceeded{};
     AddressSpaceGate mm{};
     mutable FilesLock files_lock{};
+
+    // The scheduler keeps the lender frozen until exec or exit.
+    ProcessResources* vfork_memory{};
+    u64 vfork_claimer{};
+
+    [[nodiscard]] ProcessResources& vm() noexcept
+    {
+        return vfork_memory ? *vfork_memory : *this;
+    }
+
+    [[nodiscard]] const ProcessResources& vm() const noexcept
+    {
+        return vfork_memory ? *vfork_memory : *this;
+    }
 
     // The operation already pins the description. Check the installation as one unit.
     [[nodiscard]] bool installed(i32 fd, u16 description, u64 token) const

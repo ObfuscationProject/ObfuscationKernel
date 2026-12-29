@@ -36,6 +36,7 @@
 #include "ok/user/linux_interface_ioctl.hpp"
 #include "ok/user/linux_record_lock.hpp"
 #include "ok/user/linux_robust.hpp"
+#include "ok/user/linux_route_dump.hpp"
 #include "ok/user/native_child_wait.hpp"
 #include "ok/user/native_futex.hpp"
 #include "ok/user/native_owned_stat_request.hpp"
@@ -520,6 +521,13 @@ i64 linux_statfs(Kernel& kernel, const hw::AddressSpace& space, bool by_fd, bool
 // picks without the big kernel lock another CPU may start it at once, which
 // must not happen on the parent's stack (take_vfork_stack).
 inline constinit std::array<uptr, smp::max_cpus> vfork_stacks{};
+inline constinit std::array<bool, smp::max_cpus> vfork_requests{};
+
+[[nodiscard]] inline bool take_vfork_request() noexcept
+{
+    const auto cpu = smp::current_cpu();
+    return cpu < smp::max_cpus && std::exchange(vfork_requests[cpu], false);
+}
 
 [[nodiscard]] inline uptr take_vfork_stack() noexcept
 {
@@ -527,20 +535,19 @@ inline constinit std::array<uptr, smp::max_cpus> vfork_stacks{};
     return cpu < smp::max_cpus ? std::exchange(vfork_stacks[cpu], uptr{0}) : 0;
 }
 
-// vfork and clone(CLONE_VFORK) run as a copy-on-write fork: the child has its
-// own copy of memory, so a caller cannot observe the difference except that
-// the parent is not suspended. A clone stack becomes the child's stack. A
-// fork that did not take the stack (a hosted model's) gets it written here,
-// after the fact.
+// The native runtime consumes both fields before publishing the borrower.
+// A hosted callback that only models fork gets the stack written here.
 template <lu::Profile Profile, typename Fork>
-i64 linux_vfork(Kernel& kernel, sched::ProcessId, uptr stack, Fork&& fork)
+i64 linux_vfork(Kernel& kernel, sched::ProcessId, uptr stack, Fork&& fork, bool borrow = true)
 {
     const auto cpu = smp::current_cpu();
     if (cpu < smp::max_cpus)
     {
         vfork_stacks[cpu] = stack;
+        vfork_requests[cpu] = borrow;
     }
     const i64 child = fork();
+    static_cast<void>(take_vfork_request());
     const uptr pending = take_vfork_stack();
     if (child <= 0 || !stack || !pending)
     {
@@ -731,6 +738,67 @@ i64 dispatch(
     using Sockets = lu::SocketPairCodec<Profile>;
     using Messages = lu::UnixMessageCodec<Profile>;
     using Memfd = lu::MemfdCodec<Profile>;
+    const auto network = lu::tcp_call<Profile>(number);
+    if (network == lu::TcpCall::socket || network == lu::TcpCall::sendto || network == lu::TcpCall::recvfrom)
+    {
+        const bool opening = network == lu::TcpCall::socket;
+        const auto call = Bridge::decode_call(frame, opening ? 3 : 4);
+        if (!call)
+        {
+            return -14;
+        }
+        const auto& args = call.value().arguments;
+        if (opening ? args[0] == 16
+                    : kernel.scheduler().socket_provider(process->resources(), static_cast<i32>(args[0]))
+                          == sched::SchedulerState::SocketProvider::route)
+        {
+            return route_dump<Profile>(kernel, *process, opening, network == lu::TcpCall::sendto, args);
+        }
+    }
+    constexpr u32 close_range_number = Profile == lu::Profile::mips     ? 4436
+                                       : Profile == lu::Profile::mips64 ? 5436
+                                                                        : 436;
+    if (number == close_range_number)
+    {
+        auto call = Bridge::decode_call(frame, 3);
+        if (!call)
+        {
+            return -14;
+        }
+        const auto& args = call.value().arguments;
+        const u32 first = args[0], last = args[1], flags = args[2];
+        if (first > last || (flags & ~6u))
+        {
+            return -22;
+        }
+        if (first >= sched::max_process_fds)
+        {
+            return 0;
+        }
+        const u32 end = last < sched::max_process_fds ? last : sched::max_process_fds - 1;
+        // Only threads of this process can share its table.
+        if ((flags & 2) && process->live_count() > 1)
+        {
+            return -95;
+        }
+        if (flags & 4)
+        {
+            auto& resources = process->resources();
+            const sched::FilesLock::Lock::Guard files(resources.files_lock.lock());
+            for (u32 fd = first; fd <= end; ++fd)
+            {
+                if (auto* slot = resources.files.entry(fd); slot && slot->used)
+                {
+                    static_cast<void>(resources.files.set_close_on_exec(fd, true));
+                }
+            }
+        }
+        else
+        {
+            static_cast<void>(kernel.posix().close_range(first, end));
+        }
+        return 0;
+    }
     const bool memfd_create = number == Memfd::number;
     const bool direct_socketpair = number == Sockets::numbers.direct;
     const bool direct_message = number == Messages::numbers.sendmsg || number == Messages::numbers.recvmsg;
@@ -1650,7 +1718,9 @@ i64 dispatch(
             // memory), which a free ioctl does not hold otherwise (its family
             // is fd), as the link poller and the socket services do.
             const net::ServiceScope net_service{net::ServiceScope::Access::update};
-            if (description && (description->native_udp_handle || description->native_tcp_handle))
+            if (description
+                && (description->native_udp_handle || description->native_tcp_handle || description->unix_endpoint
+                    || description->unix_write_pipe != sched::invalid_description || description->route.socket))
             {
                 return native::linux_interface_ioctl<Profile>(
                     kernel.network_interface(),
@@ -1769,7 +1839,16 @@ i64 dispatch(
     }
     if (memfd_create)
     {
-        auto flags = Memfd::decode_flags(static_cast<u32>(a[1]));
+        const u32 requested = static_cast<u32>(a[1]);
+        if (requested & ~(0x7u | ((requested & 4) ? 0xfc000000u : 0u)))
+        {
+            return -22;
+        }
+        if (requested & 4)
+        {
+            return -95;
+        }
+        auto flags = Memfd::decode_flags(requested);
         if (!flags)
         {
             return -syscall::ErrnoMapper::errno_for(flags.status());
@@ -1777,7 +1856,13 @@ i64 dispatch(
         FixedString<256> name;
         if (auto copied = uaccess::copy_string(space, static_cast<uptr>(a[0]), name); !copied)
         {
-            return copied.code() == StatusCode::overflow ? -36 : -syscall::ErrnoMapper::errno_for(copied);
+            return copied.code() == StatusCode::overflow || copied.code() == StatusCode::name_too_long
+                       ? -22
+                       : -syscall::ErrnoMapper::errno_for(copied);
+        }
+        if (name.view().size() > 249)
+        {
+            return -22;
         }
         auto created = kernel.posix().memfd_create(name.view(), flags.value());
         return created ? static_cast<i64>(created.value()) : -syscall::ErrnoMapper::errno_for(created.status());
@@ -1873,13 +1958,19 @@ i64 dispatch(
         }
         if (credential_call)
         {
-            return linux_credentials::dispatch<Profile>(
+            const auto uid = process->credentials().uid;
+            const auto changed = linux_credentials::dispatch<Profile>(
                 *process,
                 *credential_call,
                 a,
                 [&](u64 address, std::span<const u8> bytes)
                 { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
             );
+            if (!changed && uid != process->credentials().uid)
+            {
+                process->resources().nproc_exceeded = kernel.scheduler().exceeds_nproc(*process, false);
+            }
+            return changed;
         }
         if (const auto groups = linux_credentials::groups<Profile>(
                 *process,
@@ -2946,7 +3037,7 @@ i64 dispatch(
         }
         if (flags & ~no_replace)
         {
-            return -95;
+            return -22;
         }
         hw::Syscall call{static_cast<uptr>(syscall::Number::renameat2), {}};
         for (usize i = 0; i < 4; ++i)
@@ -3088,7 +3179,8 @@ i64 dispatch(
                 kernel,
                 pid,
                 static_cast<uptr>(a[1]),
-                [&] { return shared(syscall::Number::fork); }
+                [&] { return shared(syscall::Number::fork); },
+                (flags & clone_flags::vm) != 0
             );
         }
         if ((flags & clone_flags::shared_group) != clone_flags::shared_group || (flags & ~clone_flags::supported))
@@ -3127,6 +3219,14 @@ i64 dispatch(
             return -14;
         }
         return clone_thread<Profile>(kernel, pid, frame, arguments.value(), std::forward<PrepareThread>(prepare));
+    }
+    if ((is(Operation::execve) || is(Operation::execveat)) && process->resources().nproc_exceeded)
+    {
+        if (kernel.scheduler().exceeds_nproc(*process, false))
+        {
+            return -11;
+        }
+        process->resources().nproc_exceeded = false;
     }
     if (is(Operation::execve))
     {
@@ -3443,7 +3543,7 @@ i64 dispatch(
         // Linux's raw syscall returns the unchanged break on failure. Libc
         // translates a failed request; errno encoding must not touch this value.
         const auto result = shared(syscall::Number::brk);
-        return result < 0 ? static_cast<i64>(process->resources().program_break) : result;
+        return result < 0 ? static_cast<i64>(process->resources().vm().program_break) : result;
     }
     if (is(Operation::mmap) || is(Operation::mmap2))
     {
@@ -3452,10 +3552,11 @@ i64 dispatch(
         constexpr u64 noreserve = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x400
                                   : Profile == lu::Profile::ppc                                  ? 0x40
                                                                                                  : 0x4000;
+        constexpr u64 populate = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x10000 : 0x8000;
         const bool anonymous_mapping = (a[3] & anonymous) != 0;
         const u64 mapping_type = a[3] & 3;
         if ((mapping_type != 1 && mapping_type != 2)
-            || (a[3] & ~(fixed | noreserve)) != (mapping_type | (anonymous_mapping ? anonymous : 0))
+            || (a[3] & ~(fixed | noreserve | populate)) != (mapping_type | (anonymous_mapping ? anonymous : 0))
             || (anonymous_mapping && a[5] != 0))
         {
             return -22;
@@ -3480,6 +3581,10 @@ i64 dispatch(
         }
         call.arguments[3] = (mapping_type == 1 ? OK_MAP_SHARED : OK_MAP_PRIVATE)
                             | (anonymous_mapping ? OK_MAP_ANONYMOUS : 0) | ((a[3] & fixed) ? OK_MAP_FIXED : 0);
+        if (a[3] & populate)
+        {
+            call.arguments[3] |= OK_MAP_POPULATE;
+        }
         call.arguments[5] = static_cast<uptr>(byte_offset);
         return native(call, complete);
     }
@@ -3569,7 +3674,42 @@ i64 dispatch(
         auto* thread = kernel.scheduler().current_thread();
         auto* process = kernel.scheduler().find(pid);
         const auto option = static_cast<u32>(a[0]);
-        if (!process || !thread || thread->owner != pid || (option != set_name && option != get_name))
+        if (!process || !thread || thread->owner != pid)
+        {
+            return -22;
+        }
+        if (option == 38 || option == 39)
+        {
+            const auto args = Bridge::decode_call_copying_stack(
+                frame,
+                5,
+                [&](uptr at, std::span<u8> bytes)
+                { return uaccess::copy_from_user(space, bytes.data(), at, bytes.size()); }
+            );
+            if (!args)
+            {
+                return -14;
+            }
+            const auto& words = args.value().arguments;
+            if (words[1] != (option == 38 ? 1u : 0u) || words[2] || words[3] || words[4])
+            {
+                return -22;
+            }
+            if (option == 39)
+            {
+                return thread->no_new_privs;
+            }
+            thread->no_new_privs = true;
+            return 0;
+        }
+        if (option == 40)
+        {
+            using Message = lu::UnixMessageCodec<Profile>;
+            std::array<u8, Message::word_bytes> bytes{};
+            Message::store(bytes, thread->tls.clear_tid_address);
+            return uaccess::copy_to_user(space, a[1], bytes.data(), bytes.size()) ? 0 : -14;
+        }
+        if (option != set_name && option != get_name)
         {
             return -22;
         }
@@ -3757,7 +3897,15 @@ Status complete(hw::UserFrame& frame, i64 result)
     {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_netunreach);
     }
-    if (error == 90)
+    else if (error == 89)
+    {
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_destaddrreq);
+    }
+    else if (error == 105)
+    {
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_nobufs);
+    }
+    else if (error == 90)
     {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_msgsize);
     }
@@ -3772,6 +3920,22 @@ Status complete(hw::UserFrame& frame, i64 result)
     else if (error == 111)
     {
         error = lu::tcp_errno_econnrefused[static_cast<usize>(Profile)];
+    }
+    else if (error == 104)
+    {
+        error = lu::tcp_errno_econnreset[static_cast<usize>(Profile)];
+    }
+    else if (error == 103)
+    {
+        error = lu::tcp_errno_econnaborted[static_cast<usize>(Profile)];
+    }
+    else if (error == 113)
+    {
+        error = lu::tcp_errno_ehostunreach[static_cast<usize>(Profile)];
+    }
+    else if (error == 71)
+    {
+        error = lu::tcp_errno_eproto[static_cast<usize>(Profile)];
     }
     else if (error == 106)
     {

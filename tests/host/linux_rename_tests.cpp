@@ -435,7 +435,7 @@ void rename_profile(Kernel& kernel, sched::ProcessId pid)
     {
         const auto before = call.forwarded;
         const auto copies = mock::copies;
-        CHECK(call.renameat(other.value(), "flag-source", other.value(), "flag-target", flags, true) == -95);
+        CHECK(call.renameat(other.value(), "flag-source", other.value(), "flag-target", flags, true) == -22);
         CHECK(call.forwarded == before);
         CHECK(mock::copies - copies == (P == lu::Profile::mips ? 1 : 0));
         expect_contents(kernel, "other/flag-source", "flag-src");
@@ -450,7 +450,7 @@ void rename_profile(Kernel& kernel, sched::ProcessId pid)
         CHECK(mock::copies - copies == (P == lu::Profile::mips ? 1 : 0));
     }
     const auto before = call.forwarded;
-    CHECK(call.invoke(lu::Operation::renameat2, other.value(), 0, other.value(), 0, 2) == -95);
+    CHECK(call.invoke(lu::Operation::renameat2, other.value(), 0, other.value(), 0, 2) == -22);
     CHECK(call.invoke(lu::Operation::renameat2, other.value(), 0, other.value(), 0, 8) == -22);
     CHECK(call.forwarded == before);
     if constexpr (P == lu::Profile::mips)

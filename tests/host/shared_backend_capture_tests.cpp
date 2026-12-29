@@ -1,3 +1,5 @@
+static unsigned compared;
+#define OK_CAPTURE_BLOCK() ++compared
 #define main frozen_continuation_main
 #include "native_vfs_stat_continuation_tests.cpp"
 #undef main
@@ -321,8 +323,30 @@ void replaced_code_retries()
     }
 }
 
+void frame_comparison()
+{
+    using Capture = native::BackendCapture;
+    const Capture::Frame original{};
+    auto changed = original;
+    compared = 0;
+    CHECK(Capture::same_frame(original, changed));
+    CHECK(compared == (sizeof(original.registers) + sizeof(original.fp_state)) / (8 * sizeof(uptr)));
+    const auto test = [&](auto& bank)
+    {
+        for (auto& value : bank)
+        {
+            ++value;
+            CHECK(!Capture::same_frame(original, changed));
+            --value;
+        }
+    };
+    test(changed.registers);
+    test(changed.fp_state);
+}
+
 int main()
 {
+    frame_comparison();
     shared_statx<lu::Profile::i386>();
     shared_statx<lu::Profile::x86_64>();
     shared_statx<lu::Profile::aarch64>();

@@ -178,8 +178,12 @@ sees it.
 ### Locking: off the big kernel lock
 
 GPU ioctls can sleep for milliseconds. With unlocked dispatch enabled,
-fresh module transfers and ioctls run without the big kernel lock
-(`locking.md`).
+module transfers, ioctls and the driver mmap callback run without the big
+kernel lock (`locking.md`). A continuation or a slot replaced with a module
+file can enter a handler with the lock held. The handler drops it around
+the driver call and reacquires it before updating kernel state. The file
+reference survives the call. A resumed read validates its original module
+handle and binds the retained description to dispatch.
 
 - **The route.** Fresh `ioctl`, `read`, `write`, `pread64`, `pwrite64`,
   `readv` and `writev` calls run free even beside sibling threads. The route

@@ -1,3 +1,4 @@
+#include "../single_user_tlb.hpp"
 #include "decrementer.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
@@ -27,6 +28,7 @@ struct Space
 };
 
 constinit SpaceTable<Space> spaces;
+constinit arch::detail::SingleUserTlb user_tlb;
 // Driver-backed pages (execution.hpp), keyed by their space's root: refill
 // and user copies look here when no record names the page.
 constinit DevicePageCache<device_page_cache_entries> device_pages;
@@ -58,6 +60,10 @@ const PageMapping* mapping(const Space& space, uptr address)
 
 bool admissible(const PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.reservation();
+    }
     return page.virtual_address >= user_begin && page.virtual_address < user_end
            && (page.virtual_address & (page_size - 1)) == 0 && page.physical_address >= page_size
            && page.physical_address < ram_end && (page.physical_address & (page_size - 1)) == 0
@@ -115,7 +121,7 @@ void load_page(const PageMapping& page)
     }
     // WIMGE 0, or I (write-combining) / I|G (uncached) for a driver-backed page.
     const u32 wimge = page.attribute == 0 ? 0u : page.attribute == 1 ? 0x08u : 0x0au;
-    write_tlb(next_tlb, 0x80000100, page.virtual_address | wimge, page.physical_address | permissions);
+    write_tlb(next_tlb, 0x80010100, page.virtual_address | wimge, page.physical_address | permissions);
     if (++next_tlb == 16)
     {
         next_tlb = 3;
@@ -382,8 +388,8 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::not_found("native user page has no translation");
     }
-    // Misses refill from the runtime-owned records, and native entry clears
-    // the user TLB slots, so only a new executable frame needs publishing.
+    // Refill reads the runtime-owned records. Revoke the old translations.
+    user_tlb.changed();
     if ((mapping.flags & page_execute) != 0)
     {
         publish_code(mapping.physical_address);
@@ -391,9 +397,7 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     return Status::success();
 }
 
-// Pages that appear, go or change (execution.hpp). Misses refill from the records, and
-// native entry clears the user TLB entries, so the new records are the new
-// translations.
+// Refill sees the published records on the next miss.
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
 {
     auto* stored = storage(space);
@@ -436,14 +440,13 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     );
     if (admitted)
     {
+        user_tlb.changed();
         stored->mappings = next;
     }
     return admitted;
 }
 
-// Driver-backed pages (execution.hpp): misses refill from the cache after the records, and native entry clears the user
-// TLB entries, so the cache entry is the translation. The attribute sets WIMGE: I (write-combining, Linux noncached_wc)
-// or I|G.
+// Insertion may evict a cached page belonging to another space.
 Status insert_device_page(const AddressSpace& space, const PageMapping& page)
 {
     auto* stored = storage(space);
@@ -463,6 +466,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
+    user_tlb.changed();
     static_cast<void>(device_pages.insert(stored->key, page));
     return Status::success();
 }
@@ -474,6 +478,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     {
         return usize{0};
     }
+    user_tlb.changed();
     return device_pages.clear(stored->key, address, pages, [](const auto&) {});
 }
 
@@ -488,6 +493,7 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::busy("cannot destroy an executing address space");
     }
+    user_tlb.changed();
     device_pages.clear(value->key, 0, 0, [](const auto&) {});
     const auto retired = spaces.release(*value);
     space = {};
@@ -644,7 +650,14 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     };
     const auto old_tcr = read_spr<340>();
     const auto old_dec = read_spr<22>();
-    invalidate_user_tlb();
+    if (user_tlb.select(space))
+    {
+        invalidate_user_tlb();
+    }
+    // Only slots 3..15 have TID 1. The boot mappings have TID 0.
+    const auto kernel_pid = read_spr<48>();
+    write_spr<48>(1);
+    asm volatile("isync" ::: "memory");
     // ppce500 timebase 400 MHz: 10 ms quantum.
     const u64 user_deadline = arch::ppc::arm_decrementer(4000000);
     write_spr<340>(0x04000000); // TCR.DIE; no automatic reload.
@@ -669,7 +682,8 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_spr<340>(old_tcr);
     write_spr<336>(0x08000000);
     write_spr<22>(old_dec);
-    invalidate_user_tlb();
+    write_spr<48>(kernel_pid);
+    asm volatile("isync" ::: "memory");
     write_spr<272>(sprgs[0]);
     write_spr<273>(sprgs[1]);
     write_spr<274>(sprgs[2]);

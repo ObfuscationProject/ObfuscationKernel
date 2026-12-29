@@ -1,7 +1,11 @@
 // Model of the per-CPU user TLB tags (src/arch/tlb_tags.hpp): tag selection,
 // reuse and rollover, and the generation protocol against a simulated tagged
 // TLB. This checks the bookkeeping only; no hardware TLB is involved.
+static unsigned probes;
+#define OK_TLB_PROBE() ++probes
+#include "../../src/arch/single_user_tlb.hpp"
 #include "../../src/arch/tlb_tags.hpp"
+#undef OK_TLB_PROBE
 
 #include <array>
 #include <cassert>
@@ -24,6 +28,35 @@ namespace
 constexpr bool same(TlbSelection selection, u32 tag, bool invalidate)
 {
     return selection.tag == tag && selection.invalidate == invalidate;
+}
+
+void check_repeats()
+{
+    TlbTagCache<32> cache;
+    cache.configure(8);
+    for (unsigned id = 1; id <= 32; ++id)
+    {
+        assert(same(cache.select({id, 0}), id, true));
+    }
+    probes = 0;
+    assert(same(cache.select({32, 0}), 32, false));
+    assert(same(cache.select({32, 1}), 32, true));
+    assert(probes == 2);
+
+    ok::arch::detail::SingleUserTlb single;
+    ok::arch::execution::AddressSpace a{4096, 0, 1}, b{8192, 1, 1};
+    assert(single.select(a));
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        assert(!single.select(a));
+    }
+    assert(single.select(b) && single.select(a));
+    ++a.generation;
+    assert(single.select(a));
+    single.changed();
+    assert(single.select(a) && !single.select(a));
+    single.changed();
+    assert(single.select(a));
 }
 
 void check_configuration()
@@ -510,6 +543,7 @@ void check_random(u32 bits, u64 seed)
 
 int main()
 {
+    check_repeats();
     check_configuration();
     check_selection();
     check_report();

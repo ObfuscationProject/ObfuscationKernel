@@ -27,8 +27,15 @@ enum class Point : unsigned
     count
 };
 void return_point(Point);
+
+struct
+{
+    unsigned tty{}, udp{}, display{}, storage{}, clock{};
+} services;
 } // namespace
 
+#define OK_GPR_ENTRY 1
+#define OK_SERVICE_POINT(name) ++::services.name
 #define OK_RETURN_POINT(point) ::return_point(::Point::point)
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
@@ -41,6 +48,37 @@ void return_point(Point);
 #include "ok/fs/procfs.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
 #undef OK_RETURN_POINT
+#undef OK_SERVICE_POINT
+
+namespace ok::arch::execution
+{
+usize loads{}, spills{};
+bool live{};
+
+void ok_spill_user_fp(UserFrame*)
+{
+    CHECK(live);
+    live = false;
+    ++spills;
+}
+
+Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view, u32* resident)
+{
+    CHECK(live == bool(resident && *resident));
+    loads += !live;
+    live = true;
+    auto trap = enter_owned(space, frame, view);
+    if (!resident || !trap || trap.value().kind != TrapKind::syscall)
+    {
+        ok_spill_user_fp(&frame);
+    }
+    if (resident)
+    {
+        *resident = live;
+    }
+    return trap;
+}
+} // namespace ok::arch::execution
 
 namespace
 {
@@ -48,6 +86,7 @@ Kernel kernel;
 constexpr u64 quantum = 250'000;
 u64 cost = quantum;
 usize calls{};
+usize captures{};
 u64 number{228}; // x86_64 clock_gettime
 void (*post)(){};
 
@@ -90,6 +129,7 @@ void pass(bool direct = true)
     CHECK(smp::kernel_lock.owned_by_current_cpu());
     smp::bkl_unlock();
     CHECK(native::runtime_status() && !native::any_step_active() && !native::entry_stacks.active_on(0));
+    CHECK(!hw::live && hw::loads == hw::spills);
     CHECK(!kernel.scheduler().cpu_slot(0).occupied());
 }
 
@@ -137,7 +177,9 @@ void costs(bool direct)
     mock::entry_trap = {hw::TrapKind::syscall, 256};
     const auto outputs = mock::outputs;
     const auto queued = t.queue_sequence;
+    const auto fast_clocks = services.clock;
     measure("clock", 8, direct);
+    CHECK(services.clock == fast_clocks + 8);
     CHECK(t.queue_sequence == queued + (direct ? 1 : 8) && t.queued_cpu == 0);
     CHECK(t.fair_lag_ns == (direct ? 8 : 1) * static_cast<i64>(quantum));
     u64 result[2]{};
@@ -155,6 +197,67 @@ void costs(bool direct)
     CHECK(t.syscall_pending && t.wait_registration.active() && t.state == sched::ProcessState::blocked);
     release(kernel, pid);
     number = 228;
+}
+
+void identities(bool direct)
+{
+    auto& scheduler = kernel.scheduler();
+    for (const auto personality : {sched::UserPersonality::linux, sched::UserPersonality::native})
+    {
+        const auto pid = create(kernel);
+        auto& owner = *scheduler.find(pid);
+        auto& t = owner.leader();
+        owner.resources().personality = personality;
+        mock::entry_trap = {hw::TrapKind::syscall, 256};
+        for (const auto call : {39u, 186u})
+        {
+            calls = captures = 0;
+            number = call;
+            const auto before = native::entry_stacks.accounting().activations;
+            const auto entries = native::entry_total();
+            const auto total = smp::free_cpus[0].free_syscalls.load();
+            const auto time = t.user_ns;
+            const auto fp = t.native_frame.fp_state;
+            const auto loads = hw::loads;
+            measure(call == 39 ? "getpid" : "gettid", 8, direct);
+            CHECK(captures == (direct ? 1u : 8u));
+            CHECK(hw::loads - loads == (direct ? 2u : 8u));
+            CHECK(native::entry_stacks.accounting().activations == before + captures);
+            CHECK(native::entry_total() == entries + 8 && smp::free_cpus[0].free_syscalls.load() == total + 8);
+            CHECK(t.user_ns == time + 8 * quantum && t.native_frame.fp_state == fp);
+            CHECK(
+                !t.syscall_pending
+                && t.native_frame.registers[personality == sched::UserPersonality::linux ? 14 : 0]
+                       == (call == 39 ? pid : t.tid)
+            );
+        }
+        if (direct)
+        {
+            calls = captures = 0;
+            number = 39;
+            const auto loads = hw::loads;
+            post = []
+            {
+                if (calls == 2)
+                {
+                    mock::entry_trap = {hw::TrapKind::timer};
+                }
+            };
+            pass();
+            CHECK(calls == 2 && captures == 1 && hw::loads == loads + 2);
+            mock::entry_trap = {hw::TrapKind::syscall, 256};
+            // The last trap alone reaches the observers, even when it blocks.
+            calls = captures = 0;
+            number = 39;
+            post = [] { number = 35; };
+            pass();
+            post = nullptr;
+            CHECK(calls == 2 && captures == 1 && t.syscall_pending && t.wait_registration.active());
+        }
+        release(kernel, pid);
+    }
+    number = 228;
+    calls = 0;
 }
 
 void bounds()
@@ -407,6 +510,66 @@ void acquire_display()
     smp::bkl_unlock();
 }
 
+void service_turn()
+{
+    auto& s = kernel.scheduler();
+    pass();
+    services = {};
+    pass();
+    CHECK(!services.tty && !services.udp && !services.display && !services.storage);
+    {
+        const sched::TtyLock::Guard guard(s.tty_lock());
+        CHECK(s.terminal_storage(0).owe(12345, tty::TerminalSignal::winch, true));
+        CHECK(sched::terminal_outbox_pending.load());
+    }
+    {
+        const net::ServiceScope net{net::ServiceScope::Access::update};
+        auto socket = kernel.native_udp().open();
+        CHECK(socket && kernel.native_udp().close(socket.value()));
+        CHECK(kernel.native_udp().changes_pending());
+    }
+    pass();
+    CHECK(services.tty == 1 && services.udp == 1 && !services.display && !services.storage);
+    CHECK(!sched::terminal_outbox_pending.load());
+    pass();
+    CHECK(services.tty == 1 && services.udp == 1 && !services.display && !services.storage);
+}
+
+void seat_post()
+{
+    struct Input final : display::InputDevice
+    {
+        u32 capabilities() const override
+        {
+            return 0;
+        }
+
+        usize poll(std::span<display::InputSample>) override
+        {
+            return 0;
+        }
+    } input;
+
+    interrupt::InputArm::Lock lock;
+    const auto noop = +[](interrupt::InputIrq&) {};
+    interrupt::InputIrq irq(input, [](interrupt::InputIrq&) { return interrupt::InputCount{1, 0}; });
+    smp::bkl_lock();
+    CHECK(interrupt::bind_input_irq(irq, 8, interrupt::IrqTrigger::edge, {lock, *noop, *noop}));
+    for (bool active : {false, true})
+    {
+        interrupt::seat_inputs[0] = active ? &input : nullptr;
+        ok_interrupt_top_half(8);
+        // Isolate the bottom half's post from the earlier IRQ notification.
+        smp::return_work[0].begin();
+        CHECK(interrupt::drain_platform_irqs() == 1);
+        CHECK(smp::return_work[0].pending() == active);
+        CHECK(interrupt::seat_work_pending.exchange(0) == unsigned(active));
+    }
+    interrupt::seat_inputs[0] = nullptr;
+    CHECK(interrupt::unbind_input_irq(irq));
+    smp::bkl_unlock();
+}
+
 void display_turn()
 {
     const auto pid = create(kernel);
@@ -423,7 +586,7 @@ void display_turn()
     CHECK(calls == 2 && display::seat().holds(pid));
     post = nullptr;
     pass();
-    CHECK(calls == 3 && native::display_service_due());
+    CHECK(calls == 3 && native::display_service_due() && services.display);
     CHECK(kernel.scheduler().block_process(pid));
     pass();
     CHECK(kernel.scheduler().cpu_idle(0) && !smp::return_work[0].pending());
@@ -442,13 +605,24 @@ void display_turn()
 unsigned target{}, seen{}, cases{};
 std::function<void()> publish;
 
+unsigned point_index(Point point)
+{
+    const auto index = static_cast<unsigned>(point);
+    if (number == 39 && point >= Point::account)
+    {
+        return index - static_cast<unsigned>(Point::account) + 2;
+    }
+    return index;
+}
+
 void return_point(Point point)
 {
+    captures += point == Point::capture;
     if (!publish || calls != 1)
     {
         return;
     }
-    CHECK(static_cast<unsigned>(point) == seen);
+    CHECK(point_index(point) == seen);
     CHECK(smp::return_work[0].pending() == (seen > target));
     if (seen++ == target)
     {
@@ -465,7 +639,7 @@ void late(std::function<void()> producer)
     publish = {};
     const bool admitted = target != static_cast<unsigned>(Point::checking);
     CHECK(calls == (admitted ? 2u : 1u));
-    CHECK(seen == (admitted ? static_cast<unsigned>(Point::count) : 1u));
+    CHECK(seen == (admitted ? point_index(Point::count) : 1u));
     ++cases;
 }
 
@@ -638,6 +812,44 @@ void service_posts()
         CHECK(interrupt::take_event(source));
     }
     late([] { ok_interrupt_tick(); });
+    late(
+        []
+        {
+            native::disk::post_drain();
+            CHECK(native::mapped_files_pending());
+            native::disk::pending.store(false);
+        }
+    );
+    late(
+        []
+        {
+            const native::SignalHold hold;
+            auto& timers = native::process_timers[0];
+            CHECK(!timers.real_owed);
+            timers.real_owed = true;
+            native::schedule_timers(timers);
+            CHECK(native::private_timer_review_pending());
+            timers.real_owed = false;
+            native::schedule_timers(timers);
+        }
+    );
+    late(
+        []
+        {
+            auto& scheduler = kernel.scheduler();
+            native::file_io::Request request{};
+            request.ticket = {1, 1, 1};
+            request.sync.mount = &request;
+            request.sync.ready = [](void*, u64, u64) { return false; };
+            native::file_io::watch(scheduler, request);
+            CHECK(native::file_io::poll_pending.load());
+            const auto before = services.storage;
+            native::file_io::poll_storage(scheduler);
+            native::file_io::unwatch(request);
+            native::file_io::poll_storage(scheduler);
+            CHECK(!native::file_io::poll_pending.load() && services.storage == before + 1);
+        }
+    );
     late([] { const net::ServiceScope update{net::ServiceScope::Access::update}; });
     late(
         []
@@ -698,7 +910,8 @@ void service_posts()
 void late_posts()
 {
     auto& s = kernel.scheduler();
-    for (target = 0; target < static_cast<unsigned>(Point::count); ++target)
+    cases = 0;
+    for (target = 0; target < point_index(Point::count); ++target)
     {
         auto pid = create(kernel);
         queue_posts();
@@ -860,13 +1073,19 @@ int main(int argc, char** argv)
     const auto violations = smp::lock_violation_count(0);
     signals();
     costs(direct);
+    identities(direct);
     if (direct)
     {
         bounds();
         interrupt_return();
         proc_snapshot();
+        service_turn();
+        seat_post();
         display_turn();
         uptime();
+        late_posts();
+        number = 39;
+        interrupt_return();
         late_posts();
     }
     CHECK(smp::lock_violation_count(0) == violations);

@@ -1724,6 +1724,7 @@ struct ModuleCallAccess
     struct Selection
     {
         SyscallOrigins::ModuleCallBinding binding{};
+        bool timed_socket{};
     };
 
     static bool find(
@@ -1740,6 +1741,7 @@ struct ModuleCallAccess
             return false;
         }
         out.binding = *bound;
+        out.timed_socket = thread.batch_socket_deadline != 0;
         return true;
     }
 
@@ -1748,9 +1750,9 @@ struct ModuleCallAccess
         return false;
     }
 
-    static bool restartable(const Selection&)
+    static bool restartable(const Selection& selection)
     {
-        return true;
+        return !selection.timed_socket;
     }
 
     static i64 interrupted_result(const Selection&)
@@ -1911,7 +1913,7 @@ bool private_fork_stop(
             continue;
         }
         // Leave both queues intact. Normal delivery must run earlier handlers first.
-        const sched::AddressSpaceGate::Hold hold(process.resources().mm);
+        const sched::AddressSpaceGate::Hold hold(process.resources().vm().mm);
         const auto origin = syscall_origins.identity(process, thread);
         if (origin.capture && jobctl_publish_restart(process, thread, origin, SyscallOrigins::ForkBinding{}))
         {

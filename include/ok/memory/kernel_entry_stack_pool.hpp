@@ -9,6 +9,7 @@
 
 #include <array>
 #include <span>
+#include <utility>
 
 namespace ok::arch::execution
 {
@@ -124,6 +125,7 @@ public:
 
     Result<KernelEntryStackHandle> reserve(KernelEntryStackOwner owner)
     {
+        bool clean = false;
         auto reserved = [&]() -> Result<KernelEntryStackHandle>
         {
             const Guard guard(lock_);
@@ -158,7 +160,8 @@ public:
                 uptr base{};
                 if (provider_)
                 {
-                    const auto run = acquire_(provider_, run_pages());
+                    clean = spare_ != 0;
+                    const auto run = clean ? Result<uptr>{std::exchange(spare_, 0)} : acquire_(provider_, run_pages());
                     if (!run)
                     {
                         return run.status();
@@ -234,9 +237,9 @@ public:
             if (provider_)
             {
                 auto base = records_[slot].lower - canary_bytes;
-                for (auto& byte : std::span{reinterpret_cast<std::byte*>(base), slot_stride})
+                if (!clean)
                 {
-                    byte = {};
+                    scrub(base + canary_bytes, usable_bytes);
                 }
                 if (prepare_)
                 {
@@ -268,7 +271,8 @@ public:
         {
             return Status::busy("entry stack lease is active on another CPU");
         }
-        if (auto status = check_canaries(handle.slot); !status)
+        const bool handoff = !record.epoch || record.cpu != cpu;
+        if (auto status = handoff ? check_canaries(handle.slot) : check_edges(record, handle.slot); !status)
         {
             return quarantine(record, status);
         }
@@ -318,11 +322,29 @@ public:
         // Revoke every copied view even when a damaged canary prevents reuse.
         record.state = State::reserved;
         active_slot_[cpu] = capacity;
-        if (auto status = check_canaries(handle.slot); !status)
+        if (auto status = check_edges(record, handle.slot); !status)
         {
             return quarantine(record, status);
         }
         return Status::success();
+    }
+
+    // Only the pinned owner may repeat. Failure goes through normal deactivation.
+    [[nodiscard]] bool can_repeat(
+        KernelEntryStackHandle handle,
+        KernelEntryStackOwner owner,
+        u16 cpu,
+        const arch::execution::KernelEntryStackView& view
+    ) const
+    {
+        if (handle.pool != this || cpu >= smp::max_cpus || handle.slot >= capacity || active_slot_[cpu] != handle.slot
+            || !view.valid())
+        {
+            return false;
+        }
+        const auto& record = records_[handle.slot];
+        return view.record_ == &record && record.generation == handle.generation && record.cpu == cpu
+               && record.pid == owner.pid && record.tid == owner.tid && check_edges(record, handle.slot).ok();
     }
 
     Status release(KernelEntryStackHandle handle, KernelEntryStackOwner owner)
@@ -351,16 +373,25 @@ public:
                 rows_.set(handle.slot, 0);
             }
         }
-        auto* base = reinterpret_cast<std::byte*>(records_[handle.slot].lower - canary_bytes);
-        auto bytes = std::span{base, provider_ ? run_pages() * page_size : slot_stride};
-        for (auto& byte : bytes)
-        {
-            byte = std::byte{};
-        }
+        const auto base = records_[handle.slot].lower - canary_bytes;
+        scrub(base, provider_ ? run_pages() * page_size : slot_stride);
         const Guard guard(lock_);
         if (provider_)
         {
-            if (auto status = release_(provider_, reinterpret_cast<uptr>(base), run_pages()); !status)
+            // Keep one scrubbed run while there are other live leases.
+            if (leased_ == 1 && spare_)
+            {
+                if (auto status = release_(provider_, spare_, run_pages()); !status)
+                {
+                    return quarantine(records_[handle.slot], status);
+                }
+                spare_ = 0;
+            }
+            if (leased_ > 1 && !spare_)
+            {
+                spare_ = base;
+            }
+            else if (auto status = release_(provider_, base, run_pages()); !status)
             {
                 return quarantine(records_[handle.slot], status);
             }
@@ -478,7 +509,7 @@ public:
             .active_slots = active,
             .quarantined_slots = quarantined_,
             .peak_slots = peak_,
-            .backing_bytes = provider_      ? (registry_pages_ + leased_ * run_pages()) * page_size
+            .backing_bytes = provider_      ? (registry_pages_ + (leased_ + (spare_ != 0)) * run_pages()) * page_size
                              : initialized_ ? arena_bytes
                                             : 0,
             .leased_usable_bytes = leased_ * usable_bytes,
@@ -571,15 +602,31 @@ private:
 
     [[nodiscard]] Status check_canaries(usize slot) const
     {
-        const auto* bytes = reinterpret_cast<std::byte*>(records_[slot].lower - canary_bytes);
-        const u64 generation = records_[slot].generation;
-        for (usize i = 0; i < canary_bytes; i += sizeof(u64))
+        return check_lanes<canary_bytes>(records_[slot], slot);
+    }
+
+    static Status check_edges(const Record& record, usize slot)
+    {
+#ifdef OK_ENABLE_TEST_POINTS
+        return check_lanes<canary_bytes>(record, slot);
+#else
+        // Contiguous growth crosses the inner edges first. Handoff checks gaps.
+        return check_lanes<32>(record, slot);
+#endif
+    }
+
+    template <usize Bytes>
+    static Status check_lanes(const Record& record, usize slot)
+    {
+        const auto* low = reinterpret_cast<const std::byte*>(record.lower - Bytes);
+        const auto* high = reinterpret_cast<const std::byte*>(record.top);
+        for (usize i = 0; i < Bytes; i += sizeof(u64))
         {
-            const auto expected = canary(slot, generation, i);
             u64 prefix, suffix;
-            __builtin_memcpy(&prefix, bytes + i, sizeof(prefix));
-            __builtin_memcpy(&suffix, bytes + canary_bytes + usable_bytes + i, sizeof(suffix));
-            if (prefix != expected || suffix != expected)
+            __builtin_memcpy(&prefix, low + i, sizeof(prefix));
+            __builtin_memcpy(&suffix, high + i, sizeof(suffix));
+            if (prefix != canary(slot, record.generation, canary_bytes - Bytes + i)
+                || suffix != canary(slot, record.generation, i))
             {
                 return Status::fault("entry stack canary corruption detected");
             }
@@ -648,6 +695,19 @@ private:
         }
     } records_{};
 
+    static void scrub(uptr base, usize bytes)
+    {
+        using Word [[gnu::may_alias]] = uptr;
+        auto* words = reinterpret_cast<volatile Word*>(base);
+        for (usize i = 0; i < bytes / sizeof(Word); i += 8)
+        {
+            for (usize j = 0; j < 8; ++j)
+            {
+                words[i + j] = 0;
+            }
+        }
+    }
+
     usize run_pages() const
     {
         return slot_stride / page_size + rows_.pages();
@@ -659,6 +719,7 @@ private:
     }
 
     Rows rows_{}, indexes_{};
+    uptr spare_{};
     void* provider_{};
     Result<uptr> (*acquire_)(void*, usize){};
     Status (*release_)(void*, uptr, usize){};

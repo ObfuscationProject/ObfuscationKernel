@@ -1162,6 +1162,25 @@ public:
         return ram ? ram->backing_ : user::native::SharedFileHandle{};
     }
 
+    // The loader only keeps spans inside the linked, immutable boot archive.
+    [[nodiscard]] std::span<const std::byte> archive_bytes(Node* node, std::span<const std::byte> archive)
+    {
+        const auto* ram = ram_node(node);
+        if (!ram || archive.empty())
+        {
+            return {};
+        }
+        const smp::ScopedSpinLock guard(ram->lock_);
+        const auto bytes = ram->readonly_data_;
+        const uptr offset = reinterpret_cast<uptr>(bytes.data()) - reinterpret_cast<uptr>(archive.data());
+        if (!ram->readonly_ || ram->metadata_.type != NodeType::regular || offset > archive.size()
+            || bytes.size() > archive.size() - offset)
+        {
+            return {};
+        }
+        return bytes;
+    }
+
     Status allocate_ram(Node* node, usize end, bool keep)
     {
         auto* ram = ram_node(node);
@@ -1270,7 +1289,12 @@ public:
     Result<FileBuffer> read_file(std::string_view path);
     Result<DirectoryListing> list(std::string_view path);
     Result<Metadata> stat(std::string_view path);
-    Result<Metadata> stat_at(const ResolveContext& context, std::string_view path, FinalComponent policy);
+    Result<Metadata> stat_at(
+        const ResolveContext& context,
+        std::string_view path,
+        FinalComponent policy,
+        usize* mount_id = nullptr
+    );
     // Caller retains node identity through this checked snapshot.
     Result<Metadata> query_metadata(Node& node) const;
     [[nodiscard]] Node* lookup(std::string_view path, usize* mount_id = nullptr);
@@ -1477,7 +1501,12 @@ private:
     void add_socket_reference(PathHandle handle);
     [[nodiscard]] Status release_socket_reference(PathHandle handle);
     [[nodiscard]] Status retire_ram_tree(RamNode& root);
-    Result<Metadata> stat_unlocked(const ResolveContext& context, std::string_view path, FinalComponent policy);
+    Result<Metadata> stat_unlocked(
+        const ResolveContext& context,
+        std::string_view path,
+        FinalComponent policy,
+        usize* mount_id = nullptr
+    );
     void complete_metadata(const Node& node, Metadata& metadata) const;
     [[nodiscard]] Status validate_mount_id(usize mount_id) const;
     [[nodiscard]] PathHandle root_handle() const;

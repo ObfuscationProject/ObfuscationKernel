@@ -209,7 +209,8 @@ void count_entry(std::atomic<uptr> EntryCpu::* counter);
 struct ProcessCost
 {
     void (*after_snapshot)(sched::ProcessResources&){};
-    usize owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{}, protected_pages{};
+    usize fork_batches{}, owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{},
+        protected_pages{};
 };
 
 inline thread_local ProcessCost process_cost;
@@ -572,6 +573,16 @@ extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
 extern std::atomic<bool> steps_closed;
 bool any_step_active();
 bool run_step(Kernel& kernel, bool direct);
+bool repeat_identity(
+    Kernel& kernel,
+    const sched::CpuSlot& slot,
+    hw::UserFrame& frame,
+    const hw::Trap& trap,
+    const hw::KernelEntryStackView& view,
+    memory::KernelEntryStackHandle lease,
+    u64 pid,
+    u64 tid
+);
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
@@ -1535,6 +1546,7 @@ Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners = true);
 Status retry_quarantined_retirement();
 void release(hw::AddressSpace& space, Pages& pages);
 // Teardown of an exiting process's memory: release() plus its seat0 retirement.
+void release_vfork(sched::ProcessControlBlock& process);
 void release_process_memory(sched::ProcessControlBlock& process);
 Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false, std::span<std::byte>* unpublished = nullptr);
 
@@ -1546,6 +1558,16 @@ struct ImageFrames
 
 Result<hw::AddressSpace> create_page_space(const Pages& pages, ImageFrames* range = nullptr);
 bool shared_pool_page(const Pages& pages, const hw::PageMapping& page);
+
+inline constinit std::span<const std::byte> linked_archive{};
+Status reserve_pages(
+    Pages& pages,
+    uptr address,
+    usize count,
+    u8 mode,
+    std::span<const std::byte> image = {},
+    usize start = 0
+);
 
 Status store(Pages& pages, uptr address, const void* data, usize count);
 
@@ -1560,7 +1582,8 @@ Result<uptr> native_mmap(
     fs::Node* source = nullptr,
     usize file_size = 0,
     SharedFileHandle shared_file = {},
-    bool writable = true
+    bool writable = true,
+    std::span<const std::byte> archive = {}
 );
 
 Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size);
@@ -1909,6 +1932,7 @@ i64 resume_native_udp_receive(
     memory::ObjectHandle object,
     bool& complete
 );
+Status service_udp_receives(Kernel& kernel);
 Status scan_native_udp_receives(Kernel& kernel);
 Status notify_udp_receives(Kernel& kernel);
 
@@ -2697,6 +2721,12 @@ bool linux_udp_frame(
     const sched::ThreadControlBlock& thread
 );
 
+i64 dispatch_batch(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+);
 Status dispatch_linux_udp(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
 
 class TcpImmediateRuntime final
@@ -3469,6 +3499,8 @@ private:
         type,
         error,
         reuse_address,
+        reuse_port,
+        packet_info,
         keep_alive,
         send_buffer,
         receive_buffer,
@@ -3493,13 +3525,19 @@ private:
 
     static constexpr u32 sol_ip = 0, sol_ipv6 = 41;
 
+    template <lu::Profile Selected = lu::configured_native_profile()>
     static OptionName option_name(const Request& request, u32 protocol, net::Family family)
     {
+        constexpr usize profile = static_cast<usize>(Selected);
         const u32 level = static_cast<u32>(request.arguments[1]), option = static_cast<u32>(request.arguments[2]);
         const auto value = [&](const std::array<u32, static_cast<usize>(lu::Profile::count)>& linux_values, u32 native)
         { return request.linux ? linux_values[profile] : native; };
         if (level == value(lu::tcp_sol_socket, OK_SOL_SOCKET))
         {
+            if (request.linux && option == (lu::tcp_sol_socket[profile] == 65535 ? 0x200u : 15u))
+            {
+                return {OptionLevel::known, SocketOption::reuse_port};
+            }
             const std::array<std::pair<u32, SocketOption>, 9> names{
                 {{value(lu::tcp_so_type, OK_SO_TYPE), SocketOption::type},
                  {value(lu::tcp_so_error, OK_SO_ERROR), SocketOption::error},
@@ -3531,6 +3569,11 @@ private:
             }
             return {OptionLevel::known, SocketOption::none};
         }
+        if (request.linux && level == sol_ip && protocol == OK_IPPROTO_UDP && option == 8
+            && family == net::Family::ipv4)
+        {
+            return {OptionLevel::known, SocketOption::packet_info};
+        }
         if (level == protocol)
         {
             return {
@@ -3547,6 +3590,18 @@ private:
         return {};
     }
 
+#ifdef OK_SYSCALL_ORIGIN_MODEL
+public:
+    template <lu::Profile Selected>
+    static bool supports(u32 protocol, u32 level, u32 option)
+    {
+        return option_name<Selected>({.linux = true, .arguments = {0, level, option}}, protocol, net::Family::ipv4)
+                   .option
+               != SocketOption::none;
+    }
+
+private:
+#endif
     static u32 enoprotoopt(const Request& request)
     {
         return tcp_error(request, lu::tcp_errno_enoprotoopt, OK_ENOPROTOOPT);
@@ -3694,6 +3749,10 @@ private:
                     using Udp = std::remove_cvref_t<decltype(kernel.native_udp())>;
                     switch (option)
                     {
+                        case SocketOption::packet_info:
+                            return u32{stored.value().packet_info};
+                        case SocketOption::reuse_port:
+                            return u32{stored.value().reuse_port};
                         case SocketOption::broadcast:
                             return u32{stored.value().broadcast};
                         case SocketOption::reuse_address:
@@ -3844,7 +3903,8 @@ private:
             }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             const bool socket_level = level == (request.linux ? lu::tcp_sol_socket[profile] : OK_SOL_SOCKET);
-            if (!socket_level && level != (request.linux ? lu::tcp_sol_udp : OK_IPPROTO_UDP))
+            if (!socket_level && name.option != SocketOption::packet_info
+                && level != (request.linux ? lu::tcp_sol_udp : OK_IPPROTO_UDP))
             {
                 semantic = enoprotoopt(request);
                 return Status::fault();
@@ -3923,13 +3983,19 @@ private:
             {
                 value = std::bit_cast<i32>(raw);
             }
-            if (!socket_level)
+            if (!socket_level && name.option != SocketOption::packet_info)
             {
                 semantic = enoprotoopt(request);
                 return Status::fault();
             }
             switch (name.option)
             {
+                case SocketOption::packet_info:
+                    stored.packet_info = value != 0;
+                    break;
+                case SocketOption::reuse_port:
+                    stored.reuse_port = value != 0;
+                    break;
                 case SocketOption::broadcast:
                     stored.broadcast = value != 0;
                     break;
@@ -4073,6 +4139,73 @@ private:
         return {};
     }
 
+public:
+    struct TransferProgress
+    {
+        bool send{};
+        usize done{}, skipped{};
+        bool wait_all{}, prior_message{};
+    };
+
+    // False ends the current message. Only consume errors the caller will see.
+    static Result<bool> transfer_ready(
+        net::NativeTcpStreamService& service,
+        net::TcpStreamHandle handle,
+        const net::tcp::Snapshot& t,
+        const Request& request,
+        TransferProgress io,
+        u32& semantic
+    )
+    {
+        if (t.error_pending && (io.send || t.receive_buffered <= io.skipped))
+        {
+            if (io.done)
+            {
+                return false;
+            }
+            if (io.prior_message)
+            {
+                return Status::would_block("TCP batch returns its completed prefix");
+            }
+            auto failure = service.take_error(handle);
+            if (!failure)
+            {
+                return failure.status();
+            }
+            semantic = tcp_failure_errno(request, failure.value());
+            return Status::fault();
+        }
+        using State = net::tcp::State;
+        if (t.state == State::syn_sent || t.state == State::syn_received)
+        {
+            return Status::would_block("TCP handshake pending");
+        }
+        if (io.send)
+        {
+            if (t.write_shutdown || (t.state != State::established && t.state != State::close_wait))
+            {
+                semantic = tcp_error(request, lu::tcp_errno_epipe, 32);
+                return Status::fault();
+            }
+            const auto room = net::NativeTcpStreamService::Table::send_bytes - t.send_buffered;
+            if (!room)
+            {
+                return Status::would_block("TCP send buffer full");
+            }
+        }
+        else if (t.receive_buffered <= io.skipped)
+        {
+            if (t.eof || t.state == State::closed || t.state == State::time_wait || (io.done && !io.wait_all)
+                || (io.skipped && !t.receive_window))
+            {
+                return false;
+            }
+            return Status::would_block("TCP receive needs more bytes");
+        }
+        return true;
+    }
+
+private:
     Result<lu::Return> transfer(Kernel& kernel, Access& access, TcpOriginalDescription& original, TcpTransfer& io)
     {
         const auto& request = io.request;
@@ -4136,24 +4269,15 @@ private:
                     io.peek_head = t.receive_consumed;
                 }
                 const usize skipped = io.peek ? io.done : 0;
-                if (t.error_pending && (io.send || t.receive_buffered <= skipped))
+                const auto ready =
+                    transfer_ready(service, handle, t, request, {io.send, io.done, skipped, io.wait_all}, semantic);
+                if (!ready)
                 {
-                    if (io.done)
-                    {
-                        break;
-                    }
-                    auto failure = service.take_error(handle);
-                    if (!failure)
-                    {
-                        return failure.status();
-                    }
-                    semantic = tcp_failure_errno(request, failure.value());
-                    return Status::fault();
+                    return ready.status();
                 }
-                using State = net::tcp::State;
-                if (t.state == State::syn_sent || t.state == State::syn_received)
+                if (!ready.value())
                 {
-                    return Status::would_block("TCP handshake pending");
+                    break;
                 }
                 const auto remaining = vector.length - io.offset;
                 const auto address = vector.base + io.offset;
@@ -4164,16 +4288,6 @@ private:
                 usize moved{};
                 if (io.send)
                 {
-                    if (t.write_shutdown || (t.state != State::established && t.state != State::close_wait))
-                    {
-                        semantic = tcp_error(request, lu::tcp_errno_epipe, 32);
-                        return Status::fault();
-                    }
-                    const auto room = net::NativeTcpStreamService::Table::send_bytes - t.send_buffered;
-                    if (!room)
-                    {
-                        return Status::would_block("TCP send buffer full");
-                    }
                     const auto queued = service.endpoints().transfer<true>(
                         endpoint,
                         remaining,
@@ -4196,15 +4310,6 @@ private:
                 }
                 else
                 {
-                    if (t.receive_buffered <= skipped)
-                    {
-                        if (t.eof || t.state == State::closed || t.state == State::time_wait
-                            || (io.done && !io.wait_all) || (skipped && !t.receive_window))
-                        {
-                            break;
-                        }
-                        return Status::would_block("TCP receive needs more bytes");
-                    }
                     const auto copied = service.endpoints().transfer<false>(
                         endpoint,
                         remaining,
@@ -4466,6 +4571,11 @@ private:
             if (auto status = kernel.activate_native_tcp(); !status)
             {
                 return translated(access, status);
+            }
+            if (request.linux && domain == 10
+                && (!kernel.network_interface().configured() || !kernel.network_interface().config().ipv6))
+            {
+                return lu::Return{0, error(request, lu::UdpErrno::e_afnosupport, 97)};
             }
             if (!access.live())
             {
@@ -4813,6 +4923,8 @@ private:
                                 }
                                 return tcp_failure_errno(request, taken.value());
                             }
+                            case SocketOption::reuse_port:
+                                return u32{current.options.reuse_port};
                             case SocketOption::reuse_address:
                                 return u32{current.options.reuse_address};
                             case SocketOption::keep_alive:
@@ -4832,6 +4944,7 @@ private:
                             case SocketOption::domain:
                                 return current.family == net::Family::ipv6 ? OK_AF_INET6 : OK_AF_INET;
                             case SocketOption::none:
+                            case SocketOption::packet_info:
                             case SocketOption::broadcast:
                             case SocketOption::bind_device:
                                 break;
@@ -4906,6 +5019,9 @@ private:
                 auto options = stream.value().options;
                 switch (name.option)
                 {
+                    case SocketOption::reuse_port:
+                        options.reuse_port = value != 0;
+                        break;
                     case SocketOption::reuse_address:
                         options.reuse_address = value != 0;
                         break;

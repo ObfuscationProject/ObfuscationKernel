@@ -1162,8 +1162,8 @@ bool private_signal_restorer(const sched::ProcessControlBlock& process, u64& add
     // Validate the complete code extent and its retained ownership. User VM
     // mutation cannot replace/unmap/protect this reserved page in the fixture.
     const hw::PageMapping* mapping = nullptr;
-    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources&>(process.resources()).mm);
-    for (const auto& page : process.resources().native_pages)
+    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources&>(process.resources()).vm().mm);
+    for (const auto& page : process.resources().vm().native_pages)
     {
         if (page.virtual_address == private_signal_code_address)
         {

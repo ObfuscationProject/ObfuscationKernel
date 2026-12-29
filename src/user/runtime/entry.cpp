@@ -1113,7 +1113,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             source,
             file_size,
             {},
-            pinned && pinned->get()->writable
+            pinned && pinned->get()->writable,
+            source ? kernel.vfs().archive_bytes(source, linked_archive) : std::span<const std::byte>{}
         );
         return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
     }
@@ -2561,19 +2562,10 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         started = false;
         return false;
     }
+    if (auto status = service_udp_receives(kernel); !status)
     {
-        // The socket waits are network service state (net/service_gate.hpp).
-        const net::ServiceScope net;
-        if (auto status = scan_native_udp_receives(kernel); !status)
-        {
-            fail_runtime(status);
-            return false;
-        }
-        if (auto status = scan_linux_udp_receives(kernel); !status)
-        {
-            fail_runtime(status);
-            return false;
-        }
+        fail_runtime(status);
+        return false;
     }
     prune_pty_waits(kernel);
     prune_child_waits(kernel);
@@ -2760,7 +2752,7 @@ void bind_descriptor_wait(
         return;
     }
     // A sibling's mmap moves the captured origin holding mm.
-    const sched::AddressSpaceGate::Hold space(process.resources().mm);
+    const sched::AddressSpaceGate::Hold space(process.resources().vm().mm);
     const auto origin = syscall_origins.identity(process, thread);
     const auto call = lu::NativeBridge<lu::configured_native_profile()>::decode_call(thread.native_frame, 1);
     if (!origin.capture || !call)
@@ -2782,6 +2774,7 @@ struct SyscallRoute
     smp::KernelFamily family{smp::KernelFamily::other};
     bool free{};
     bool bail_out{};
+    bool clock64{};
     std::optional<smp::FreeSyscall> named{};
     i32 fd{-1};
     std::optional<sched::PinnedDescription> pinned{};
@@ -2926,6 +2919,21 @@ bool binds_route_pin(const SyscallRoute& route)
     const auto* open = route.pinned->get();
     return open && !open->desktop && !open->native_udp_handle && !open->native_tcp_handle
            && !(open->node && open->node->display_node().kind != fs::DisplayNodeKind::none);
+}
+
+// A sibling can replace a socket while the caller waits for the kernel
+// lock. A driver cannot drop that lock underneath the network gate.
+void recheck_socket_route(Kernel& kernel, sched::ProcessControlBlock& process, SyscallRoute& route)
+{
+    if (!route.free && route.family == smp::KernelFamily::net && route.pinned)
+    {
+        auto current = kernel.scheduler().pin_descriptor(process.resources(), route.fd, true);
+        if (current && current->module_file)
+        {
+            route.family = smp::KernelFamily::fd;
+            route.pinned.emplace(std::move(current));
+        }
+    }
 }
 
 // Drops a route's pin (spec 3.6) with or without the kernel lock. A last
@@ -3100,12 +3108,28 @@ template <lu::Profile Profile>
 SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
 {
     using Bridge = lu::NativeBridge<Profile>;
-    using Codec = lu::Codec<Profile>;
     using O = lu::Operation;
     using S = smp::FreeSyscall;
     SyscallRoute route;
-    const u64 number = Bridge::snapshot(thread.native_frame).integer[Codec::profile.number_register];
-    const auto operation = dispatch_policy::unlocked_operation<Profile>(number);
+    const u64 number = Bridge::syscall_number(thread.native_frame);
+    const auto operation = dispatch_policy::LinuxNumbers<Profile>::lookup(number);
+    route.family = dispatch_policy::linux_family(operation);
+    if (route.family == smp::KernelFamily::identity)
+    {
+        route.named = operation == O::getpid ? S::getpid : S::gettid;
+        route.free = !dispatch_policy::bkl_required<Profile>(operation);
+        return route;
+    }
+    if (route.family == smp::KernelFamily::clock)
+    {
+        route.named =
+            operation == O::clock_gettime || operation == O::clock_gettime32 || operation == O::clock_gettime64
+                ? S::clock_gettime
+                : S::clock_getres;
+        route.clock64 = operation == O::clock_gettime64 || operation == O::clock_getres_time64;
+        route.free = !dispatch_policy::bkl_required<Profile>(operation);
+        return route;
+    }
     if (captured_socket(thread))
     {
         route.family = smp::KernelFamily::net;
@@ -3119,9 +3143,8 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
         }
         return route;
     }
-    if (!operation || dispatch_policy::bkl_required<Profile>(*operation))
+    if (dispatch_policy::bkl_required<Profile>(operation))
     {
-        route.family = dispatch_policy::linux_number_family<Profile>(number);
         // Socket calls have no generated row: their family's rule decides.
         if (const auto socket = linux_socket_family<Profile>(kernel, process, thread, number);
             socket && !dispatch_policy::bkl_dispatch_forced)
@@ -3131,7 +3154,6 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
         }
         return route;
     }
-    route.family = dispatch_policy::linux_family(*operation);
     // The first four arguments are registers on every profile.
     const auto call = Bridge::decode_call(thread.native_frame, 4);
     if (!call)
@@ -3140,28 +3162,8 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
     }
     const auto& a = call.value().arguments;
     const auto fd = static_cast<i32>(static_cast<u32>(a[0]));
-    switch (*operation)
+    switch (operation)
     {
-        case O::getpid:
-            route.named = S::getpid;
-            route.free = true;
-            break;
-        case O::gettid:
-            route.named = S::gettid;
-            route.free = true;
-            break;
-        case O::clock_gettime:
-        case O::clock_gettime32:
-        case O::clock_gettime64:
-            route.named = S::clock_gettime;
-            route.free = true;
-            break;
-        case O::clock_getres:
-        case O::clock_getres_time32:
-        case O::clock_getres_time64:
-            route.named = S::clock_getres;
-            route.free = true;
-            break;
         case O::read:
             route.named = S::read;
             route_descriptor(kernel, process, thread, fd, route);
@@ -3225,7 +3227,7 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
         case O::pselect6_time64:
             // A signal mask for the wait is signal state, still under the lock.
             route_io(kernel, process, thread, route);
-            if (route.free && linux_wait_mask<Profile>(thread.native_frame, *operation))
+            if (route.free && linux_wait_mask<Profile>(thread.native_frame, operation))
             {
                 route.free = false;
                 route.bail_out = true;
@@ -3233,14 +3235,14 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
             break;
         case O::readv:
         case O::writev:
-            route_descriptor(kernel, process, thread, fd, route, *operation == O::writev);
+            route_descriptor(kernel, process, thread, fd, route, operation == O::writev);
             break;
         default:
             if (route.family == smp::KernelFamily::fd)
             {
-                route_io(kernel, process, thread, route, fd, *operation == O::ioctl);
+                route_io(kernel, process, thread, route, fd, operation == O::ioctl);
             }
-            else if (io_family(route.family) || *operation == O::getrandom)
+            else if (io_family(route.family) || operation == O::getrandom)
             {
                 route_io(kernel, process, thread, route);
             }
@@ -3397,8 +3399,8 @@ void refine_held_route(
         number = call.number;
         first = call.arguments[0];
     }
-    const bool unlocked = linux ? dispatch_policy::unlocked_operation<profile>(number).has_value()
-                                : dispatch_policy::native_unlocked(number);
+    const auto operation = linux ? dispatch_policy::unlocked_operation<profile>(number) : std::nullopt;
+    const bool unlocked = linux ? operation.has_value() : dispatch_policy::native_unlocked(number);
     if (!unlocked)
     {
         return;
@@ -3426,8 +3428,7 @@ void refine_held_route(
         bail_outs
         && (dispatch_policy::converted(route.family)
             || route.family
-                   == (linux ? dispatch_policy::linux_family(*dispatch_policy::unlocked_operation<profile>(number))
-                             : dispatch_policy::native_family(number)));
+                   == (linux ? dispatch_policy::linux_family(*operation) : dispatch_policy::native_family(number)));
 }
 
 // A free descriptor call, as the kernel-lock path runs it (the same
@@ -3567,6 +3568,31 @@ i64 free_call(
     constexpr auto profile = lu::configured_native_profile();
     const auto pid = process.pid();
     const bool linux = process.resources().personality == Personality::linux;
+    if (route.family == smp::KernelFamily::identity)
+    {
+        return static_cast<i64>(route.named == smp::FreeSyscall::getpid ? pid : thread.tid);
+    }
+    if (linux && route.family == smp::KernelFamily::clock)
+    {
+        const auto call = lu::NativeBridge<profile>::decode_call(thread.native_frame, 2);
+        if (!call)
+        {
+            return -14;
+        }
+        // CPU clocks still need the scheduler's process/thread snapshot.
+        if (static_cast<u32>(call.value().arguments[0]) < 2)
+        {
+#ifdef OK_SERVICE_POINT
+            OK_SERVICE_POINT(clock);
+#endif
+            return linux_file_io::linux_clock_record<profile>(
+                process.resources().native_space,
+                call.value(),
+                route.named == smp::FreeSyscall::clock_getres,
+                route.clock64
+            );
+        }
+    }
     if (const auto& call = route.continuation; call.object.pool)
     {
         return call.writing ? resume_pipe_write(kernel, process, call.object, complete)
@@ -3737,16 +3763,23 @@ struct ReturnBudget
         if (entries++ == 1)
         {
             auto& scheduler = kernel.scheduler();
-            if (!scheduler.run_queue(0).empty() || scheduler.has_peer(0) || interrupt::platform_irq_pending()
+            if (
+                !scheduler.run_queue(0).empty() || scheduler.has_peer(0) || interrupt::platform_irq_pending()
                 || interrupt::events_posted() || smp::hotplug::pending() || sched::kernel_tasks_pending()
-                || display_service_due() || scheduler.job_work_pending())
+                || display_service_due() || scheduler.job_work_pending() || mapped_files_pending()
+                || file_io::poll_pending.load(std::memory_order_acquire)
+                || sched::terminal_outbox_pending.load(std::memory_order_acquire)
+#ifdef OK_KERNEL_FREESTANDING
+                || audio::drain_pending()
+#endif
+            )
             {
                 return false;
             }
 #if defined(OK_STEP_SIGNALS)
             {
                 const SignalHold signals;
-                if (private_signal_maybe_pending(kernel, process, thread))
+                if (private_timer_review_pending() || private_signal_maybe_pending(kernel, process, thread))
                 {
                     return false;
                 }
@@ -3783,7 +3816,115 @@ struct ReturnBudget
 };
 
 std::atomic<bool> interrupt_reported{}, timer_reported{};
+// Only CPU 0 installs or reads this pointer, inside its non-reentrant step.
+ReturnBudget* direct_budget{};
 } // namespace
+
+bool runtime_detail::repeat_identity(
+    Kernel& kernel,
+    const sched::CpuSlot& slot,
+    hw::UserFrame& frame,
+    const hw::Trap& trap,
+    const hw::KernelEntryStackView& view,
+    memory::KernelEntryStackHandle lease,
+    u64 pid,
+    u64 tid
+)
+{
+    constexpr auto profile = lu::configured_native_profile();
+    using O = lu::Operation;
+    using S = smp::FreeSyscall;
+    if (!direct_budget || !RestartAdapter<profile>::syscall_trap(trap) || !view.contains(trap.kernel_stack_pointer)
+        || slot.pid != pid || slot.tid != tid || !slot.process || !slot.thread)
+    {
+        return false;
+    }
+    const auto& process = *slot.process;
+    const auto& thread = *slot.thread;
+    const bool linux = process.resources().personality == Personality::linux;
+    S name;
+    if (linux)
+    {
+        const auto op =
+            dispatch_policy::LinuxNumbers<profile>::lookup(lu::NativeBridge<profile>::syscall_number(frame));
+        if ((op != O::getpid && op != O::gettid) || dispatch_policy::bkl_required<profile>(op))
+        {
+            return false;
+        }
+        name = op == O::getpid ? S::getpid : S::gettid;
+    }
+    else
+    {
+        const auto number = hw::syscall(frame).number;
+        if (process.resources().personality != Personality::native
+            || dispatch_policy::native_family(number) != smp::KernelFamily::identity
+            || dispatch_policy::native_bkl_required(number))
+        {
+            return false;
+        }
+        name = number == static_cast<uptr>(syscall::Number::getpid) ? S::getpid : S::gettid;
+    }
+    // Validate intermediate hardware observations on the backend copy. Only
+    // the last trap can authorize delivery against the canonical frame.
+#ifdef OK_PRIVATE_MIPS_O32_SIGNAL
+    const auto observed = hw::mips_o32_private::observation(frame);
+    if (!observed.matches(frame) || observed.kind() != hw::mips_o32_private::CaptureKind::syscall_normalized)
+    {
+        return false;
+    }
+#elif defined(OK_PRIVATE_MIPS64_N64_SIGNAL)
+    const auto observed = private_n64_backend::observation(frame);
+    if (!observed.from(private_n64_backend::capability())
+        || observed.kind() != private_n64_backend::CaptureKind::syscall_normalized
+        || !observed.valid_for(frame, process.resources().native_space, view))
+    {
+        return false;
+    }
+#elif defined(OK_PRIVATE_PPC32_SIGNAL)
+    if (linux)
+    {
+        const auto observed = private_ppc_backend::observation(frame);
+        if (!observed.from(private_ppc_backend::capability())
+            || !observed.valid_for(frame, process.resources().native_space, view))
+        {
+            return false;
+        }
+    }
+#endif
+    // No wait, user copy or restart authority can arise from these two reads.
+    if (!runtime_failure || !started || steps_closed.load(std::memory_order_acquire) || process.pid() != pid
+        || thread.owner != pid || thread.tid != tid || thread.entry_stack != lease || !thread.native_active
+        || thread.syscall_pending || thread.state != sched::ProcessState::running
+        || thread.slot_state != sched::ThreadSlotState::live || thread.kernel_stack_top != view.top()
+        || !entry_stacks.can_repeat(lease, {pid, tid}, 0, view) || !direct_budget->available(kernel, process, thread))
+    {
+        // The outer dispatcher must not retry admission after a failed check.
+        direct_budget->entries = ReturnBudget::max_entries;
+        return false;
+    }
+    const auto value = name == S::getpid ? pid : tid;
+    if (linux)
+    {
+        if (!lu::NativeBridge<profile>::encode_return(frame, {value, 0}))
+        {
+            direct_budget->entries = ReturnBudget::max_entries;
+            return false;
+        }
+    }
+    else
+    {
+        hw::set_return_value(frame, static_cast<i64>(value));
+    }
+    smp::detail::owner_add(entry_cpus[0].syscalls);
+    auto& stats = smp::free_cpus[0];
+    smp::detail::owner_add(stats.free_syscalls);
+    smp::detail::owner_add(stats.free_families[static_cast<usize>(smp::KernelFamily::identity)]);
+    smp::detail::owner_add(stats.named[static_cast<usize>(name)]);
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(admitted);
+#endif
+    return true;
+}
 
 // The last step found nothing, and nothing was queued here since: CPU 0's
 // loop may complete waits between its step and its idle wait.
@@ -4158,6 +4299,7 @@ user_entry:
     if (!running->syscall_pending)
     {
         running->unix_connect = {};
+        running->batch_installation = running->batch_deadline = running->batch_socket_deadline = 0;
         running->module_read = {};
 #if defined(OK_STEP_SIGNALS)
         if (lock.held())
@@ -4246,12 +4388,20 @@ user_entry:
         OK_RETURN_POINT(translations);
 #endif
         // Before the entry: a fault on a translation changed meanwhile resumes.
-        const auto translations = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
+        const auto translations = process->resources().vm().mm.translation_sequence.load(std::memory_order_acquire);
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(capture);
 #endif
+        if (direct)
+        {
+            direct_budget = &budget;
+        }
         auto trap =
             shared_capture.enter(syscall_origins, vfs_continuations, process, running, view, kernel.scheduler());
+        if (direct)
+        {
+            direct_budget = nullptr;
+        }
         const auto capture = trap ? trap.value().kernel_stack_pointer : 0;
         const bool captured = capture != 0 && view.contains(capture);
         const bool needs_capture =
@@ -4402,7 +4552,7 @@ user_entry:
                 executable_address(resources, pc) ? resolve_shm_fault(resources, pc) : ModuleFaultResult::segmentation;
             if (fault == ModuleFaultResult::resolved
                 || (fault == ModuleFaultResult::none && trap.status().code() == StatusCode::not_found
-                    && resources.mm.translation_sequence.load(std::memory_order_acquire) != translations))
+                    && resources.vm().mm.translation_sequence.load(std::memory_order_acquire) != translations))
             {
             }
             else if (fault != ModuleFaultResult::none)
@@ -4509,8 +4659,7 @@ user_entry:
             }
             SyscallRoute held;
             held.family = linux ? dispatch_policy::linux_number_family<profile>(
-                                      lu::NativeBridge<profile>::snapshot(running->native_frame)
-                                          .integer[lu::Codec<profile>::profile.number_register]
+                                      lu::NativeBridge<profile>::syscall_number(running->native_frame)
                                   )
                                 : dispatch_policy::native_family(hw::syscall(running->native_frame).number);
             return held;
@@ -4536,6 +4685,7 @@ user_entry:
                 !lock.caller_held() && !dispatch_policy::bkl_dispatch_forced
             );
         }
+        recheck_socket_route(kernel, *process, route);
         std::optional<posix::PosixService::FileBinding> file_binding;
         if (binds_route_pin(route))
         {
@@ -4689,6 +4839,16 @@ user_entry:
                     complete = false;
                     result = 0;
                     dispatch_captured_socket(kernel, *process, *running);
+                }
+                else if (
+                    linux
+                    && lu::batch_numbers<profile>.matches(
+                        lu::NativeBridge<profile>::snapshot(running->native_frame)
+                            .integer[lu::Codec<profile>::profile.number_register]
+                    )
+                )
+                {
+                    result = linux_udp_delay_slot ? -95 : dispatch_batch(kernel, *process, *running, complete);
                 }
                 // A replacement may even route the saved connect to another socket family.
                 else if (module_closed || unix_connect_replaced(*process, *running))

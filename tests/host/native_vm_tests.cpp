@@ -105,7 +105,7 @@ bool fail_update{};
 uptr fail_update_root{};
 memory::PhysicalFrame pin_on_update{};
 bool refuse_restore{};
-usize updates{};
+usize updates{}, changed{}, removed{};
 bool fail_all_retirement{};
 uptr fail_destroy_root{};
 
@@ -183,6 +183,8 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         mock::pin_on_update = {};
         mock::fail_update = mock::refuse_restore;
     }
+    mock::changed = previous.change ? previous.change->inserted : next.size();
+    mock::removed = previous.change ? previous.change->removed : previous.size();
     storage.pages = next;
     ++mock::updates;
     return Status::success();
@@ -249,7 +251,7 @@ struct Fixture
 
     Result<uptr> map(usize length, uptr hint = 0, uptr protection = 3)
     {
-        return native::native_mmap(resources, hint, length, protection, 0x22, ~uptr{0}, 0);
+        return native::native_mmap(resources, hint, length, protection, 0x22 | posix::map_POPULATE, ~uptr{0}, 0);
     }
 };
 
@@ -411,7 +413,8 @@ void check_mmap_staging_builds_from_current_records()
         auto& work = *static_cast<Sibling*>(raw);
         CHECK(!work.resources->mm.held());
         CHECK(native::native_munmap(*work.resources, work.unmap, hw::page_size));
-        work.mapped = native::native_mmap(*work.resources, work.map, hw::page_size, 3, 0x22, ~uptr{0}, 0);
+        work.mapped =
+            native::native_mmap(*work.resources, work.map, hw::page_size, 3, 0x22 | posix::map_POPULATE, ~uptr{0}, 0);
     };
     const uptr start = hw::user_begin + 0x60000;
     auto mapped = native::native_mmap(resources, start, hw::page_size, 3, 0x2, 4, 0, &node, node.file.bytes.size());
@@ -591,7 +594,15 @@ void check_linux_executable_and_eof_mappings()
     CHECK(data && data.value() == base + 2 * hw::page_size);
     CHECK(mock::page(resources.native_space, base + 2 * hw::page_size)->flags == (hw::page_read | hw::page_write));
     CHECK(!mock::page(resources.native_space, base + 3 * hw::page_size));
-    auto tail = native::native_mmap(resources, base + 3 * hw::page_size, 2 * hw::page_size, 3, 0x32, ~uptr{0}, 0);
+    auto tail = native::native_mmap(
+        resources,
+        base + 3 * hw::page_size,
+        2 * hw::page_size,
+        3,
+        0x32 | posix::map_POPULATE,
+        ~uptr{0},
+        0
+    );
     CHECK(
         tail && mock::page(resources.native_space, base + 4 * hw::page_size)->flags == (hw::page_read | hw::page_write)
     );
@@ -751,6 +762,75 @@ void check_stack_growth()
     CHECK(fixture.map(hw::page_size, room - hw::page_size));
 }
 
+void check_demand_ranges()
+{
+    Fixture fixture;
+    auto& r = fixture.resources;
+    auto& pool = native::page_pool;
+    constexpr usize count = 256, step = hw::page_size;
+    const auto initial = pool.allocations();
+    const auto cold = native::native_mmap(r, 0, 16 * step, 3, 0x22, ~uptr{0}, 0);
+    CHECK(cold && pool.allocations() == initial && pool.reserved_count() == 16);
+    mock::fail_update = true;
+    CHECK(!native::native_munmap(r, cold.value(), 16 * step) && pool.reserved_count() == 16);
+    CHECK(!native::native_mmap(r, 0, step, 3, 0x22, ~uptr{0}, 0) && pool.reserved_count() == 16);
+    mock::fail_update = false;
+    CHECK(native::native_munmap(r, cold.value(), 16 * step));
+    CHECK(pool.allocations() == initial && !pool.reserved_count());
+    const auto mapped = native::native_mmap(r, 0, count * step, 3, 0x22, ~uptr{0}, 0);
+    CHECK(mapped && pool.user_count() == 2 && pool.reserved_count() == count);
+    const auto base = mapped.value();
+    const auto at = base + 128 * step;
+    CHECK(!mock::page(r.native_space, at) && r.memory.allows_user_access(at, step, memory::page_write));
+    CHECK(native::native_mprotect(r, at, step, 0));
+    CHECK(mock::removed == 1 && mock::changed == 1 && pool.user_count() == 2);
+    hw::Trap trap{hw::TrapKind::page_fault, 0, 0, at};
+    auto touch = [&] { return native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()); };
+    CHECK(!touch());
+    CHECK(native::native_mprotect(r, at, step, 3));
+    // A separate allocator user can consume physical RAM after admission.
+    static std::array<memory::PhysicalFrame, native::hosted_page_count> held;
+    usize n = 0;
+    while (auto frame = native::native_frames.allocate())
+    {
+        held[n++] = frame.value();
+    }
+    CHECK(n && !touch() && native::runtime_failure && pool.reserved_count() == count);
+    while (n)
+    {
+        CHECK(native::native_frames.release(held[--n]));
+    }
+    mock::fail_update = true;
+    CHECK(!touch() && !mock::page(r.native_space, at));
+    CHECK(pool.user_count() == 2 && pool.reserved_count() == count);
+    mock::fail_update = false;
+    CHECK(touch() && !touch());
+    CHECK(mock::changed == native::fault_batch && pool.user_count() == 2 + native::fault_batch);
+    auto* bytes = reinterpret_cast<const u8*>(mock::page(r.native_space, at)->physical_address);
+    for (usize i = 0; i < step; ++i)
+    {
+        CHECK(!bytes[i]);
+    }
+    CHECK(pool.reserved_count() == count - native::fault_batch);
+    const auto allocated = pool.allocations();
+    const auto updates = mock::updates;
+    CHECK(native::native_mprotect(r, at, 16 * step, 1));
+    CHECK(mock::updates == updates + 1 && mock::changed == 16 && pool.allocations() == allocated);
+    mock::fail_update = true;
+    CHECK(!native::native_mprotect(r, at, 16 * step, 3));
+    CHECK(mock::page(r.native_space, at)->flags == 1 && !r.memory.allows_user_access(at, step, memory::page_write));
+    mock::fail_update = false;
+    CHECK(native::native_mprotect(r, at, 16 * step, 3) && pool.allocations() == allocated);
+    CHECK(native::native_mprotect(r, at, step, 1));
+    CHECK(mock::changed == 1 && mock::removed == 1 && mock::page(r.native_space, at)->flags == 1);
+    CHECK(native::native_munmap(r, at, step));
+    CHECK(!mock::changed && mock::removed == 1);
+    CHECK(native::native_munmap(r, base, count * step));
+    CHECK(!pool.reserved_count() && pool.user_count() == 2);
+    CHECK(!native::native_mmap(r, 0, pool.user_capacity_count() * step, 3, 0x22, ~uptr{0}, 0));
+    CHECK(!pool.reserved_count());
+}
+
 void check_transaction_rollback()
 {
     Fixture fixture;
@@ -841,18 +921,18 @@ void check_fixed_replacement()
     const usize before = mock::used_frames();
     const auto previous = r.native_space;
     mock::fail_update = true;
-    CHECK(!native::native_mmap(r, start, 2 * hw::page_size, 0, 0x32, ~uptr{0}, 0));
+    CHECK(!native::native_mmap(r, start, 2 * hw::page_size, 0, 0x32 | posix::map_POPULATE, ~uptr{0}, 0));
     CHECK(mock::used_frames() == before && first[0] == 0x65);
     CHECK(r.native_space.root == previous.root && r.native_space.generation == previous.generation);
     mock::fail_update = false;
-    auto replaced = native::native_mmap(r, start, 2 * hw::page_size, 0, 0x32, ~uptr{0}, 0);
+    auto replaced = native::native_mmap(r, start, 2 * hw::page_size, 0, 0x32 | posix::map_POPULATE, ~uptr{0}, 0);
     CHECK(replaced && replaced.value() == start && mock::used_frames() == before);
     CHECK(!mock::page(r.native_space, start) && !mock::page(r.native_space, start + hw::page_size));
     CHECK(mock::page(r.native_space, start + 2 * hw::page_size));
     CHECK(native::native_mprotect(r, start, hw::page_size, 3));
     CHECK(*reinterpret_cast<unsigned char*>(mock::page(r.native_space, start)->physical_address) == 0);
     // Replacement can also cover holes and must respect the final page count.
-    CHECK(native::native_mmap(r, start - hw::page_size, 5 * hw::page_size, 3, 0x32, ~uptr{0}, 0));
+    CHECK(native::native_mmap(r, start - hw::page_size, 5 * hw::page_size, 3, 0x32 | posix::map_POPULATE, ~uptr{0}, 0));
     CHECK(mock::used_frames() == before + 2);
 }
 
@@ -867,7 +947,9 @@ void check_program_break()
     CHECK(!native::native_brk(r, start - 1));
     CHECK(!native::native_brk(r, r.program_break_limit + 1));
     CHECK(native::native_brk(r, start + hw::page_size + 1));
-    CHECK(r.program_break == start + hw::page_size + 1 && mock::used_frames() == 4);
+    CHECK(r.program_break == start + hw::page_size + 1 && mock::used_frames() == 2);
+    const hw::Trap first_touch{hw::TrapKind::page_fault, 0, 0, start};
+    CHECK(native::resolve_user_fault(r, first_touch, r.mm.translation_sequence.load()) && mock::used_frames() == 4);
     auto* first = reinterpret_cast<unsigned char*>(mock::page(r.native_space, start)->physical_address);
     first[0] = 0x79;
     const auto previous = r.native_space;
@@ -886,6 +968,7 @@ void check_program_break()
     CHECK(native::native_brk(r, start));
     CHECK(mock::used_frames() == 3);
     CHECK(native::native_brk(r, start + 1));
+    CHECK(native::resolve_user_fault(r, first_touch, r.mm.translation_sequence.load()));
     CHECK(*reinterpret_cast<unsigned char*>(mock::page(r.native_space, start)->physical_address) == 0);
 }
 
@@ -899,7 +982,7 @@ void review_fixed_full_process_capacity()
     auto* untouched =
         reinterpret_cast<unsigned char*>(mock::page(r.native_space, start + 2 * hw::page_size)->physical_address);
     untouched[0] = 73;
-    auto replaced = native::native_mmap(r, start, 2 * hw::page_size, 3, 0x32, ~uptr{0}, 0);
+    auto replaced = native::native_mmap(r, start, 2 * hw::page_size, 3, 0x32 | posix::map_POPULATE, ~uptr{0}, 0);
     CHECK(replaced && replaced.value() == start);
     CHECK(r.native_pages.size() == 128 && mock::used_frames() == 128 && untouched[0] == 73);
     CHECK(*reinterpret_cast<unsigned char*>(mock::page(r.native_space, start)->physical_address) == 0);
@@ -945,17 +1028,21 @@ void review_brk_prot_none_collision()
     CHECK(blocked && blocked.value() == start + 2 * hw::page_size);
     const auto old_space = r.native_space;
     CHECK(!native::native_brk(r, start + 3 * hw::page_size));
-    CHECK(r.program_break == start + 1 && mock::used_frames() == 4);
+    CHECK(r.program_break == start + 1 && mock::used_frames() == 3);
     CHECK(r.native_space.root == old_space.root && r.native_space.generation == old_space.generation);
     CHECK(native::native_munmap(r, blocked.value(), hw::page_size));
     CHECK(native::native_brk(r, start + 3 * hw::page_size));
-    CHECK(r.program_break == start + 3 * hw::page_size && mock::used_frames() == 5);
+    CHECK(r.program_break == start + 3 * hw::page_size && mock::used_frames() == 2);
+    hw::Trap touch{hw::TrapKind::page_fault, 0, 0, start};
+    CHECK(native::resolve_user_fault(r, touch, r.mm.translation_sequence.load()) && mock::used_frames() == 5);
     auto* tail =
         reinterpret_cast<unsigned char*>(mock::page(r.native_space, start + 2 * hw::page_size)->physical_address);
     tail[0] = 99;
     CHECK(native::native_brk(r, start + 1));
     CHECK(mock::used_frames() == 3);
     CHECK(native::native_brk(r, start + 3 * hw::page_size));
+    touch.fault_address = start + 2 * hw::page_size;
+    CHECK(native::resolve_user_fault(r, touch, r.mm.translation_sequence.load()));
     CHECK(
         *reinterpret_cast<unsigned char*>(mock::page(r.native_space, start + 2 * hw::page_size)->physical_address) == 0
     );
@@ -1230,7 +1317,7 @@ void check_shared_pressure_with_live_image_footprint()
                 0,
                 pages * hw::page_size,
                 3,
-                posix::map_SHARED | posix::map_ANONYMOUS,
+                posix::map_SHARED | posix::map_ANONYMOUS | posix::map_POPULATE,
                 ~uptr{0},
                 0
             );
@@ -2056,7 +2143,7 @@ void check_range_rollback_retains_unconsumed_owners()
         mapped.value(),
         2 * hw::page_size,
         3,
-        posix::map_PRIVATE | posix::map_ANONYMOUS | posix::map_FIXED,
+        posix::map_PRIVATE | posix::map_ANONYMOUS | posix::map_POPULATE | posix::map_FIXED,
         ~uptr{0},
         0
     ));
@@ -2094,7 +2181,7 @@ void check_fixed_replacement_retains_only_failed_removed_owner()
         mapped.value(),
         2 * hw::page_size,
         3,
-        posix::map_PRIVATE | posix::map_ANONYMOUS | posix::map_FIXED,
+        posix::map_PRIVATE | posix::map_ANONYMOUS | posix::map_POPULATE | posix::map_FIXED,
         ~uptr{0},
         0
     );
@@ -2504,8 +2591,15 @@ void check_copy_on_write_fork()
     Fixture fixture;
     auto& parent = fixture.resources;
     const auto private_page = fixture.map(hw::page_size);
-    const auto shared_page =
-        native::native_mmap(parent, 0, hw::page_size, 3, posix::map_SHARED | posix::map_ANONYMOUS, ~uptr{0}, 0);
+    const auto shared_page = native::native_mmap(
+        parent,
+        0,
+        hw::page_size,
+        3,
+        posix::map_SHARED | posix::map_ANONYMOUS | posix::map_POPULATE,
+        ~uptr{0},
+        0
+    );
     CHECK(private_page && shared_page);
     auto* bytes =
         reinterpret_cast<unsigned char*>(mock::page(parent.native_space, private_page.value())->physical_address);
@@ -2583,6 +2677,7 @@ void check_copy_on_write_fork()
     mock::fail_remap = true;
     CHECK(!native::resolve_copy_on_write(child.native_pages, child.native_space, stack, native::page_pool));
     mock::fail_remap = false;
+    CHECK(mock::page(child.native_space, stack)->copy_on_write);
     native::release(child.native_space, child.native_pages);
     CHECK(native::runtime_failure);
     CHECK(native::page_pool.reference_count(mock::page(parent.native_space, stack)->physical_address) == 1);
@@ -2617,9 +2712,14 @@ void check_withheld_range_is_bounded()
         CHECK(child.mm.translation_sequence.load() == sequence);
         // Up to the end of the user window: the three pages before the hole
         // resolve, the stack page after it stays withheld.
+        const auto updates = mock::updates;
+        mock::fail_update = true;
+        CHECK(!native::resolve_withheld(child, child.native_space, start, 3 * hw::page_size));
+        mock::fail_update = false;
+        CHECK(mock::used_frames() == frames && mock::page(child.native_space, start)->copy_on_write);
         resolved = native::resolve_withheld(child, child.native_space, start + 5, hw::user_end - start - 5);
         CHECK(resolved && resolved.value() == 3);
-        CHECK(mock::used_frames() == frames + 3 && mock::remaps == remaps + 3);
+        CHECK(mock::used_frames() == frames + 3 && mock::remaps == remaps && mock::updates == updates + 1);
         CHECK(child.mm.translation_sequence.load() == sequence + 1);
         for (usize page = 0; page < 3; ++page)
         {
@@ -2746,7 +2846,12 @@ void check_madvise()
     byte() = 77;
     CHECK(native::native_madvise(resources, address, 1, 3) && byte() == 77);
     CHECK(!native::native_madvise(resources, address + 1, 1, 4) && byte() == 77);
-    CHECK(native::native_madvise(resources, address, 1, 4) && !byte());
+    CHECK(native::native_madvise(resources, address, 1, 4));
+    CHECK(!mock::page(resources.native_space, address) && native::page_pool.reserved_count() == 1);
+    const auto allocations = native::page_pool.allocations();
+    CHECK(native::native_madvise(resources, address, 1, 4) && native::page_pool.allocations() == allocations);
+    hw::Trap trap{hw::TrapKind::page_fault, 0, 0, address};
+    CHECK(native::resolve_user_fault(resources, trap, resources.mm.translation_sequence.load()) && !byte());
 }
 
 void check_mremap_anonymous()
@@ -2772,7 +2877,10 @@ void check_mremap_anonymous()
     // In place: the pages after the mapping are free.
     auto grown = native::native_mremap(resources, address, 2 * hw::page_size, 4 * hw::page_size, false);
     CHECK(grown && grown.value() == address);
-    CHECK(resources.native_pages.size() == 6 && mock::used_frames() == 6);
+    CHECK(resources.native_pages.size() == 6 && mock::used_frames() == 4 && native::page_pool.reserved_count() == 2);
+    hw::Trap trap{hw::TrapKind::page_fault, 0, 0, address + 2 * hw::page_size};
+    CHECK(native::resolve_user_fault(resources, trap, resources.mm.translation_sequence.load()));
+    CHECK(mock::used_frames() == 6);
     CHECK(mock::page(resources.native_space, address)->physical_address == first);
     CHECK(mock::page(resources.native_space, address + 3 * hw::page_size)->flags == 3);
     CHECK(
@@ -2794,8 +2902,8 @@ void check_mremap_anonymous()
     CHECK(mock::page(resources.native_space, moved.value())->physical_address == first);
     CHECK(mock::page(resources.native_space, moved.value() + hw::page_size)->physical_address == second);
     CHECK(reinterpret_cast<unsigned char*>(first)[0] == 41);
-    CHECK(mock::page(resources.native_space, moved.value() + 5 * hw::page_size) != nullptr);
-    CHECK(resources.native_pages.size() == 9 && mock::used_frames() == 9);
+    CHECK(!mock::page(resources.native_space, moved.value() + 5 * hw::page_size));
+    CHECK(resources.native_pages.size() == 9 && mock::used_frames() == 7 && native::page_pool.reserved_count() == 2);
     CHECK(resources.memory.allows_user_access(moved.value(), 6 * hw::page_size, memory::page_write));
     // Shrink: the tail goes back.
     auto shrunk = native::native_mremap(resources, moved.value(), 6 * hw::page_size, hw::page_size, false);
@@ -3198,6 +3306,7 @@ int main(int argc, char** argv)
     check_linux_executable_and_eof_mappings();
     check_map_protect_unmap();
     check_validation_and_capacity();
+    check_demand_ranges();
     check_transaction_rollback();
     check_stack_growth();
     check_backend_and_metadata_limits();

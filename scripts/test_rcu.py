@@ -32,8 +32,8 @@ def check_entry(root):
     ordered("../core/kernel_main.cpp", "idle_window.begin()", "kernel_timer_deadline()", "kernel_tasks_pending()",
             "idle_window.valid()", "idle_until_interrupt(target)", "idle_window.end()")
     ordered("../user/runtime/smp.cpp", "enter_unlocked(", "account_user_mode(Entry::begin)", "begin_user(",
-            "rcu_enter(smp::RcuMode::user)", "hw::enter_owned(", "rcu_resume()", "end_user()",
-            "account_user_mode(trap ? Entry::trapped : Entry::refused)")
+            "rcu_enter(smp::RcuMode::user)", "fp.enter(", "hw::enter_owned(", "rcu_resume()", "end_user()",
+            "account_user_mode(trap ? Entry::trapped : Entry::refused)", "repeat_identity(")
     ordered("aarch64/execution.S", "ok_arm_user_trap:", "mrs x1, tpidr_el1",
             "ldr x1, [x1, #CPU_ACTIVE_FRAME]", "bl ok_arm_execution_trap")
     ordered("aarch64/execution.cpp", "void ok_arm_execution_trap(", "rcu_resume()", "GicV2::claim()")

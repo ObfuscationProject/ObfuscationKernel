@@ -363,7 +363,7 @@ void sockets()
     };
     run(3, C::sock_dgram | C::sock_nonblock, 0, lu::UdpErrno::e_afnosupport);
     // AF_INET6 needs the attached interface this fixture omits.
-    run(10, C::sock_dgram | C::sock_nonblock, 0, lu::UdpErrno::e_opnotsupp);
+    run(10, C::sock_dgram | C::sock_nonblock, 0, lu::UdpErrno::e_afnosupport);
     run(2, C::sock_dgram | C::sock_nonblock | 0x40000000, 0, lu::UdpErrno::e_inval);
     run(2, C::sock_stream | C::sock_nonblock, 0, lu::UdpErrno::e_socktnosupport);
     run(2, C::sock_dgram | C::sock_nonblock, 6, lu::UdpErrno::e_protonosupport);
