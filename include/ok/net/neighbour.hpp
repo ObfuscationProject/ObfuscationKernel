@@ -346,6 +346,15 @@ public:
 
     Status add_permanent(const Address& address, wire::Mac mac, u64 now)
     {
+        return install(address, mac, NeighbourState::permanent, now);
+    }
+
+    Status install(const Address& address, wire::Mac mac, NeighbourState state, u64 now, bool router = false)
+    {
+        if (state != NeighbourState::permanent && state != NeighbourState::reachable && state != NeighbourState::stale)
+        {
+            return Status::invalid_argument("unsupported neighbour state");
+        }
         if (wire::multicast(mac))
         {
             return Status::invalid_argument("neighbour link address is multicast");
@@ -361,9 +370,12 @@ public:
             entry = created.value();
         }
         entry->mac = mac;
-        entry->state = NeighbourState::permanent;
-        entry->deadline = 0;
-        entry->probes = 0;
+        entry->router = router;
+        to(*entry, state, now);
+        if (state == NeighbourState::permanent)
+        {
+            entry->deadline = 0;
+        }
         return Status::success();
     }
 
@@ -478,9 +490,15 @@ public:
                 drop(entry);
             }
         }
+        discard_pending_if([](wire::Bytes) { return true; });
+    }
+
+    template <class Predicate>
+    void discard_pending_if(Predicate discard)
+    {
         for (auto& packet : pending_)
         {
-            if (packet.used)
+            if (packet.used && discard(wire::Bytes{packet.bytes}.first(packet.length)))
             {
                 packet.used = false;
                 --held_;

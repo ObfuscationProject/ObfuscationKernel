@@ -22,6 +22,20 @@ struct Ipv4Configuration
     std::optional<wire::Mac> gateway_mac{};
 };
 
+struct Ipv4AddressSnapshot
+{
+    wire::Ipv4 address{};
+    u8 prefix{};
+    u64 valid_until{~u64{0}}, preferred_until{~u64{0}};
+    std::array<u8, 16> label{'e', 't', 'h', '0'};
+    bool secondary{};
+
+    bool covers(const wire::Ipv4& ip, u8 length) const
+    {
+        return prefix == length && wire::prefix_match(address, ip, prefix);
+    }
+};
+
 struct InterfaceConfig
 {
     wire::Mac mac{};
@@ -111,17 +125,9 @@ struct InterfaceStats
 // and returned packet views borrow them. Frames this interface originates
 // (replies, solicitations, held packets) leave through control()/flush().
 //
-// configure() activates the link once (hardware address, MTU, IPv6, and an
-// optional IPv4 address). The IPv4 address, its prefix, the IPv4 routes and
-// the administrative state then change at run time (the Linux interface
-// ioctls, ok/user/linux_interface_ioctl.hpp) with Linux's devinet and FIB
-// semantics reduced to one address: replacing or removing the address, or
-// changing its prefix, flushes every IPv4 route as Linux does when a device
-// loses its last address, and the new address gets its connected route; a
-// gateway is added again by the caller. Taking the interface down filters
-// receive and refuses egress. IPv6 entries and IPv4 netlink routes survive.
-// Bringing it up restores the connected IPv4 route. A lost carrier
-// changes neither.
+// The configuration view exposes the first IPv4 address for legacy callers.
+// Addresses in insertion order share a connected route per subnet. The
+// oldest address in each subnet is primary (promote_secondaries enabled).
 class EthernetInterface final
 {
 public:
@@ -130,7 +136,8 @@ public:
     static constexpr std::string_view name{"eth0"};
     static constexpr u32 index = 1;
     static constexpr usize frame_capacity = 1514, minimum_frame = 60, control_capacity = 4;
-    static constexpr usize max_ipv6_addresses = 13;
+    // The notification snapshot must still fit one page.
+    static constexpr usize max_ipv4_addresses = 5, max_ipv6_addresses = 13;
     static constexpr u64 dad_retransmit_ms = 1000, router_solicitation_interval_ms = 4000;
     static constexpr u8 router_solicitations = 3, default_hop_limit = 64;
     // Longer than all router solicitations together.
@@ -184,6 +191,72 @@ public:
     [[nodiscard]] const Arp& arp() const
     {
         return arp_;
+    }
+
+    template <class Address>
+    Status change_neighbour(
+        const Address& ip,
+        std::optional<wire::Mac> mac,
+        NeighbourState state,
+        bool router,
+        bool create,
+        bool replace
+    )
+    {
+        if (!configured_)
+        {
+            return Status::not_initialized("network interface is not configured");
+        }
+        if (wire::multicast(ip) || wire::unspecified(ip) || wire::loopback(ip) || local(ip))
+        {
+            return Status::invalid_argument("invalid neighbour");
+        }
+        if constexpr (sizeof(Address) == 4)
+        {
+            if (!unicast(ip) || subnet_broadcast(ip))
+            {
+                return Status::invalid_argument("invalid IPv4 neighbour");
+            }
+        }
+        else if (!config_.ipv6 || wire::ipv4_mapped(ip))
+        {
+            return Status::unsupported("IPv6 neighbour unavailable");
+        }
+        auto& cache = [&]() -> auto&
+        {
+            if constexpr (sizeof(Address) == 4)
+            {
+                return arp_;
+            }
+            else
+            {
+                return nd_;
+            }
+        }();
+        if (!mac)
+        {
+            return cache.remove(ip);
+        }
+        if (!up_)
+        {
+            return Status::not_initialized("network interface is down");
+        }
+        if (*mac == wire::Mac{} || wire::multicast(*mac))
+        {
+            return Status::invalid_argument("invalid neighbour MAC");
+        }
+        if (cache.find(ip))
+        {
+            if (!replace)
+            {
+                return Status::already_exists("neighbour exists");
+            }
+        }
+        else if (!create)
+        {
+            return Status::not_found("neighbour is unknown");
+        }
+        return cache.install(ip, *mac, state, now_, router);
     }
 
     Multicast& multicast()
@@ -311,6 +384,10 @@ public:
             add_address(wire::link_local_from_mac(config.mac), 64, ~u64{0}, ~u64{0});
         }
         config_ = config;
+        if (config.ipv4)
+        {
+            addresses4_[count4_++] = {config.ipv4->address, config.ipv4->prefix};
+        }
         use_tempaddr_ = config.temporary_iid ? 2 : 0;
         mtu6_ = config.mtu < 1280 ? 0 : config.mtu;
         configured_ = up_ = true;
@@ -344,55 +421,95 @@ public:
         return lease_.state;
     }
 
-    // Assigns (or replaces) the IPv4 address. Any prefix 0-32 is valid as on
-    // Linux; /31 and /32 have no directed broadcast. Flushes the IPv4 routes
-    // unless nothing changes, then adds the connected route while up.
-    Status set_ipv4(const wire::Ipv4& address, u8 prefix, u32 valid = ~u32{0}, u32 preferred = ~u32{0})
+    [[nodiscard]] std::span<const Ipv4AddressSnapshot> addresses4() const
     {
-        if (!configured_)
-        {
-            return Status::not_initialized("network interface is not configured");
-        }
-        if (prefix > 32 || !unicast(address) || !valid || preferred > valid)
-        {
-            return Status::invalid_argument("invalid IPv4 interface address");
-        }
-        valid4_ = lifetime(valid);
-        preferred4_ = lifetime(preferred);
-        if (config_.ipv4 && config_.ipv4->address == address && config_.ipv4->prefix == prefix)
-        {
-            return Status::success();
-        }
-        fragments_.clear();
-        lease_ = {};
-        flush_routes4();
-        config_.ipv4 = Ipv4Configuration{address, prefix, {}, {}};
-        return connect_ipv4();
+        return std::span{addresses4_}.first(count4_);
     }
 
     [[nodiscard]] u64 valid4() const
     {
-        return valid4_;
+        return count4_ ? addresses4_[0].valid_until : ~u64{0};
     }
 
     [[nodiscard]] u64 preferred4() const
     {
-        return preferred4_;
+        return count4_ ? addresses4_[0].preferred_until : ~u64{0};
     }
 
-    // Removes the IPv4 address and with it every IPv4 route.
+    static bool valid_label(std::string_view label)
+    {
+        return label == name
+               || (label.starts_with("eth0:") && label.size() > 5 && label.size() < 16
+                   && label.find(char{}) == std::string_view::npos);
+    }
+
+    Status add_ipv4(wire::Ipv4 address, u8 prefix, ManualAddressOptions options = {}, std::string_view label = {})
+    {
+        for (usize i = 0; i < count4_; ++i)
+        {
+            if (addresses4_[i].address == address)
+            {
+                if (!options.replace || addresses4_[i].prefix != prefix)
+                {
+                    return Status::already_exists("IPv4 address exists");
+                }
+                return assign_ipv4(i, address, prefix, options, label);
+            }
+        }
+        return assign_ipv4(count4_, address, prefix, options, label);
+    }
+
+    // The traditional address and netmask ioctls select by label.
+    Status set_ipv4(
+        wire::Ipv4 address,
+        u8 prefix,
+        u32 valid = ~u32{0},
+        u32 preferred = ~u32{0},
+        std::string_view label = name
+    )
+    {
+        usize i = 0;
+        if (label != name)
+        {
+            while (i < count4_ && label_of(addresses4_[i]) != label)
+            {
+                ++i;
+            }
+        }
+        return assign_ipv4(i, address, prefix, {valid, preferred}, label);
+    }
+
+    static std::string_view label_of(const Ipv4AddressSnapshot& a)
+    {
+        return {reinterpret_cast<const char*>(a.label.data())};
+    }
+
+    Status remove_ipv4(wire::Ipv4 address, u8 prefix)
+    {
+        for (usize i = 0; i < count4_; ++i)
+        {
+            if (addresses4_[i].address == address && addresses4_[i].prefix == prefix)
+            {
+                std::move(addresses4_.begin() + i + 1, addresses4_.begin() + count4_, addresses4_.begin() + i);
+                --count4_;
+                retire_ipv4(address, prefix);
+                return {};
+            }
+        }
+        return Status::not_found("IPv4 address is unknown");
+    }
+
     Status clear_ipv4()
     {
         if (!configured_)
         {
             return Status::not_initialized("network interface is not configured");
         }
-        fragments_.clear();
-        lease_ = {};
-        flush_routes4();
-        config_.ipv4.reset();
-        valid4_ = preferred4_ = ~u64{0};
-        return Status::success();
+        if (!count4_)
+        {
+            return {};
+        }
+        return remove_ipv4(addresses4_[0].address, addresses4_[0].prefix);
     }
 
     // A configured IPv4 route. A gateway must be an on-link unicast neighbour
@@ -785,7 +902,13 @@ public:
             }
             return Status::success();
         }
-        return connect_ipv4();
+        auto connected = connect_ipv4();
+        if (!connected)
+        {
+            routes4_.remove_if([](const auto& r) { return r.origin == RouteOrigin::connected; });
+            up_ = false;
+        }
+        return connected;
     }
 
     // Loss keeps addresses and routes, as on Linux. A returning link may lead to
@@ -833,7 +956,14 @@ public:
 
     [[nodiscard]] bool local(const wire::Ipv4& address) const
     {
-        return config_.ipv4 && config_.ipv4->address == address;
+        for (const auto& a : addresses4())
+        {
+            if (a.address == address)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] bool local(const wire::Ipv6& address) const
@@ -855,13 +985,33 @@ public:
                && !wire::loopback(destination) && !local(destination) && routes6_.lookup(destination, now_);
     }
 
-    [[nodiscard]] Result<wire::Ipv4> source(const wire::Ipv4&) const
+    [[nodiscard]] Result<wire::Ipv4> source(const wire::Ipv4& destination) const
     {
         if (!config_.ipv4)
         {
             return Status::not_found("interface has no IPv4 address");
         }
-        return config_.ipv4->address;
+        if (count4_ == 1)
+        {
+            return addresses4_[0].address;
+        }
+        const auto route = routes4_.lookup(destination, now_);
+        const auto target = route ? route.value().next_hop : destination;
+        // Prefer the longest matching next-hop subnet, then a preferred
+        // address and finally the primary within that subnet.
+        const Ipv4AddressSnapshot* best = &addresses4_[0];
+        int rank = -1;
+        for (const auto& a : addresses4())
+        {
+            const int match = wire::prefix_match(a.address, target, a.prefix) ? a.prefix + 1 : 0;
+            const int score = 4 * match + (a.preferred_until > now_ ? 2 : 0) + !a.secondary;
+            if (score > rank)
+            {
+                best = &a;
+                rank = score;
+            }
+        }
+        return best->address;
     }
 
     // RFC 6724 reduced to scope: link-local destinations use the link-local
@@ -1384,13 +1534,16 @@ public:
             }
         }
         each_server([&](const auto& s) { take(s.expires); });
-        if (valid4_ != ~u64{0})
+        for (const auto& a : addresses4())
         {
-            take(valid4_);
-        }
-        if (preferred4_ > now_ && preferred4_ != ~u64{0})
-        {
-            take(preferred4_);
+            if (a.valid_until != ~u64{0})
+            {
+                take(a.valid_until);
+            }
+            if (a.preferred_until > now_ && a.preferred_until != ~u64{0})
+            {
+                take(a.preferred_until);
+            }
         }
         take(routes4_.next_expiry());
         take(routes6_.next_expiry());
@@ -1588,9 +1741,13 @@ private:
         }
         // Expire before delivery or renewal, even while the link is down.
         now_ = now;
-        if (valid4_ != ~u64{0} && now_ >= valid4_)
+        for (usize i = count4_; i; --i)
         {
-            static_cast<void>(clear_ipv4());
+            const auto& a = addresses4_[i - 1];
+            if (a.valid_until != ~u64{0} && now_ >= a.valid_until)
+            {
+                static_cast<void>(remove_ipv4(a.address, a.prefix));
+            }
         }
         routes4_.expire(now_);
         routes6_.expire(now_);
@@ -1639,23 +1796,23 @@ private:
 
     bool subnet_broadcast(const wire::Ipv4& a) const
     {
-        if (!config_.ipv4 || !config_.ipv4->prefix || config_.ipv4->prefix >= 31)
+        for (const auto& v4 : addresses4())
         {
-            return false;
-        }
-        const auto& v4 = *config_.ipv4;
-        if (!wire::prefix_match(a, v4.address, v4.prefix))
-        {
-            return false;
-        }
-        for (u8 bit = v4.prefix; bit < 32; ++bit)
-        {
-            if (!((a[bit / 8] >> (7 - bit % 8)) & 1u))
+            if (!v4.prefix || v4.prefix >= 31 || !wire::prefix_match(a, v4.address, v4.prefix))
             {
-                return false;
+                continue;
+            }
+            u8 bit = v4.prefix;
+            while (bit < 32 && ((a[bit / 8] >> (7 - bit % 8)) & 1u))
+            {
+                ++bit;
+            }
+            if (bit == 32)
+            {
+                return true;
             }
         }
-        return true;
+        return false;
     }
 
     bool accept_group(const wire::Mac& mac) const
@@ -1988,22 +2145,198 @@ private:
         }
     }
 
-    void flush_routes4()
+    void classify_ipv4()
     {
-        routes4_.remove_if([](const Route<wire::Ipv4>&) { return true; });
-        if (config_.ipv4)
+        for (usize i = 0; i < count4_; ++i)
         {
-            config_.ipv4->gateway.reset();
+            auto& a = addresses4_[i];
+            a.secondary = false;
+            for (const auto& earlier : addresses4().first(i))
+            {
+                if (earlier.covers(a.address, a.prefix))
+                {
+                    a.secondary = true;
+                    break;
+                }
+            }
         }
+        if (!count4_)
+        {
+            config_.ipv4.reset();
+        }
+        else
+        {
+            if (!config_.ipv4)
+            {
+                config_.ipv4.emplace();
+            }
+            config_.ipv4->address = addresses4_[0].address;
+            config_.ipv4->prefix = addresses4_[0].prefix;
+        }
+        refresh_gateway();
+    }
+
+    void retire_ipv4(wire::Ipv4 old, u8 prefix)
+    {
+        fragments_.clear();
+        const auto removed = [&](wire::Bytes packet)
+        {
+            auto ip = wire::ipv4(packet, true);
+            return ip && ip.value().source == old;
+        };
+        // A queued reply must not continue to claim a removed address.
+        for (usize n = control_count_; n; --n)
+        {
+            const auto slot = (control_head_ + n - 1) % control_capacity;
+            const auto& frame = control_[slot];
+            const auto type = wire::be16(frame.bytes, 12);
+            auto packet = wire::Bytes{frame.bytes}.subspan(14, frame.length - 14);
+            if (type == wire::ethertype_arp)
+            {
+                auto arp = wire::arp(packet);
+                if (arp && arp.value().sender_ip == old)
+                {
+                    discard_control(slot);
+                }
+            }
+            else if (type == wire::ethertype_ipv4 && removed(packet))
+            {
+                discard_control(slot);
+            }
+        }
+        if (!count4_)
+        {
+            arp_.discard_pending();
+        }
+        else
+        {
+            arp_.discard_pending_if(removed);
+        }
+        routes4_.remove_if(
+            [&](const auto& r)
+            {
+                if (!count4_)
+                {
+                    return true;
+                }
+                if (r.origin != RouteOrigin::connected && (!r.gateway || !wire::prefix_match(old, *r.gateway, prefix)))
+                {
+                    return false;
+                }
+                for (const auto& a : addresses4())
+                {
+                    if (r.gateway ? wire::prefix_match(a.address, *r.gateway, a.prefix) : a.covers(r.prefix, r.length))
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        );
+        classify_ipv4();
+    }
+
+    Status assign_ipv4(usize slot, wire::Ipv4 address, u8 prefix, ManualAddressOptions options, std::string_view label)
+    {
+        if (!configured_)
+        {
+            return Status::not_initialized("network interface is not configured");
+        }
+        if (prefix > 32 || !unicast(address) || !options.valid || options.preferred > options.valid
+            || (!label.empty() && !valid_label(label)))
+        {
+            return Status::invalid_argument("invalid IPv4 interface address");
+        }
+        if (slot == max_ipv4_addresses)
+        {
+            return Status::no_memory("IPv4 address table is full");
+        }
+        const bool adding = slot == count4_;
+        auto& a = addresses4_[slot];
+        const bool changed = adding || a.address != address || a.prefix != prefix;
+        if (changed)
+        {
+            bool shared = false;
+            usize primaries = 0;
+            for (const auto& other : addresses4())
+            {
+                if (&other != &a && other.address == address)
+                {
+                    return Status::already_exists("IPv4 address exists");
+                }
+                shared |= other.covers(address, prefix);
+                primaries += !other.secondary;
+            }
+            // Reserve before publishing. While down, retained routes must
+            // leave room for every connected prefix on the next up.
+            const bool replacing_last = !adding && count4_ == 1;
+            if (replacing_last)
+            {
+                // Preserve the legacy ioctl flush on replacement of the
+                // sole address. The empty route table guarantees room.
+                routes4_.remove_if([](const auto&) { return true; });
+                config_.ipv4.reset();
+            }
+            if (!shared || replacing_last)
+            {
+                if (up_)
+                {
+                    if (auto status = routes4_.add({address, prefix, {}, 0, 0, RouteOrigin::connected}); !status)
+                    {
+                        return status;
+                    }
+                }
+                else if (routes4_.size() + primaries >= routes4_.capacity)
+                {
+                    return Status::no_memory("no room for connected route");
+                }
+            }
+            if (adding)
+            {
+                ++count4_;
+            }
+            const auto old = a;
+            a = {address, prefix};
+            if (lease_.candidate == address)
+            {
+                if (lease_.slot != control_capacity)
+                {
+                    discard_control(lease_.slot);
+                }
+                lease_ = {};
+            }
+            if (!adding)
+            {
+                retire_ipv4(old.address, old.prefix);
+            }
+            else
+            {
+                classify_ipv4();
+            }
+        }
+        a.valid_until = lifetime(options.valid);
+        a.preferred_until = lifetime(options.preferred);
+        if (!label.empty())
+        {
+            a.label = {};
+            std::copy(label.begin(), label.end(), a.label.begin());
+        }
+        return {};
     }
 
     Status connect_ipv4()
     {
-        if (!up_ || !config_.ipv4)
+        for (const auto& a : addresses4())
         {
-            return Status::success();
+            if (!a.secondary)
+            {
+                if (auto s = routes4_.add({a.address, a.prefix, {}, 0, 0, RouteOrigin::connected}); !s)
+                {
+                    return s;
+                }
+            }
         }
-        return routes4_.add({config_.ipv4->address, config_.ipv4->prefix, {}, 0, 0, RouteOrigin::connected});
+        return {};
     }
 
     // The configuration view keeps the gateway of the preferred default route.
@@ -2055,13 +2388,13 @@ private:
         {
             return;
         }
-        const auto& self = config_.ipv4->address;
-        if (arp.sender_ip == self)
+        const auto& self = arp.target_ip;
+        if (local(arp.sender_ip))
         {
             add(stats_.arp_conflicts);
             return;
         }
-        const bool target = arp.target_ip == self;
+        const bool target = local(self);
         if (arp.operation == 1)
         {
             add(stats_.arp_requests);
@@ -2534,12 +2867,12 @@ private:
 
     void solicit(const Solicitation<wire::Ipv4>& s)
     {
-        if (!config_.ipv4)
+        auto from = source(s.target);
+        if (!from)
         {
             return;
         }
-        auto built =
-            wire::build_arp(std::span{scratch_}.subspan(14), 1, config_.mac, config_.ipv4->address, {}, s.target);
+        auto built = wire::build_arp(std::span{scratch_}.subspan(14), 1, config_.mac, from.value(), {}, s.target);
         if (built)
         {
             push(finish(scratch_, built.value(), s.unicast ? *s.unicast : wire::broadcast_mac, wire::ethertype_arp));
@@ -2682,7 +3015,8 @@ private:
     void* iid_context_{};
     bool configured_{}, up_{}, carrier_{true}, router_seen_{}, dad_needs_rx_{};
     u16 mtu6_{}, identification_{};
-    u64 valid4_{~u64{0}}, preferred4_{~u64{0}};
+    std::array<Ipv4AddressSnapshot, max_ipv4_addresses> addresses4_{};
+    usize count4_{};
     u64 now_{}, solicit_deadline_{~u64{0}}, icmp_refilled_{};
     u8 solicitations_{}, icmp_tokens_{icmp_burst};
     Arp arp_{};

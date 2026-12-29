@@ -13,7 +13,8 @@ struct RouteChangeRequest
     using Bytes = std::span<const u8>;
     using Error = abi::linux_user::UdpErrno;
     static constexpr u16 request = 1, ack = 4, replace = 0x100, exclusive = 0x200, create = 0x400;
-    static constexpr u16 new_address = 20, del_address = 21, new_route = 24, del_route = 25;
+    static constexpr u16 new_address = 20, del_address = 21, new_route = 24, del_route = 25, new_neighbour = 28,
+                         del_neighbour = 29;
 
     static constexpr i32 error(Error e)
     {
@@ -37,10 +38,10 @@ struct RouteChangeRequest
         return attrs[attr].empty() ? fallback : static_cast<u32>(L::load(attrs[attr], 0, 4));
     }
 
-    static i32 query(Bytes msg, u16 type, bool single, u32& index)
+    static i32 query(Bytes msg, u16 type, bool single, u32& index, bool strict)
     {
         // The short rtgenmsg form has up to three bytes of padding.
-        if (!single && msg.size() <= 20)
+        if (!single && !strict && msg.size() <= 20)
         {
             return 0;
         }
@@ -48,6 +49,21 @@ struct RouteChangeRequest
         if (msg.size() < fixed)
         {
             return -22;
+        }
+        if (strict)
+        {
+            // Reject reserved header fields and filters we cannot apply.
+            for (usize i = 17; i < fixed; ++i)
+            {
+                if ((type == 18 && single && i >= 20 && i < 24) || (type == 26 && i == 20))
+                {
+                    continue;
+                }
+                if (msg[i])
+                {
+                    return -22;
+                }
+            }
         }
         if (type == 18)
         {
@@ -141,7 +157,8 @@ struct RouteChangeRequest
             return 0;
         }
         const bool address = type == new_address || type == del_address;
-        if (!address && type != new_route && type != del_route)
+        const bool neighbour = type == new_neighbour || type == del_neighbour;
+        if (!address && !neighbour && type != new_route && type != del_route)
         {
             return unsupported;
         }
@@ -150,7 +167,7 @@ struct RouteChangeRequest
         {
             return -22;
         }
-        const bool adding = type == new_address || type == new_route;
+        const bool adding = type == new_address || type == new_route || type == new_neighbour;
         if (flags & ~(request | ack | (adding ? create | exclusive | replace : 0)))
         {
             return unsupported;
@@ -184,7 +201,15 @@ struct RouteChangeRequest
             }
             const auto value = tail.subspan(4, len - 4);
             usize required{};
-            if (address)
+            if (neighbour)
+            {
+                if (id != 1 && id != 2)
+                {
+                    return unsupported;
+                }
+                required = id == 1 ? width : 6;
+            }
+            else if (address)
             {
                 switch (id)
                 {
@@ -233,6 +258,23 @@ struct RouteChangeRequest
             }
             attrs[id] = value;
             tail = tail.subspan(std::min(align(len), tail.size()));
+        }
+        if (neighbour)
+        {
+            if (attrs[1].empty() || (adding && attrs[2].empty()))
+            {
+                return -22;
+            }
+            if (message[17] || L::load16(message, 18) || (message[26] & ~128u) || message[27] > 1)
+            {
+                return unsupported;
+            }
+            const auto state = L::load16(message, 24);
+            if (adding && state != 128 && state != 2 && state != 4)
+            {
+                return unsupported;
+            }
+            return 0;
         }
         if (type == new_address && !attrs[6].empty())
         {
@@ -289,11 +331,14 @@ struct RouteChangeRequest
             return -19;
         }
         const Bytes ip = attrs[2].empty() ? attrs[1] : attrs[2];
-        if (!attrs[3].empty()
-            && (attrs[3].size() != nic.name.size() + 1
-                || !std::equal(nic.name.begin(), nic.name.end(), attrs[3].begin())))
+        std::string_view label;
+        if (!attrs[3].empty())
         {
-            return unsupported;
+            label = {reinterpret_cast<const char*>(attrs[3].data()), attrs[3].size() - 1};
+            if (!nic.valid_label(label) || (ipv6 && label != nic.name))
+            {
+                return unsupported;
+            }
         }
         const auto prefix = message[17];
         const u32 mode = word(8, message[18]);
@@ -327,7 +372,7 @@ struct RouteChangeRequest
             }
             return result(nic.add_ipv6(value, prefix, options));
         }
-        if ((mode & ~(type == del_address ? 160u : 128u)) || message[19])
+        if ((mode & ~(type == del_address ? 161u : 128u)) || message[19])
         {
             return unsupported;
         }
@@ -344,21 +389,18 @@ struct RouteChangeRequest
                 return unsupported;
             }
         }
-        const auto& current = nic.config().ipv4;
         if (type == del_address)
         {
-            return current && current->address == value && current->prefix == prefix ? result(nic.clear_ipv4())
-                                                                                     : error(Error::e_addrnotavail);
+            for (const auto& a : nic.addresses4())
+            {
+                if (a.address == value && a.prefix == prefix && (label.empty() || nic.label_of(a) == label))
+                {
+                    return result(nic.remove_ipv4(value, prefix));
+                }
+            }
+            return error(Error::e_addrnotavail);
         }
-        if (current && current->address != value)
-        {
-            return -28;
-        }
-        if (current && !replacing)
-        {
-            return -17;
-        }
-        return result(nic.set_ipv4(value, prefix, options.valid, options.preferred));
+        return result(nic.add_ipv4(value, prefix, options, label));
     }
 
     template <class Address>
@@ -434,6 +476,40 @@ struct RouteChangeRequest
         }
     }
 
+    template <class Address>
+    i32 neighbour(net::EthernetInterface& nic) const
+    {
+        if (L::load(message, 20, 4) != nic.index)
+        {
+            return -19;
+        }
+        if (ipv6 && !nic.config().ipv6)
+        {
+            return error(Error::e_afnosupport);
+        }
+        Address ip{};
+        std::copy(attrs[1].begin(), attrs[1].end(), ip.begin());
+        std::optional<net::wire::Mac> mac;
+        if (type == new_neighbour)
+        {
+            mac.emplace();
+            std::copy(attrs[2].begin(), attrs[2].end(), mac->begin());
+        }
+        using State = net::NeighbourState;
+        const auto state = L::load16(message, 24);
+        const auto status = nic.change_neighbour(
+            ip,
+            mac,
+            state == 128 ? State::permanent
+            : state == 2 ? State::reachable
+                         : State::stale,
+            message[26] & 128,
+            flags & create,
+            flags & replace
+        );
+        return status.code() == StatusCode::not_found ? -2 : result(status);
+    }
+
     i32 apply(net::EthernetInterface& nic) const
     {
         if (!nic.configured())
@@ -452,29 +528,179 @@ struct RouteChangeRequest
         {
             return address(nic);
         }
+        if (type == new_neighbour || type == del_neighbour)
+        {
+            return ipv6 ? neighbour<net::wire::Ipv6>(nic) : neighbour<net::wire::Ipv4>(nic);
+        }
         return ipv6 ? route(nic, nic.routes6()) : route(nic, nic.routes4());
     }
 
-    // Success is capped to the header. Errors echo the original request.
+    // A route get resolves one host. No forwarding or policy selectors.
+    template <class Address>
+    static i32 lookup(
+        Bytes msg,
+        const net::EthernetInterface& nic,
+        const net::RouteTable<Address>& routes,
+        std::span<u8> out,
+        u32 port
+    )
+    {
+        constexpr usize width = sizeof(Address);
+        if (msg.size() < 28 || msg[17] != width * 8 || (msg[18] && msg[18] != width * 8))
+        {
+            return -22;
+        }
+        if ((msg[20] && msg[20] != 254) || msg[19] || msg[21] || msg[22] || msg[23] || (L::load(msg, 24, 4) & ~0x1000u))
+        {
+            return unsupported;
+        }
+        Address dst{}, from{};
+        u32 oif{}, seen{};
+        for (auto tail = msg.subspan(28); !tail.empty();)
+        {
+            if (tail.size() < 4)
+            {
+                return -22;
+            }
+            const usize len = L::load16(tail, 0), id = L::load16(tail, 2);
+            if (len < 4 || len > tail.size() || (len != tail.size() && align(len) > tail.size()))
+            {
+                return -22;
+            }
+            if (id != 1 && id != 2 && id != 4 && id != 25)
+            {
+                return unsupported;
+            }
+            if ((seen & (1u << id)) || len != 4 + (id <= 2 ? width : 4))
+            {
+                return -22;
+            }
+            seen |= 1u << id;
+            if (id <= 2)
+            {
+                std::copy_n(tail.begin() + 4, width, (id == 1 ? dst : from).begin());
+            }
+            else if (id == 4)
+            {
+                oif = L::load(tail, 4, 4);
+            }
+            // RTA_UID cannot affect a policy-free lookup.
+            tail = tail.subspan(std::min(align(len), tail.size()));
+        }
+        if (!(seen & 2) || bool(seen & 4) != bool(msg[18]))
+        {
+            return -22;
+        }
+        const bool local = net::wire::loopback(dst) || nic.local(dst);
+        const u32 index = local ? 2 : nic.index;
+        const auto route = routes.lookup(dst, nic.now());
+        if ((oif && oif != index) || (!local && (!route || !nic.routable(dst))))
+        {
+            return error(Error::e_netunreach);
+        }
+        if (!net::wire::unspecified(from))
+        {
+            if (!nic.local(from) && !(local && net::wire::loopback(from)))
+            {
+                return error(Error::e_addrnotavail);
+            }
+        }
+        else if (local)
+        {
+            from = dst;
+            if constexpr (width == 4)
+            {
+                if (net::wire::loopback(dst))
+                {
+                    from = {127, 0, 0, 1};
+                }
+            }
+        }
+        else
+        {
+            auto source = nic.source(dst);
+            if (!source)
+            {
+                return error(Error::e_netunreach);
+            }
+            from = source.value();
+        }
+        L::store16(out, 4, 24);
+        L::store(out, 8, 4, L::load(msg, 8, 4));
+        L::store(out, 12, 4, port);
+        out[16] = msg[16];
+        out[17] = width * 8;
+        out[20] = local ? 255 : 254;
+        out[22] = local ? 254 : 0;
+        out[23] = local ? 2 : 1;
+        L::store_int(out, 24, 0x200); // RTM_F_CLONED
+        usize size = 28;
+        const auto attr = [&](u16 type, Bytes value)
+        {
+            L::store16(out, size, 4 + value.size());
+            L::store16(out, size + 2, type);
+            std::copy(value.begin(), value.end(), out.begin() + size + 4);
+            size += 4 + value.size();
+        };
+        attr(1, dst);
+        if (!local && route.value().gateway)
+        {
+            attr(5, route.value().next_hop);
+        }
+        attr(7, from);
+        std::array<u8, 4> word{};
+        L::store_int(word, 0, index);
+        attr(4, word);
+        L::store(out, 0, 4, size);
+        return 0;
+    }
+
+    static constexpr usize ext_space = 32;
+
+    static usize reply_space(const sched::RouteDump& pending, usize len)
+    {
+        return 20 + (pending.cap_ack ? 16 : align(len)) + (pending.ext_ack ? ext_space : 0);
+    }
+
     static void reply(sched::RouteDump& pending, Bytes msg, i32 code, u32 port)
     {
         auto out = std::span{*pending.buffer}.subspan(pending.queued);
-        const usize len = code ? msg.size() : 16;
-        L::store(out, 0, 4, 20 + len);
+        const bool capped = !code || pending.cap_ack;
+        const bool extended = code && pending.ext_ack;
+        const usize len = capped ? 16 : msg.size();
+        const auto sequence = L::load(msg, 8, 4);
+        // A large capped input may overlap its own reply header.
+        if (out.data() + 20 > msg.data())
+        {
+            std::copy_backward(msg.begin(), msg.begin() + len, out.begin() + 20 + len);
+        }
+        else if (out.data() + 20 != msg.data())
+        {
+            std::copy(msg.begin(), msg.begin() + len, out.begin() + 20);
+        }
         L::store16(out, 4, 2);
-        L::store16(out, 6, code ? 0 : 0x100);
-        L::store(out, 8, 4, L::load(msg, 8, 4));
+        L::store16(out, 6, (capped ? 0x100 : 0) | (extended ? 0x200 : 0));
+        L::store(out, 8, 4, sequence);
         L::store(out, 12, 4, port);
         L::store_int(out, 16, code);
-        for (usize i = 0; i < len; ++i)
+        usize size = 20 + align(len);
+        std::fill(out.begin() + 20 + len, out.begin() + size, 0);
+        if (extended)
         {
-            out[20 + i] = msg[i];
+            const std::string_view text = code == -22           ? "Invalid request"
+                                          : code == unsupported ? "Unsupported request"
+                                          : code == -1          ? "Permission denied"
+                                          : code == -17         ? "Entry already exists"
+                                                                : "Route request failed";
+            const auto length = 5 + text.size();
+            L::store16(out, size, length);
+            L::store16(out, size + 2, 1); // NLMSGERR_ATTR_MSG
+            std::copy(text.begin(), text.end(), out.begin() + size + 4);
+            std::fill(out.begin() + size + length - 1, out.begin() + size + align(length), 0);
+            size += align(length);
         }
-        for (usize i = len; i < align(len); ++i)
-        {
-            out[20 + i] = 0;
-        }
-        pending.queued += 20 + align(len);
+        L::store(out, 0, 4, extended ? size : 20 + len);
+        pending.queued += size;
     }
 
     // Requests occupy the tail of the page. Reserve every possible echo
@@ -520,27 +746,54 @@ struct RouteChangeRequest
             }
             const auto msg = tail.first(len);
             const auto type = L::load16(msg, 4);
-            if (type == 18 || type == 22 || type == 26 || type == 30 || type == 68)
+            if (type == 18 || type == 22 || type == 26 || type == 30 || type == 34 || type == 68)
             {
                 if (len < 17 || budget || align(len) < count)
                 {
                     return -22;
                 }
                 const auto options = L::load16(msg, 6);
-                const bool single = type == 18 && single_link && (options == request || options == (request | ack));
+                const bool get = options == request || options == (request | ack);
+                if (type == 26 && get)
+                {
+                    std::array<u8, 96> answer{};
+                    const auto code = msg[16] == 2    ? lookup(msg, nic, nic.routes4(), answer, port)
+                                      : msg[16] == 10 ? lookup(msg, nic, nic.routes6(), answer, port)
+                                                      : error(Error::e_afnosupport);
+                    const usize size = L::load(answer, 0, 4);
+                    if ((code ? reply_space(pending, len) : size + ((options & ack) ? 36 : 0)) > room)
+                    {
+                        return -105;
+                    }
+                    if (code)
+                    {
+                        reply(pending, msg, code, port);
+                        return count;
+                    }
+                    pending.queued = size;
+                    if (options & ack)
+                    {
+                        reply(pending, msg, 0, port);
+                    }
+                    std::copy_n(answer.begin(), size, pending.buffer->begin());
+                    return count;
+                }
+                const bool single = type == 18 && single_link && get;
                 if (!single && options != 0x301)
                 {
                     return -95;
                 }
                 u32 index{};
-                auto code = type == 68 ? 0 : query(msg, type, single, index);
+                auto code = type == 68 ? 0 : query(msg, type, single, index, pending.strict_check);
                 if (single && !code && index != 2 && (index != nic.index || !nic.configured()))
                 {
                     code = -19;
                 }
+                const auto sequence = L::load(msg, 8, 4);
+                const auto family = msg[16];
                 if (code || (single && (options & ack)))
                 {
-                    if (20 + align(len) > room)
+                    if (reply_space(pending, len) > room)
                     {
                         return -105;
                     }
@@ -554,13 +807,13 @@ struct RouteChangeRequest
                 {
                     *single_link = index;
                 }
-                pending.sequence = L::load(msg, 8, 4);
-                pending.family = msg[16];
+                pending.sequence = sequence;
+                pending.family = family;
                 pending.type = type;
                 return count;
             }
-            budget += 20 + align(len);
-            if (budget > room)
+            budget += reply_space(pending, len);
+            if (budget > room || budget + tail.size() - std::min(align(len), tail.size()) > pending.buffer->size())
             {
                 return -105;
             }

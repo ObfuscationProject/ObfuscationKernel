@@ -195,9 +195,12 @@ struct UdpControl
         {
             L::store(data, 0, 4, index);
             auto local = destination.ipv4();
-            if (index == 1 && nic && nic->ipv4_address())
+            if (index == 1 && nic && !nic->local(local))
             {
-                local = *nic->ipv4_address();
+                if (auto source = nic->source(local); source)
+                {
+                    local = source.value();
+                }
             }
             for (usize i = 0; i < 4; ++i)
             {

@@ -348,6 +348,22 @@ void requests()
     );
     L::store(conf, L::ifconf_buffer, L::word, Memory::base + 0x2000);
     CHECK(h.call(Op::get_config) == efault);
+    const wire::Ipv4 alias{192, 0, 2, 51};
+    L::put_ipv4(h.ifreq("eth0:1"), L::ifreq_union, alias);
+    CHECK(h.call(Op::set_address) == 0 && h.nic.addresses4().size() == 2);
+    h.ifreq("eth0:1");
+    CHECK(h.call(Op::get_address) == 0 && h.reply_ipv4() == alias);
+    L::store(conf, L::ifconf_buffer, L::word, 0);
+    CHECK(h.call(Op::get_config) == 0 && L::load_int(conf, 0) == 2 * L::ifreq_size);
+    L::store(conf, L::ifconf_buffer, L::word, h.list);
+    L::store_int(conf, 0, 2 * L::ifreq_size - 1);
+    CHECK(h.call(Op::get_config) == 0 && L::load_int(conf, 0) == L::ifreq_size);
+    L::store_int(conf, 0, 2 * L::ifreq_size);
+    CHECK(h.call(Op::get_config) == 0 && L::load_int(conf, 0) == 2 * L::ifreq_size);
+    auto second = h.memory.at(h.list + L::ifreq_size, L::ifreq_size);
+    CHECK(!std::memcmp(second.data(), "eth0:1", 7) && L::ipv4(second, L::ifreq_union) == alias);
+    L::put_ipv4(h.ifreq("eth0:1"), L::ifreq_union, {});
+    CHECK(h.call(Op::set_address) == 0 && !h.nic.local(alias) && h.nic.routes4().size() == 1);
     // Routes: the copy, then EPERM, then the request.
     h.route({}, {}, wire::Ipv4{192, 0, 2, 1}, lu::rtf_up | lu::rtf_gateway);
     CHECK(h.call(Op::add_route, Memory::base + 0x2000, false) == efault);
