@@ -77,19 +77,16 @@ at the next descriptor number. Links show the recorded open path or a
 synthetic name for anonymous files. Path strings do not track later renames
 or implement Linux magic-link reopening.
 
-Every ordinary file is 0444 and belongs to the process's effective user, so every user
-may list all processes and read the files above, as on Linux without
-`hidepid`. Ending a process is `kill`, whose own permission rules do not
-change. What Linux puts behind its ptrace check does not exist here:
-`environ`, `maps`, `mem`, `cwd` and `root` are absent, and the
+Every user may list processes and read public entries such as `status`
+and `cmdline`. Ending a process uses `kill` with its own permission checks.
+`mem`, `cwd` and `root` are absent. The
 code, stack and register addresses, signal masks and `wchan` in `stat` are 0.
 Opening a file for writing is EACCES, for root too. A name's control
 characters and backslashes are escaped, so a process cannot forge a line of
 `status` through its name.
 
 The command line is a copy the kernel makes at exec, cut at 128 bytes. A
-program that changes its arguments in place is not seen, and nothing reads
-another process's memory.
+program that changes its arguments in place does not change this copy.
 
 ## Nodes and ended processes
 

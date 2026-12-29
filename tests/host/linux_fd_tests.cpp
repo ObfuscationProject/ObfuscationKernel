@@ -661,8 +661,6 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
     CHECK(native::prepare_native_thread(thread));
     native::Arguments args;
     CHECK(args.push_argv("loaded-cleanup"));
-    // The tiny image owns one text frame and one hot stack frame.
-    constexpr usize resident = 2;
     auto load = [&]() { return native::load(kernel, "/loaded-cleanup", args); };
     auto retire = [&](hw::AddressSpace identity)
     {
@@ -700,7 +698,7 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
         auto replacement = load();
         CHECK(replacement && replacement.value().pages.size() == 17);
         const auto held = resident(resources.native_pages);
-        CHECK(held >= 2);
+        CHECK(held == 2);
         const auto old_space = resources.native_space;
         const auto new_frame = *replacement.value().pages.frame(0);
         mock::fail_destroy_root = old_space.root;

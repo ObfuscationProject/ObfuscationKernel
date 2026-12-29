@@ -2106,7 +2106,6 @@ void SchedulerState::finish_splice(u16 pipe, usize consumed)
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
     if (consumed)
     {
-        announce_pipe(pipe, false);
         wake_waiters(ThreadWaitReason::pipe_write, pipe);
     }
 }

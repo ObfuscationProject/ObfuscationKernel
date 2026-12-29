@@ -2519,7 +2519,18 @@ void blocking_streams(Kernel& kernel)
         }
         const auto handle = stream(kernel, group, writer);
         invoke(kernel, group, 232, {set, payload_pointer, 2, ~uptr{0}}, true);
-        CHECK(poll_wait(group.pid) && tcp_poll_links(kernel, group, writer));
+        // The instance owns the endpoint watches. Only its channel parks the caller.
+        auto* wait = poll_wait(group.pid);
+        const auto* instance = process->fd_table().entry(set);
+        CHECK(instance && instance->open && wait && wait->epoll && wait->epoll_description == instance->description);
+        CHECK(
+            kernel.scheduler().wait_channels().linked(
+                static_cast<u8>(sched::ThreadWaitReason::device_read),
+                sched::epoll_wait_key(instance->open->desktop)
+            )
+            == 1
+        );
+        CHECK(!tcp_poll_links(kernel, group, writer) && !tcp_poll_links(kernel, group, reader));
         CHECK(kernel.scheduler().close_descriptor(process->resources(), writer));
         CHECK(!service.valid(handle));
         resume(1);

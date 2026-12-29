@@ -1006,7 +1006,8 @@ struct Change
                 {
                     alias.unlinked = true;
                 }
-                if (kind == moved_from && alias.self == source && alias.parent == parent && alias.name.view() == name)
+                if (kind == moved_from && alias.self == source && alias.parent == parent
+                    && (nameless || alias.name.view() == name))
                 {
                     alias.parent = destination;
                     static_cast<void>(alias.name.assign(replacement));

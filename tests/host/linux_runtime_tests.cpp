@@ -457,6 +457,8 @@ int main(int argc, char** argv)
     }
     CHECK(word(loaded.space, cursor) == 0);
     cursor += sizeof(uptr);
+    CHECK(loaded.vectors.environment == word(loaded.space, cursor));
+    CHECK(loaded.vectors.environment_bytes == 16 * sizeof("ENV=value"));
     for (int i = 0; i < 16; ++i, cursor += sizeof(uptr))
     {
         char text[10]{};
@@ -466,6 +468,10 @@ int main(int argc, char** argv)
     CHECK(word(loaded.space, cursor) == 0);
     cursor += sizeof(uptr);
     const uptr keys[]{3, 4, 5, 6, 9, 11, 12, 13, 14, 23, 31, 25, 0};
+    std::array<u8, sizeof(keys) * 2> auxiliary{};
+    CHECK(loaded.vectors.auxiliary_bytes == auxiliary.size());
+    CHECK(hw::copy_from_user(loaded.space, auxiliary.data(), cursor, auxiliary.size()));
+    CHECK(!std::memcmp(loaded.vectors.auxiliary.data(), auxiliary.data(), auxiliary.size()));
     for (auto key : keys)
     {
         CHECK(word(loaded.space, cursor) == key);

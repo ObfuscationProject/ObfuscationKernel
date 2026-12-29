@@ -33,7 +33,7 @@ class Disk final
 
 public:
     usize reads{}, writes{}, fail_at{}, fail_read{};
-    bool model{}, tagged{};
+    bool model{}, tagged{}, fail_flush{};
 
     struct Pending
     {
@@ -153,6 +153,10 @@ public:
 
     Status flush() override
     {
+        if (fail_flush)
+        {
+            return Status::io_error();
+        }
         return !std::fflush(file_) && (model || !::fsync(::fileno(file_))) ? Status{} : Status::io_error();
     }
 };
@@ -375,9 +379,11 @@ int main(int argc, char** argv)
         range = {};
         CHECK(file.value()->read_positioned(0, range).value() == range.size());
         CHECK(range.front() == std::byte{38} && range.back() == std::byte{71});
-        CHECK(file.value()->write(0, range));
+        const auto warm = disk.reads;
+        CHECK(file.value()->write(0, range) && disk.reads == warm);
         disk.fail_at = disk.writes + 1;
         CHECK(!file.value()->write(0, range) && !disk.pending);
+        CHECK(!file.value()->read_positioned(0, range));
         CHECK(!file.value()->write(0, range));
         CHECK(file.value()->release());
         std::puts("PASS cached FAT 64 KiB in eight writes, reverse completion and failure drain");
@@ -412,6 +418,11 @@ int main(int argc, char** argv)
         disk.fail_read = 1;
         CHECK(!node->read_positioned(0, page) && !disk.fail_read);
         CHECK(node->read_positioned(0, page).value() == page.size() && page[1] == std::byte{42});
+        // A miss can replace the first sector before the next one fails.
+        disk.fail_read = 2;
+        CHECK(!node->read_positioned(1, page) && !disk.fail_read);
+        disk.fail_read = 1;
+        CHECK(!node->read_positioned(0, page) && !disk.fail_read);
         std::array<std::byte, 65536> range{};
         CHECK(node->write(0, range));
         for (usize length : {1u, 4096u, 65536u})
@@ -434,7 +445,23 @@ int main(int argc, char** argv)
         CHECK(node->metadata().size == 123);
         auto listing = root->list();
         CHECK(listing && listing.value().count == 1 && listing.value().entries[0].metadata.size == 123);
-        CHECK(root->remove("file", false));
+        auto invalidated = [&]
+        {
+            disk.fail_read = 1;
+            CHECK(!node->read_positioned(0, page) && !disk.fail_read);
+            CHECK(node->read_positioned(0, page).value() == 123);
+        };
+        CHECK(!node->write64(~u64{}, page));
+        invalidated();
+        CHECK(volume.sync() && node->read_positioned(0, page).value() == 123);
+        disk.fail_flush = true;
+        CHECK(!volume.sync());
+        disk.fail_flush = false;
+        invalidated();
+        CHECK(root->rename("file", *root, "renamed"));
+        invalidated();
+        CHECK(root->remove("renamed", false));
+        invalidated();
         CHECK(node->metadata().link_count == 0 && node->metadata().size == 123);
         CHECK(node->release());
         CHECK(volume.sync());

@@ -289,7 +289,7 @@ and returns EEXIST if the checked destination exists.
 Unlink and rmdir pass the retained victim to `Node::remove_checked` outside
 the local RAM pool. Both ext4 providers and FAT compare it with the live
 entry under provider serialization before any write. A replacement restarts
-the walk as for rename. FAT creation and removal also take the name gate.
+the walk as for rename. FAT creation, removal and rename take the name gate.
 At commit, ext4 and FAT return ENOTEMPTY if a directory has children,
 even if it grew after inspection or spans multiple listing pages.
 Mount protection still returns EBUSY.
@@ -336,7 +336,8 @@ continuations](scheduler.md#file-syscall-continuations).
 `fs::FilePageCache` (`ok/fs/page_cache.hpp`) holds the page-sized contents of
 one file and is owned by its VFS node. `Node::page_cache()` exposes it and
 returns null for providers without mapped-file support. Only writable
-durable ext4 with page memory supplied at mount currently opts in.
+durable ext4 with page memory supplied at mount currently opts into mapped
+access. Removable media use the same cache internally for clean reads.
 A frozen mount stops exposing its caches. The cache
 stays under provider control. It never performs backing-store I/O itself.
 The [shared mapping contract](memory.md#ordinary-shared-files) uses a
@@ -365,6 +366,84 @@ a page to keep it across an allocation. The hosted
 suite is `scripts/test_page_cache.py`; the debug test point
 `memory/discovered-ram-frames-and-objects` also drives a cache over real guest
 RAM on every profile.
+
+## Removable media
+
+`probe_volume(BlockDevice&)` in `ok/fs/volume.hpp` reads at most 66 device
+blocks of 512 to 4096 bytes. It checks the boot sector and volume geometry
+for FAT32 and exFAT, the ext4 superblock and extents feature, then up to
+64 ISO descriptors starting at byte 32768. Probe neither writes nor follows
+allocation pointers. A match selects the parser. Only that parser can admit
+the volume.
+
+`mount_volume(device, providers, writable, options)` uses this probe when
+the caller has no type. It defaults to read-only and returns the provider
+root for VFS attachment. Supply the candidate providers in `VolumeProviders`
+and keep the provider and block device alive for every reference. Each
+provider mounts a whole device or an already bounded partition. The OS
+chooses the device and the attachment path. A writable ISO request fails.
+The ext4 branch uses the existing ext4 mount contract.
+
+FAT and ISO use `MediaOptions` for uid, gid and a permission mask, with
+defaults of 0, 0 and 0022. Files start at 0666 and directories at 0777.
+Read-only media and file attributes remove write bits. Rock Ridge PX
+permissions pass through the mask with write and special bits removed.
+The mount owner applies even to a Rock Ridge disc. Attributes report
+provider-local inode numbers, 512-byte block counts and available times.
+FAT uses the VFS name gate, retained identity checks and notification
+commit for create, remove and rename. Open files survive replacement.
+Case and short-name aliases follow the moved identity. Descriptor reads
+and writes use the ordinary VFS notification path.
+
+With a supplied memory manager or the registered storage page allocator,
+each volume charges up to 64 clean file pages. The provider gate covers
+fills, reads and invalidation. FAT writes through and clears a file's pages
+before modifying it or reusing its identity. Reads can bypass the cache on
+allocation failure. Neither provider advertises shared mappings. The
+`Node` operations `size64`, `read64`, `write64` and `truncate64` keep offsets
+and lengths wide on 32-bit profiles. Other providers reject unrepresentable
+requests before forwarding to native-width operations.
+
+### FAT32 and exFAT
+
+The [mounted FAT profile](../fs/FAT_MOUNTED_PROFILE.md) gives the admission
+checks and write ordering. Logical sectors range from 512 to 4096 bytes.
+The provider records adjacent clusters in runs and validates ownership
+before accepting mutations. UTF-8 components can occupy 255 bytes.
+FAT32 uses UTF-16 long names and CP437 aliases. exFAT hashes and compares
+UTF-16 code units with the volume's checksummed up-case table. Reads after
+ValidDataLength return zeros even for allocated clusters. Extension of
+a contiguous file can convert it to a FAT chain. A dirty exFAT mount
+provides a checked read-only view. Unreadable structures fail mount.
+
+### ISO 9660
+
+`IsoFileSystem` reads single-volume non-interleaved media with 512, 1024 or
+2048 byte logical blocks. The reader compares both byte orders of numeric
+fields, bounds all extents against the volume and device, and follows
+successive file sections in record order. Plain names retain their case
+and lose a numeric version suffix and empty extension. A primary tree
+with SUSP SP takes precedence over a Joliet tree. Joliet identifiers use
+big-endian Unicode. Rock Ridge NM, PX, TF, SL, CL, PL and RE provide names,
+modes, timestamps, symlinks and relocated directories. Unsupported special
+files and encoded file contents fail admission.
+
+The scan uses a queue of at most 256 identities, 1024 extents, 16 KiB of
+link targets and 65536 directory sectors. It rejects repeated directory
+locations, unmatched parents, unfinished multi-extent files and malformed
+records. A system-use chain has at most eight continuations of 4096 bytes
+each. Unsupported media cannot trigger recursive traversal.
+
+The format references are Microsoft's [exFAT specification](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification),
+[FAT specification](https://www.linloir.cn/assets/os-journal-vol-4/fat_specification.pdf)
+and [Joliet specification](https://pismotec.com/cfs/jolspec.html),
+[ECMA-119](https://ecma-international.org/publications-and-standards/standards/ecma-119/)
+and [IEEE P1282](https://bitsavers.org/projects/cdrom/Rock_Ridge_Interchange_Protocol.pdf).
+The [CP437 mapping](https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/CP437.TXT)
+defines the short-name repertoire.
+`scripts/test_media.py` builds sparse byte images and replays ordered device
+writes in a hosted model. Installed formatters add interoperability checks.
+This model cannot verify controller flush behavior or guest execution.
 
 ## Device-backed ext4
 
@@ -443,16 +522,21 @@ unsupported providers and a failed wide user copy use the ordinary
 4 KiB chunks. A failed read copy retries smaller pieces to preserve the
 accessible prefix.
 
-FAT caches the last successful range of up to 64 KiB under the volume
-gate. A contained read on that node skips chain traversal and sector
-reads. A miss invalidates the range before loading, and every sector
-write invalidates it before dispatch, including a write that fails.
-A contained overwrite of validated sectors reuses their addresses and
-unmodified bytes. It publishes the updated range only after success.
-Overwriting valid bytes leaves directory size and valid length intact.
-A tagged device can merge adjacent cached sectors up to its transfer
-limit. FAT drains the batch before releasing its volume gate. A device
-without a queue keeps individual sector writes.
+FAT32 and exFAT keep one range of up to 64 KiB under the volume gate.
+The key includes the node and a 64-bit offset. A contained read skips
+the device and allocation chain. A read miss, write, truncate, rename
+or removal drops the key before changing the range or its identity.
+Only a successful transfer can publish it again.
+
+A contained overwrite within the valid prefix reuses complete logical
+sector images, including both edges of an unaligned range. The mounted
+chain supplies sector addresses even for contiguous exFAT files and
+page-cache hits. The provider keeps clean flag sectors and, with a clock,
+the directory bytes needed to publish a timestamp without device reads.
+Extending the valid prefix still zeroes the gap and publishes the stream.
+FAT translates adjacent logical sectors to device blocks, splits runs at
+the tagged queue's byte limit and drains all submissions under the gate.
+Without room for one sector it uses synchronous writes.
 The [ext4 read window](ext4-storage.md#sequential-reads) uses charged
 file pages shared by reads, executable loading and shared mapping fills.
 

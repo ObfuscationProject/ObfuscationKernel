@@ -3054,7 +3054,9 @@ void check_linux_arena()
     auto& r = fixture.resources;
     r.personality = sched::UserPersonality::linux;
     constexpr usize page = hw::page_size, length = 256 * 1024 * 1024;
+    const auto rebuilds = native::process_cost.map_rebuilds;
     auto reserve = native::native_mmap(r, 0, length, 0, 0x22, ~uptr{0}, 0);
+    CHECK(native::process_cost.map_rebuilds == rebuilds);
     CHECK(reserve && r.native_pages.size() == 2 && !native::page_pool.reserved_count());
     const auto base = reserve.value(), middle = base + length / 2;
     CHECK(r.memory.unbacked_bytes() == length && !r.memory.allows_user_access(middle, page, memory::page_read));
@@ -3080,7 +3082,9 @@ void check_linux_arena()
     CHECK(native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
     CHECK(mock::page(r.native_space, middle));
     CHECK(native::native_madvise(r, base, length, 4) && !mock::page(r.native_space, middle));
+    const auto before_unmap = native::process_cost.map_rebuilds;
     CHECK(native::native_munmap(r, base + page, page));
+    CHECK(native::process_cost.map_rebuilds == before_unmap);
     CHECK(native::native_madvise(r, base, length, 0).code() == StatusCode::no_memory);
     CHECK(native::native_mmap(r, base + page, page, 3, 0x100022, ~uptr{0}, 0));
     CHECK(native::native_munmap(r, base, length));

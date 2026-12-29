@@ -33,7 +33,9 @@ the kernel and signal locks and serves interrupts for up to 50 ms, with
 an iteration bound for a stopped clock. After retaking the locks the
 caller checks again for a decided stop or a queued default stop. A stop
 thaws the group and discards the unpublished child, leaving the call
-incomplete. The retry preserves the requested child stack.
+incomplete. The retry retains the child stack, clone attributes and the
+reserved pidfd. The successful attempt installs the child's TID addresses
+and publishes the pidfd to the parent.
 
 A successful loan leaves untouched shared mappings cold. A timeout
 thaws the group. If a shortage forced the retry, it returns EAGAIN.

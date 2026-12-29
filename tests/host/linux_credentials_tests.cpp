@@ -312,7 +312,9 @@ void profile(
         rename("back");
         named("back");
         CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
-        CHECK(call(O::prctl, {15, 1}) == -14 && call(O::prctl, {16, 1}) == -14 && call(O::prctl, {1, 9}) == -22);
+        CHECK(call(O::prctl, {15, 1}) == -14 && call(O::prctl, {16, 1}) == -14);
+        CHECK(!call(O::prctl, {1, 9}) && process->leader().parent_death_signal == 9);
+        CHECK(!call(O::prctl, {1, 0}) && !process->leader().parent_death_signal);
     }
     for (usize version = 0; version < (old16 ? 2U : 1U); ++version)
     {

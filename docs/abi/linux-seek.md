@@ -64,7 +64,8 @@ path and 64-bit explicit offsets. A pipe offset gives ESPIPE. NONBLOCK
 requests EAGAIN on a full or empty live pipe. MOVE, MORE and GIFT are
 hints. Unknown bits and pipe-to-pipe requests give EINVAL. A pipe source
 reserves its prefix during the provider write and consumes only the bytes
-accepted. No provider callback runs under the pipe lock.
+accepted. Consumption wakes writers and announces writable space to epoll
+through the pipe write channel. No provider callback runs under the pipe lock.
 
 ## Allocation and access hints
 

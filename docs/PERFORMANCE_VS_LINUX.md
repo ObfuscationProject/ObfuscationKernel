@@ -12,7 +12,7 @@ snapshot. The caller's one-vCPU x86_64 icount run at `968292c4` measured
 entry, canary, FP and translation descriptions in §1 for the current tree.
 It separates hosted operation counts and projected costs from measurements.
 
-## Measured on 2026-12-29
+## Follow-up measurements on 2026-12-29
 
 Kernel `f977283b` (module ABI 107), x86_64 release, one CPU, QEMU icount,
 rounded median virtual nanoseconds per operation, beside Linux 6.12 in the
@@ -114,7 +114,7 @@ and actual costs.
 
 **Read convention.** **R** means read in this checkout or the specified OS checkout, including direct arithmetic on layout and loop bounds. **M** means measured, with the environment stated. **E** means estimated, inferred, proposed or unknown. **E Linux** is the documented Linux 6.12 design plus general knowledge, without a Linux source audit. Links identify the public references. Man pages describe interfaces across versions. No Linux code was imported. A label applies to the paragraph, list or table it introduces unless a cell supplies another. Source locations refer to this integration snapshot. Paths start at the repository root, `U/` expands to `src/user/runtime/`, `A/` to `src/arch/`, `I/` to `include/ok/` and `OS/` to the read-only sibling `../os-batch/`. Costs count logical bytes or visits, not cache misses or cycles. P is mapped pages, K changed pages, V areas, T threads in one process, Rq runnable threads on one CPU, C online CPUs, F open files, N registered interests or sockets as specified.
 
-## Measured on 2026-12-29
+## Baseline measurements on 2026-12-29
 
 Release x86_64 kernel of commit 968292c4 against Debian's 6.12.117, one CPU, QEMU
 with `-icount`, medians in virtual nanoseconds per operation. While the CPU is busy

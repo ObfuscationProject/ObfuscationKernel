@@ -32,7 +32,7 @@ The follow-up on this branch keeps the ABI number unchanged too.
 | `fs::RamNode` | Overrides the existing `write_some` slot. Its timestamp generation is now an atomic 32-bit value. |
 | `fs::Ext4FileSystem` | Adds the last checked I/O inode, listing cursor, lazy access clock and up to 64 delayed inode numbers. The checkpoint gains log progress, descriptor state, home run counts and per-page submission masks. |
 | `fs::Ext4TimestampPolicy` and `fs::Ext4MountOptions` | Adds `relatime` after `maintained` and changes the default operation limit from 32 to 256. Field widths and option layout stay the same. |
-| `fs::FatFileSystem` | Cached bytes grow from 4096 to 65536 with 128 sector numbers. Check storage for enclosing objects. |
+| `fs::FatFileSystem` | The 64 KiB range includes space for an extra 4096-byte sector and 129 sector numbers. The media join adds clean flag and timestamp publication buffers. Check storage for enclosing objects. |
 | `fs::FilePageCache` | `mark_submitted(u64, u8 = 15)` replaces the one-argument symbol. New `submitted_blocks` returns the sub-block mask. Descriptor flag bits 2 through 5 hold that mask. |
 | Native page pool and shared files | Inline range validation and copying. No additional per-file fields. |
 | Positioned I/O and housekeeping | Two static 64 KiB staging buffers and up to eight independent housekeeping tickets. New `fs::add_storage_housekeeping`. |

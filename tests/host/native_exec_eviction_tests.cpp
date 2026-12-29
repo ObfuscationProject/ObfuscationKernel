@@ -1545,6 +1545,13 @@ void vfork_shared_retry(Kernel& kernel, bool stop)
     {
         native::process_cost.after_snapshot = [](sched::ProcessResources&) { mock::after_sample_ns = 100'000'000; };
     }
+    constexpr uptr tid_address = hw::user_begin + 1024;
+    constexpr uptr pidfd_address = tid_address + 4;
+    user::linux_bootstrap::fork_attributes[smp::current_cpu()] =
+        {.child_tid = tid_address, .set_tid = true, .clear_tid = true, .pidfd_address = pidfd_address, .pidfd = true};
+    i32 fd = -1;
+    auto* output = mock::memory.data() + (pidfd_address - hw::user_begin);
+    std::memcpy(output, &fd, sizeof(fd));
     bool complete{};
     constexpr uptr stack = hw::user_end - 512;
     const auto child = user::linux_bootstrap::linux_vfork<lu::configured_native_profile()>(
@@ -1554,13 +1561,14 @@ void vfork_shared_retry(Kernel& kernel, bool stop)
         [&] { return call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete); }
     );
     native::process_cost = {};
+    std::memcpy(&fd, output, sizeof(fd));
     auto& scheduler = kernel.scheduler();
     const auto* page = vm.native_pages.view().find(area.value());
     if (stop)
     {
         cpu->join();
         EXPECT(cpu->frozen_seen() && parent.job_control().stopped);
-        EXPECT(!child && !complete && !scheduler.frozen(group.pid));
+        EXPECT(!child && !complete && !scheduler.frozen(group.pid) && fd == -1);
         EXPECT(parent.children().empty() && !parent.leader().vfork_child && page->reservation());
         EXPECT(native::page_pool.reserved_count() == reserved && native::page_pool.user_count() == resident);
         scheduler.put_prev(0);
@@ -1571,6 +1579,13 @@ void vfork_shared_retry(Kernel& kernel, bool stop)
         EXPECT(child > 0 && complete && !scheduler.frozen(group.pid));
         auto& copy = process(kernel, child);
         EXPECT(!copy.resources().vfork_memory && copy.leader().native_frame.sp == stack);
+        EXPECT(copy.leader().tls.set_tid_address == tid_address && copy.leader().tls.clear_tid_address == tid_address);
+        EXPECT(fd >= 3);
+        auto* slot = parent.fd_table().entry(fd);
+        EXPECT(slot && slot->used && slot->close_on_exec && slot->open->pid_target == static_cast<u64>(child));
+        auto* inherited = copy.fd_table().entry(fd);
+        EXPECT(!inherited || !inherited->used);
+        EXPECT(kernel.posix().close(fd));
         EXPECT(!page->reservation() && native::page_pool.is_shared(page->physical_address));
         EXPECT(copy.resources().native_pages.view().find(area.value())->physical_address == page->physical_address);
         EXPECT(scheduler.current_tid(other_cpu) == group.sibling);

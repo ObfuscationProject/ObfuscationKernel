@@ -3251,27 +3251,17 @@ Result<uptr> mmap_once(
             && size / hw::page_size > small_reservation)
         {
             const auto address = planned.value().address;
-            sched::MemoryMap map{&page_pool};
-            if (auto status = updated_memory_map(
-                    resources.memory,
-                    {},
+            if (auto status = resources.memory.edit_native(
+                    page_pool,
                     address,
                     address + size,
-                    map,
-                    memory::page_user | memory::page_unbacked
+                    memory::page_user | memory::page_unbacked,
+                    [&] { return fixed ? remove_module_range(resources, address, address + size) : Status{}; }
                 );
                 !status)
             {
                 return status;
             }
-            if (fixed)
-            {
-                if (auto status = remove_module_range(resources, address, address + size); !status)
-                {
-                    return status;
-                }
-            }
-            resources.memory = std::move(map);
             resources.mm.translations_changed();
             return address;
         }
@@ -3778,12 +3768,12 @@ Status unmap_native_pages(sched::ProcessResources& resources, uptr address, usiz
     {
         if (resources.memory.unbacked_bytes(address, address + size))
         {
-            sched::MemoryMap map{&page_pool};
-            if (auto status = updated_memory_map(resources.memory, {}, address, address + size, map); !status)
+            if (auto status =
+                    resources.memory.edit_native(page_pool, address, address + size, 0, [] { return Status{}; });
+                !status)
             {
                 return status;
             }
-            resources.memory = std::move(map);
             resources.mm.translations_changed();
         }
         return Status::success();
@@ -4752,7 +4742,12 @@ i64 fork_attempt(
         }
         pidfd.emplace(std::move(reserved.value()));
         const i32 fd = pidfd->descriptor();
-        if (!uaccess::copy_to_user(process->resources().vm().native_space, spawn.attributes.pidfd_address, &fd, sizeof(fd)))
+        if (!uaccess::copy_to_user(
+                process->resources().vm().native_space,
+                spawn.attributes.pidfd_address,
+                &fd,
+                sizeof(fd)
+            ))
         {
             rollback();
             return -14;
@@ -4774,7 +4769,8 @@ i64 fork_attempt(
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     // Keep the hidden signal owner reserved through publication or rollback.
     const SignalHold signal_hold;
-    if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid, spawn.attributes.clear_handlers); !status)
+    if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid, spawn.attributes.clear_handlers);
+        !status)
     {
         rollback();
         return error(status);
@@ -4825,7 +4821,9 @@ i64 fork_process(
     // A vfork-style clone's child stack (linux_vfork), taken before any
     // failure path so that it never outlives this call.
     ForkRequest spawn{
-        linux_bootstrap::take_vfork_stack(), linux_bootstrap::take_vfork_request(), linux_bootstrap::take_fork_attributes()
+        linux_bootstrap::take_vfork_stack(),
+        linux_bootstrap::take_vfork_request(),
+        linux_bootstrap::take_fork_attributes()
     };
     // A stop won the signal gate before dispatch. SIGCONT requeues the caller.
     if (fork_stopped(kernel, *process, calling_tid, complete))

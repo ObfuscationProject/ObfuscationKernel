@@ -3,6 +3,7 @@
 // callback a nested VFS or direct ext4 call returns busy, while another hosted
 // CPU's direct ext4 call waits (marked SPINNING) and is served afterwards.
 #include "ext4_realtime_model.hpp"
+#include "ok/block/submission.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>

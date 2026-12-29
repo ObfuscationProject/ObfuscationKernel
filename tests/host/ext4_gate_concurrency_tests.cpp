@@ -5,6 +5,7 @@
 // reentry, a detached node released while another CPU owns the gate, and
 // (with OK_LOCK_DEBUG) the hold recorded at lock rank fs_provider.
 #include "ext4_realtime_model.hpp"
+#include "ok/block/submission.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>

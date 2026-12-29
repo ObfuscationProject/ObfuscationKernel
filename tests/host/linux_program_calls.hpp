@@ -282,7 +282,10 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         CHECK(service.pwrite(fd, std::as_bytes(bytes(input, 4)), 0).value() == 4);
         put(record, 0, 8);
         CHECK(splice(fd, record, writer, 0, 15) == 4 && get(record, 8) == 4);
+        const auto channel = process.fd_table().entry(writer)->open->pipe;
+        const auto before = scheduler.wake_sequence(sched::ThreadWaitReason::pipe_write, channel);
         CHECK(splice(reader, 0, fd, record) == 4 && get(record, 8) == 8);
+        CHECK(scheduler.wake_sequence(sched::ThreadWaitReason::pipe_write, channel) != before);
         CHECK(
             service.pread(fd, std::as_writable_bytes(bytes(output, 4)), 4).value() == 4 && get(output, 4) == 0x41424344
         );

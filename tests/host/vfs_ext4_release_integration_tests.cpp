@@ -2,6 +2,7 @@
 // and a last release while another CPU owns the ext4 gate is deferred to that
 // owner instead of returning busy.
 #include "ext4_realtime_model.hpp"
+#include "ok/block/submission.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>

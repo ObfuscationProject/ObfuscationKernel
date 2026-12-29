@@ -1330,11 +1330,15 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -22;
             }
+            total += vectors[i].length;
+        }
+        // A malformed sum takes precedence over any payload address fault.
+        for (usize i = 0; i < a[2]; ++i)
+        {
             if (!uaccess::user_bounds(vectors[i].base, vectors[i].length))
             {
                 return -14;
             }
-            total += vectors[i].length;
         }
         if (description->pty_endpoint)
         {
@@ -4751,12 +4755,23 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
     std::optional<SignalHold> resume_signals;
     if (lock.held())
     {
-        // A probed poll (the audit's or a signal's): readiness no wake
-        // reported completes it here. This comes first: a probed wait that
-        // no signal interrupts stays parked in resume_interrupted_wait.
+        // A ready result or output fault takes precedence over interruption.
         if (picked->probed)
         {
-            audit_probed_poll(kernel, chosen);
+            if (const auto object = thread_wait_object(child_waits, *running); object.pool)
+            {
+                auto wait = child_wait_objects.resolve(object);
+                if (wait && child_wait_probe(kernel, chosen.pid, wait.value()->operation) != -11)
+                {
+                    static_cast<void>(
+                        kernel.scheduler().complete_wait(wait.value()->ticket, sched::WaitCompletion::ready)
+                    );
+                }
+            }
+            else
+            {
+                audit_probed_poll(kernel, chosen);
+            }
         }
         resume_signals.emplace();
         if (const auto settled = resume_interrupted_wait(kernel, chosen, now.value(), picked->probed);

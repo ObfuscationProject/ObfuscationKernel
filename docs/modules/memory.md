@@ -338,7 +338,8 @@ A fresh Linux private anonymous PROT_NONE mapping larger than 48 pages
 can occupy a `page_unbacked` area without page records, promises or leaf
 translations. Placement, stack growth, brk, RLIMIT_AS and procfs include
 this space. Fork copies the area. A fixed mapping replaces its slice and
-munmap can cut holes. Mprotect that grants access builds the new records
+munmap can cut holes. Reservation and removal of unbacked slices edit the
+area list in place after checking capacity. Mprotect that grants access builds the new records
 and reserves backing before publication. A failed page-table update
 refunds the promises. Changing an already backed page to PROT_NONE keeps
 its contents. This does not expand the architecture's user window.
@@ -385,9 +386,9 @@ mm gate, drops the aliases and checks pins again before committing.
 Shared futex waiters pin their exact frames, so a shrink across a waiter
 returns EBUSY. A successful shrink zeroes the tail of the last partial
 file page. A whole page beyond EOF, including
-one mapped there initially, stays inaccessible. A user fault there takes
-the kernel's file-fault SIGBUS termination path (signal 10 on Linux MIPS,
-7 on the other Linux profiles). After regrowth a fault installs the new
+one mapped there initially, stays inaccessible. A Linux user fault there
+delivers SIGBUS (signal 10 on Linux MIPS, 7 on the other Linux profiles)
+to the faulting thread. After regrowth a fault installs the new
 page or a fresh private snapshot. A kernel copy or futex lookup can restore
 the page without a preceding user access.
 A thread or signal handler whose code lies in such a page is entered once
@@ -469,7 +470,7 @@ also reach that pass, and the new dirty entry is preserved.
 Holes inside the file read as zero. A write fault does not reserve disk
 space. A later write-back may allocate all blocks covered by the page
 up to EOF. The last partial page is zero-filled and never extends the file.
-A whole page beyond EOF takes the same SIGBUS termination path as named
+A whole page beyond EOF takes the same SIGBUS path as named
 shared memory. Shrink revokes whole pages under each owner's mm with one
 directory clone and one translation update per affected owner. It checks
 pins before calling the provider. A refusal leaves the old size

@@ -25,8 +25,10 @@ explicitly included in the page-pool reservation. Cancellation retires only its
 exact origin/object/ticket, so it cannot complete a replacement wait.
 
 A nonmutating probe chooses a currently waitable child, ECHILD, zero for WNOHANG,
-or the only interruptible state: an eligible live child. Output admission is
-revalidated. Completion snapshots status/UID immediately before reaping and
+or an eligible live child, the only interruptible state. The owner rechecks
+output admission on a signal probe even when no child has exited. A ready
+result or an output fault takes precedence over signal interruption.
+Completion snapshots status/UID immediately before reaping and
 re-finds the parent after canonical array compaction. Bytes are encoded for the
 request's target ABI. RV32 writes the complete existing siginfo record directly;
 there is no intermediate user-buffer read. Checked-copy failure is propagated,

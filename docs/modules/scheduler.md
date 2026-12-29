@@ -808,8 +808,10 @@ Each pipe direction, child wait, PTY, native and Linux UDP receive, poll
 and futex pool admits 8,192 objects, subject to physical memory. Futex
 requeue chains candidates under the bucket locks, so the exported 1,024
 waiter guarantee does not cap the number of live waits or transfers.
-The hosted `test_native_wait_ownership.py --storage` model supplies 64 MiB
-of frame storage and exercises admission, refusal, cleanup and reuse.
+The hosted `test_native_wait_ownership.py --storage` model checks that the
+302 owners of a child-wait chain fit within 64 MiB. Its x86_64 frame pool
+has 96 MiB so the signal audit can leave one waiter due after two full
+expiry batches. The model then checks cleanup and reuse after exhaustion.
 Firmware reservations and other consumers reduce the space available
 on a guest.
 
