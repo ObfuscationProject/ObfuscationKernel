@@ -479,7 +479,7 @@ static Status rewrite(const AddressSpace& space, Space& stored, MappingView mapp
         auto* entry = leaf_at(mapping.virtual_address);
         if (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) == 0)
         {
-            std::atomic_ref<u64>{*entry}.store(leaf_entry(mapping), std::memory_order_release);
+            publish_leaf(std::atomic_ref<u64>{*entry}, leaf_entry(mapping));
         }
     }
     publish_leaves(stored);
@@ -596,7 +596,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
 
         void write(const PageMapping& page)
         {
-            std::atomic_ref<u64>{*word(page.virtual_address)}.store(leaf_entry(page), std::memory_order_release);
+            publish_leaf(std::atomic_ref<u64>{*word(page.virtual_address)}, leaf_entry(page));
         }
 
         void clear(uptr address)
@@ -658,7 +658,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
-    std::atomic_ref<u64>{*entry}.store(leaf_entry(page), std::memory_order_release);
+    publish_leaf(std::atomic_ref<u64>{*entry}, leaf_entry(page));
     // A hart may have cached the invalid entry: the generation moves, so a
     // tagged hart fences the ASID at its next entry (untagged ones always do).
     publish_leaves(*stored);

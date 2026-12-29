@@ -2,6 +2,7 @@
 #define OK_PRIVATE_SIGNAL_DELIVERY_FIXTURE 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
+#define OK_ROUTE_WAIT_MODEL 1
 #define OK_NATIVE_MODEL_MEMORY_BYTES 32768
 #include "native_clock_model.hpp"
 
@@ -338,6 +339,91 @@ void thread_notifications()
     CHECK(kernel.posix().close(duplicate.value()) && kernel.posix().close(socket));
     cleanup();
     CHECK(smp::lock_violation_count(0) == violations);
+}
+
+// A resumed route call can enter the batch adapter without an outer
+// network hold. Let the link poller run as soon as its gate is free.
+bool link_posted;
+
+void try_link_change()
+{
+    const smp::ScopedHostedCpu poller(1);
+    if (net::service_gate.try_enter())
+    {
+        auto& nic = kernel.network_interface();
+        nic.set_carrier(!nic.carrier(), nic.now());
+        user::linux_bootstrap::RouteNotifications<lu::Profile::x86_64>::publish(kernel);
+        net::service_gate.leave();
+        link_posted = true;
+    }
+}
+
+void route_rearm(bool linked)
+{
+    setup();
+    auto& nic = kernel.network_interface();
+    if (!nic.configured())
+    {
+        CHECK(nic.configure({{2, 1, 2, 3, 4, 5}}));
+    }
+    CHECK(nic.up());
+    const auto fd = linux_fd(41, {16, 3, 0});
+    CHECK(fd >= 0);
+    put(data, 16);
+    put(data + 8, 1, 4);
+    CHECK(!linux_fd(49, {static_cast<u64>(fd), data, 12}));
+    auto& thread = process->leader();
+    frame(thread.native_frame, O::read, {static_cast<u64>(fd), output, 128});
+    bool complete = true;
+    CHECK(native::dispatch_batch(kernel, *process, thread, complete) == -11 && !complete);
+    scheduler.put_prev(0);
+    mock::now += 1000000;
+    scheduler.expire_wait_deadlines(mock::now);
+    activate(pid);
+
+    link_posted = false;
+    // The clock sample follows EAGAIN. A busy mm delays origin binding
+    // after the channel link but before the retry deadline is armed.
+    const auto previous = smp::spin_service;
+    if (linked)
+    {
+        mock::clock_hook = []
+        {
+            const smp::ScopedHostedCpu writer(2);
+            CHECK(process->resources().mm.enter());
+            smp::spin_service = []
+            {
+                smp::spin_service = nullptr;
+                CHECK(process->leader().wait_registration.active());
+                try_link_change();
+                const smp::ScopedHostedCpu writer(2);
+                process->resources().mm.leave();
+            };
+        };
+    }
+    else
+    {
+        mock::clock_hook = try_link_change;
+    }
+    complete = true;
+    const auto result = native::dispatch_batch(kernel, *process, thread, complete);
+    CHECK(!mock::clock_hook && !process->resources().mm.held());
+    smp::spin_service = previous;
+    CHECK(result == -11 && !complete);
+    if (!link_posted)
+    {
+        try_link_change();
+    }
+    CHECK(link_posted && thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    CHECK(!thread.deadline_armed);
+    scheduler.put_prev(0);
+    activate(pid);
+    complete = true;
+    CHECK(native::dispatch_batch(kernel, *process, thread, complete) > 0 && complete);
+    CHECK(get(output + 4, 2) == 16);
+    CHECK(kernel.posix().close(fd));
+    CHECK(!scheduler.route_monitor().listeners.load());
+    cleanup();
 }
 
 void pressure()
@@ -739,6 +825,8 @@ int main()
     descriptors();
     notifications();
     thread_notifications();
+    route_rearm(false);
+    route_rearm(true);
     pressure();
     cancelled();
     notify_exit();

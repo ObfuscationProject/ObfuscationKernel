@@ -636,7 +636,7 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
         if (word.load(std::memory_order_relaxed) == 0)
         {
             prepare_live_code(mapping);
-            word.store(leaf_entry(mapping), std::memory_order_relaxed);
+            publish_leaf(word, leaf_entry(mapping));
         }
     }
     publish_leaves(value);
@@ -771,7 +771,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         void write(const PageMapping& page)
         {
             prepare_live_code(page);
-            std::atomic_ref<u64>{*word(page.virtual_address)}.store(leaf_entry(page), std::memory_order_relaxed);
+            publish_leaf(std::atomic_ref<u64>{*word(page.virtual_address)}, leaf_entry(page));
         }
 
         void clear(uptr address)
@@ -841,7 +841,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     }
     prepare_live_code(page);
     // Invalid to valid needs no break before make.
-    word.store(device_leaf(page), std::memory_order_relaxed);
+    publish_leaf(word, device_leaf(page));
     publish_leaves(*value);
     return Status::success();
 }
