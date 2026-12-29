@@ -37,7 +37,7 @@ def main():
     try:
         snapshot = output/'sources'; shutil.copytree(root/'include', snapshot/'include')
         files = SOURCES + ['tests/host/'+name for name in ['ext4_mounted_tests.cpp', 'ext4_mounted_invariant_tests.cpp',
-                 'ext4_mounted_persistent_invariants.cpp',
+                 'ext4_mounted_persistent_invariants.cpp', 'ext4_mounted_lifetime_tests.cpp',
                  'ext4_mounted_support.hpp', 'ext4_owned_support.hpp', 'ext4_transaction_support.hpp']]
         files += ['scripts/test_ext4_mounted.py', 'scripts/test_ext4_owned.py', 'src/arch/ops_private.hpp',
                   'tests/host/ext4_mounted_compile.cpp', 'tests/host/ext4_realtime_model.hpp']
@@ -57,11 +57,13 @@ def main():
                '-fdata-sections','-Wl,--gc-sections','-DOK_ARCH_TARGET_X86_64','-I'+str(snapshot/'include')]
         if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer']
         for name,private in [('ext4_mounted_tests',False),('ext4_mounted_invariant_tests',True),
-                             ('ext4_mounted_persistent_invariants',True)]:
+                             ('ext4_mounted_persistent_invariants',True), ('ext4_mounted_lifetime_tests',True)]:
             binary=output/name
             run([*flags,*(['-fno-access-control'] if private else []),snapshot/('tests/host/'+name+'.cpp'),
                  *(snapshot/f for f in SOURCES),'-Wl,-l:libext2fs.so.2','-pthread','-o',binary],'compile-'+name)
-            text=run([binary,image,*([] if private else [output/'model',namespace])],name);print(text, end='', flush=True)
+            # Lifetime builds its own directory and requires free inode 14.
+            fixture = clean if name == 'ext4_mounted_lifetime_tests' else image
+            text=run([binary,fixture,*([] if private else [output/'model',namespace])],name);print(text, end='', flush=True)
         run(['e2fsck','-fn',output/'model/completed.img'],'completed-fsck')
         recovery=output/'recovered.img';shutil.copyfile(output/'model/published.img',recovery)
         run(['e2fsck','-fy','-E','journal_only',recovery],'recover-publication', (0,1));run(['e2fsck','-fn',recovery],'recovered-fsck')
