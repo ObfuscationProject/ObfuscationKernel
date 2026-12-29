@@ -941,6 +941,16 @@ private:
     u32 blocks_left_{0}, undo_allocated_{0};
     std::array<u16, 8> block_groups_{};
     memory::MemoryManager* cache_memory_{nullptr};
+    bool cache_busy_{true};
+
+    void set_cache_busy(bool busy)
+    {
+        if (cache_memory_)
+        {
+            cache_memory_->frames().set_cache_busy(cache_busy_, busy);
+        }
+    }
+
     memory::ChargeAccount cache_account_{};
     MountedRootRetentionDomain root_retention_{};
     Ext4DurableReport report_{};

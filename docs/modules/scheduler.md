@@ -567,8 +567,10 @@ the call pending without building a child, even while a file writer is
 settling its last slice before the stop report. SIGCONT makes the caller
 eligible to retry from its saved frame. Linux vfork and process-form clone
 use this same path, including the child stack supplied to CLONE_VFORK.
-A vfork borrower suspends the lender until exec commits or the child exits
-(see [process resources](process-resources.md)).
+A vfork borrower suspends the lender until exec commits or the child exits.
+If a sibling is on another CPU, the [copied child](process-resources.md)
+blocks only the caller. Dispatch checks the matching child PID even on
+explicit activation. Release queues an off-CPU caller when otherwise eligible.
 For Linux callers, an unblocked queued default stop also prevents child
 creation. The caller returns to normal signal delivery in queue order with
 a restart at the captured syscall instruction, or EINTR without a qualified

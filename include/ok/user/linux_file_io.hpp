@@ -93,7 +93,7 @@ struct Unbounded
 
 // One invocation holds the position and writer gates across its chunks.
 // A caller splitting a transfer owns the description and writer between
-// invocations. Only a fully copied chunk advances the saved cursor.
+// invocations. A user fault commits only the prefix actually transferred.
 template <Access A, class Copy, class Slice = Unbounded>
 i64 staged_rw(
     A& access,
@@ -114,7 +114,8 @@ i64 staged_rw(
     alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
     const auto chunk_of = [&](usize done)
     { return requested - done < buffer.size() ? requested - done : buffer.size(); };
-    if (writing && !copy(true, first, std::span<std::byte>{buffer.data(), chunk_of(first)}))
+    usize prepared = writing ? copy(true, first, std::span<std::byte>{buffer.data(), chunk_of(first)}) : 0;
+    if (writing && !prepared && first < requested)
     {
         return stopped(-14);
     }
@@ -137,11 +138,16 @@ i64 staged_rw(
     }
     do
     {
-        const std::span<std::byte> chunk{buffer.data(), chunk_of(total)};
-        if (writing && total != first && !copy(true, total, chunk))
+        const auto wanted = chunk_of(total);
+        if (writing && total != first)
         {
-            break;
+            prepared = copy(true, total, std::span<std::byte>{buffer.data(), wanted});
+            if (!prepared)
+            {
+                break;
+            }
         }
+        const std::span<std::byte> chunk{buffer.data(), writing ? prepared : wanted};
         const auto moved = [&]() -> Result<usize>
         {
             if (!offset)
@@ -172,17 +178,21 @@ i64 staged_rw(
             would_block = moved.status().code() == StatusCode::would_block;
             return failure(moved.status());
         }
-        const auto count = moved.value();
-        if (count > chunk.size() || (!writing && !copy(false, total, chunk.first(count))))
+        if (moved.value() > chunk.size())
         {
-            return total ? static_cast<i64>(total) : -14;
+            return stopped(-14);
+        }
+        const auto count = writing ? moved.value() : copy(false, total, chunk.first(moved.value()));
+        if (!count && moved.value())
+        {
+            return stopped(-14);
         }
         if (!writing && !offset)
         {
             entry->offset += count;
         }
         total += count;
-        if (count < chunk.size())
+        if (count < wanted)
         {
             break;
         }
@@ -195,8 +205,7 @@ template <Access A, class Slice = Unbounded>
 i64 regular_rw(A& access, bool writing, i32 fd, uptr address, usize requested, bool& would_block, Slice&& slice = {})
 {
     const auto& space = access.space();
-    const usize first = requested < sched::pipe_capacity ? requested : sched::pipe_capacity;
-    if (!writing && !slice.progress.done && !uaccess::user_range(space, address, first, true))
+    if (!uaccess::user_bounds(address, requested))
     {
         would_block = false;
         return -14;
@@ -209,15 +218,16 @@ i64 regular_rw(A& access, bool writing, i32 fd, uptr address, usize requested, b
         would_block,
         [&](bool from_user, usize done, std::span<std::byte> bytes)
         {
-            return from_user ? uaccess::copy_from_user(space, bytes.data(), address + done, bytes.size())
-                             : uaccess::copy_to_user(space, address + done, bytes.data(), bytes.size());
+            const auto status = from_user ? uaccess::copy_from_user(space, bytes.data(), address + done, bytes.size())
+                                          : uaccess::copy_to_user(space, address + done, bytes.data(), bytes.size());
+            return status ? bytes.size() : 0;
         },
         slice
     );
 }
 
 // readv(2) and writev(2) of a file: the caller's ranges as one request. The
-// caller has checked every range and that their sum fits a signed word.
+// caller checked address bounds and that the sum fits a signed word.
 template <Access A, class Vector, class Slice = Unbounded>
 i64 vectored_rw(
     A& access,
@@ -247,7 +257,8 @@ i64 vectored_rw(
         would_block,
         [&](bool from_user, usize done, std::span<std::byte> bytes)
         {
-            for (usize copied = 0; copied < bytes.size();)
+            usize copied = 0;
+            while (copied < bytes.size())
             {
                 const usize at = done + copied;
                 while (at - start >= vectors[index].length)
@@ -256,16 +267,20 @@ i64 vectored_rw(
                 }
                 const usize inside = at - start;
                 const usize room = vectors[index].length - inside;
-                const usize count = bytes.size() - copied < room ? bytes.size() - copied : room;
                 const uptr user = vectors[index].base + inside;
+                // The backend reports a fault without a byte count. Stop at
+                // page boundaries so a later fault cannot hide a good prefix.
+                const usize page = hw::page_size - user % hw::page_size;
+                const usize part = room < page ? room : page;
+                const usize count = bytes.size() - copied < part ? bytes.size() - copied : part;
                 if (!(from_user ? uaccess::copy_from_user(space, bytes.data() + copied, user, count)
                                 : uaccess::copy_to_user(space, user, bytes.data() + copied, count)))
                 {
-                    return false;
+                    break;
                 }
                 copied += count;
             }
-            return true;
+            return copied;
         },
         slice,
         offset,
@@ -347,7 +362,7 @@ Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::a
         {
             return Status::invalid_argument("vector size overflow");
         }
-        if (size && (base > Codec::word_mask - size + 1 || !uaccess::user_range(space, base, size, !writing)))
+        if (!uaccess::user_bounds(base, size))
         {
             return Status::fault("vector range");
         }
@@ -401,8 +416,8 @@ i64 positioned_rw(
         {
             return stopped(-75);
         }
-        if (writing ? !uaccess::copy_from_user(space, buffer.data(), user, wanted)
-                    : !uaccess::user_range(space, user, wanted, true))
+        if (!uaccess::user_bounds(address, requested)
+            || (writing && !uaccess::copy_from_user(space, buffer.data(), user, wanted)))
         {
             return stopped(-14);
         }

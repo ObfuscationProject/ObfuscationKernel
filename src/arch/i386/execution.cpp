@@ -532,7 +532,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present;
     for (const auto& mapping : mappings)
     {
-        if (mapping.flags == 0)
+        if (!mapping.flags && !mapping.deferred)
         {
             continue; // PROT_NONE owns backing without a PTE.
         }
@@ -546,6 +546,10 @@ Result<AddressSpace> create_space(MappingView mappings)
             }
             directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
             value.tables.add((mapping.virtual_address >> 21) & 511);
+        }
+        if (!mapping.flags)
+        {
+            continue; // A reservation needs its table before first touch.
         }
         reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
             leaf_entry(mapping);
@@ -638,7 +642,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return Status::invalid_argument("invalid native user-page mapping or writable executable page");
             }
-            if (page.flags == 0)
+            if (!page.flags && !page.deferred)
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }

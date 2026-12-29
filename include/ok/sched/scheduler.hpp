@@ -218,6 +218,8 @@ struct ThreadControlBlock
     // A parked module read borrows no reference across a wait.
     ModuleFileHandle module_read{};
     i32 module_fd{-1};
+    // A copied vfork parks only this caller until the matching child releases it.
+    u32 vfork_child{};
 
     // A parked connect can outlive the descriptor installation.
     struct UnixConnect
@@ -2472,6 +2474,7 @@ public:
     // An exec claim ends: the group thaws, and every other thread that may
     // run is queued again (exec failure, spec 4.8 unfreeze).
     void unfreeze(ProcessId pid, ThreadId claimer);
+    void resume_vfork(ProcessId parent, ThreadId caller, ProcessId child);
     // Exec's commit check: a pending exit beats the exec; the claim becomes
     // an exit claim and the request is returned.
     [[nodiscard]] std::optional<ExitRequest> exec_superseded(ProcessId pid, ThreadId claimer);

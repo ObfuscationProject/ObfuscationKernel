@@ -121,6 +121,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
     {
         return Status::busy("ext4 backend operation is active");
     }
+    set_cache_busy(true);
     if (checkpoint_.phase != Phase::idle)
     {
         // Captured calls have not touched the mount yet. Retry admission
@@ -164,6 +165,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
         if (!refused && !mounted_)
         {
             // Nothing to drain on an unmounted filesystem.
+            set_cache_busy(false);
             gate_.leave();
             return refused;
         }
@@ -191,6 +193,7 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
     {
         return status;
     }
+    set_cache_busy(true);
     if (checkpoint_.serial != serial || checkpoint_.phase == Phase::idle)
     {
         // A helper finished this generation. Even this short gate hold
@@ -284,6 +287,8 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
         published_report_.write_back = cache_memory_ != nullptr;
         published_report_.staged_blocks = static_cast<u32>(transaction_count_);
         published_report_.cached_pages = static_cast<u32>(cache_account_.used());
+        // A suspended checkpoint still owns the batch between gate holds.
+        set_cache_busy(checkpoint_.phase != Phase::idle);
         gate_.leave();
     };
     if (checkpoint_.phase != Phase::idle)
@@ -3471,7 +3476,7 @@ bool Ext4FileSystem::grow_nodes()
     {
         for (auto& slot : *page)
         {
-            if (!slot.cache_.bind(*cache_memory_, cache_account_))
+            if (!slot.cache_.bind(*cache_memory_, cache_account_, &cache_busy_))
             {
                 page->~Page();
                 static_cast<void>(allocator.release(page, NodeTable::page_bytes, nodes_.bytes));
@@ -4328,6 +4333,7 @@ Status Ext4Node::release()
         return {};
     }
     // The gate was free: this inline cleanup is an operation of its own.
+    fs_->set_cache_busy(true);
     fs_->undo_begin();
     return fs_->finish_operation();
 }

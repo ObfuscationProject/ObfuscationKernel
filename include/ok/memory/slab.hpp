@@ -99,7 +99,6 @@ private:
     Result<void*> allocate_locked(usize size, ChargeAccount& owner, AllocationContext context);
     Status release_locked(void* object, usize size, ChargeAccount& owner);
     Result<uptr> new_page(usize index, AllocationContext context);
-    Status reserve_frames_for(usize count, AllocationContext context) const;
     Result<PhysicalFrame> owned_page(uptr address, PageKind kind) const;
     void unlink(usize index, uptr page);
     void push(usize index, uptr page);

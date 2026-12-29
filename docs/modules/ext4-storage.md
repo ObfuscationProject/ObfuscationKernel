@@ -88,8 +88,11 @@ must have a single writer. Out-of-band changes require a new mount.
 Free slots precede round-robin replacement. File-page allocation pressure
 drops metadata before file eviction or write-back. Metadata reads and
 periodic `commit_due` also release the entire cache when free frames fall
-to the atomic reserve plus 1/32 of managed frames. Reclaim runs under the
-provider gate, never from an allocator callback.
+to the atomic reserve plus 1/32 of managed frames. These paths run under
+the provider gate. Between operations the frame allocator can also evict
+clean, unpinned data and metadata under the reclaim lock. An operation
+excludes that eviction until its checkpoint finishes, including time
+between gate holds. The next operation publishes the updated cache count.
 
 Recovery treats a torn trailing descriptor as the end of the log. A device
 read error in any pass, including payload verification or the final read of

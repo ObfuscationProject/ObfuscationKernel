@@ -1322,6 +1322,10 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -22;
             }
+            if (!uaccess::user_bounds(vectors[i].base, vectors[i].length))
+            {
+                return -14;
+            }
             total += vectors[i].length;
         }
         if (description->pty_endpoint)
@@ -1410,13 +1414,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         if (!writing && description->input_console)
         {
             return tty_console_read(kernel, *process, *caller, *description, {vectors.data(), a[2]}, complete, a, true);
-        }
-        for (usize i = 0; i < a[2]; ++i)
-        {
-            if (!uaccess::user_range(space, vectors[i].base, vectors[i].length, !writing))
-            {
-                return -14;
-            }
         }
         if (writing && description->console)
         {
@@ -3914,8 +3911,14 @@ bool retain_call(const sched::ProcessControlBlock& process, const hw::UserFrame&
     constexpr auto profile = lu::configured_native_profile();
     using O = lu::Operation;
     const auto op = dispatch_policy::LinuxNumbers<profile>::lookup(lu::NativeBridge<profile>::syscall_number(frame));
-    return op != O::exit && op != O::exit_group && op != O::execve && op != O::execveat && op != O::sched_yield
-           && op != O::rt_sigreturn && op != O::sigreturn;
+    // A vfork caller must pass through put_prev even if it has return budget left.
+    if (op == O::clone)
+    {
+        const auto call = lu::NativeBridge<profile>::decode_call(frame, 1);
+        return call && !(call.value().arguments[0] & 0x4000); // CLONE_VFORK
+    }
+    return op != O::vfork && op != O::exit && op != O::exit_group && op != O::execve && op != O::execveat
+           && op != O::sched_yield && op != O::rt_sigreturn && op != O::sigreturn;
 }
 
 struct RetainedEntry

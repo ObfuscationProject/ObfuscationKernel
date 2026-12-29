@@ -23,12 +23,18 @@ fork. Each batch of up to 64 resident private frames uses one pool hold
 and one allocator hold to validate exact tokens and take references.
 
 Linux vfork and the shared-VM spawn clone borrow the live root and VM
-directory. The scheduler freezes the lender group through the reversible
-exec claim and may return EAGAIN if a sibling still runs on another CPU.
-Descriptors and signal state belong to the child. Failed exec keeps the
-loan. Committed exec, exit and publication rollback clear the child handle
-before thawing the parent. No borrowed frame, alias or table is retired
-by the child.
+directory when the reversible exec claim can freeze the lender immediately.
+If a sibling runs on another CPU, the same call builds an ordinary fork
+snapshot under the parent's mm gate. It preserves the requested child
+stack and parks only the calling thread before publishing the child.
+Descriptors and signal state belong to the child in either case. Failed
+exec keeps the wait. Committed exec, exit and publication rollback release
+it. A borrower clears its handle before thawing the group and never retires
+the lender's frames, aliases or tables.
+
+Procfs snapshots the child before taking the lender's mm gate separately.
+If the loan ends or the generation changes between holds, the child
+remains visible in that snapshot with both page counts zero.
 
 The scheduler allocates one process block before publishing the PID.
 The kernel binds native signal actions, owed signals, timers, file requests

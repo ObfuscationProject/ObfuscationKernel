@@ -257,7 +257,8 @@ bool desktop_io(
     }
     auto& space = process.resources().native_space;
     std::array<std::byte, 128 * 8> buffer{};
-    const usize length = a[2] < buffer.size() ? a[2] : buffer.size();
+    const auto limit = target.description->desktop.kind == sched::DesktopKind::signalfd ? buffer.size() : sizeof(u64);
+    const usize length = a[2] < limit ? a[2] : limit;
     if (length && !uaccess::user_range(space, a[1], length, !writing))
     {
         result = -14;
@@ -292,16 +293,17 @@ i64 desktop_vector_io(
     }
     auto& space = process.resources().native_space;
     std::array<std::byte, 128 * 8> buffer{};
-    usize total = 0;
+    const auto limit = target.description->desktop.kind == sched::DesktopKind::signalfd ? buffer.size() : sizeof(u64);
+    usize length = 0;
     for (const auto& vector : vectors)
     {
-        if (vector.length && !uaccess::user_range(space, vector.base, vector.length, !writing))
+        const auto part = vector.length < limit - length ? vector.length : limit - length;
+        if (part && !uaccess::user_range(space, vector.base, part, !writing))
         {
             return -14;
         }
-        total += vector.length;
+        length += part;
     }
-    const usize length = total < buffer.size() ? total : buffer.size();
     if (writing)
     {
         for (usize i = 0, position = 0; i < vectors.size() && position < length; ++i)
@@ -496,12 +498,7 @@ i64 desktop_epoll_wait(
     {
         return -22;
     }
-    if (!uaccess::user_range(
-            process->resources().native_space,
-            timing.output,
-            layout.capacity * layout.record_bytes,
-            true
-        ))
+    if (!uaccess::user_bounds(timing.output, layout.capacity * layout.record_bytes))
     {
         return -14;
     }

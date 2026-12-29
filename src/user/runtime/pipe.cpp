@@ -74,15 +74,17 @@ bool pipe_ranges(const hw::AddressSpace& space, uptr address, usize count, const
     {
         return false;
     }
-    for (usize i = 0; i < vectors.count; ++i)
+    for (usize i = 0; i < vectors.count && count; ++i)
     {
-        if (vectors.entries[i].length
-            && !uaccess::user_range(space, vectors.entries[i].base, vectors.entries[i].length, output))
+        const auto& vector = vectors.entries[i];
+        const auto length = vector.length < count ? vector.length : count;
+        if (length && !uaccess::user_range(space, vector.base, length, output))
         {
             return false;
         }
+        count -= length;
     }
-    return true;
+    return !count;
 }
 
 namespace

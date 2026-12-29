@@ -111,7 +111,8 @@ has them all.
 | 70 | `page_pool` | A | 1 | Native page pool quotas, counters, descriptors, pins |
 | 71 | `module_pages` | A | 1 | Native modules' page-run reference counts (`module-services.md`) |
 | 72 | `slab` | A | 1 | Slab allocator |
-| 74 | `frame` | A | 1 | Frame bitmap, counts, generation |
+| 73 | `reclaim` | A | per allocator | Idle file caches, provider exclusion and clean eviction. Drop the frame lock before taking this lock |
+| 74 | `frame` | A | 1 | Frame bitmap, counts, promises, generation |
 | 80 | `irq_router` | A | 3 | Separate locks for routing, timer histograms and seat posts, the lowest rank a top half takes |
 | 82 | `realtime_clock` | A | 1 | Realtime anchors |
 | 84 | `monotonic_clock` | A | 1 | Clock initialization; every sample on the UP profiles |

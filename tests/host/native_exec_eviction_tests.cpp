@@ -16,6 +16,7 @@
 // dispatch of a kept syscall after the thaw.
 #include "native_clock_model.hpp"
 #include "ok/fs/procfs.hpp"
+#include "ok/memory/physical_map.hpp"
 
 #include <atomic>
 #include <thread>
@@ -1242,7 +1243,7 @@ void thread_cost(Kernel& kernel)
         cost.release_batches
     );
     EXPECT(!protection_runs && !cost.areas && !cost.owners && !cost.retirement);
-    EXPECT(cost.owner_batches == 1 && cost.checked_frames == 2 && cost.release_batches == 1);
+    EXPECT(cost.owner_batches == 1 && cost.checked_frames == 1 && cost.release_batches == 1);
     retire(kernel, group.pid);
 }
 
@@ -1442,7 +1443,12 @@ void borrowed_space(Kernel& kernel, bool replace)
     EXPECT(native::resolve_user_access(borrower.native_space, address, 4, true, nullptr));
     EXPECT(parent.native_pages[2].physical_address && !parent.native_pages[2].deferred);
     EXPECT(source.process(source.context, child, after));
-    EXPECT(after.virtual_pages == before.virtual_pages && after.resident_pages == before.resident_pages + 8);
+    EXPECT(after.virtual_pages == before.virtual_pages && after.resident_pages == before.resident_pages + 1);
+    // Model the second hold observing a different generation of the lender.
+    ++borrower.native_space.generation;
+    EXPECT(source.process(source.context, child, after));
+    EXPECT(after.pid == static_cast<u64>(child) && !after.virtual_pages && !after.resident_pages);
+    borrower.native_space = parent.native_space;
     if (replace)
     {
         auto* path = mock::memory.data() + (path_address - hw::user_begin);
@@ -1457,6 +1463,51 @@ void borrowed_space(Kernel& kernel, bool replace)
     EXPECT(call(kernel, child, child, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
     EXPECT(!kernel.scheduler().frozen(group.pid) && parent.native_space.root == root);
     EXPECT(kernel.posix().wait(group.pid, child));
+    retire(kernel, group.pid);
+}
+
+void busy_vfork(Kernel& kernel, bool replace)
+{
+    const auto group = create(kernel);
+    auto& scheduler = kernel.scheduler();
+    auto& parent = process(kernel, group.pid);
+    auto& caller = parent.leader();
+    run_elsewhere(kernel, group.pid, group.sibling);
+    OtherCpu cpu{kernel, group.pid, group.sibling};
+    bool complete{};
+    constexpr uptr stack = hw::user_end - 512;
+    const auto child = user::linux_bootstrap::linux_vfork<lu::configured_native_profile()>(
+        kernel,
+        group.pid,
+        stack,
+        [&] { return call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete); }
+    );
+    EXPECT(child > 0 && complete && !scheduler.frozen(group.pid));
+    auto& copy = process(kernel, child);
+    auto& vm = copy.resources();
+    EXPECT(!vm.vfork_memory && vm.native_space.root != parent.resources().native_space.root);
+    EXPECT(vm.memory.area_count() == parent.resources().memory.area_count() && vm.memory.area_count());
+    EXPECT(vm.native_pages.size() == parent.resources().native_pages.size());
+    EXPECT(vm.native_pages[1].copy_on_write == native::copy_on_write_fork);
+    EXPECT(copy.leader().native_frame.sp == stack && caller.vfork_child == static_cast<u64>(child));
+    scheduler.put_prev(0);
+    EXPECT(caller.queued_cpu == sched::no_cpu && !scheduler.activate_thread(group.pid, group.pid));
+    EXPECT(scheduler.current_tid(other_cpu) == group.sibling);
+    if (replace)
+    {
+        auto* path = mock::memory.data() + (path_address - hw::user_begin);
+        const auto saved = path[1];
+        path[1] = std::byte{'?'};
+        EXPECT(exec(kernel, child, child, complete) < 0 && complete && caller.queued_cpu == sched::no_cpu);
+        path[1] = saved;
+        EXPECT(exec(kernel, child, child, complete) == 0 && !complete);
+        EXPECT(!caller.vfork_child && caller.queued_cpu != sched::no_cpu);
+    }
+    EXPECT(call(kernel, child, child, OK_SYS_EXIT_GROUP, 0, complete) == 0 && !complete);
+    EXPECT(!caller.vfork_child && caller.queued_cpu != sched::no_cpu);
+    EXPECT(scheduler.current_tid(other_cpu) == group.sibling);
+    cpu.join();
+    EXPECT(!cpu.frozen_seen() && kernel.posix().wait(group.pid, child));
     retire(kernel, group.pid);
 }
 
@@ -1630,7 +1681,24 @@ void changed_snapshot(Kernel& kernel)
 int main()
 {
     static Kernel kernel;
+#ifdef OK_ARCH_TARGET_X86_64
+    alignas(4096) static std::array<std::byte, 64 * 1024 * 1024> ram;
+    static memory::PhysicalMemoryMap map;
+    CHECK(
+        map.add({reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable}, memory::MapSource::fdt)
+    );
+    CHECK(map.normalize(hw::page_size) && kernel.boot({.physical_memory = &map}));
+    auto& frames = kernel.memory().frames();
+    const auto free = frames.free_frames();
+    const auto reserve = free / 16;
+    CHECK(
+        reserve >= 256
+        && native::page_pool
+               .activate(frames, native::NativePagePool::Source::qualified_firmware, reserve, free - reserve, true)
+    );
+#else
     CHECK(kernel.boot({}));
+#endif
     CHECK(kernel.posix().activate(0));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     CHECK(kernel.scheduler().configure_cpus(2) && kernel.scheduler().set_online_cpus(0x3));
@@ -1653,6 +1721,35 @@ int main()
     repeated_fork(kernel, 40);
     borrowed_space(kernel, false);
     borrowed_space(kernel, true);
+#ifdef OK_ARCH_TARGET_X86_64
+    std::array<Group, 8> groups{};
+    for (auto& group : groups)
+    {
+        group = create(kernel);
+        auto& resources = process(kernel, group.pid).resources();
+        EXPECT(native::native_mmap(resources, 0, 4 * 1024 * 1024, 3, 0x22, ~uptr{0}, 0));
+    }
+    std::printf(
+        "cost model=64MiB groups=%zu managed=%zu activation=%zu reserve=%zu user=%zu promised=%zu objects=%zu "
+        "free=%zu\n",
+        groups.size(),
+        frames.total_frames(),
+        free,
+        reserve,
+        native::page_pool.user_count(),
+        native::page_pool.reserved_count(),
+        native::page_pool.object_count(),
+        frames.free_frames()
+    );
+#endif
+    busy_vfork(kernel, false);
+    busy_vfork(kernel, true);
+#ifdef OK_ARCH_TARGET_X86_64
+    for (auto group : groups)
+    {
+        retire(kernel, group.pid);
+    }
+#endif
     cached_text(kernel);
 #ifndef OK_NATIVE_EXIT_REPORTS
     // A simulated entry refusal still triggers the next process exit report.

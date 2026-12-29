@@ -176,7 +176,7 @@ Result<usize> FrameAllocator::metadata_bytes(std::span<const MemoryRegion> regio
 Status FrameAllocator::initialize(std::span<const MemoryRegion> regions, usize page_size, std::span<std::byte> metadata)
 {
     const Guard guard(lock_);
-    if (used_count_.load(std::memory_order_relaxed) != 0)
+    if (used_count_.load(std::memory_order_relaxed) != 0 || promised_)
     {
         return Status::busy("physical frames are still owned");
     }
@@ -363,19 +363,117 @@ PhysicalFrame FrameAllocator::take(usize index)
     };
 }
 
-Result<PhysicalFrame> FrameAllocator::allocate()
+void FrameAllocator::register_cache(Cache& cache)
 {
-    const Guard guard(lock_);
-    return allocate_locked();
+    const ReclaimLock::Guard guard(reclaim_lock_);
+    cache.next = caches_;
+    cache.previous = &caches_;
+    if (caches_)
+    {
+        caches_->previous = &cache.next;
+    }
+    caches_ = &cache;
 }
 
-Result<PhysicalFrame> FrameAllocator::allocate_locked()
+void FrameAllocator::unregister_cache(Cache& cache)
+{
+    const ReclaimLock::Guard guard(reclaim_lock_);
+    if (cache.previous)
+    {
+        *cache.previous = cache.next;
+        if (cache.next)
+        {
+            cache.next->previous = cache.previous;
+        }
+        cache.previous = nullptr;
+    }
+}
+
+void FrameAllocator::set_cache_busy(bool& busy, bool value)
+{
+    const ReclaimLock::Guard guard(reclaim_lock_);
+    busy = value;
+}
+
+bool FrameAllocator::reclaim_clean()
+{
+    const ReclaimLock::Guard guard(reclaim_lock_);
+    usize released = 0;
+    for (auto* cache = caches_; cache; cache = cache->next)
+    {
+        if (!cache->busy || !*cache->busy)
+        {
+            released += cache->evict(*cache);
+        }
+    }
+    return released != 0;
+}
+
+Status FrameAllocator::promise(usize count)
+{
+    const auto attempt = [&]
+    {
+        const Guard guard(lock_);
+        if (count > free_frames() - promised_)
+        {
+            return false;
+        }
+        promised_ += count;
+        return true;
+    };
+    return attempt() || (reclaim_clean() && attempt()) ? Status{} : Status::no_memory("no backing for user pages");
+}
+
+Status FrameAllocator::cancel(usize count)
+{
+    const Guard guard(lock_);
+    if (count > promised_)
+    {
+        return Status::fault("physical frame promise underflow");
+    }
+    promised_ -= count;
+    return {};
+}
+
+Result<PhysicalFrame> FrameAllocator::commit()
+{
+    const Guard guard(lock_);
+    if (!promised_)
+    {
+        return Status::fault("missing physical frame promise");
+    }
+    --promised_;
+    auto frame = allocate_locked();
+    if (!frame)
+    {
+        ++promised_;
+    }
+    return frame;
+}
+
+Status FrameAllocator::restore(PhysicalFrame frame)
+{
+    const Guard guard(lock_);
+    if (auto status = release_locked(frame); !status)
+    {
+        return status;
+    }
+    ++promised_;
+    return {};
+}
+
+Result<PhysicalFrame> FrameAllocator::allocate()
+{
+    return with_reclaim(1, nullptr, [&] { return allocate_locked(); });
+}
+
+Result<PhysicalFrame> FrameAllocator::allocate_locked(usize reserve)
 {
     if (frame_count_ == 0)
     {
         return Status::not_initialized("physical frame allocator is not initialized");
     }
-    if (used_count_.load(std::memory_order_relaxed) >= frame_count_)
+    if (free_frames() - promised_ <= reserve)
     {
         return Status::no_memory("physical frame allocator exhausted");
     }
@@ -400,23 +498,25 @@ Result<PhysicalFrame> FrameAllocator::allocate_locked()
     return Status::no_memory("physical frame allocator exhausted");
 }
 
-Result<PhysicalFrame> FrameAllocator::allocate(ChargeAccount& account)
+Result<PhysicalFrame> FrameAllocator::allocate(ChargeAccount& account, usize reserve)
 {
-    const Guard guard(lock_);
-    if (frame_count_ == 0)
-    {
-        return Status::not_initialized("physical frame allocator is not initialized");
-    }
-    if (auto status = account.charge(1); !status.ok())
-    {
-        return status;
-    }
-    auto frame = allocate_locked();
-    if (!frame)
-    {
-        static_cast<void>(account.uncharge(1));
-    }
-    return frame;
+    return with_reclaim(
+        1,
+        &account,
+        [&]() -> Result<PhysicalFrame>
+        {
+            if (auto status = account.charge(1); !status)
+            {
+                return status;
+            }
+            auto frame = allocate_locked(reserve);
+            if (!frame)
+            {
+                static_cast<void>(account.uncharge(1));
+            }
+            return frame;
+        }
+    );
 }
 
 Result<PhysicalFrame> FrameAllocator::allocate_contiguous(
@@ -426,7 +526,16 @@ Result<PhysicalFrame> FrameAllocator::allocate_contiguous(
     usize reserve
 )
 {
-    const Guard guard(lock_);
+    return with_reclaim(count, &account, [&] { return contiguous_locked(count, account, alignment, reserve); });
+}
+
+Result<PhysicalFrame> FrameAllocator::contiguous_locked(
+    usize count,
+    ChargeAccount& account,
+    usize alignment,
+    usize reserve
+)
+{
     if (frame_count_ == 0)
     {
         return Status::not_initialized("physical frame allocator is not initialized");
@@ -439,8 +548,8 @@ Result<PhysicalFrame> FrameAllocator::allocate_contiguous(
     {
         return Status::invalid_argument("contiguous frame alignment is not a power of two");
     }
-    if (reserve > frame_count_ || count > frame_count_ - used_count_.load(std::memory_order_relaxed)
-        || frame_count_ - used_count_.load(std::memory_order_relaxed) - count < reserve)
+    const auto available = free_frames() - promised_;
+    if (count > available || available - count < reserve)
     {
         return Status::no_memory("physical frame allocator exhausted");
     }
