@@ -21,6 +21,7 @@ words and signals. Each path has its own locks ([locking](locking.md)):
 
 | Path | Locks | Without the kernel lock since |
 | --- | --- | --- |
+| [POSIX message queues](mqueue.md) | Signal gate for transfers and waits, `mqueue` (41) for metadata and lifetime | Queue syscalls retain the kernel lock |
 | Pipes | `files` and `ofd_table` for the descriptors, then the pipe's own `pipe` lock (34) for its ring, counts and revision; readers and writers wait on `wait_hash` channels | WP7a for entry, now also blocking transfers by single-threaded callers |
 | [Named FIFOs](../abi/linux-pipes.md) | `ofd_table` for inode association, pipe lock for peer arrivals and buffered data | Linux blocking and nonblocking opens |
 | [AF_UNIX datagrams](../abi/linux-unix-pathname.md) | `ofd_table` for addresses and rights, receiver pipe lock for the message queue | Linux direct calls and socket pairs |

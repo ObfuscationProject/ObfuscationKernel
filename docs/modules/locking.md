@@ -95,6 +95,7 @@ ticket operations for a module without the kernel's startup define.
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists, hash buckets, list cursors and the hard link entry pool of its RAM trees, index construction and locked lookup fallback |
 | 40 | `page_cache` | A | separate | Mapped file reverse links, dirty lists and deferred retirement. A separate lock serializes weak archive page publication. The ext4 storage cache itself stays under `fs_provider` |
+| 41 | `mqueue` | A | 1 | Queue names, status, page reservations and notification ownership. Copies and wakes run outside. |
 | 41 | `inotify` | A | 1 | Weak watches, staged records and instance queues. Never nested with the window lock. Copies and wakes run outside. |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it a file reference (`module_files`) or the lock deadline sample (`monotonic_clock` on UP) |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |

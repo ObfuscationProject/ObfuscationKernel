@@ -1,6 +1,7 @@
 // A pinned slot protects ownership. The image gate precedes the task table
 // and individual task lock. Descriptor observations never take position locks.
 #include "../fs/inotify.hpp"
+#include "../ipc/mqueue.hpp"
 #include "../smp/cpu_time.hpp"
 #include "network_accounting.hpp"
 #include "ok/abi/linux_native.hpp"
@@ -711,6 +712,17 @@ class sched::ProcObserver final
     {
         auto& objects = scheduler.desktop_objects_;
         out.inode = fs::anonymous_module_file_inode;
+        if (handle.kind == DesktopKind::mqueue)
+        {
+            const mqueue::Lock::Guard hold(mqueue::lock);
+            if (auto* q = mqueue::find(handle))
+            {
+                out.inode = handle.generation;
+                static_cast<void>(out.target.assign("/"));
+                static_cast<void>(out.target.append(q->name.size() ? q->name.view() : " (deleted)"));
+            }
+            return;
+        }
         if (const auto* event = objects.eventfd(handle))
         {
             out.event_id = handle.generation;

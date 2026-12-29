@@ -1227,6 +1227,14 @@ struct LockWait
 };
 
 extern ThreadTable<LockWait> lock_waits;
+i64 queue_call(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    lu::Operation op,
+    bool& complete
+);
+void cancel_queue_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 usize file_request_count();
 void interrupt_file_wait(Kernel& kernel, sched::ThreadControlBlock& thread, sched::WaitTicket ticket);

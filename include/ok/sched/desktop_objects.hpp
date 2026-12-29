@@ -26,7 +26,8 @@ enum class DesktopKind : u8
     eventfd,
     timerfd,
     signalfd,
-    inotify
+    inotify,
+    mqueue
 };
 
 struct DesktopHandle
@@ -995,6 +996,13 @@ private:
 {
     return 0x4a00000000000000ULL | (u64{handle.generation} << 16) | handle.slot;
 }
+
+constexpr u64 mqueue_wait_key(DesktopHandle handle, bool output)
+{
+    return 0x5300000000000000ULL | (u64{handle.generation} << 16) | (u64{output} << 15) | handle.slot;
+}
+
+inline constexpr u64 mqueue_block_key = 0x5100000000000000ULL, mqueue_timed_key = mqueue_block_key + 1;
 
 [[nodiscard]] constexpr u64 inotify_wait_key(DesktopHandle handle)
 {

@@ -90,7 +90,8 @@ enum class FileStatusProvider : u8
     volatile_shared_file,
     anonymous_inode,
     anonymous_pipe,
-    anonymous_socket
+    anonymous_socket,
+    mqueue
 };
 
 struct FileStatus

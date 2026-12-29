@@ -1,4 +1,5 @@
 #include "../fs/inotify.hpp"
+#include "../ipc/mqueue.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/net/native_tcp_stream.hpp"
@@ -2558,6 +2559,30 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
             .block_size = sched::pipe_capacity,
             .attributes = attributes,
             .provider = FileStatusProvider::anonymous_pipe
+        };
+    }
+    if (entry->desktop.kind == sched::DesktopKind::mqueue)
+    {
+        const sched::mqueue::Lock::Guard hold(sched::mqueue::lock);
+        auto* q = sched::mqueue::find(entry->desktop);
+        if (!q)
+        {
+            return Status::bad_descriptor("missing queue");
+        }
+        fs::FileAttributes attributes{};
+        attributes.inode = q->handle.generation;
+        attributes.mark(fs::Attribute::inode);
+        attributes.mark(fs::Attribute::blocks512);
+        return FileStatus{
+            .type = fs::NodeType::regular,
+            .size = 80,
+            .mode = fs::mode_for(fs::NodeType::regular, q->mode),
+            .uid = q->uid,
+            .gid = q->gid,
+            .link_count = q->name.size() ? 1u : 0u,
+            .block_size = fs::metadata_block_size,
+            .attributes = attributes,
+            .provider = FileStatusProvider::mqueue
         };
     }
     // An anonymous module file (module-files.md row 14) answers as Linux's

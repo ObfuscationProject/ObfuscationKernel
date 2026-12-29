@@ -14,6 +14,9 @@ use the monotonic provider. REALTIME_COARSE uses realtime. There is no
 suspend interval or clock slew to account for. CPU clocks keep their
 scheduler accounting path.
 
+The [POSIX message queue calls](mqueue.md) use the generated Linux
+numbers, the locked runtime dispatcher and the shared descriptor table.
+
 The Linux getrandom adapter accepts NONBLOCK, RANDOM and INSECURE.
 RANDOM with INSECURE or unknown flags gives EINVAL. All valid requests
 use the same trusted source. A missing source returns EAGAIN for a

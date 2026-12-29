@@ -8,6 +8,7 @@
 #include "immediate_poll.hpp"
 #include "io_accounting.hpp"
 #include "linux_fault.hpp"
+#include "mqueue_abi.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
@@ -1178,6 +1179,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             }
             cancel_pipe_waits(kernel, pid, calling_tid);
             cancel_lock_waits(kernel, pid, calling_tid);
+            cancel_queue_waits(kernel, pid, calling_tid);
             cancel_pty_waits(kernel, pid, calling_tid);
             for (const auto& entry : child_waits)
             {
@@ -2783,7 +2785,8 @@ void bind_descriptor_wait(
         && (wait.reason == sched::ThreadWaitReason::pipe_write || wait.reason == sched::ThreadWaitReason::pipe_read);
     const auto tag = wait.key >> 56;
     const bool descriptor_wait = wait.reason == sched::ThreadWaitReason::device_read
-                                 && (tag == 0x46 || tag == 0x49 || tag == (sched::inotify_wait_key({}) >> 56));
+                                 && (tag == 0x46 || tag == 0x49 || tag == (sched::mqueue_block_key >> 56)
+                                     || tag == (sched::inotify_wait_key({}) >> 56));
     if (process.resources().personality != Personality::linux
         || (!wait.active && wait.completion != sched::WaitCompletion::ready)
         || wait.wait_class == sched::WaitClass::deferred
@@ -6101,6 +6104,14 @@ user_entry:
                     complete = false;
                     result = 0;
                     dispatch_captured_socket(kernel, *process, *running);
+                }
+                else if (linux && lu::queue_arguments(classified.operation()))
+                {
+                    result = queue_call(kernel, *process, *running, classified.operation(), complete);
+                    if (!complete)
+                    {
+                        bind_descriptor_wait(kernel, *process, *running);
+                    }
                 }
                 else if (linux && classified.batch())
                 {

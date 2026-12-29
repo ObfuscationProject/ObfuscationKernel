@@ -109,6 +109,10 @@ class ClassifiedCall
                 case Operation::waitid:
                 case Operation::futex:
                 case Operation::futex_time64:
+                case Operation::mq_timedsend:
+                case Operation::mq_timedreceive:
+                case Operation::mq_timedsend_time64:
+                case Operation::mq_timedreceive_time64:
                     row.restart = true;
                     break;
                 default:

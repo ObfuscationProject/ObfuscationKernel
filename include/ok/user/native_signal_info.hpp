@@ -105,9 +105,11 @@ struct SignalInfoCodec
             out = next;
             return true;
         }
-        if (info.code == timer_code || info.code == -1)
+        const bool sender_value =
+            info.code == -1 || info.code == sched::PendingSignalInfo::message_code(maximum_signal);
+        if (info.code == timer_code || sender_value)
         {
-            if (info.code == -1)
+            if (sender_value)
             {
                 put(pid_offset, info.sender_pid);
                 put(uid_offset, info.sender_uid);

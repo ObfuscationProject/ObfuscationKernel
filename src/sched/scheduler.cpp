@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include "../fs/inotify.hpp"
 #endif
+#include "../ipc/mqueue.hpp"
 #include "../smp/cpu_time.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
 #include "../user/signals/private_signal_scheduler_relocation.hpp"
@@ -2749,12 +2750,17 @@ SchedulerState::~SchedulerState()
                     slot.alias.store(nullptr);
                 }
             }
+            if (file.desktop.kind == DesktopKind::mqueue)
+            {
+                mqueue::close(file.desktop);
+            }
             if (file.desktop.kind == DesktopKind::inotify)
             {
                 fs::notify::release(file.desktop);
             }
         }
     );
+    mqueue::drain(this);
     for (auto* ring : pipe_rings_)
     {
         if (ring)
@@ -2964,6 +2970,7 @@ Status SchedulerState::drain_all_resources()
     {
         return Status::busy("open descriptions still own external pins or reservations");
     }
+    mqueue::drain(this);
     return {};
 }
 
@@ -5171,7 +5178,8 @@ void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource s
     if (reason == R::pipe_read || reason == R::pipe_write || reason == R::udp_receive || reason == R::tcp_stream
         || reason == R::pty_read || reason == R::pty_write
         || (reason == R::device_read
-            && ((key >> 56) == (timerfd_wait_key({}) >> 56) || (key >> 56) == (inotify_wait_key({}) >> 56))))
+            && ((key >> 56) == (timerfd_wait_key({}) >> 56) || (key >> 56) == (inotify_wait_key({}) >> 56)
+                || (key >> 56) == (mqueue_wait_key({}, false) >> 56))))
     {
         announce_channel(reason, key, source);
     }

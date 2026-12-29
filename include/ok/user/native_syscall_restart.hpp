@@ -123,7 +123,11 @@ struct RestartAdapter
             return Family::module_call;
         }
         using Operation = abi::linux_user::Operation;
-        if (Codec::syscall_number(Operation::sendfile) == number
+        if (Codec::syscall_number(Operation::mq_timedsend) == number
+            || Codec::syscall_number(Operation::mq_timedreceive) == number
+            || Codec::syscall_number(Operation::mq_timedsend_time64) == number
+            || Codec::syscall_number(Operation::mq_timedreceive_time64) == number
+            || Codec::syscall_number(Operation::sendfile) == number
             || Codec::syscall_number(Operation::sendfile64) == number
             || Codec::syscall_number(Operation::copy_file_range) == number
             || Codec::syscall_number(Operation::open) == number || Codec::syscall_number(Operation::openat) == number

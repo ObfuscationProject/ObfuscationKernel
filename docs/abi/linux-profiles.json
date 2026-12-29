@@ -483,7 +483,15 @@
         "inotify_init": 291,
         "inotify_init1": 332,
         "inotify_add_watch": 292,
-        "inotify_rm_watch": 293
+        "inotify_rm_watch": 293,
+        "mq_open": 277,
+        "mq_unlink": 278,
+        "mq_timedsend": 279,
+        "mq_timedreceive": 280,
+        "mq_timedsend_time64": 418,
+        "mq_timedreceive_time64": 419,
+        "mq_notify": 281,
+        "mq_getsetattr": 282
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1062,7 +1070,15 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1324,7 +1340,15 @@
         "inotify_init": 253,
         "inotify_init1": 294,
         "inotify_add_watch": 254,
-        "inotify_rm_watch": 255
+        "inotify_rm_watch": 255,
+        "mq_open": 240,
+        "mq_unlink": 241,
+        "mq_timedsend": 242,
+        "mq_timedreceive": 243,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 244,
+        "mq_getsetattr": 245
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1862,7 +1886,13 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2124,7 +2154,15 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "mq_open": 180,
+        "mq_unlink": 181,
+        "mq_timedsend": 182,
+        "mq_timedreceive": 183,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 184,
+        "mq_getsetattr": 185
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2634,7 +2672,13 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2896,7 +2940,15 @@
         "inotify_init": 316,
         "inotify_init1": 360,
         "inotify_add_watch": 317,
-        "inotify_rm_watch": 318
+        "inotify_rm_watch": 318,
+        "mq_open": 274,
+        "mq_unlink": 275,
+        "mq_timedsend": 276,
+        "mq_timedreceive": 277,
+        "mq_timedsend_time64": 418,
+        "mq_timedreceive_time64": 419,
+        "mq_notify": 278,
+        "mq_getsetattr": 279
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3470,7 +3522,15 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3732,7 +3792,15 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "mq_open": 180,
+        "mq_unlink": 181,
+        "mq_timedsend": 182,
+        "mq_timedreceive": 183,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 184,
+        "mq_getsetattr": 185
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4241,7 +4309,13 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4503,7 +4577,15 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "mq_open": 180,
+        "mq_unlink": 181,
+        "mq_timedsend": null,
+        "mq_timedreceive": null,
+        "mq_timedsend_time64": 418,
+        "mq_timedreceive_time64": 419,
+        "mq_notify": 184,
+        "mq_getsetattr": 185
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5008,7 +5090,13 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5270,7 +5358,15 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "mq_open": 180,
+        "mq_unlink": 181,
+        "mq_timedsend": 182,
+        "mq_timedreceive": 183,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 184,
+        "mq_getsetattr": 185
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5775,7 +5871,13 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6037,7 +6139,15 @@
         "inotify_init": 4284,
         "inotify_init1": 4329,
         "inotify_add_watch": 4285,
-        "inotify_rm_watch": 4286
+        "inotify_rm_watch": 4286,
+        "mq_open": 4271,
+        "mq_unlink": 4272,
+        "mq_timedsend": 4273,
+        "mq_timedreceive": 4274,
+        "mq_timedsend_time64": 4418,
+        "mq_timedreceive_time64": 4419,
+        "mq_notify": 4275,
+        "mq_getsetattr": 4276
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6598,7 +6708,15 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6860,7 +6978,15 @@
         "inotify_init": 5243,
         "inotify_init1": 5288,
         "inotify_add_watch": 5244,
-        "inotify_rm_watch": 5245
+        "inotify_rm_watch": 5245,
+        "mq_open": 5230,
+        "mq_unlink": 5231,
+        "mq_timedsend": 5232,
+        "mq_timedreceive": 5233,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 5234,
+        "mq_getsetattr": 5235
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7400,7 +7526,13 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7662,7 +7794,15 @@
         "inotify_init": 275,
         "inotify_init1": 318,
         "inotify_add_watch": 276,
-        "inotify_rm_watch": 277
+        "inotify_rm_watch": 277,
+        "mq_open": 262,
+        "mq_unlink": 263,
+        "mq_timedsend": 264,
+        "mq_timedreceive": 265,
+        "mq_timedsend_time64": 418,
+        "mq_timedreceive_time64": 419,
+        "mq_notify": 266,
+        "mq_getsetattr": 267
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -8222,7 +8362,15 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",

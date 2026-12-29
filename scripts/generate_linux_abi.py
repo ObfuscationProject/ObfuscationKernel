@@ -56,6 +56,8 @@ OPERATIONS += ['fadvise64', 'fadvise64_64', 'arm_fadvise64_64', 'fallocate']
 OPERATIONS += ['getpriority', 'setpriority']
 OPERATIONS += ['sethostname']
 OPERATIONS += ['inotify_init', 'inotify_init1', 'inotify_add_watch', 'inotify_rm_watch']
+OPERATIONS += ['mq_open', 'mq_unlink', 'mq_timedsend', 'mq_timedreceive', 'mq_timedsend_time64',
+               'mq_timedreceive_time64', 'mq_notify', 'mq_getsetattr']
 ERRORS += ['ESRCH']
 ERRORS += ['ENOTTY']
 CONSOLE_IOCTLS = ['TIOCSCTTY', 'TIOCGSID', 'TIOCGPGRP', 'TIOCSPGRP']

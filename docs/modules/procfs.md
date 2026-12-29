@@ -38,6 +38,7 @@ and the [proc manual](https://man7.org/linux/man-pages/man5/proc.5.html).
 | `PID/wchan` | The single character 0 |
 | `cpuinfo` | Online processor numbers and the architecture name |
 | `sys/kernel/pid_max` | Exclusive task number limit |
+| `sys/fs/mqueue/*` | [Read-only POSIX message queue limits](mqueue.md) |
 | `sys/kernel/random/boot_id`, `sys/kernel/random/uuid` | Version 4 UUID from trusted random bytes, cached for the boot or fresh per read. EAGAIN without entropy |
 | `sys/vm/overcommit_memory` | Read-only 0 for ordinary admission. Quotas and backing availability still apply |
 | `PID/maps` | User area ranges, permissions, private/shared mode and stack or heap markers. File offsets, devices and inode numbers are placeholders |

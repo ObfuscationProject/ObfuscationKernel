@@ -1,5 +1,7 @@
 #include "ok/fs/procfs.hpp"
 
+#include "ok/sched/mqueue_limits.hpp"
+
 namespace ok::fs
 {
 namespace
@@ -24,26 +26,20 @@ constexpr std::array<std::string_view, ProcFileSystem::pid_file_count> pid_names
     "stat", "statm", "status",       "cmdline", "comm", "exe",    "task",    "fd",   "fdinfo",    "cwd",
     "root", "io",    "smaps_rollup", "wchan",   "maps", "limits", "environ", "auxv", "mountinfo", "oom_score_adj"
 };
-constexpr std::array<std::string_view, ProcFileSystem::control_count> control_names{
-    "kernel",
-    "vm",
-    "random",
-    "overcommit_memory",
-    "uuid",
-    "boot_id",
-    "pid_max",
-    "hostname",
-    "ostype",
-    "osrelease",
-    "version",
-    "domainname",
-    "memory",
-    "dev",
-    "tcp",
-    "tcp6",
-    "udp",
-    "unix"
-};
+constexpr std::array<std::string_view, ProcFileSystem::control_count> control_names{"kernel",      "vm",
+                                                                                    "random",      "fs",
+                                                                                    "mqueue",      "queues_max",
+                                                                                    "msg_max",     "msgsize_max",
+                                                                                    "msg_default", "msgsize_default",
+                                                                                    "bytes_max",   "user_default",
+                                                                                    "waiters_max", "overcommit_memory",
+                                                                                    "uuid",        "boot_id",
+                                                                                    "pid_max",     "hostname",
+                                                                                    "ostype",      "osrelease",
+                                                                                    "version",     "domainname",
+                                                                                    "memory",      "dev",
+                                                                                    "tcp",         "tcp6",
+                                                                                    "udp",         "unix"};
 
 constexpr Kind parent_of(Kind kind)
 {
@@ -51,7 +47,10 @@ constexpr Kind parent_of(Kind kind)
     {
         case Kind::kernel:
         case Kind::vm:
+        case Kind::sys_fs:
             return Kind::sys;
+        case Kind::mqueue:
+            return Kind::sys_fs;
         case Kind::random:
         case Kind::pid_max:
             return Kind::kernel;
@@ -63,6 +62,10 @@ constexpr Kind parent_of(Kind kind)
         case Kind::memory:
             return Kind::pressure;
         default:
+            if (kind >= Kind::mq_queues_max && kind <= Kind::mq_waiters_max)
+            {
+                return Kind::mqueue;
+            }
             return kind >= Kind::dev ? Kind::net : Kind::kernel;
     }
 }
@@ -607,7 +610,7 @@ Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* proc
 {
     const bool folder = kind == Kind::root || kind == Kind::pid || kind == Kind::task || kind == Kind::fd
                         || kind == Kind::fdinfo || kind == Kind::net || kind == Kind::sys
-                        || (kind >= Kind::kernel && kind <= Kind::random) || kind == Kind::pressure,
+                        || (kind >= Kind::kernel && kind <= Kind::mqueue) || kind == Kind::pressure,
                link = kind == Kind::self || process_link(kind) || kind == Kind::link;
     const auto type = folder ? NodeType::directory : link ? NodeType::symlink : NodeType::regular;
     // Linux gives procfs files size 0; a symlink's size is its target's here,
@@ -876,7 +879,7 @@ Result<Node*> ProcFileSystem::ProcNode::lookup_child_retained(std::string_view c
 Node* ProcFileSystem::ProcNode::find(std::string_view child)
 {
     auto& owner = *owner_;
-    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random))
+    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::mqueue))
     {
         if (child == "..")
         {
@@ -888,7 +891,7 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
             {
                 return &owner.system_.back();
             }
-            return &owner.controls_[0];
+            return &owner.controls_[static_cast<usize>(parent_of(kind_)) - static_cast<usize>(Kind::kernel)];
         }
         for (auto& item : owner.controls_)
         {
@@ -1076,7 +1079,7 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         entry.metadata = metadata;
         static_cast<void>(entry.name.assign(name));
     };
-    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random))
+    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::mqueue))
     {
         for (const auto& item : owner_->controls_)
         {
@@ -1199,7 +1202,7 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
         return path;
     }
     if (&root == &owner_->root_
-        && (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random)))
+        && (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::mqueue)))
     {
         static_cast<void>(path.assign(
             kind_ == Kind::pressure ? "/pressure"
@@ -1207,6 +1210,8 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
             : kind_ == Kind::sys    ? "/sys"
             : kind_ == Kind::kernel ? "/sys/kernel"
             : kind_ == Kind::vm     ? "/sys/vm"
+            : kind_ == Kind::sys_fs ? "/sys/fs"
+            : kind_ == Kind::mqueue ? "/sys/fs/mqueue"
                                     : "/sys/kernel/random"
         ));
         return path;
@@ -1453,6 +1458,22 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
                 text.name(process.name.view()).put('\n');
                 break;
         }
+        return result;
+    }
+    if (kind_ >= Kind::mq_queues_max && kind_ <= Kind::mq_waiters_max)
+    {
+        namespace mq = sched::mqueue;
+        constexpr std::array values{
+            mq::queues_max,
+            mq::msg_max,
+            mq::msgsize_max,
+            mq::msg_default,
+            mq::msgsize_default,
+            mq::total_bytes,
+            mq::user_bytes,
+            mq::waiters_max
+        };
+        text.number(values[static_cast<usize>(kind_) - static_cast<usize>(Kind::mq_queues_max)]).put('\n');
         return result;
     }
     switch (kind_)

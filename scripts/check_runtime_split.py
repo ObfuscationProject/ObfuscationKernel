@@ -21,7 +21,7 @@ from pathlib import Path
 # same code from 671 lines to 1147.
 LIMITS = {"lines": 1147, "includes": 1}
 UNITS = ("loader", "vm", "wait", "futex", "pipe", "pty", "tty", "net", "signals", "jobctl", "timers", "interrupts", "entry",
-         "smp", "hotplug", "diagnostics", "display", "desktop")
+         "smp", "hotplug", "diagnostics", "display", "desktop", "mqueue")
 ROOT = Path(__file__).resolve().parents[1]
 
 
