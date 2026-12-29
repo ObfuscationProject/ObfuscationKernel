@@ -1163,7 +1163,8 @@ private:
             const u32 left = a.address[i] ^ u32 { destination[i] }, right = best.address[i] ^ u32 { destination[i] };
             if (left != right)
             {
-                return std::countl_zero(left) > std::countl_zero(right);
+                // More leading zeros, without a bit scan that may call libgcc.
+                return left < right && left < (left ^ right);
             }
         }
         return false;

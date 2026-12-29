@@ -6,6 +6,7 @@
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/audio/node.hpp"
+#include "ok/core/lowest_bit.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/idle_window.hpp"
@@ -101,7 +102,7 @@ void signal_event(EventSequence& event)
         auto others = event.waiters_.load(std::memory_order_seq_cst) & ~(1u << smp::current_cpu());
         while (others)
         {
-            smp::send_ipi(static_cast<smp::CpuId>(__builtin_ctz(others)), smp::ipi_device);
+            smp::send_ipi(static_cast<smp::CpuId>(lowest_bit(others)), smp::ipi_device);
             others &= others - 1;
         }
     }
