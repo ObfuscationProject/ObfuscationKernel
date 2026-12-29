@@ -40,6 +40,8 @@ void (*before_input)(uptr){};
 u64 copy_clock_step{};
 usize outputs{};
 usize partial_output{};
+// The copy-out, counted from 1, that meets a page aged after its range check.
+usize withdraw_output{};
 uptr last_input{};
 usize last_input_size{};
 #ifdef OK_FILE_IRQ_MODEL
@@ -382,6 +384,10 @@ Status copy_to_user(const AddressSpace& s, uptr address, const void* in, usize s
     mock::output_source = in;
 #endif
     ++mock::outputs;
+    if (mock::withdraw_output && !--mock::withdraw_output)
+    {
+        return Status::fault();
+    }
     auto* bytes = user_bytes(s, address, size, true);
     if (size && !bytes)
     {

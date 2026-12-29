@@ -27,6 +27,7 @@ class ImmediatePoll
     const hw::AddressSpace& space;
     bool immediate{};
     PollTimeoutOutput remaining{};
+    RepeatContext* caller{};
 
     bool interval(uptr address, bool wide, bool timeval)
     {
@@ -470,10 +471,11 @@ class ImmediatePoll
     }
 
 public:
-    ImmediatePoll(Kernel& k, sched::ProcessResources& owner)
+    ImmediatePoll(Kernel& k, sched::ProcessResources& owner, RepeatContext* repeat = nullptr)
         : kernel(k)
         , resources(owner)
         , space(owner.native_space)
+        , caller(repeat)
     {
     }
 
@@ -533,9 +535,12 @@ public:
     {
         if (remaining.address)
         {
-            if (auto now = arch::monotonic_nanoseconds(); now)
+            if (auto now = arch::monotonic_nanoseconds();
+                now && !finish_poll_timeout(space, remaining, now.value(), true) && caller)
             {
-                finish_poll_timeout(space, remaining, now.value(), true);
+                // CPU 0 aged the page after interval() checked it.
+                caller->spill();
+                finish_poll_timeout(space, remaining, now.value());
             }
         }
     }

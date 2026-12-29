@@ -4857,7 +4857,7 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
     {
         if (family == F::poll)
         {
-            ImmediatePoll poll{kernel, slot.process->resources()};
+            ImmediatePoll poll{kernel, slot.process->resources(), this};
             const auto result = poll.run(frame);
             if (!result)
             {
@@ -4892,8 +4892,8 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
     {
         auto& scheduler = kernel.scheduler();
         const bool writing = name == S::write;
-        // The sole thread owns the fd and mappings. Recovery, waits and
-        // SIGPIPE must go through the observers before committing anything.
+        // The sole thread owns the fd. Recovery, waits and SIGPIPE must go
+        // through the observers before committing anything.
         std::array<std::byte, small> buffer;
         const auto& space = process.resources().native_space;
         if (writing ? !hw::copy_from_user(space, buffer.data(), output, size)
@@ -4911,7 +4911,14 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
             return false;
         }
         value = moved.value();
-        const bool failed = !writing && value && !hw::copy_to_user(space, output, buffer.data(), value);
+        bool failed = !writing && value && !hw::copy_to_user(space, output, buffer.data(), value);
+        if (failed)
+        {
+            // CPU 0 can age the page after the range check, and the bytes have
+            // left the pipe: only a recovering copy still delivers them.
+            spill();
+            failed = !uaccess::copy_to_user(space, output, buffer.data(), value);
+        }
         thread.io.complete(writing, failed ? -14 : static_cast<i64>(value));
         // A wake can post work on this CPU. Settle the result exactly once,
         // even if a freeze races the wake.

@@ -98,6 +98,7 @@ void (*post)(){};
 i32 pipe_fd{};
 i32 poll_timeout{};
 uptr select_mask{};
+std::array<u64, 9> seen_left{};
 bool mismatch{};
 uptr mask_how{1}, mask_out{};
 bool bad_return{};
@@ -507,6 +508,67 @@ void ordinary()
     CHECK(kernel.posix().read(pipe_fd, {&byte, 1}).value() == 1);
     CHECK(kernel.posix().read(pipe_fd, {&byte, 1}).status().code() == StatusCode::would_block);
     CHECK(kernel.posix().activate(0));
+    release(kernel, pid);
+    number = 228;
+}
+
+// CPU 0 ages a result page between its range check and the copy of a repeated
+// call. The transfer is already committed, so the copy has to recover.
+void aged_outputs()
+{
+    const auto pid = create(kernel);
+    auto& t = kernel.scheduler().find(pid)->leader();
+    auto* bytes = mock::memory.data() + info_address - hw::user_begin;
+    CHECK(kernel.posix().activate(pid));
+    const auto pipes = kernel.posix().pipe(posix::o_NONBLOCK);
+    const std::array data{std::byte{67}, std::byte{68}};
+    CHECK(pipes && kernel.posix().write(pipes.value()[1], data).value() == data.size());
+    CHECK(kernel.posix().activate(0));
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    // The third read finds the pipe empty.
+    pipe_fd = pipes.value()[0];
+    number = 0;
+    calls = 0;
+    post = [] { mock::withdraw_output = calls == 2; };
+    pass();
+    std::printf(
+        "aged read calls=%zu result=%lld byte=%u\n",
+        calls,
+        static_cast<long long>(t.native_frame.registers[14]),
+        static_cast<unsigned>(bytes[0])
+    );
+    std::fflush(stdout);
+    CHECK(calls >= 3 && bytes[0] == data[1] && t.native_frame.registers[14] == static_cast<u64>(-11));
+
+    // A select writes the remaining time after its mask.
+    CHECK(kernel.posix().activate(pid));
+    pipe_fd = native::desktop_eventfd(kernel, pid, 1, false, true, false);
+    CHECK(pipe_fd >= 0 && kernel.posix().activate(0));
+    const u64 mask = u64{1} << pipe_fd, timeout[2]{0, 500'000};
+    select_mask = info_address;
+    std::memcpy(bytes, &mask, sizeof(mask));
+    std::memcpy(bytes + 64, timeout, sizeof(timeout));
+    number = 23;
+    calls = captures = 0;
+    mock::copy_clock_step = 10'000;
+    post = []
+    {
+        std::memcpy(&seen_left.at(calls), mock::memory.data() + info_address + 72 - hw::user_begin, sizeof(u64));
+        // The last call of the turn leaves through the ordinary path.
+        mock::withdraw_output = calls == 4 ? 2 : 0;
+    };
+    pass();
+    post = nullptr;
+    mock::copy_clock_step = 0;
+    std::printf(
+        "aged select calls=%zu left=%llu before=%llu\n",
+        calls,
+        static_cast<unsigned long long>(seen_left[5]),
+        static_cast<unsigned long long>(seen_left[4])
+    );
+    std::fflush(stdout);
+    CHECK(calls == 8 && captures == 1 && t.native_frame.registers[14] == 1);
+    CHECK(seen_left[5] && seen_left[5] < seen_left[4] && seen_left[4] < timeout[1]);
     release(kernel, pid);
     number = 228;
 }
@@ -1896,6 +1958,7 @@ int main(int argc, char** argv)
     if (direct)
     {
         ordinary();
+        aged_outputs();
         mask_changes();
         self_signals();
         socket_admission();

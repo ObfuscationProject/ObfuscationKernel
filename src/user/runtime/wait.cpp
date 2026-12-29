@@ -2151,11 +2151,11 @@ i64 start_child_wait(Kernel& kernel, sched::ProcessId pid, const ChildWaitReques
 } // namespace
 } // namespace runtime_detail
 
-void finish_poll_timeout(const hw::AddressSpace& space, const PollTimeoutOutput& output, u64 now, bool resident)
+bool finish_poll_timeout(const hw::AddressSpace& space, const PollTimeoutOutput& output, u64 now, bool resident)
 {
     if (!output.address || (output.field_bytes != 4 && output.field_bytes != 8))
     {
-        return;
+        return true;
     }
     constexpr i64 second = 1000000000;
     i64 seconds = output.end.seconds - static_cast<i64>(now / second);
@@ -2182,12 +2182,10 @@ void finish_poll_timeout(const hw::AddressSpace& space, const PollTimeoutOutput&
     }
     // Linux poll_select_finish ignores timeout copyout failure when there is no
     // signal restart. It must never replace the descriptor operation's result.
-    if (resident)
-    {
-        static_cast<void>(hw::copy_to_user(space, output.address, bytes.data(), output.field_bytes * 2));
-        return;
-    }
-    static_cast<void>(uaccess::copy_to_user(space, output.address, bytes.data(), output.field_bytes * 2));
+    const usize size = output.field_bytes * 2;
+    return (resident ? hw::copy_to_user(space, output.address, bytes.data(), size)
+                     : uaccess::copy_to_user(space, output.address, bytes.data(), size))
+        .ok();
 }
 
 i64 begin_poll_signal_mask(Kernel& kernel, sched::ProcessId pid, sched::SignalMask requested)
