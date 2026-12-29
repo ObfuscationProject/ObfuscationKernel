@@ -506,6 +506,7 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         auto quiet = native::nested_epoll_events(kernel, outer, id, timer);
         expect(quiet && !quiet.value());
         CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
+        CHECK(native::notify_udp_receives(kernel));
         auto ready = native::nested_epoll_events(kernel, outer, id, timer);
         expect(ready && ready.value() == OK_POLLIN && !timer);
         CHECK(observer.observe_shared_link(0, 0, 0, returns));
