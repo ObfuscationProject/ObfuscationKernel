@@ -1,5 +1,6 @@
 #include "ok/arch/smp.hpp"
 
+#include "../x86_common/timer.hpp"
 #include "cpu_local.hpp"
 #include "ioapic.hpp"
 #include "lapic.hpp"
@@ -37,7 +38,6 @@ constexpr u32 delivery_init_assert = 0xc500;
 constexpr u32 delivery_init_deassert = 0x8500;
 constexpr u32 delivery_startup = 0x0600;
 constexpr u32 delivery_fixed = 0x4000;
-constexpr u32 timer_divide_16 = 0x3;
 
 // smp.S's parameter block.
 struct TrampolineParameters
@@ -129,46 +129,6 @@ void send_icr(u64 apic_id, u32 command)
     {
         ArchOperations::spin_pause();
     }
-}
-
-// Counts the divide-by-16 timer over 10 ms of TSC.
-Status calibrate_timer()
-{
-    const u64 window = clock_frequency() / 100;
-    if (window == 0)
-    {
-        return Status::not_initialized("local APIC timer calibration needs the TSC clock");
-    }
-    lapic::reg(lapic::timer_divide) = timer_divide_16;
-    lapic::reg(lapic::lvt_timer) = lapic::lvt_masked | lapic::timer_vector;
-    lapic::reg(lapic::timer_initial) = ~u32{0};
-    const u64 start = read_tsc();
-    while (read_tsc() - start < window)
-    {
-        ArchOperations::spin_pause();
-    }
-    const u32 remaining = lapic::reg(lapic::timer_current);
-    lapic::reg(lapic::timer_initial) = 0;
-    if (remaining == 0 || remaining == ~u32{0})
-    {
-        return Status::io_error("local APIC timer did not count");
-    }
-    lapic::timer_period = ~u32{0} - remaining;
-    return Status::success();
-}
-
-// A secondary takes its periodic local timer, IPIs and the I/O APIC lines
-// routed to it; never the 8259's ExtINT.
-void prepare_secondary_apic() noexcept
-{
-    lapic::reg(lapic::task_priority) = 0;
-    lapic::reg(lapic::lvt_lint0) = lapic::lvt_masked | lapic::delivery_extint;
-    lapic::reg(lapic::lvt_lint1) = lapic::lvt_masked | lapic::delivery_nmi;
-    lapic::reg(lapic::lvt_error) = lapic::lvt_masked;
-    lapic::reg(lapic::spurious) = lapic::software_enable | lapic::spurious_vector;
-    lapic::reg(lapic::timer_divide) = timer_divide_16;
-    lapic::reg(lapic::lvt_timer) = lapic::timer_periodic | lapic::timer_vector;
-    lapic::reg(lapic::timer_initial) = lapic::timer_period;
 }
 
 // TSC synchronization. Each starting CPU answers the boot CPU's commands over
@@ -578,9 +538,7 @@ Status discover(boot::CpuTopologyMap& map)
     // Only the xAPIC page boot.S maps can start and interrupt CPUs, and only
     // then can the interrupt service route through the I/O APIC, on
     // uniprocessor boots too.
-    const u64 apic_base = read_msr(0x1b);
-    const bool xapic = parsed.local_apic_address == lapic::base && (apic_base & ~u64{0xfff}) == lapic::base
-                       && (apic_base & (u64{1} << 11)) != 0 && (apic_base & (u64{1} << 10)) == 0;
+    const bool xapic = parsed.local_apic_address == lapic::base && x86::mapped_apic();
     if (xapic)
     {
         x86::ioapic::firmware = interrupts;
@@ -620,16 +578,7 @@ Status prepare_boot_cpu(const boot::CpuTopologyMap&)
 {
     execution::x86::ok_x86_cpu_locals[0].apic_id = current_hardware_id();
     boot_tsc_features = tsc_features();
-    // Until the interrupt service switches to the I/O APIC, the 8259 keeps
-    // delivering the PIT tick and device lines to this CPU through LINT0 as
-    // ExtINT, which needs no local APIC EOI.
-    lapic::reg(lapic::task_priority) = 0;
-    lapic::reg(lapic::lvt_timer) = lapic::lvt_masked | lapic::timer_vector;
-    lapic::reg(lapic::lvt_error) = lapic::lvt_masked;
-    lapic::reg(lapic::lvt_lint0) = lapic::delivery_extint;
-    lapic::reg(lapic::lvt_lint1) = lapic::delivery_nmi;
-    lapic::reg(lapic::spurious) = lapic::software_enable | lapic::spurious_vector;
-    return calibrate_timer();
+    return x86::local_hz ? Status::success() : Status::io_error("secondary CPUs need a calibrated local timer");
 }
 
 u64 current_hardware_id() noexcept
@@ -739,14 +688,17 @@ void send_ipi(ok::smp::CpuId, u64 hardware_id) noexcept
 
 void wait_local() noexcept
 {
-    // The periodic local timer bounds the wait; its handler, or the IPI
-    // handler, runs at the HLT.
-    asm volatile("sti; hlt; cli" : : : "memory");
+    auto& timer = x86::pc_timer();
+    if (timer.arm({}, true))
+    {
+        asm volatile("sti; hlt; cli" : : : "memory");
+        timer.cancel();
+    }
 }
 
 void setup_local(ok::smp::CpuId) noexcept
 {
-    prepare_secondary_apic();
+    x86::PcTimer::setup(false);
 }
 
 void stop_local() noexcept

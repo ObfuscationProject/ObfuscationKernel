@@ -211,6 +211,10 @@ void setup_local(ok::smp::CpuId cpu) noexcept
 {
     GicV2::reset_cpu_lines();
     GicV2::set_cpu_interface(cpu, own_interface());
+    // EL0 reads the same virtual counter as the boot CPU.
+    u64 control;
+    asm volatile("mrs %0, cntkctl_el1" : "=r"(control));
+    asm volatile("msr cntkctl_el1, %0" : : "r"(control | 2) : "memory");
     asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
     ok::arch::aarch64::prepare_local_tlb_tags();
 }

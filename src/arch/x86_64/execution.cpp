@@ -1,6 +1,6 @@
 #include "../installed_leaves.hpp"
 #include "../x86_common/entry_pic.hpp"
-#include "../x86_common/pit.hpp"
+#include "../x86_common/timer.hpp"
 #include "cpu_local.hpp"
 #include "ioapic.hpp"
 #include "lapic.hpp"
@@ -211,7 +211,7 @@ void acknowledge_irq(uptr vector)
     }
 }
 
-using arch::x86::Pit;
+using arch::x86::pc_timer;
 
 [[nodiscard]] bool platform_vector(uptr vector)
 {
@@ -233,7 +233,7 @@ void complete_irq(uptr vector, interrupt::TimerWake wake = interrupt::TimerWake:
     const bool apic = ioapic::active();
     if (vector == ioapic::tick_vector())
     {
-        Pit::tick(inb, outb, wake);
+        pc_timer().fired(wake);
     }
     else if (interrupt::platform_irqs_started())
     {
@@ -257,7 +257,7 @@ bool complete_local(uptr vector)
     if (vector == lapic::timer_vector)
     {
         lapic::end_of_interrupt();
-        smp::local_tick();
+        pc_timer().fired(this_cpu().executing ? interrupt::TimerWake::user : interrupt::TimerWake::idle);
     }
     else if (vector == lapic::ipi_vector)
     {
@@ -596,7 +596,7 @@ Status initialize()
     io_wait();
     outb(0x21, master_mask);
     outb(0xa1, slave_mask);
-    Pit::periodic(outb);
+    arch::x86::PcTimer::initialize();
     initialized = true;
     asm volatile("push %0; popfq" : : "r"(saved_flags) : "memory", "cc");
     return Status::success();
@@ -1181,6 +1181,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     cpu.executing = true;
     const bool routed = !boot || interrupt::platform_irqs_started();
     const arch::x86::EntryPicMasks masks{routed, inb, outb};
+    pc_timer().arm(pc_timer().user, false, !stack_top);
     write_msr(0xc0000100, frame.fs_base);
     write_msr(0xc0000102, frame.gs_base); // GS_BASE after the swapgs to user mode.
     // Untagged, each CR3 load flushes every non-global translation. With
@@ -1200,6 +1201,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_cr3(tagged ? old_root | cr3_keep : old_root);
     // Module code published while this CPU ran user code (SYSCALL does not serialize).
     arch::synchronize_published_code();
+    pc_timer().cancel();
     masks.restore(outb);
     cpu.executing = false;
     cpu.active_frame = nullptr;

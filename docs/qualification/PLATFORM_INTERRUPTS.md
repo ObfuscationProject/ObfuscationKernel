@@ -553,9 +553,8 @@ independent skeptic, found these, fixed before the merge:
 - Wake attribution is by readiness kind: a socket wait made ready by queued
   data is credited to the link even if the data arrived before it slept.
 - These runs measured tick interrupt latency with periodic service.
-  The [current idle wait](../modules/interrupts.md) retains the periodic
-  PIT on i386 and x86_64. The other eight profiles can arm an earlier
-  deadline. The measurements here predate that change.
+  They predate the [current idle wait](../modules/interrupts.md) and
+  the PC switch to one-shots with elapsed TSC latency samples.
 - Latency and drift are single-CPU QEMU TCG evidence on a shared host, not a
   hardware claim. x86's PIT reading is modulo one 10 ms period.
 - The wall clock follows an RTC only on aarch64, arm32, rv64 and rv32 in these

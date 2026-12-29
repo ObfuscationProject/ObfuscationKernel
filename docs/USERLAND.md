@@ -103,6 +103,10 @@ programs; internal model support does not imply native syscall support:
   `rt_sigaction`, `rt_sigprocmask`, `sched_yield`, `exit`, `exit_group`, and
   `umask`.
 
+Linux images with a usable user counter receive a versioned
+[clock helper](qualification/PC_DEADLINES_USER_CLOCK.md) through
+`AT_SYSINFO_EHDR`. The ordinary clock calls remain available on every profile.
+
 The native runtime implements `fork`, `execve`, `wait4`, `pipe` and `poll` against
 the canonical scheduler resources. Native parents can poll a process-local
 [child event descriptor](modules/process-resources.md#native-child-events).

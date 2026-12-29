@@ -6,6 +6,7 @@
 #include "ok/smp/lock.hpp"
 #include "ok/smp/return_work.hpp"
 #include "ok/time/rtc.hpp"
+#include "user_clock.hpp"
 
 #if defined(OK_ARCH_TARGET_LOONGARCH64) || defined(OK_ARCH_TARGET_PPC)
 #include "platform_rtc.hpp"
@@ -202,7 +203,12 @@ Result<time::RealtimeSample> realtime_sample()
     {
         return clock.invalidate(current.status());
     }
-    return clock.read(current.value());
+    auto sample = clock.read(current.value());
+    if (!sample)
+    {
+        vclock::disable();
+    }
+    return sample;
 }
 
 Result<time::EpochTime> realtime()
@@ -265,7 +271,12 @@ Status commit_locked(time::EpochTime value, time::MonotonicPoint point)
     {
         return Status::io_error("realtime setting requires a continuous platform clock");
     }
-    return clock.set(value, point, clock_resolution_ns());
+    const auto status = clock.set(value, point, clock_resolution_ns());
+    if (auto* page = vclock::published.load(std::memory_order_acquire); page && status)
+    {
+        page->set_wall(value, point.nanoseconds);
+    }
+    return status;
 }
 } // namespace
 

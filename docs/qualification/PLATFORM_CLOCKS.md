@@ -14,7 +14,7 @@ QEMU platform profiles with the following source contracts:
 
 | Profiles | Counter | Frequency source and boundary |
 | --- | --- | --- |
-| x86_64, i386 | Serialized TSC | Measured over approximately 200 ms against the PC PIT's 1,193,182 Hz input: channel 2 free-runs in mode 0, each end is the tightest of eight latched count reads bracketed by TSC reads, and wraps are summed from reads taken more often than one 55 ms wrap (an attempt with a longer gap is repeated). Channel 2 is reserved during boot calibration; channel 0 preemption remains independent. Requires the retained PC CPU profile's TSC and a stable QEMU TSC rate. |
+| x86_64, i386 | Serialized TSC | Prefer CPUID 0x15 with a crystal frequency, then hypervisor 0x40000010 in kHz. Check the 0x16 base MHz hint against a measurement. Otherwise measure 23,864 PIT channel 2 ticks (about 20 ms) at 1,193,182 Hz. Each end uses the tightest of eight bracketed latch reads. Reject large gaps and wide brackets. Channel 0 remains independent. |
 | aarch64 | CNTVCT_EL0 | CNTFRQ_EL0 on QEMU virt/cortex-a57; boot establishes CNTVOFF_EL2. |
 | arm32 | CNTPCT | CNTFRQ on QEMU virt/cortex-a15; no optional PMU counter or software fallback. |
 | rv64, rv32 | Stable high/low/high CLINT `mtime` read at `0x0200bff8` | QEMU virt board contract: 10,000,000 Hz, matching `/cpus/timebase-frequency`. This is not inferred from `rdcycle`. |
@@ -32,7 +32,8 @@ transitions, cross-CPU counter synchronization, suspend or live migration.
 
 ## Conversion and sampling limits
 
-All calls are serialized on the boot CPU. The shared converter retains the
+x86_64, AArch64 and RV64 use a common boot epoch and a shared monotonic
+floor. Other profiles serialize reads. The accumulating converter retains the
 fractional numerator between samples, so repeated sub-nanosecond reads do not
 lose time. It splits whole seconds from fractional ticks, checks arithmetic
 overflow and leaves state unchanged on failure. Supported frequencies are
@@ -62,7 +63,9 @@ and stop it when it saw OUT2 rise. QEMU starts a mode 0 count when it is
 written, whatever the gate, and any stall of the vCPU while it polled OUT2
 went straight into the frequency: the guest drift test (WT1.2 slice 6) found
 the monotonic clock 502 ppm slow on x86_64 and 686 ppm slow on i386. Bracketed
-latch reads at both ends of a longer window remove both errors.
+latch reads originally used a 200 ms window. The current shorter measurement
+reports reference quantization and sampling uncertainty in ppm. Advertised
+rates have unknown physical accuracy. See the [PC and user clock checks](PC_DEADLINES_USER_CLOCK.md).
 
 ## Validation
 

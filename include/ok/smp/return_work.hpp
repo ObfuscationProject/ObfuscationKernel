@@ -14,21 +14,40 @@ public:
         publish(0);
     }
 
-    // The source already has a paired wake after publication.
+    // Queue pushes pair their own reschedule IPI with this exchange.
+    bool post_queue()
+    {
+        return publish(posted) >= sleeping;
+    }
+
+    // The source has a paired idle wake, but user code may run indefinitely.
     void post_before_wake()
     {
-        publish(posted);
+        notify(publish(posted), running);
     }
 
     void post()
     {
-        const auto previous = publish(posted);
+        notify(publish(posted), sleeping);
+    }
+
+    // A prior post keeps a bounded slice. A later one interrupts this entry.
+    bool try_user()
+    {
         if constexpr (concurrent_locks)
         {
-            if (previous >= sleeping && previous - sleeping != current_cpu())
-            {
-                send_ipi(static_cast<CpuId>(previous - sleeping), ipi_kick);
-            }
+            u32 clear = 0;
+            return word_.compare_exchange_strong(clear, running + current_cpu(), std::memory_order_seq_cst);
+        }
+        return !pending();
+    }
+
+    void leave_user()
+    {
+        if constexpr (concurrent_locks)
+        {
+            u32 expected = running + current_cpu();
+            word_.compare_exchange_strong(expected, 0, std::memory_order_seq_cst);
         }
     }
 
@@ -53,7 +72,22 @@ public:
     }
 
 private:
-    static constexpr u32 posted = 1, sleeping = 2;
+    static constexpr u32 posted = 1, sleeping = 2, running = sleeping + max_cpus;
+
+    static void notify(u32 previous, u32 threshold)
+    {
+        if constexpr (concurrent_locks)
+        {
+            if (previous >= threshold)
+            {
+                const auto cpu = static_cast<CpuId>(previous - (previous >= running ? running : sleeping));
+                if (cpu != current_cpu())
+                {
+                    send_ipi(cpu, ipi_kick);
+                }
+            }
+        }
+    }
 
     u32 publish(u32 value)
     {

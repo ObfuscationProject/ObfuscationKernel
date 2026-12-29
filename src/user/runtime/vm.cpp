@@ -1,5 +1,10 @@
 // Native page pool, address-space retirement, mmap/mprotect/munmap/brk and fork copies.
 #include "../../fs/mapped_file.hpp"
+#ifdef OK_KERNEL_FREESTANDING
+#include "../../arch/user_clock_access.hpp"
+#include "../../arch/user_clock_elf.hpp"
+#include "ok/arch/realtime.hpp"
+#endif
 #include "ok/audio/node.hpp"
 #include "ok/fs/display_node.hpp"
 #include "ok/uapi/window.h"
@@ -35,6 +40,9 @@ memory::FrameMetadataStorage<linker_pool_required ? hosted_page_count : 1> nativ
 } // namespace
 
 NativePagePool page_pool;
+#ifdef OK_KERNEL_FREESTANDING
+#include "clock_pages.inc"
+#endif
 SharedMemoryFiles shared_files;
 #ifdef OK_KERNEL_FREESTANDING
 namespace
@@ -1287,8 +1295,14 @@ bool valid_native_range(uptr address, usize length)
            && length <= hw::user_end - address;
 }
 
-bool private_signal_reserved_range(const sched::ProcessResources& resources, uptr address, usize length)
+bool reserved_image_range(const sched::ProcessResources& resources, uptr address, usize length)
 {
+#ifdef OK_KERNEL_FREESTANDING
+    if (resources.personality == Personality::linux && clock_pages_ready() && arch::vclock::overlaps(address, length))
+    {
+        return true;
+    }
+#endif
 #ifdef OK_PRIVATE_SIGNAL_HAS_TRAMPOLINE
     // The caller already checked this complete interval against the user window.
     return resources.personality == Personality::linux && length
@@ -2569,9 +2583,9 @@ Result<uptr> native_mmap(
                    && !mapped_until(resources.native_pages, candidate_address, size);
         };
         uptr address = hint & ~(hw::page_size - 1);
-        if (fixed && private_signal_reserved_range(resources, address, size))
+        if (fixed && reserved_image_range(resources, address, size))
         {
-            return Status::denied("private signal return page is reserved");
+            return Status::denied("kernel-provided user page is reserved");
         }
         if (!fixed && (hint == 0 || !available(address) || meets_stack(resources, address, size)))
         {
@@ -2777,9 +2791,9 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
     {
         return Status::invalid_argument("native protection range is invalid");
     }
-    if (private_signal_reserved_range(resources, address, rounded.value()))
+    if (reserved_image_range(resources, address, rounded.value()))
     {
-        return Status::denied("private signal return page is reserved");
+        return Status::denied("kernel-provided user page is reserved");
     }
     auto flags =
         native_page_flags(protection, protection == posix::prot_WRITE, resources.personality == Personality::linux);
@@ -2949,9 +2963,9 @@ Status native_munmap(sched::ProcessResources& resources, uptr address, usize len
     {
         return Status::invalid_argument("native unmap range is invalid");
     }
-    if (private_signal_reserved_range(resources, address, rounded.value()))
+    if (reserved_image_range(resources, address, rounded.value()))
     {
-        return Status::denied("private signal return page is reserved");
+        return Status::denied("kernel-provided user page is reserved");
     }
     return unmap_range(resources, address, rounded.value());
 }
@@ -2984,9 +2998,9 @@ Result<uptr> native_mmap_module(
         {
             return Status::invalid_argument("native fixed mapping range is invalid");
         }
-        if (private_signal_reserved_range(resources, hint, size))
+        if (reserved_image_range(resources, hint, size))
         {
-            return Status::denied("private signal return page is reserved");
+            return Status::denied("kernel-provided user page is reserved");
         }
     }
     const MappedRetirement retired_files{resources};
@@ -3017,7 +3031,7 @@ Result<uptr> native_mmap_module(
     }
     auto available = [&](uptr candidate)
     {
-        if (!valid_native_range(candidate, size) || private_signal_reserved_range(resources, candidate, size))
+        if (!valid_native_range(candidate, size) || reserved_image_range(resources, candidate, size))
         {
             return false;
         }
@@ -3084,9 +3098,9 @@ Result<uptr> native_mremap(
     {
         return Status::fault("mremap range is outside the user window");
     }
-    if (private_signal_reserved_range(resources, address, old_size))
+    if (reserved_image_range(resources, address, old_size))
     {
-        return Status::denied("private signal return page is reserved");
+        return Status::denied("kernel-provided user page is reserved");
     }
     if (new_size < old_size)
     {
@@ -3185,7 +3199,7 @@ Result<uptr> native_mremap(
         auto free_range = [&](uptr candidate_address, usize size)
         {
             return valid_native_range(candidate_address, size)
-                   && !private_signal_reserved_range(resources, candidate_address, size)
+                   && !reserved_image_range(resources, candidate_address, size)
                    && !module_mappings.occupied(&resources, candidate_address, candidate_address + size)
                    && !mapped_until(resources.native_pages, candidate_address, size);
         };

@@ -4,9 +4,8 @@
 
 // The xAPIC register page. boot.S maps its 2 MiB uncached at the same virtual
 // address, and user spaces inherit that supervisor mapping, so the trap path
-// acknowledges on any translation. SMP bring-up enables the boot CPU's local
-// APIC for IPIs; the interrupt service enables it on every boot that switches
-// to the I/O APIC (ioapic.hpp), and other boots keep the 8259 and PIT alone.
+// acknowledges on any translation. Local timers also work with an 8259
+// routing external interrupts through LINT0.
 namespace ok::arch::x86::lapic
 {
 
@@ -37,7 +36,6 @@ inline constexpr u32 lvt_masked = 1u << 16;
 inline constexpr u32 delivery_extint = 0x700;
 inline constexpr u32 delivery_nmi = 0x400;
 inline constexpr u32 software_enable = 0x100;
-inline constexpr u32 timer_periodic = 1u << 17;
 inline constexpr u32 delivery_pending = 1u << 12;
 
 inline volatile u32& reg(Register offset) noexcept
@@ -50,9 +48,5 @@ inline void end_of_interrupt() noexcept
 {
     reg(eoi) = 0;
 }
-
-// Counts of the divide-by-16 timer per 10 ms, measured once on the boot CPU;
-// every secondary runs its periodic local tick from it.
-inline constinit u32 timer_period{};
 
 } // namespace ok::arch::x86::lapic

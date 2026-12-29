@@ -199,8 +199,10 @@ stacks for double fault, NMI and machine check. Ordinary CPL3 transitions
 exchange GS with `IA32_KERNEL_GS_BASE` using `swapgs`. NMI and machine check
 halt through GS-independent diagnostics at either privilege level.
 The xAPIC page and the I/O APIC page are mapped uncached in the
-boot tables. IPIs use vector 0xF0 and each AP's local timer is the LAPIC timer
-at 0xEF, calibrated once against the TSC. Once the interrupt service starts on
+boot tables. IPIs use vector 0xF0. All CPUs use the LAPIC one-shot at
+0xEF, calibrated once against the TSC on the boot CPU. A secondary
+can remain halted without a timer. Opening admission posts to every
+secondary. Once the interrupt service starts on
 the I/O APIC, the 8259s and the boot CPU's LINT0 are masked and the PIT
 reaches the boot CPU through its GSI; without a usable I/O APIC the boot CPU
 keeps the 8259 and PIT (LINT0 ExtINT, LINT1 NMI).
@@ -595,8 +597,9 @@ run exec and exit with siblings on modelled CPUs through the actual runtime
 (`SchedulerState::pick`), on every profile and with one CPU too (the `(pid,
 tid)` scan and its `legacy_select` option are deleted since WP6); threads are
 queued by the transitions that make them runnable, and `put_prev` queues the
-one leaving the CPU. A push to an idle CPU's queue wakes it with a
-reschedule IPI. A process stopped by job control is
+one leaving the CPU. A remote push interrupts an idle CPU or a CPU
+in a user turn with a reschedule IPI. The queue owns the work even
+if an interrupt is lost or arrives twice. A process stopped by job control is
 never queued, stolen or marked, and an entry queued before the stop is
 discarded when popped ([terminal contract](tty.md#93-stop-and-continue--landed-s2-overlay-s3-generation)).
 The entry stack pool keeps one active

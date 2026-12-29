@@ -62,7 +62,11 @@ The mandatory pairs are AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_ENTRY, AT_UID
 AT_EUID, AT_GID, AT_EGID and AT_SECURE. `AuxvParameters` provides the actual page
 size and credentials. AT_EXECFN and AT_RANDOM appear only when the caller
 provides those optional user addresses. Maximum output is 13 pairs: 104 bytes on
-32-bit profiles or 208 bytes on 64-bit profiles, including AT_NULL.
+32-bit profiles or 208 bytes on 64-bit profiles, including AT_NULL,
+for a static image. An interpreter adds AT_BASE. The native loader
+separately inserts AT_SYSINFO_EHDR before AT_NULL when it installs the
+[clock pages](PC_DEADLINES_USER_CLOCK.md). This adds one native word
+pair to the initial stack and leaves the metadata helper unchanged.
 
 An optional address is never dereferenced or treated as a kernel pointer. The
 caller must establish and retain a terminated executable-name string and, when

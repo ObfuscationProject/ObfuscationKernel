@@ -632,8 +632,8 @@ K2 with the calls that supply the process.
   (ppc beyond TLB0, x86_64 and aarch64 beyond 64 MiB, 2 MiB entries for big
   BARs) are later work too.
 - **Rows 8 to 11, later.** Tasks run on CPU 0 only; a runner per CPU is
-  scalability work, not needed for correctness. Both x86 profiles retain
-  a periodic PIT. Waits from interrupt bottom halves are not
+  scalability work, not needed for correctness. PC one-shots include
+  the next module and storage deadlines. Waits from interrupt bottom halves are not
   detected (they would drive like other non-task contexts on CPU 0; Linux
   forbids them). A kernel task's interruptible wait ends only on a stop
   request; signals end the waits of module file calls (K2). Task stacks have a canary,

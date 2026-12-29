@@ -929,7 +929,7 @@ Status shutdown_retire(Kernel& kernel)
         return hold_shutdown_failure(status);
     }
     started = false;
-    if (auto status = hw::release_idle_tables(); !status)
+    if (auto status = release_idle_pages(); !status)
     {
         return hold_shutdown_failure(status);
     }

@@ -15,6 +15,9 @@
 #include "seat_wake.hpp"
 #include "shutdown.hpp"
 
+#if defined(OK_KERNEL_FREESTANDING) && (defined(__x86_64__) || defined(__i386__))
+#include "../arch/x86_common/timer.hpp"
+#endif
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
 #include "../arch/x86_64/ioapic.hpp"
 #define OK_PLATFORM_IRQ_WAIT 1
@@ -349,12 +352,17 @@ void finish_idle_wait()
 bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
 {
 #if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || defined(__i386__))
-    if (!admit_halt(idle))
+    using arch::x86::Shot;
+    auto& timer = arch::x86::pc_timer();
+    const Shot shot{idle ? idle->target : Shot::never, idle ? Shot::never : Shot::slice};
+    if (!timer.arm(shot, idle != nullptr) || !admit_halt(idle))
     {
+        timer.cancel();
         return false;
     }
     begin_idle_wait(idle);
     asm volatile("sti; hlt; cli" : : : "memory");
+    timer.cancel();
 #elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__))
     // WFI wakes on a pending IRQ even with the IRQ mask set, so the kernel
     // waits masked and claims the interrupt from the GIC instead of taking it.

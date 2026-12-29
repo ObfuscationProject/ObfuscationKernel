@@ -200,6 +200,28 @@ inline void send_ipi(CpuId cpu, u32 reasons) noexcept
     detail::ipi_sender(cpu, record.hardware_id);
 }
 
+// Before parking without a tick, retry an unacknowledged notification.
+// Never re-publish a reason that raced with receive_ipi().
+inline bool retry_wakes() noexcept
+{
+    const auto self = current_cpu();
+    u32 others = online_mask() & ~(1u << self);
+    bool pending = false;
+    while (others && detail::ipi_sender)
+    {
+        const auto cpu = static_cast<CpuId>(__builtin_ctz(others));
+        others &= others - 1;
+        auto& peer = cpu_record(cpu);
+        if (peer.ipi_pending.load(std::memory_order_acquire) & (ipi_reschedule | ipi_kick | ipi_device))
+        {
+            cpu_record(self).ipis_sent.fetch_add(1, std::memory_order_relaxed);
+            detail::ipi_sender(cpu, peer.hardware_id);
+            pending = true;
+        }
+    }
+    return pending;
+}
+
 inline void local_interrupt_wake() noexcept
 {
     if (detail::ipi_wake != nullptr)

@@ -1,5 +1,10 @@
 # Performance against Linux 6.12
 
+The rankings and code references below describe the baseline. The
+[timer and clock changes](qualification/PC_DEADLINES_USER_CLOCK.md) replace
+the notification of idle CPUs only, the periodic PC timers, the 200 ms
+calibration and the clocks that needed a system call (sections 3 and 11).
+
 ## Summary and order of work
 
 **Estimated.** Start with the cost paid even by an empty system call. On this branch, one successful trip through user mode reads **16 KiB of stack canaries under a shared lock**, even if the same thread runs again. Next investigate work that grows with the size of a process or holds up unrelated CPUs. For a large build, synchronous storage could move to first place. For a saturated server, socket serialization could do the same. These were hypotheses for the release build; the measurements below support the first.

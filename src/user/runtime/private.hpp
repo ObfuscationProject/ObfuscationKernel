@@ -167,6 +167,17 @@ using Personality = sched::UserPersonality;
 void copy_bytes(void* dst, const void* src, usize size);
 using Pages = MappingPages;
 extern NativePagePool page_pool;
+#ifdef OK_KERNEL_FREESTANDING
+Status start_clock_pages();
+Status release_idle_pages();
+bool clock_pages_ready();
+Status map_clock_pages(Pages& pages, sched::MemoryMap& memory);
+#else
+inline Status release_idle_pages()
+{
+    return hw::release_idle_tables();
+}
+#endif
 extern SharedMemoryFiles shared_files;
 #ifdef OK_PRIVATE_SIGNAL_HAS_TRAMPOLINE
 using PrivateSignalCode = SignalTrampoline<lu::configured_native_profile()>;
