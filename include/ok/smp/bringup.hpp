@@ -3,6 +3,7 @@
 #include "ok/arch/arch.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "ok/arch/kernel_mapping_sync.hpp"
+#include "ok/core/lowest_bit.hpp"
 #include "ok/core/types.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -209,7 +210,7 @@ inline bool retry_wakes() noexcept
     bool pending = false;
     while (others && detail::ipi_sender)
     {
-        const auto cpu = static_cast<CpuId>(__builtin_ctz(others));
+        const auto cpu = static_cast<CpuId>(lowest_bit(others));
         others &= others - 1;
         auto& peer = cpu_record(cpu);
         if (peer.ipi_pending.load(std::memory_order_acquire) & (ipi_reschedule | ipi_kick | ipi_device))

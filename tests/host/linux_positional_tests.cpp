@@ -485,7 +485,8 @@ void positional(Kernel& kernel, sched::ProcessId parent, usize number_slot, std:
     const auto reads = fault.reads, direct = fault.direct_reads, completed_writes = fault.writes;
     mock::forbidden = hw::user_begin + 4096 + 37;
     CHECK(read(fd, hw::user_begin, 8192, 0) == 4096 && position() == 2);
-    CHECK(fault.reads == reads + 1 && fault.direct_reads == direct + 1);
+    // The second page is read before its copy faults; the call commits only the first.
+    CHECK(fault.reads == reads + 2 && fault.direct_reads == direct + 2);
     CHECK(write(fd, hw::user_begin, 8192, 0) == 4096 && position() == 2);
     CHECK(fault.writes == completed_writes + 1 && fault.last_offset == 0);
     mock::forbidden = 0;
