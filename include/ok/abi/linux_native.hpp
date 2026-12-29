@@ -131,6 +131,32 @@ public:
         std::span<const u8> copied_stack_from_sp = {}
     )
     {
+        // The first four arguments are registers even on O32.
+        if (count <= 4)
+        {
+            const auto number = syscall_number(frame);
+            if (number > 0xffffffffU)
+            {
+                return Status::overflow("noncanonical Linux syscall number snapshot");
+            }
+            Call call{static_cast<u32>(number), {}, count};
+            for (usize i = 0; i < count; ++i)
+            {
+                usize slot = profile.argument_registers[i];
+                if constexpr (Selected == Profile::i386)
+                {
+                    constexpr usize slots[]{4, 6, 5, 1};
+                    slot = slots[i];
+                }
+                else if constexpr (Selected == Profile::x86_64)
+                {
+                    constexpr usize slots[]{9, 10, 11, 5};
+                    slot = slots[i];
+                }
+                call.arguments[i] = word(frame.registers[slot]);
+            }
+            return call;
+        }
         return UserCodec::decode_call(snapshot(frame), count, copied_stack_from_sp);
     }
 

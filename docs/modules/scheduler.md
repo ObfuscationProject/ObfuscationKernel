@@ -214,32 +214,34 @@ charge and quantum. Steals keep the usual ordering. Picking the writer,
 leaving refill readiness or revoking playback clears the hint. The hint is
 advisory and a racing pick can miss it. File wakeups are independent.
 
-### Bounded return on CPU 0
+### Bounded return
 
-Only the unlocked CPU 0 kernel loop can keep a picked thread across
-completed syscalls. The public single step, secondary CPUs and forced
-kernel-lock builds still yield at the first trap. The first repeat requires
-an empty local queue and no eligible steal. Any competitor ends the turn,
-even inside the FIFO granule. The next pick uses the same policy and the
-entire occupied interval is debited once at `put_prev`. A CPU with work
-pinned elsewhere can still repeat.
+Each admitted CPU in the unlocked kernel loop can retain the slot, the
+thread pin and the entry-stack activation across completed syscalls. The
+public single step and forced kernel-lock dispatch still yield at the first
+trap. A local competitor or an eligible steal ends the turn. CPU 0 checks
+the queues on admission and uses the work word for subsequent changes.
+Secondaries also check for eligible peers at every return. The next pick
+uses the same policy and the entire interval is charged once at `put_prev`.
 
-A fresh syscall must complete, encode its result and keep the same active
-thread and slot. Yield and affinity, signal operations, locked process
-operations, unclassified calls, delay-slot exclusions and continuations take
-the full boundary. A wait arm also ends the turn, even if already satisfied.
-Interrupts, ticks, faults and file slices keep their old exits. Ordinary
-repeats drop dispatch gates, pins and bindings, keep the slot pin and active
-step, then activate the entry stack again. A frozen trap still defers before
-dispatch.
+An ordinary native or Linux call runs through dispatch. A fresh completion
+must encode a result for the same running thread, lease and CPU, with no
+pending wait, deferral or intervening work. It releases gates, pins and
+bindings. The hardware view expires before dispatch. Resuming the retained
+activation issues a new view epoch, invalidating old observations. A shared
+capture checks the canonical frame and ownership once for both observers.
+A wait arm posts work even when the wait completes during dispatch.
+Interrupts, ticks, faults, yield, exec, exit, signal return and file slices
+end the turn. Signal delivery, stops and frozen traps keep the full boundary.
 
-On a validated native or Linux `getpid` or `gettid`, the backend can encode
-the result on its private frame and reuse the active view. Neither read
-can wait, inspect user memory, change a mask or issue restart authority.
-Every entry still opens and closes the translation and RCU windows and
-accounts the actual user interval. The last trap alone is copied to the TCB
-and offered to both capture observers. A failed admission hands the original
-trap to the full dispatcher. See the [producer inventory and model](../qualification/SYSCALL_RETURN.md).
+The backend itself can complete identity reads, monotonic clock reads,
+empty private Linux futex wakes, untimed private futex mismatches and
+small scalar plain-pipe transfers.
+The last trap reaches the observers. An inaccessible buffer, a potentially
+blocking operation or a broken pipe goes through normal dispatch. A wake
+from a committed pipe transfer can end a turn without replaying the I/O.
+Each entry still opens and closes translation and RCU windows. See the
+[producer inventory and model](../qualification/SYSCALL_RETURN.md).
 
 The turn starts at the clock sample before housekeeping. Admission to
 another entry stops at 2 ms, at 32 entries even on a stalled clock, or at
@@ -255,10 +257,9 @@ service obligation. Pass-count diagnostics still count passes.
 
 ### Publication and return ordering
 
-`smp::return_work[cpu]` is a coalescing word. Only CPU 0 currently uses
-it to repeat. CPU 0 resets before step admission, housekeeping and pick.
+`smp::return_work[cpu]` is a coalescing word. CPU 0 resets before step admission, housekeeping and pick.
 Secondaries reset before checking hotplug, bottom halves and run queues.
-The first repeat checks for peers, pending signals, events, bottom halves,
+CPU 0's first repeat checks for peers, pending signals, events, bottom halves,
 hotplug, display service, UDP readiness changes, ready tasks, RCU work,
 storage polling, mapped writeback, audio drain and timer reviews.
 It samples module timers and storage and network deadlines. A nonempty UDP send
@@ -674,8 +675,19 @@ may need to recheck after a sibling consumes the report.
 
 ### Pending wait indexes
 
-Housekeeping reads the live object count under each pool lock before
-walking the poll, pipe, PTY and child indexes. A walk of the shared
+A running owner uses its entry-stack slot to find its continuation.
+Only fixtures without a lease use an identity search. A published UDP
+membership bit can veto fast I/O. Resolving a receive still requires the
+network gate, owner identity, object generation and wait ticket.
+
+Housekeeping consumes coalesced review bits. Cancellation, replacement of
+a cancelled ticket and owner retirement request cleanup of the poll, pipe,
+PTY and child indexes.
+Stream close requests a poll review. UDP close and a nonblocking flag
+change request a receive review. Ordinary readiness follows its channel,
+device notification or deadline. The periodic lost-wake audit remains
+independent. For a requested walk, housekeeping first checks live object
+counts under the pool lock. A walk of the shared
 pipe continuation table can skip it when both read and write pools are
 empty. A pass over a single kind checks just that pool. UDP scans use
 per-personality receive counts under the network gate, including reservations

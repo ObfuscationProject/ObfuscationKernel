@@ -451,6 +451,7 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
             }
         }
         thread->wait_registration.cancel();
+        request_wait_review(review_owners);
         thread->native_deadline.cancel();
         forget_wait_deadline_locked(process->thread_index(*thread));
         thread->syscall_pending = false;
@@ -1438,12 +1439,12 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
     }
 }
 
-void SchedulerState::account_user_mode(UserEntry entry)
+u64 SchedulerState::account_user_mode(UserEntry entry, u64 last_trap)
 {
     const auto& current = cpu_slots_[smp::current_cpu()];
     if (!current.thread || !current.process)
     {
-        return;
+        return 0;
     }
     // Leave task-lock contention outside the measured stretch.
     using Mode = smp::CpuTime::Mode;
@@ -1455,15 +1456,18 @@ void SchedulerState::account_user_mode(UserEntry entry)
     if (entry == UserEntry::begin)
     {
         thread.user_since_ns = cpu.transition(Mode::user, clock);
-        return;
+        return thread.user_since_ns;
     }
-    if (entry == UserEntry::trapped && thread.user_since_ns && now > thread.user_since_ns)
+    // A refused re-entry cannot discard the preceding successful traps.
+    const auto end = entry == UserEntry::trapped ? now : last_trap;
+    if (thread.user_since_ns && end > thread.user_since_ns)
     {
-        const auto elapsed = now - thread.user_since_ns;
+        const auto elapsed = end - thread.user_since_ns;
         thread.user_ns += elapsed;
         current.process->user_ns_ += elapsed;
     }
     thread.user_since_ns = 0;
+    return now;
 }
 
 static u64 residency_ns(
@@ -2090,6 +2094,10 @@ Status SchedulerState::set_runnable(ProcessId pid)
         process->set_state(ProcessState::runnable);
         for (auto& thread : process->live_threads())
         {
+            if (thread.wait_registration.active())
+            {
+                request_wait_review(review_owners);
+            }
             thread.wait_registration.cancel();
             thread.native_deadline.cancel();
             forget_wait_deadline_locked(process->thread_index(thread));
@@ -2403,7 +2411,7 @@ void SchedulerState::store_thread_affinity(
     slot.thread_affinity[index % max_threads_per_process].store(mask, std::memory_order_relaxed);
     // The process mask's mirror follows too: exec sets the PCB mask directly.
     slot.affinity.store(process.cpu_affinity_mask(), std::memory_order_release);
-    smp::return_work[0].post();
+    post_group_work(process);
 }
 
 ThreadControlBlock* SchedulerState::thread_at(ThreadHandle handle)
@@ -3672,6 +3680,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     {
         thread.native_deadline.cancel();
         thread.wait_registration.cancel();
+        request_wait_review(review_owners);
         thread.console_wait_epoch = 0;
         thread.wait_reason = ThreadWaitReason::none;
         thread.wait_key = 0;
@@ -3804,6 +3813,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
             forget_queued_locked(*slot, thread);
         }
         slot->lifecycle.store(static_cast<u32>(ProcessLifecycle::zombie), std::memory_order_release);
+        request_wait_review(review_owners);
     }
     if (process->process_job_)
     {
@@ -4279,12 +4289,18 @@ Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason
         {
             return Status::busy("wait owner is not running");
         }
+        const bool replacing_cancelled = current->wait_registration.completion() == WaitCompletion::cancelled;
         auto ticket = current->wait_registration.arm(process->pid(), current->tid, process->thread_index(*current));
         if (!ticket)
         {
             return ticket.status();
         }
         armed = ticket.value();
+        // The previous runtime owner can still hold pins until the ticket changes.
+        if (replacing_cancelled)
+        {
+            request_wait_review(review_owners);
+        }
         current->state = ProcessState::blocked;
         current->wait_reason = reason;
         current->wait_key = key;

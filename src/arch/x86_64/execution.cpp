@@ -1064,7 +1064,9 @@ bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
 Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size)
 {
     const smp::KernelWindow window(space.root);
-    if ((size != 0 && destination == nullptr) || !user_range(space, source, size))
+    // A single checked leaf supplies both permission and the copy address.
+    const bool one_page = size && size <= page_size - (source & (page_size - 1));
+    if ((size != 0 && destination == nullptr) || (!one_page && !user_range(space, source, size)))
     {
         return Status::fault("user source range is not mapped readable memory");
     }
@@ -1089,7 +1091,9 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
 Status copy_to_user(const AddressSpace& space, uptr destination, const void* source, usize size)
 {
     const smp::KernelWindow window(space.root);
-    if ((size != 0 && source == nullptr) || !user_range(space, destination, size, true))
+    // A single checked leaf supplies both permission and the copy address.
+    const bool one_page = size && size <= page_size - (destination & (page_size - 1));
+    if ((size != 0 && source == nullptr) || (!one_page && !user_range(space, destination, size, true)))
     {
         return Status::fault("user destination range is not mapped writable memory");
     }
@@ -1202,7 +1206,10 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_cr3(tagged ? old_root | cr3_keep : old_root);
     // Module code published while this CPU ran user code (SYSCALL does not serialize).
     arch::synchronize_published_code();
-    pc_timer().cancel();
+    if (!stack_top || !pc_timer().managed || cpu.last_trap.kind != TrapKind::syscall)
+    {
+        pc_timer().cancel();
+    }
     masks.restore(outb);
     cpu.executing = false;
     cpu.active_frame = nullptr;

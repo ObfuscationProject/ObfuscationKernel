@@ -793,6 +793,7 @@ struct ProcessResources
     MemoryMap memory{};
     std::array<MemoryMapping, 32> mappings{};
     fs::Node* cwd_node{nullptr};
+    FixedString<96> cwd_path{}; // For the saved paths of open files; empty until needed.
     usize cwd_mount_id{0};
     uptr program_break_base{0x1000'0000};
     uptr program_break{0x1000'0000};

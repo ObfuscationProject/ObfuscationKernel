@@ -149,6 +149,12 @@ static void prepare_user_timer(Kernel& kernel)
     using arch::x86::Shot;
     auto& scheduler = kernel.scheduler();
     const auto cpu = smp::current_cpu();
+    auto& timer = arch::x86::pc_timer();
+    timer.managed = true;
+    if (timer.retained.live && smp::return_work[cpu].try_user())
+    {
+        return;
+    }
     Shot shot{};
     bool service = !scheduler.run_queue(cpu).empty() || interrupt::platform_irq_pending();
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
@@ -170,6 +176,18 @@ static void prepare_user_timer(Kernel& kernel)
     arch::x86::pc_timer().user = shot;
 }
 #endif
+
+void end_user_timer()
+{
+#if defined(OK_PC_USER_TIMER)
+    auto& timer = arch::x86::pc_timer();
+    if (timer.managed)
+    {
+        timer.cancel();
+        timer.managed = false;
+    }
+#endif
+}
 
 Result<hw::Trap> enter_unlocked(
     hw::AddressSpace& space,
@@ -204,6 +222,20 @@ Result<hw::Trap> enter_unlocked(
 #ifdef OK_GPR_ENTRY
     hw::EntryFp fp(frame);
 #endif
+    // A run of immediate traps is one measured backend interval.
+    u64 last_trap{};
+    const auto begin = scheduler.account_user_mode(Entry::begin);
+    // Dispatch itself can consume the rest of a turn.
+    if (!return_window_open(cpu, begin))
+    {
+        scheduler.account_user_mode(Entry::refused);
+        if (held)
+        {
+            interrupt::lock_kernel_serving_interrupts();
+            smp::bkl_mark_work();
+        }
+        return Status::would_block("return slice elapsed during dispatch");
+    }
     for (;;)
     {
 #ifdef OK_RETURN_POINT
@@ -212,7 +244,6 @@ Result<hw::Trap> enter_unlocked(
 #if defined(OK_PC_USER_TIMER)
         prepare_user_timer(*runtime_kernel);
 #endif
-        scheduler.account_user_mode(Entry::begin);
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(space);
 #endif
@@ -240,12 +271,12 @@ Result<hw::Trap> enter_unlocked(
         // Before the repeat looks at the word: a post has to stay visible.
         smp::return_work[cpu].leave_user();
 #endif
-        scheduler.account_user_mode(trap ? Entry::trapped : Entry::refused);
-        if (!held && cpu == 0 && trap
-            && repeat_identity(*runtime_kernel, slot, frame, trap.value(), view, lease, pid, tid))
+        if (!held && trap
+            && repeat_immediate(*runtime_kernel, slot, frame, trap.value(), view, lease, pid, tid, last_trap))
         {
             continue;
         }
+        record_return_time(cpu, scheduler.account_user_mode(trap ? Entry::trapped : Entry::refused, last_trap));
         if (held)
         {
             interrupt::lock_kernel_serving_interrupts();
@@ -554,7 +585,7 @@ extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
     {
         ok::interrupt::lock_kernel_serving_interrupts();
     }
-    const bool stepped = step(*runtime_kernel);
+    const bool stepped = run_step(*runtime_kernel, !dispatch_policy::bkl_dispatch_forced);
     if constexpr (dispatch_policy::bkl_dispatch_forced)
     {
         ok::smp::bkl_unlock();

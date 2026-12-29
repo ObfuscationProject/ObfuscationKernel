@@ -10,7 +10,7 @@ row. Holes retain the locked fallback, including separate socket decoders.
 Positioned vector calls remain locked and count in `other`. Identity reads
 use the selected thread. Realtime and monotonic reads use the clock record
 encoder directly. CPU clocks keep their scheduler accounting path.
-The [bounded return](scheduler.md#bounded-return-on-cpu-0) applies to both
+The [bounded return](scheduler.md#bounded-return) applies to both
 personalities and preserves the forced kernel-lock option.
 
 The public downstream header is `include/ok/uapi/syscall.h`. It is C-compatible

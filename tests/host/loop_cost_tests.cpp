@@ -30,7 +30,7 @@ void return_point(Point);
 
 struct
 {
-    unsigned tty{}, udp{}, display{}, storage{}, clock{};
+    unsigned tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{};
 } services;
 } // namespace
 
@@ -89,13 +89,16 @@ usize calls{};
 usize captures{};
 u64 number{228}; // x86_64 clock_gettime
 void (*post)(){};
+i32 pipe_fd{};
+bool mismatch{};
 
 void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
 {
     return_point(Point::hardware);
     CHECK(!smp::kernel_lock.owned_by_current_cpu());
-    CHECK(native::runtime_step_active[0] && native::entry_stacks.active_on(0));
-    CHECK(kernel.scheduler().cpu_slot(0).occupied());
+    const auto cpu = smp::current_cpu();
+    CHECK(native::runtime_step_active[cpu] && native::entry_stacks.active_on(cpu));
+    CHECK(kernel.scheduler().cpu_slot(cpu).occupied());
     mock::now += cost;
     if (mock::entry_trap.kind == hw::TrapKind::syscall)
     {
@@ -104,6 +107,23 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         f.registers[14] = number;
         f.registers[9] = number == 35 || number == 99 ? info_address : 1;
         f.registers[10] = number == 35 ? 0 : info_address;
+        if (number == 202)
+        {
+            f.registers[9] = info_address;
+            f.registers[10] = mismatch ? 128 : 129;
+            f.registers[11] = 1;
+            f.registers[5] = 0;
+        }
+        if (number == 14)
+        {
+            f.registers[11] = 0;
+            f.registers[5] = 8;
+        }
+        if (number <= 1)
+        {
+            f.registers[9] = pipe_fd;
+            f.registers[11] = 1;
+        }
     }
     if (post)
     {
@@ -178,7 +198,11 @@ void costs(bool direct)
     const auto outputs = mock::outputs;
     const auto queued = t.queue_sequence;
     const auto fast_clocks = services.clock;
+    const auto activations = native::entry_stacks.accounting().activations;
+    const auto reads = mock::clock_reads;
     measure("clock", 8, direct);
+    CHECK(!direct || mock::clock_reads - reads <= 14);
+    CHECK(native::entry_stacks.accounting().activations - activations == (direct ? 1 : 8));
     CHECK(services.clock == fast_clocks + 8);
     CHECK(t.queue_sequence == queued + (direct ? 1 : 8) && t.queued_cpu == 0);
     CHECK(t.fair_lag_ns == (direct ? 8 : 1) * static_cast<i64>(quantum));
@@ -258,6 +282,105 @@ void identities(bool direct)
     }
     number = 228;
     calls = 0;
+}
+
+void ordinary()
+{
+    const auto pid = create(kernel);
+    auto& s = kernel.scheduler();
+    auto& t = s.find(pid)->leader();
+    CHECK(kernel.posix().activate(pid));
+    const auto pipes = kernel.posix().pipe(posix::o_NONBLOCK);
+    CHECK(pipes && kernel.posix().activate(0));
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    const auto run = [&](u64 n, const char* name)
+    {
+        number = n;
+        calls = captures = 0;
+        const auto before = native::entry_stacks.accounting().activations;
+        const auto time = t.user_ns;
+        measure(name, 8, true);
+        CHECK(native::entry_stacks.accounting().activations == before + 1);
+        CHECK(t.user_ns == time + 8 * quantum && !t.syscall_pending);
+        CHECK(static_cast<i64>(t.native_frame.registers[14]) == (mismatch ? -11 : n <= 1 ? 1 : 0));
+        CHECK(captures == (n <= 1 || n == 202 ? 1 : 8));
+    };
+    run(102, "getuid");
+    run(202, "futex-wake");
+    mismatch = true;
+    std::memset(mock::memory.data() + info_address - hw::user_begin, 0, sizeof(u32));
+    run(202, "futex-mismatch");
+    mismatch = false;
+    run(14, "sigprocmask");
+    mock::input_hook = [](uptr, usize) { mock::now += 2'000'000; };
+    calls = 0;
+    pass();
+    CHECK(calls == 1 && !t.syscall_pending);
+    mock::input_hook = nullptr;
+    s.find(pid)->resources().personality = sched::UserPersonality::native;
+    number = 102;
+    calls = captures = 0;
+    const auto native_turn = native::entry_stacks.accounting().activations;
+    measure("native-getuid", 8, true);
+    CHECK(captures == 8 && native::entry_stacks.accounting().activations == native_turn + 1);
+    CHECK(!t.native_frame.registers[0] && !t.syscall_pending);
+    s.find(pid)->resources().personality = sched::UserPersonality::linux;
+    pipe_fd = pipes.value()[1];
+    auto& byte = mock::memory[info_address - hw::user_begin];
+    byte = std::byte{67};
+    run(1, "write");
+    pipe_fd = pipes.value()[0];
+    byte = std::byte{};
+    run(0, "read");
+    CHECK(byte == std::byte{67});
+    // A post during a transfer cannot dispatch or defer the same byte again.
+    mock::input_hook = [](uptr, usize) { smp::return_work[0].post(); };
+    pipe_fd = pipes.value()[1];
+    number = 1;
+    calls = 0;
+    pass();
+    CHECK(calls == 1 && !t.syscall_pending && t.native_frame.registers[14] == 1);
+    mock::input_hook = nullptr;
+    pipe_fd = pipes.value()[0];
+    CHECK(kernel.posix().activate(pid));
+    CHECK(kernel.posix().read(pipe_fd, {&byte, 1}).value() == 1);
+    CHECK(kernel.posix().read(pipe_fd, {&byte, 1}).status().code() == StatusCode::would_block);
+    CHECK(kernel.posix().activate(0));
+    release(kernel, pid);
+    number = 228;
+}
+
+void secondary()
+{
+    auto& s = kernel.scheduler();
+    CHECK(s.configure_cpus(2) && s.set_online_cpus(3));
+    const auto pid = create(kernel);
+    CHECK(s.set_cpu_affinity(pid, 2));
+    native::secondary_admission = true;
+    {
+        const smp::ScopedHostedCpu other{1};
+        mock::entry_trap = {hw::TrapKind::syscall, 256};
+        for (const auto n : {102, 228, 202})
+        {
+            calls = captures = 0;
+            number = n;
+            smp::return_work[1].begin();
+            const auto before = native::entry_stacks.accounting().activations;
+            const auto picks = s.cpu_slot(1).times.read().dispatches;
+            CHECK(ok_smp_secondary_step(1));
+            CHECK(calls == 8 && captures == (n == 102 ? 8 : 1));
+            CHECK(native::entry_stacks.accounting().activations == before + 1);
+            CHECK(!native::entry_stacks.active_on(1) && s.cpu_slot(1).times.read().dispatches == picks + 1);
+        }
+        post = [] { smp::return_work[1].post(); };
+        calls = 0;
+        smp::return_work[1].begin();
+        CHECK(ok_smp_secondary_step(1) && calls == 1);
+        post = nullptr;
+    }
+    native::secondary_admission = false;
+    release(kernel, pid);
+    CHECK(!smp::lock_violation_count(1));
 }
 
 void bounds()
@@ -516,7 +639,16 @@ void service_turn()
     pass();
     services = {};
     pass();
-    CHECK(!services.tty && !services.udp && !services.display && !services.storage);
+    CHECK(
+        !services.tty && !services.udp && !services.display && !services.storage && !services.owners && !services.polls
+    );
+    s.request_wait_review(sched::SchedulerState::review_tcp);
+    pass();
+    CHECK(!services.owners && services.polls == 1);
+    s.request_wait_review(sched::SchedulerState::review_owners);
+    pass();
+    pass();
+    CHECK(services.owners == 1 && services.polls == 2);
     {
         const sched::TtyLock::Guard guard(s.tty_lock());
         CHECK(s.terminal_storage(0).owe(12345, tty::TerminalSignal::winch, true));
@@ -608,7 +740,7 @@ std::function<void()> publish;
 unsigned point_index(Point point)
 {
     const auto index = static_cast<unsigned>(point);
-    if (number == 39 && point >= Point::account)
+    if ((number == 39 || number == 228) && point >= Point::account)
     {
         return index - static_cast<unsigned>(Point::account) + 2;
     }
@@ -1006,7 +1138,7 @@ void uptime()
     number = 228;
     u64 seconds{};
     std::memcpy(&seconds, mock::memory.data() + info_address - hw::user_begin, sizeof(seconds));
-    CHECK(calls == 2 && seconds == 10);
+    CHECK(calls == 8 && seconds == 10);
     activate(kernel, pid, pid);
     mock::now = 11'000'000'000;
     bool complete = true;
@@ -1076,6 +1208,7 @@ int main(int argc, char** argv)
     identities(direct);
     if (direct)
     {
+        ordinary();
         bounds();
         interrupt_return();
         proc_snapshot();
@@ -1087,6 +1220,9 @@ int main(int argc, char** argv)
         number = 39;
         interrupt_return();
         late_posts();
+        number = 102;
+        late_posts();
+        secondary();
     }
     CHECK(smp::lock_violation_count(0) == violations);
     std::puts("OK_LOOP_COST scope=model guest=0");

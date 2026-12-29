@@ -573,10 +573,10 @@ released for user mode and taken again, serving its interrupts while it
 waits. Secondaries step only once the runtime admitted them, each through
 `ok_smp_secondary_step` from `ok_smp_secondary_main`, and CPU 0's kernel loop
 releases the lock around its userland step (`step_from_kernel_loop`). The
-unlocked CPU 0 step can [retain the slot](scheduler.md#bounded-return-on-cpu-0)
-for a bounded run of completed calls. Each user entry still opens and
-closes its own user window. The [CPU time counters](procfs.md) change
-mode at each entry and trap. On a secondary, returning from WFI or
+unlocked step on each admitted CPU can [retain the slot](scheduler.md#bounded-return)
+for a bounded run of completed calls. Each user entry opens and closes its
+own user window. The [CPU time counters](procfs.md) change mode at the
+boundaries of a backend invocation. On a secondary, returning from WFI or
 taking a kernel interrupt ends idle before local timer or IPI work.
 The guarded close on return from the backend also covers spurious wakes.
 
@@ -608,14 +608,16 @@ discarded when popped ([terminal contract](tty.md#93-stop-and-continue--landed-s
 The entry stack pool keeps one active
 lease per CPU; the scheduler's no-argument current thread and activation act
 for the calling CPU. Activation verifies the cached stack top against the
-lease under the pool lock. In release builds each ordinary transition checks
-the inner 32 bytes of each 4 KiB canary. During a direct identity return the pinned owner checks
-both edges, the active CPU, lease, epoch and view without retaking the pool
-lock. A contiguous overflow crosses the inner edge first. A jump past the
-edge can remain undetected until the full scan on migration, preflight,
-release at exit or first activation of a new lease. Debug checks both lanes
-in full on every transition. On every profile the kernel entry stack uses
-mapped supervisor canaries. The guard below the initial user stack is separate.
+lease under the pool lock. Both 4 KiB canary pages are checked on activation
+and deactivation. During an activation, each immediate return checks both
+inner edges (32 bytes each), CPU, owner, lease, epoch and view. Dispatch
+invalidates the view and checks the edges on detachment and resumption.
+Contiguous growth crosses an edge first. A discontinuous overwrite may
+remain undetected until deactivation. Test-point builds check both pages
+on each of these transitions. Inactive epoch lookups check the owner,
+generation, state and quarantine under the pool lock. No hardware writer
+owns the detached view. Retirement and preflight keep their full scans.
+The mapped supervisor canaries are separate from the user stack guard.
 With more than one CPU started the interrupt report ends
 with `OK_SMP_CPUS scope=hardware online=N cpuK=<user entries>:<local
 ticks>:<IPIs received>:<IPIs sent>:<shootdowns waited for>`, where N and the
@@ -626,10 +628,12 @@ listed CPUs are the ones bring-up started.
 Futex user words are updated by atomic operations on the frame behind the
 word (`src/user/futex_word.hpp`). `arch::execution::user_word` resolves an
 aligned user address to its kernel pointer; a write first gets a private
-writable copy-on-write frame, as a user store would. Each operation is one
-sequentially consistent atomic: FUTEX_WAKE_OP's update of the second word is
-one read-modify-write, FUTEX_WAIT, WAIT_BITSET and CMP_REQUEUE compare with
-one load, robust-list retirement loads and compare-exchanges the owner word,
+writable copy-on-write frame, as a user store would. Word operations use
+sequentially consistent atomics. FUTEX_WAKE_OP updates the second word with
+one read-modify-write. A WAIT can reject a mismatch before taking a frame
+pin or allocating a record. A match requires a fresh load under the bucket
+before enqueue. CMP_REQUEUE compares with one load. Robust-list retirement
+loads and compare-exchanges the owner word,
 and `clear_child_tid` is one store. Futex waits queue on 64 hash buckets
 with their own locks (`futex_bucket`, smp-scaling WP4c): FUTEX_WAIT compares
 the word and queues under its bucket (through `uaccess::with_user_word`), and

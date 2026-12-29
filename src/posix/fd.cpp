@@ -469,10 +469,18 @@ Result<Fd> PosixService::openat_limited(
     if (path.front() != '/')
     {
         const auto start = context.value().start;
-        if (start.node)
+        if (start.node && dirfd != at_FDCWD)
         {
-            const auto base = vfs_->directory_path(*start.node, start.mount_id);
-            known = base && entry.path.assign(base.value().view());
+            const auto directory = pin(dirfd);
+            known = directory && directory->node == start.node && !directory->path.empty();
+            if (known)
+            {
+                entry.path = directory->path;
+            }
+        }
+        else if (start.node)
+        {
+            known = working_path(start, entry.path);
         }
         if (known && (entry.path.empty() || entry.path.view().back() != '/'))
         {
@@ -2176,6 +2184,10 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
             // Keep append changes serialized with position-dependent writes.
             const sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
             entry->flags.update(o_APPEND | o_NONBLOCK, static_cast<u32>(argument));
+            if (entry->native_udp_handle)
+            {
+                scheduler_->request_wait_review(sched::SchedulerState::review_udp);
+            }
             return 0;
         }
         default:

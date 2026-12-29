@@ -201,7 +201,9 @@ void lifetimes(Kernel& kernel)
     mock::copy_clock_step = 20;
     CHECK(native::private_futex(kernel, a.pid, timed, done) == -110 && done);
     timed.value = 99;
+    const auto before_mismatch = native::futex_objects.accounting().allocations;
     CHECK(native::private_futex(kernel, a.pid, timed, done) == -11 && done);
+    CHECK(native::futex_objects.accounting().allocations == before_mismatch);
     mock::copy_clock_step = 0;
     CHECK(!native::futex_objects.accounting().live_objects);
     auto drained = wait(kernel, a, 1);
@@ -402,6 +404,10 @@ void pressure(Kernel& kernel)
     const auto ticket = thread->wait_registration.ticket();
     const auto allocations = native::page_pool.allocations();
     bool done = true;
+    CHECK(
+        native::private_futex(kernel, owners[groups].pid, request(native::FutexOperation::wait, 99), done) == -11
+        && done
+    );
     CHECK(
         native::private_futex(kernel, owners[groups].pid, request(native::FutexOperation::wait), done) == -12 && done
     );

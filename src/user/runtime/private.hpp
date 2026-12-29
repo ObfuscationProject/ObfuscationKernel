@@ -573,7 +573,10 @@ extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
 extern std::atomic<bool> steps_closed;
 bool any_step_active();
 bool run_step(Kernel& kernel, bool direct);
-bool repeat_identity(
+void end_user_timer();
+bool return_window_open(smp::CpuId cpu, u64 now);
+void record_return_time(smp::CpuId cpu, u64 now);
+bool repeat_immediate(
     Kernel& kernel,
     const sched::CpuSlot& slot,
     hw::UserFrame& frame,
@@ -581,7 +584,8 @@ bool repeat_identity(
     const hw::KernelEntryStackView& view,
     memory::KernelEntryStackHandle lease,
     u64 pid,
-    u64 tid
+    u64 tid,
+    u64& last_trap
 );
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
@@ -816,6 +820,13 @@ struct NestedResults
 // range on completion, including payloads that could not yet be queued.
 struct PollWait
 {
+    // Only a socket transfer or select constructs its large payload.
+    PollWait() noexcept
+    {
+    }
+
+    PollWait(PollWait&&) noexcept = default;
+
     u64 syscall{};
     uptr resume{};
     sched::ProcessId pid{};
@@ -851,7 +862,11 @@ struct PollWait
     };
 
     sched::FileBuffer<Report, sched::descriptor_ceiling, 8> reports{};
-    TcpTransfer transfer{};
+
+    union
+    {
+        TcpTransfer transfer;
+    };
 
     bool reserve(usize n)
     {
@@ -871,8 +886,24 @@ struct PollWait
     // The outermost wait's.
     NestedResults results{};
     NestedResults* nested{};
-    SelectSets sets{};
-    std::array<SelectMask, 3> ready_sets{};
+
+    union
+    {
+        SelectSets sets;
+    };
+
+    union
+    {
+        std::array<SelectMask, 3> ready_sets;
+    };
+
+    void select(const SelectSets& input)
+    {
+        select_sets = true;
+        ::new (&sets) SelectSets(input);
+        ::new (&ready_sets) std::array<SelectMask, 3>{};
+    }
+
     // Earliest timerfd expiry in the last readiness pass, including nested epoll.
     u64 timer_deadline{};
 
@@ -1922,6 +1953,7 @@ void cancel_child_wait(Kernel& kernel, sched::ProcessId pid);
 void prune_child_waits(Kernel& kernel);
 i64 resume_child_wait(Kernel& kernel, sched::ProcessControlBlock& process, memory::ObjectHandle object, bool& complete);
 memory::ObjectHandle native_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid);
+memory::ObjectHandle native_udp_receive_object(const sched::ThreadControlBlock& thread);
 void retire_native_udp_receives(Kernel& kernel, sched::ProcessId pid, std::optional<sched::ThreadId> tid = {});
 Status retire_native_udp_receives_for_exec(Kernel& kernel, sched::ProcessId pid);
 // Exec's check, before it evicts siblings, that the retirement above will succeed.
@@ -1932,7 +1964,7 @@ i64 resume_native_udp_receive(
     memory::ObjectHandle object,
     bool& complete
 );
-Status service_udp_receives(Kernel& kernel);
+Status service_udp_receives(Kernel& kernel, bool review = true);
 Status scan_native_udp_receives(Kernel& kernel);
 Status notify_udp_receives(Kernel& kernel);
 

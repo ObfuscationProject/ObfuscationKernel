@@ -373,7 +373,12 @@ a later PIT edge for a finite LAPIC wait, limited to 65,535 counts
 (about 54.9 ms). Long waits can therefore take several arms. A secondary
 with a finite arm requests a shared check from CPU 0 after 20 ms.
 An active owner then receives a kick. There is no periodic reload.
-The final masked check can refuse HLT, and every return cancels the arm.
+The final masked check can refuse HLT. Idle and standalone probes cancel
+on return. During a managed step a syscall can keep the same absolute shot,
+including a disarmed timer with no deadline. A repeat still advertises
+user entry on the work word. A post forces reconsideration, and a changed
+target or limit replaces the shot. A relative limit runs from the first
+arm. Firing, leaving the step or taking a different trap ends reuse.
 Expiry still checks monotonic time, including after an early, duplicate,
 stale or delayed interrupt. Latency samples use elapsed TSC cycles past
 the requested interval. See [tests and limits](../qualification/PC_DEADLINES_USER_CLOCK.md).

@@ -41,9 +41,11 @@ void shared_statx()
     auto view = f.pool.activate_entry(f.thread().entry_stack, {f.pid, f.pid}, 0);
     CHECK(view);
     const auto before = hosted_entries;
+    compared = 0;
     const auto trap =
         capture.enter(*origins, *f.adapter, *f.scheduler->find(f.pid), f.thread(), view.value(), *f.scheduler);
     CHECK(trap && hosted_entries == before + 1);
+    CHECK(compared == (sizeof(hw::UserFrame::registers) + sizeof(hw::UserFrame::fp_state)) / (8 * sizeof(uptr)));
     CHECK(f.pool.deactivate_entry(f.thread().entry_stack, {f.pid, f.pid}, 0));
     f.thread().syscall_pending = true;
     CHECK(!origins->live(origins->identity(*f.scheduler->find(f.pid), f.thread())));

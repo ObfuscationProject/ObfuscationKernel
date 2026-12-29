@@ -926,7 +926,10 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_cr3(space.root);
     ok_i386_execution_enter(&frame, resident);
     write_cr3(old_root);
-    pc_timer().cancel();
+    if (!stack_top || !pc_timer().managed || last_trap.kind != TrapKind::syscall)
+    {
+        pc_timer().cancel();
+    }
     masks.restore(outb);
     executing = false;
     ok_i386_execution_active_frame = nullptr;

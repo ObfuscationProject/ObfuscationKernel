@@ -1,4 +1,5 @@
 // Actual runtime object-backed waits with observed hosted mapping/copy backends.
+#define OK_CLOCK_MODEL_SAMPLE
 #include "native_runtime_units.hpp"
 
 #include <cstdio>
@@ -525,6 +526,11 @@ void pressure_and_cleanup(Kernel& kernel)
         && native::page_pool.object_count() == native::poll_object_pages
     );
 
+    // A full owner pool cannot prevent a synchronous readiness result.
+    descriptors[0].fd = static_cast<i32>(sched::max_process_fds);
+    CHECK(native::begin_poll(kernel, overflow.pid, request, complete) == 1 && complete);
+    CHECK(native::poll_objects.accounting().allocations == before.allocations);
+    CHECK(thread->wait_registration.ticket() == registration && !thread->wait_registration.active());
     const auto stale = handles[0];
     native::cancel_poll(kernel, stale);
     CHECK(!native::poll_objects.resolve(stale) && !native::poll_objects.destroy(stale));

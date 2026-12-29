@@ -28,6 +28,11 @@ public:
         }
     }
 
+    bool active(usize i) const
+    {
+        return i < Capacity && (occupied_[i / 32].load(std::memory_order_acquire) & (u32{1} << (i % 32)));
+    }
+
     usize next(usize first) const
     {
         if (first < Capacity)

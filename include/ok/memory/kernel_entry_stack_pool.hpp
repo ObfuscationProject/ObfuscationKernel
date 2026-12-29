@@ -267,12 +267,11 @@ public:
         }
         auto& record = records_[handle.slot];
         // Its CPU reads an active record without the lock: refuse, never quarantine it here.
-        if (record.state == State::active)
+        if (record.state != State::reserved)
         {
             return Status::busy("entry stack lease is active on another CPU");
         }
-        const bool handoff = !record.epoch || record.cpu != cpu;
-        if (auto status = handoff ? check_canaries(handle.slot) : check_edges(record, handle.slot); !status)
+        if (auto status = check_canaries(handle.slot); !status)
         {
             return quarantine(record, status);
         }
@@ -299,7 +298,57 @@ public:
         record.state = State::active;
         record.cpu = cpu;
         record.epoch = ++epoch_;
+        ++activations_;
         active_slot_[cpu] = handle.slot;
+        return arch::execution::KernelEntryStackView{record, record.generation, record.epoch};
+    }
+
+    // Detach the hardware view, keeping this CPU's exclusive activation.
+    Status suspend_entry(
+        KernelEntryStackHandle handle,
+        KernelEntryStackOwner owner,
+        u16 cpu,
+        const arch::execution::KernelEntryStackView& view
+    )
+    {
+        const Guard guard(lock_);
+        if (!can_repeat(handle, owner, cpu, view))
+        {
+            return Status::denied("cannot retain changed entry stack");
+        }
+        records_[handle.slot].state = State::dispatch;
+        return {};
+    }
+
+    Result<arch::execution::KernelEntryStackView> continue_entry(
+        KernelEntryStackHandle handle,
+        KernelEntryStackOwner owner,
+        u16 cpu,
+        uptr top
+    )
+    {
+        const Guard guard(lock_);
+        if (auto status = validate(handle, owner); !status)
+        {
+            return status;
+        }
+        auto& record = records_[handle.slot];
+        if (cpu >= smp::max_cpus || record.state != State::dispatch || record.cpu != cpu
+            || active_slot_[cpu] != handle.slot || record.top != top)
+        {
+            return Status::denied("retained entry stack changed owner");
+        }
+        if (!fault_ || epoch_ == ~u64{0})
+        {
+            return !fault_ ? fault_ : Status::overflow("entry stack view epoch exhausted");
+        }
+        if (auto status = check_edges(record, handle.slot); !status)
+        {
+            return status;
+        }
+        // A copied view or a claim from the preceding trap must stay dead.
+        record.epoch = ++epoch_;
+        record.state = State::active;
         return arch::execution::KernelEntryStackView{record, record.generation, record.epoch};
     }
 
@@ -311,7 +360,8 @@ public:
             return status;
         }
         auto& record = records_[handle.slot];
-        if (record.state != State::active || record.cpu >= smp::max_cpus || active_slot_[record.cpu] != handle.slot)
+        if ((record.state != State::active && record.state != State::dispatch) || record.cpu >= smp::max_cpus
+            || active_slot_[record.cpu] != handle.slot)
         {
             return Status::not_found("entry stack lease is not active");
         }
@@ -322,7 +372,7 @@ public:
         // Revoke every copied view even when a damaged canary prevents reuse.
         record.state = State::reserved;
         active_slot_[cpu] = capacity;
-        if (auto status = check_edges(record, handle.slot); !status)
+        if (auto status = check_canaries(handle.slot); !status)
         {
             return quarantine(record, status);
         }
@@ -460,11 +510,17 @@ public:
     Result<u64> inactive_epoch(KernelEntryStackHandle handle, KernelEntryStackOwner owner)
     {
         const Guard guard(lock_);
-        if (auto status = validate_inactive_locked(handle, owner); !status)
+        if (auto status = validate(handle, owner); !status)
         {
             return status;
         }
-        return records_[handle.slot].epoch;
+        // No hardware writer between detachment and the next view.
+        const auto& record = records_[handle.slot];
+        if (record.state == State::active)
+        {
+            return Status::busy("entry stack view is still active");
+        }
+        return record.epoch;
     }
 
     // Compare the private record pointer, not merely matching owner/bounds.
@@ -515,7 +571,7 @@ public:
             .leased_usable_bytes = leased_ * usable_bytes,
             .reservations = generation_,
             .releases = releases_,
-            .activations = epoch_
+            .activations = activations_
         };
     }
 
@@ -544,7 +600,7 @@ private:
             return status;
         }
         auto& record = records_[handle.slot];
-        if (record.state == State::active)
+        if (record.state != State::reserved)
         {
             return Status::busy("entry stack lease is still active");
         }
@@ -602,7 +658,27 @@ private:
 
     [[nodiscard]] Status check_canaries(usize slot) const
     {
-        return check_lanes<canary_bytes>(records_[slot], slot);
+        const auto& record = records_[slot];
+        // The pattern repeats every 256 bytes. Derive each expected word once.
+        constexpr usize period = 256;
+        static_assert(canary_bytes % period == 0);
+        const auto* low = reinterpret_cast<const std::byte*>(record.lower - canary_bytes);
+        const auto* high = reinterpret_cast<const std::byte*>(record.top);
+        for (usize lane = 0; lane < period; lane += sizeof(u64))
+        {
+            const auto word = canary(slot, record.generation, lane);
+            for (usize i = lane; i < canary_bytes; i += period)
+            {
+                u64 prefix, suffix;
+                __builtin_memcpy(&prefix, low + i, sizeof(prefix));
+                __builtin_memcpy(&suffix, high + i, sizeof(suffix));
+                if (prefix != word || suffix != word)
+                {
+                    return Status::fault("entry stack canary corruption detected");
+                }
+            }
+        }
+        return {};
     }
 
     static Status check_edges(const Record& record, usize slot)
@@ -610,7 +686,7 @@ private:
 #ifdef OK_ENABLE_TEST_POINTS
         return check_lanes<canary_bytes>(record, slot);
 #else
-        // Contiguous growth crosses the inner edges first. Handoff checks gaps.
+        // Contiguous growth crosses these edges. Both activation boundaries check gaps.
         return check_lanes<32>(record, slot);
 #endif
     }
@@ -729,7 +805,7 @@ private:
     u32 next_{}, free_{};
     usize leased_{}, peak_{}, quarantined_{}, registry_pages_{};
     std::array<usize, smp::max_cpus> active_slot_{filled_active_slots()};
-    u64 generation_{}, releases_{}, epoch_{};
+    u64 generation_{}, releases_{}, epoch_{}, activations_{};
     Status fault_{};
     bool initialized_{};
 };

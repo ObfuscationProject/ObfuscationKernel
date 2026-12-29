@@ -108,7 +108,10 @@ Layers:
   and pruning check the live process slot and PID before reading the thread
   registration. Exec resets the leader's wait under the same lock. Linux
   receive membership lookups and exec preflight take the network service
-  gate, which also protects publication and retirement. If a Linux receive
+  gate, which also protects publication and retirement. A changed socket
+  selects tickets from its queue. Each owner with a stack lease uses
+  that slot for membership lookup. Close, nonblocking flag changes and
+  owner retirement request a scan separately. If a Linux receive
   deadline and packet arrival race, the same ready ticket permits one retry
   for queued data. Overflow rescans stop once both personalities have
   retired their last receive owner, even if stale tickets remain.
