@@ -50,6 +50,13 @@ rights collector checks for remaining work and marks itself idle in the
 same `ofd_table` hold. A concurrent release is visible to that scan or
 can start another collection.
 
+Pipes and UNIX stream and datagram queues copy contiguous runs up to
+each backing page boundary. The logical position modulus stays fixed
+when a pipe grows, and consecutive pages need not be physically adjacent.
+User copies use a bounded scratch buffer so a fault cannot leave an
+unpublished write in the ring or hold the queue lock across copyout.
+Rights, credentials and record boundaries advance with the committed bytes.
+
 A blocked pipe or UNIX stream transfer retains the open description and
 copied vector layout in the owner's entry stack slot. A wake retries the
 same request, even if another reader took the data or another writer used

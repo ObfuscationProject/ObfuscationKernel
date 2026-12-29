@@ -383,6 +383,16 @@ void guard_failure(bool suffix, unsigned path)
 
 void transition_coverage(bool suffix, bool migrate)
 {
+    ok::memory::RowBits<Pool::capacity> bits;
+    bits.set_active(31, true);
+    bits.set_active(Pool::capacity - 1, true);
+    check(
+        !bits.active(30) && bits.active(31) && !bits.active(32) && bits.active(Pool::capacity - 1)
+            && !bits.active(Pool::capacity),
+        "point lookup never visits a neighbouring wait"
+    );
+    bits.set_active(31, false);
+    check(!bits.active(31) && bits.active(Pool::capacity - 1), "wait owner cleared independently");
     Pool pool;
     constexpr Owner owner{11, 12};
     check(pool.activate(backing).ok(), "transition arena");
@@ -404,24 +414,33 @@ void transition_coverage(bool suffix, bool migrate)
         check(!repeat(), "every inner byte vetoes repeat");
         byte ^= std::byte{1};
     }
-    backing[suffix ? edge + 32 : edge - 32] ^= std::byte{1};
-#ifdef OK_ENABLE_TEST_POINTS
-    check(!repeat(), "debug repeat scans the whole lane");
-    status(pool.deactivate_entry(lease, owner, 0), StatusCode::fault, "debug transition detects distant corruption");
-    static_cast<void>(migrate);
-#else
-    check(repeat() && pool.deactivate_entry(lease, owner, 0) && !repeat(), "bounded repeat and revocation");
-    check(pool.activate_entry(lease, owner, 0).ok() && !repeat(), "local activation checks only edges, epoch advances");
-    check(pool.deactivate_entry(lease, owner, 0).ok(), "local deactivation checks only edges");
+    check(pool.suspend_entry(lease, owner, 0, view).ok() && !view.valid(), "dispatch revokes hardware view");
+    const auto epoch = pool.inactive_epoch(lease, owner);
+    check(epoch && pool.active_on(0) && !pool.release(lease, owner), "dispatch retains stack exclusively");
+    check(
+        !pool.continue_entry(stale, owner, 0, 0) && !pool.continue_entry(lease, owner, 1, 0),
+        "reject foreign continuation"
+    );
+    const auto top = pool.lease_top(lease, owner).value();
+    auto next = pool.continue_entry(lease, owner, 0, top);
+    check(next && !view.valid() && pool.accounting().activations == 1, "one activation, distinct views");
+    check(pool.active_epoch(lease, owner, next.value()).value() != epoch.value(), "old epoch stays dead");
+    check(!pool.inactive_epoch(lease, owner), "active view cannot authorize a wait");
     if (migrate)
     {
-        status(pool.activate_entry(lease, owner, 1).status(), StatusCode::fault, "migration checks full lanes");
+        check(pool.deactivate_entry(lease, owner, 0).ok(), "detach before service");
+        backing[suffix ? edge + 32 : edge - 32] ^= std::byte{1};
+        check(
+            pool.inactive_epoch(lease, owner).ok() && !pool.inactive_epoch(stale, owner),
+            "epoch lookup uses metadata"
+        );
+        status(pool.activate_entry(lease, owner, 0).status(), StatusCode::fault, "same CPU rechecks full pages");
     }
     else
     {
-        status(pool.release(lease, owner), StatusCode::fault, "release checks full lanes");
+        backing[suffix ? edge + 32 : edge - 32] ^= std::byte{1};
+        status(pool.deactivate_entry(lease, owner, 0), StatusCode::fault, "deactivation checks full pages");
     }
-#endif
     check(pool.accounting().quarantined_slots == 1, "distant corruption quarantined");
 }
 

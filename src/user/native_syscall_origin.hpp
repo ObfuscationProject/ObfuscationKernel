@@ -20,6 +20,8 @@
 
 namespace ok::user::native
 {
+template <abi::linux_user::Profile Selected>
+class SharedNativeCapture;
 
 template <abi::linux_user::Profile Selected>
 class LinuxUdpReceiveCoordinator;
@@ -216,12 +218,11 @@ public:
 
         [[nodiscard]] Result<Space> address_space() const
         {
-            const auto* record = live() ? owner_->resolve_linux_udp_immediate(*this) : nullptr;
-            if (!record)
+            if (!live())
             {
                 return Status::denied("Linux immediate image is no longer current");
             }
-            return record->identity.space;
+            return identity_.space;
         }
 
         void reset()
@@ -830,19 +831,30 @@ public:
         sched::SchedulerState& scheduler
     )
     {
+        return observe_impl<false>(stage, observation, process, thread, view, scheduler);
+    }
+
+private:
+    friend class SharedNativeCapture<Selected>;
+
+    template <bool Joint>
+    Status observe_impl(
+        CaptureStage& stage,
+        const BackendCapture::Observation& observation,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        const arch::execution::KernelEntryStackView& view,
+        sched::SchedulerState& scheduler
+    )
+    {
         namespace hw = arch::execution;
         auto* record = owned(thread);
         if (stage.owner_ != this || !stage.image_ || !record || record->identity.image != stage.image_
             || stage.lease_ != thread.entry_stack || stage.lease_ != observation.lease()
             || stage.epoch_ != observation.epoch()
-            || !BackendCapture::claim(
-                observation,
-                BackendCapture::Observer::restart_origin,
-                scheduler,
-                process,
-                thread,
-                view
-            ))
+            || (!Joint
+                && !BackendCapture::
+                       claim(observation, BackendCapture::Observer::restart_origin, scheduler, process, thread, view)))
         {
             return Status::denied("syscall origin has no shared owned capture stage");
         }
@@ -927,6 +939,18 @@ public:
             dispatch_policy::linux_number_family<Selected>(Adapter::Bridge::syscall_number(observation.frame()));
         if (dispatch_family == smp::KernelFamily::identity || dispatch_family == smp::KernelFamily::clock)
         {
+            return {};
+        }
+        // Only socket numbers and descriptor I/O can acquire a socket origin.
+        using F = smp::KernelFamily;
+        if (dispatch_family != F::other && dispatch_family != F::fd && dispatch_family != F::file_io
+            && dispatch_family != F::net && dispatch_family != F::unix_socket)
+        {
+            const auto family = Adapter::family(observation.frame());
+            if (family != Adapter::Family::none)
+            {
+                capture_restart(*record, stage.epoch_, sequence, observation, process, view, scheduler, family);
+            }
             return {};
         }
         const auto raw_call = Adapter::Bridge::decode_call(observation.frame(), 0);
@@ -1070,6 +1094,7 @@ public:
         return {};
     }
 
+public:
     // Before observe(): makes the argument words that it reads of a socketcall
     // readable. Under `hold` no page of a shared file can be restored.
     static void prepare_words(

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/bytes.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/user/native_mapping_pages.hpp"
 
@@ -193,10 +194,7 @@ inline Result<bool> resolve_copy_on_write_at(
         frame = copied.value();
         auto* destination = reinterpret_cast<uptr*>(frame.address);
         const auto* source = reinterpret_cast<const uptr*>(previous.address);
-        for (usize word = 0; word < arch::execution::page_size / sizeof(uptr); ++word)
-        {
-            destination[word] = source[word];
-        }
+        bulk::copy(destination, source, arch::execution::page_size);
         page.physical_address = frame.address;
         page.image = nullptr;
     }

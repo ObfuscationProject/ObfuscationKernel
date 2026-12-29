@@ -451,13 +451,22 @@ void stream_copy(Kernel& kernel, bool range, bool socket, int signal)
     f.registers[5] = range ? 0 : 32;
     f.registers[7] = 32;
     step(kernel);
+    // Only sendfile admits a stream destination. A range copy cannot park here.
+    if (range)
+    {
+        expect(!t->syscall_pending && result(kernel, g) == -22 && !native::file_request_count());
+        leader(kernel, g);
+        CHECK(service.seek(source.value(), 0, posix::SeekWhence::current).value() == 0);
+        retire(kernel, g);
+        return;
+    }
     expect(t->syscall_pending && native::file_request_count() == 1);
     const auto origin = native::syscall_origins.identity(*p, *t);
     expect(native::syscall_origins.bound_module_call(origin, f).has_value());
 #ifdef OK_BLOCKING_WRITE_PRIVATE_TEST
     if (signal)
     {
-        interrupt_wait(kernel, g, signal, range ? 326 : 40);
+        interrupt_wait(kernel, g, signal, 40);
         leader(kernel, g);
         CHECK(service.seek(source.value(), 0, posix::SeekWhence::current).value() == 0);
         retire(kernel, g);
@@ -898,8 +907,11 @@ int main()
         {
             stream_copy(kernel, direction, socket, 0);
 #ifdef OK_BLOCKING_WRITE_PRIVATE_TEST
-            stream_copy(kernel, direction, socket, 1);
-            stream_copy(kernel, direction, socket, 2);
+            if (!direction)
+            {
+                stream_copy(kernel, false, socket, 1);
+                stream_copy(kernel, false, socket, 2);
+            }
 #endif
         }
     }

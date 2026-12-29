@@ -102,7 +102,7 @@ void selects(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     }
     CHECK(!decoded.test(1024) && !S::mask(full, 1023).test(1023));
     native::PollWait golden{};
-    golden.select_sets = true;
+    golden.select({});
     golden.big_endian = big;
     golden.sets.count = 32;
     golden.sets.word_bytes = w;

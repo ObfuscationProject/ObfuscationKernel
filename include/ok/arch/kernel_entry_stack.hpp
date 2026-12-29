@@ -12,7 +12,7 @@ namespace ok::arch::execution
 {
 
 // A pool-minted active lease. The canonical pool and its backing must outlive
-// every view; copies never own or release storage. Use is serialized on CPU 0.
+// every view; copies never own or release storage. Only the pinned CPU uses a view.
 class KernelEntryStackView final
 {
 public:
@@ -55,6 +55,7 @@ private:
         free,
         reserved,
         active,
+        dispatch,
         quarantined
     };
 

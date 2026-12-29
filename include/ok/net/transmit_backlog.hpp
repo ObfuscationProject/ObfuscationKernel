@@ -1,4 +1,5 @@
 #pragma once
+#include "ok/arch/bytes.hpp"
 #include "ok/core/types.hpp"
 
 #include <array>
@@ -79,10 +80,7 @@ public:
             return Status::no_space("native transmit queue is full");
         }
         auto& slot = frames_[(head_ + count_) % Frames];
-        for (usize index = 0; index < frame.size(); ++index)
-        {
-            slot.bytes[index] = frame[index];
-        }
+        bulk::copy(slot.bytes.data(), frame.data(), frame.size());
         slot.size = frame.size();
         ++count_;
         ++queued_;

@@ -5,6 +5,7 @@
 #include "cpu_local.hpp"
 #include "ioapic.hpp"
 #include "lapic.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/arch/kernel_mappings.hpp"
@@ -1063,7 +1064,9 @@ bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
 Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size)
 {
     const smp::KernelWindow window(space.root);
-    if ((size != 0 && destination == nullptr) || !user_range(space, source, size))
+    // A single checked leaf supplies both permission and the copy address.
+    const bool one_page = size && size <= page_size - (source & (page_size - 1));
+    if ((size != 0 && destination == nullptr) || (!one_page && !user_range(space, source, size)))
     {
         return Status::fault("user source range is not mapped readable memory");
     }
@@ -1077,10 +1080,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         {
             return Status::fault("user source page changed during the copy");
         }
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, length);
         out += length;
         source += length;
         size -= length;
@@ -1091,7 +1091,9 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
 Status copy_to_user(const AddressSpace& space, uptr destination, const void* source, usize size)
 {
     const smp::KernelWindow window(space.root);
-    if ((size != 0 && source == nullptr) || !user_range(space, destination, size, true))
+    // A single checked leaf supplies both permission and the copy address.
+    const bool one_page = size && size <= page_size - (destination & (page_size - 1));
+    if ((size != 0 && source == nullptr) || (!one_page && !user_range(space, destination, size, true)))
     {
         return Status::fault("user destination range is not mapped writable memory");
     }
@@ -1105,10 +1107,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         {
             return Status::fault("user destination page changed during the copy");
         }
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, length);
         in += length;
         destination += length;
         size -= length;
@@ -1207,7 +1206,10 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_cr3(tagged ? old_root | cr3_keep : old_root);
     // Module code published while this CPU ran user code (SYSCALL does not serialize).
     arch::synchronize_published_code();
-    pc_timer().cancel();
+    if (!stack_top || !pc_timer().managed || cpu.last_trap.kind != TrapKind::syscall)
+    {
+        pc_timer().cancel();
+    }
     masks.restore(outb);
     cpu.executing = false;
     cpu.active_frame = nullptr;

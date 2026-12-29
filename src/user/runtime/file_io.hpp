@@ -223,7 +223,7 @@ inline bool prepare_stop(sched::SchedulerState& scheduler, sched::ProcessControl
     {
         const Lock::Guard guard(lock);
         stops[process.process_slot()].store(signal, std::memory_order_release);
-        smp::return_work[0].post();
+        scheduler.post_group_work(process);
         for (auto* item = owners; item;)
         {
             auto* next = item->next;
@@ -506,7 +506,12 @@ struct Slice
     sched::SchedulerState& scheduler;
     Request& request;
     linux_file_io::Progress& progress{request.progress};
-    Result<u64> start{arch::monotonic_nanoseconds()};
+    // A scalar transfer fitting one buffer never asks for another slice.
+    Result<u64> start{
+        request.call.size > sched::pipe_capacity || request.call.vectors.count || request.call.kind == Kind::copy
+            ? arch::monotonic_nanoseconds()
+            : Result<u64>{u64{0}}
+    };
     bool yielded{};
 
     bool stop()

@@ -81,6 +81,24 @@ struct Shot
     }
 };
 
+// Relative limits run from the first arm, never from a repeated syscall.
+struct UserShot
+{
+    Shot armed{};
+    bool live{};
+
+    bool matches(Shot next) const
+    {
+        return live && armed.target == next.target && armed.limit == next.limit;
+    }
+
+    void remember(Shot next)
+    {
+        armed = next;
+        live = true;
+    }
+};
+
 // CPU 0 looks in only while a secondary needs a timeout. Coalesce short
 // user entries under one check and retire it when the owner goes quiet.
 class TimerWatch

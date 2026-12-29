@@ -292,6 +292,7 @@ public:
     Result<Node*> lookup_child(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
     Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
@@ -375,7 +376,7 @@ private:
         tombstone
     };
     Result<Metadata> query_metadata_active() const;
-    Result<FileBuffer> read_active(usize offset, usize count) const;
+    Result<usize> read_active(usize offset, std::span<std::byte> out) const;
 
     struct WritePrefix
     {

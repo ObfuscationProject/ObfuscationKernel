@@ -2,6 +2,7 @@
 #include "../entry_fp.hpp"
 #include "../installed_leaves.hpp"
 #include "../tlb_tags.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "ok/arch/execution_spaces.hpp"
@@ -945,10 +946,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         {
             return Status::fault("user source page changed during the copy");
         }
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, length);
         out += length;
         source += length;
         size -= length;
@@ -973,10 +971,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         {
             return Status::fault("user destination page changed during the copy");
         }
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, length);
         in += length;
         destination += length;
         size -= length;

@@ -445,7 +445,7 @@ driving a wait. The loop reads the head deadline under the same lock,
 including the timers of sleeping tasks and delayed work. Publishing a new
 head ends a retained syscall turn. An earlier head also cancels CPU 0's
 idle window. Both the [idle timer](interrupts.md) and the
-[syscall turn](scheduler.md#bounded-return-on-cpu-0) use the earliest of
+[syscall turn](scheduler.md#bounded-return) use the earliest of
 this head and the scheduler and network deadlines.
 
 The deadline is the earliest callback time. There is no upper bound on

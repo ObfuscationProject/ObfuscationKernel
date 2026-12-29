@@ -798,6 +798,7 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
 {
     OwedWakeBatch owed{owed_wakes_};
     JobId job{};
+    bool stream{};
     u64 released{};
     u64 module{};
     {
@@ -805,6 +806,11 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
         if (const auto* open = open_description(description))
         {
             job = open->process_job;
+            stream = static_cast<bool>(open->native_tcp_handle);
+            if (stream || open->native_udp_handle)
+            {
+                request_wait_review(stream ? review_tcp : review_udp);
+            }
             if (open->module_file)
             {
                 module = fs::module_file_wait_key(open->module_file);
@@ -835,19 +841,10 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
     {
         wake_waiters(ThreadWaitReason::device_read, released);
     }
-    if (native_tcp_service_)
+    if (native_tcp_service_ && stream)
     {
-        bool stream{};
-        {
-            const OfdGuard table(ofd_table_);
-            const auto* open = open_description(description);
-            stream = open && open->native_tcp_handle;
-        }
-        if (stream)
-        {
-            const net::ServiceScope net;
-            native_tcp_service_->descriptor_closed(&resources, fd, description);
-        }
+        const net::ServiceScope net;
+        native_tcp_service_->descriptor_closed(&resources, fd, description);
     }
     return release_description(description);
 }
@@ -1895,10 +1892,7 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         }
         u16 record = invalid_description;
         count = unix_read_count(pipe, out.size(), record);
-        for (usize i = 0; i < count; ++i)
-        {
-            out[i] = buffer.byte(i);
-        }
+        buffer.transfer(0, out.first(count));
         detached = consume_unix_bytes_locked(pipe, count, record);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
@@ -1973,10 +1967,7 @@ Result<usize> SchedulerState::write_pipe_fragment(
         {
             return Status::would_block("UNIX sender table full");
         }
-        for (usize i = 0; i < count; ++i)
-        {
-            buffer.byte(buffer.size + i) = in[i];
-        }
+        buffer.transfer(buffer.size, in.first(count));
         buffer.size += count;
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
     }

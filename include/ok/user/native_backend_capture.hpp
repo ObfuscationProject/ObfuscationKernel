@@ -21,7 +21,8 @@ public:
     enum class Observer : u8
     {
         restart_origin = 1,
-        vfs_continuation = 2
+        vfs_continuation = 2,
+        both = 3
     };
 
     class Observation final
@@ -304,7 +305,7 @@ public:
         const auto epoch = owner->pool_->active_epoch(observation.lease_, {observation.pid_, observation.tid_}, view);
         auto& entry = owner->entries_[observation.lease_.slot];
         const u8 bit = static_cast<u8>(observer);
-        if ((bit != 1 && bit != 2) || !epoch || epoch.value() != observation.epoch_ || entry.lease != observation.lease_
+        if ((bit == 0 || bit > 3) || !epoch || epoch.value() != observation.epoch_ || entry.lease != observation.lease_
             || entry.epoch != observation.epoch_ || entry.sequence != observation.sequence_ || (entry.claimed & bit))
         {
             return false;

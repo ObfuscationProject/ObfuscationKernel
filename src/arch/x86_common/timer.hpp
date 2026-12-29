@@ -7,6 +7,8 @@
 #include "ok/smp/return_work.hpp"
 #include "pit.hpp"
 
+#include <optional>
+
 namespace ok::arch::x86
 {
 inline bool mapped_apic()
@@ -29,6 +31,8 @@ inline constinit TimerWatch watches[ok::smp::max_cpus]{};
 struct alignas(64) PcTimer
 {
     Shot user{Shot::never, Shot::slice};
+    UserShot retained{};
+    bool managed{};
     u64 origin{}, ticks{};
     bool local{}, pit{};
 
@@ -89,6 +93,7 @@ struct alignas(64) PcTimer
 
     void cancel()
     {
+        retained.live = false;
         if (local)
         {
             lapic::reg(lapic::timer_initial) = 0;
@@ -106,13 +111,28 @@ struct alignas(64) PcTimer
 
     bool arm(Shot shot, bool idle, bool direct = false)
     {
-        const bool boot = ok::smp::current_cpu() == 0;
+        const auto cpu = ok::smp::current_cpu();
+        const bool boot = cpu == 0;
+        const bool owned = !idle && !direct;
+        if (owned && retained.matches(shot) && !ok::smp::return_work[cpu].pending())
+        {
+            return true;
+        }
+        if (retained.live || local || pit)
+        {
+            cancel();
+        }
+        if (owned)
+        {
+            retained.remember(shot);
+        }
         u64 ns = shot.limit;
 #if defined(OK_KERNEL_FREESTANDING)
 #if defined(OK_ARCH_TARGET_X86_64)
+        std::optional<Result<u64>> sampled;
         if (boot && ok::smp::online_mask() != 1)
         {
-            const auto current = monotonic_nanoseconds();
+            const auto& current = sampled.emplace(monotonic_nanoseconds());
             if (current)
             {
                 for (ok::smp::CpuId cpu = 1; cpu < ok::smp::max_cpus; ++cpu)
@@ -137,7 +157,11 @@ struct alignas(64) PcTimer
         {
             return true;
         }
+#if defined(OK_ARCH_TARGET_X86_64)
+        const auto now = sampled ? *sampled : monotonic_nanoseconds();
+#else
         const auto now = monotonic_nanoseconds();
+#endif
         ns = now ? shot.delay(now.value()) : Shot::slice;
         if (idle && (!now || !ns))
         {
@@ -184,6 +208,7 @@ struct alignas(64) PcTimer
 
     void fired(interrupt::TimerWake wake)
     {
+        retained.live = false;
 #if defined(OK_ARCH_TARGET_X86_64)
         if (ok::smp::current_cpu() != 0)
         {

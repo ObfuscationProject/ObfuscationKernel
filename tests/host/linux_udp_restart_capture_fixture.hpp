@@ -27,7 +27,7 @@ inline void expect(bool value, std::source_location at = std::source_location::c
 
 struct Provider
 {
-    static constexpr usize page_size = 4096, page_count = 1024;
+    static constexpr usize page_size = 4096, page_count = 1280;
 
     struct Lease
     {

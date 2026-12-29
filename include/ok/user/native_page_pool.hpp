@@ -1,4 +1,5 @@
 #pragma once
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/memory/memory.hpp"
 #include "ok/smp/lock.hpp"
@@ -360,15 +361,7 @@ public:
     // Whole aligned pages, including the hardware tables, start clean.
     static void clear_pages(uptr address, usize pages)
     {
-        using Word [[gnu::may_alias]] = uptr;
-        auto* words = reinterpret_cast<Word*>(address);
-        for (usize i = 0; i < pages * (page_size / sizeof(Word)); i += 8)
-        {
-            for (usize j = 0; j < 8; ++j)
-            {
-                words[i + j] = 0;
-            }
-        }
+        bulk::fill(reinterpret_cast<std::byte*>(address), 0, pages * page_size);
     }
 
     // `pages` zero-filled frames whose first address is aligned to

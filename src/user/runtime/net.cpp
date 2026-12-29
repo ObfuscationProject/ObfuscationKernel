@@ -122,6 +122,12 @@ Status native_udp_receive_invariant(Status status)
 }
 } // namespace
 
+memory::ObjectHandle native_udp_receive_object(const sched::ThreadControlBlock& thread)
+{
+    const net::ServiceScope net_service;
+    return native_receivers ? thread_wait_object(native_udp_receive_waits, thread) : memory::ObjectHandle{};
+}
+
 memory::ObjectHandle native_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid)
 {
     const net::ServiceScope net_service;
@@ -294,18 +300,13 @@ Result<usize> copy_native_udp_datagram(
     const SyscallOrigins::NativeUdpReceiveRequest& operation
 )
 {
-    const usize name_size = native_udp_name_size(kernel, endpoint);
+    const usize name_size = operation.source_address ? native_udp_name_size(kernel, endpoint) : 0;
     if (operation.flags || (!!operation.source_address != !!operation.source_length)
         || (operation.source_address ? operation.source_capacity < name_size : operation.source_capacity != 0))
     {
         return Status::invalid_argument("invalid copied native UDP receive request");
     }
-    // A pending ICMP error is reported before any queued datagram.
-    if (auto pending = kernel.native_udp().take_error(endpoint); !pending)
-    {
-        return pending;
-    }
-    const auto received = kernel.native_udp().peek(endpoint);
+    const auto received = kernel.native_udp().receive_front(endpoint);
     if (!received)
     {
         if (received.status().code() == StatusCode::would_block)
@@ -443,7 +444,7 @@ i64 begin_native_udp_receive(
     {
         return immediate ? static_cast<i64>(immediate.value()) : error(immediate.status());
     }
-    if (native_udp_receive_object(process.pid(), thread.tid).pool)
+    if (native_udp_receive_object(thread).pool)
     {
         return error(native_udp_receive_invariant(Status::fault("duplicate UDP receive owner")));
     }
@@ -1755,10 +1756,15 @@ bool udp_executor_wake_owed(Kernel& kernel, bool credit)
            || (credit && state.can_transmit() && state.credit_sequence != udp_credit_seen);
 }
 
-Status service_udp_receives(Kernel& kernel)
+Status service_udp_receives(Kernel& kernel, bool review)
 {
     const net::ServiceScope net;
-    // Live owners still need descriptor and cancellation checks.
+    // A failed enlistment needs a rescan only when readiness could have changed.
+    if (!review
+        && !(udp_receive_rescan && (kernel.native_udp().changes_pending() || udp_executor_wake_owed(kernel, true))))
+    {
+        return notify_udp_receives(kernel);
+    }
     if (native_receivers)
     {
         if (auto status = scan_native_udp_receives(kernel); !status)
@@ -1800,18 +1806,20 @@ Status notify_udp_receives(Kernel& kernel)
         {
             return false;
         }
+        auto* thread = kernel.scheduler().find_thread(ticket.owner, ticket.thread);
+        if (!thread)
+        {
+            return true;
+        }
         if (native_receivers)
         {
-            for (const auto& entry : native_udp_receive_waits)
+            const auto object = thread_wait_object(native_udp_receive_waits, *thread);
+            if (object.pool)
             {
-                if (!entry.pid)
-                {
-                    continue;
-                }
-                auto resolved = native_udp_receive_objects.resolve(entry.object);
+                auto resolved = native_udp_receive_objects.resolve(object);
                 if (!resolved || resolved.value()->ticket != ticket)
                 {
-                    continue;
+                    return true;
                 }
                 const auto& wait = *resolved.value();
                 if (wait.phase != NativeUdpOwnerPhase::published)
@@ -1829,16 +1837,13 @@ Status notify_udp_receives(Kernel& kernel)
         }
         if (linux_receivers)
         {
-            for (const auto& entry : linux_udp_receive_waits)
+            const auto object = thread_wait_object(linux_udp_receive_waits, *thread);
+            if (object.pool)
             {
-                if (!entry.pid || !entry.object.pool)
-                {
-                    continue;
-                }
-                auto resolved = linux_udp_receive_objects.resolve(entry.object);
+                auto resolved = linux_udp_receive_objects.resolve(object);
                 if (!resolved || resolved.value()->ticket != ticket)
                 {
-                    continue;
+                    return true;
                 }
                 const auto& wait = *resolved.value();
                 if (wait.phase != LinuxUdpReceivePhase::published)
@@ -1865,7 +1870,10 @@ Status notify_udp_receives(Kernel& kernel)
         {
             if (!all)
             {
-                udp_receive_queue(handle).notify(scheduler, evaluate);
+                if (native_receivers || linux_receivers)
+                {
+                    udp_receive_queue(handle).notify(scheduler, evaluate);
+                }
                 scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(handle), source);
             }
         }
@@ -2107,15 +2115,15 @@ i64 native_udp_call(
                 address.value().address[3]
             };
         }
-        std::array<std::byte, net::NativeUdpService::datagram_capacity> payload{};
+        net::NativeUdpService::Transfer::Buffer fallback;
+        net::NativeUdpService::Transfer transfer{kernel.native_udp(), fallback};
+        const auto payload = transfer.send_buffer();
         if (!uaccess::copy_from_user(space, payload.data(), a[1], static_cast<usize>(a[2])))
         {
             return -14;
         }
-        std::array<std::byte, net::NativeUdpService::frame_capacity> frame{};
-        auto length =
-            kernel.native_udp()
-                .build_datagram(handle.value(), destination, port, {payload.data(), static_cast<usize>(a[2])}, frame);
+        std::array<std::byte, net::NativeUdpService::frame_capacity> frame;
+        auto length = transfer.send(handle.value(), destination, port, static_cast<usize>(a[2]), frame);
         if (!length)
         {
             return error(length.status());

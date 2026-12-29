@@ -63,30 +63,20 @@ public:
         {
             return lost();
         }
-        constexpr u64 mask = abi::linux_user::Codec<Selected>::word_mask;
-        namespace hw = arch::execution;
-        if (address > mask || bytes > mask || address > hw::user_end || bytes > hw::user_end - address
-            || (bytes && address < hw::user_begin))
-        {
-            return Status::fault("Linux UDP interval exceeds the supported user range");
-        }
-        return {};
+        return check_range(address, bytes);
     }
 
     [[nodiscard]] Status read(uptr address, std::span<std::byte> output)
     {
-        if (auto status = range(address, output.size(), false); !status)
-        {
-            return status;
-        }
-        if (output.empty())
-        {
-            return {};
-        }
         auto space = capture_.address_space();
         if (!space)
         {
             return lost();
+        }
+        const auto range_status = check_range(address, output.size());
+        if (!range_status || output.empty())
+        {
+            return range_status;
         }
         const auto status = uaccess::copy_from_user(space.value(), output.data(), address, output.size());
         if (!live())
@@ -98,18 +88,15 @@ public:
 
     [[nodiscard]] Status write(uptr address, std::span<const std::byte> input)
     {
-        if (auto status = range(address, input.size(), true); !status)
-        {
-            return status;
-        }
-        if (input.empty())
-        {
-            return {};
-        }
         auto space = capture_.address_space();
         if (!space)
         {
             return lost();
+        }
+        const auto range_status = check_range(address, input.size());
+        if (!range_status || input.empty())
+        {
+            return range_status;
         }
         const auto status = uaccess::copy_to_user(space.value(), address, input.data(), input.size());
         if (!live())
@@ -120,6 +107,18 @@ public:
     }
 
 private:
+    static Status check_range(uptr address, usize bytes)
+    {
+        constexpr u64 mask = abi::linux_user::Codec<Selected>::word_mask;
+        namespace hw = arch::execution;
+        if (address > mask || bytes > mask || address > hw::user_end || bytes > hw::user_end - address
+            || (bytes && address < hw::user_begin))
+        {
+            return Status::fault("Linux UDP interval exceeds the supported user range");
+        }
+        return {};
+    }
+
     explicit LinuxUdpImmediateAccess(Capture&& capture)
         : capture_(std::move(capture))
     {

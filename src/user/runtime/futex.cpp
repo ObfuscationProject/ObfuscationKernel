@@ -1224,17 +1224,17 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     {
         return -14;
     }
-    auto key = resolve_futex_key(*process, request.address, request.domain);
-    if (!key)
-    {
-        return error(key.status());
-    }
     if (request.operation == FutexOperation::wake)
     {
         // The Linux legacy WAKE loop increments before comparing a signed
         // count. Zero and negative counts therefore wake one matching waiter.
         const u32 limit = static_cast<i32>(request.value) <= 0 ? 1 : request.value;
         return wake_futex(kernel, pid, request.address, request.domain, limit);
+    }
+    auto key = resolve_futex_key(*process, request.address, request.domain);
+    if (!key)
+    {
+        return error(key.status());
     }
     // Everything fallible that needs no bucket comes first: the index slot
     // (the caller's own lease's, which no other CPU writes), the frame pin
@@ -1264,6 +1264,24 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
                 slot = &entry;
             }
         }
+    }
+    const auto& space = process->resources().native_space;
+    // Only a mismatch can finish here. A match must be retested under the bucket.
+    bool mismatch{};
+    if (uaccess::with_user_word(
+            space,
+            request.address,
+            uaccess::WordAccess::read,
+            [&](u32& word)
+            {
+                mismatch =
+                    futex_word_order(FutexWordAccess<futex_word_hardware_atomic>::load(&word), request.big_endian)
+                    != request.value;
+            }
+        ) == uaccess::WordResult::done
+        && mismatch)
+    {
+        return -11;
     }
     if (!slot)
     {
@@ -1333,7 +1351,6 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     wait.pin_owned = pinned;
     wait.timeout = deadline;
     wait.expected = request.value;
-    const auto& space = process->resources().native_space;
     if (request.domain == FutexKeyDomain::private_address_space
         && !uaccess::user_range(space, request.address, sizeof(u32)))
     {

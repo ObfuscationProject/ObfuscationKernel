@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/core/byte_ring.hpp"
 #include "ok/core/types.hpp"
 #include "ok/sched/terminal.hpp"
 #include "ok/tty/termios.hpp"
@@ -128,19 +129,9 @@ private:
         std::array<std::byte, QueueCapacity> bytes{};
         std::size_t head{}, size{};
 
-        // Volatile stores also clear bytes after a final read/retirement.
-        static void erase(std::byte& byte)
-        {
-            auto* target = reinterpret_cast<volatile unsigned char*>(&byte);
-            *target = 0;
-        }
-
         void clear()
         {
-            for (auto& byte : bytes)
-            {
-                erase(byte);
-            }
+            bulk::fill(bytes.data(), 0, bytes.size());
             head = size = 0;
         }
 
@@ -155,15 +146,7 @@ private:
                 return 0;
             }
             const auto count = output.size() < limit - offset ? output.size() : limit - offset;
-            auto cursor = (head + offset) % QueueCapacity;
-            for (std::size_t index = 0; index < count; ++index)
-            {
-                output[index] = bytes[cursor];
-                if (++cursor == QueueCapacity)
-                {
-                    cursor = 0;
-                }
-            }
+            bulk::ring_read(bytes, (head + offset) % QueueCapacity, output.data(), count);
             return count;
         }
 
@@ -173,14 +156,8 @@ private:
             {
                 count = size;
             }
-            for (std::size_t index = 0; index < count; ++index)
-            {
-                erase(bytes[head]);
-                if (++head == QueueCapacity)
-                {
-                    head = 0;
-                }
-            }
+            bulk::ring_zero(bytes, head, count);
+            head = (head + count) % QueueCapacity;
             size -= count;
             if (!size)
             {
@@ -192,15 +169,7 @@ private:
         {
             const auto available = QueueCapacity - size;
             const auto count = input.size() < available ? input.size() : available;
-            auto tail = head >= QueueCapacity - size ? head - (QueueCapacity - size) : head + size;
-            for (std::size_t index = 0; index < count; ++index)
-            {
-                bytes[tail] = input[index];
-                if (++tail == QueueCapacity)
-                {
-                    tail = 0;
-                }
-            }
+            bulk::ring_write(bytes, (head + size) % QueueCapacity, input.data(), count);
             size += count;
             return count;
         }
@@ -853,7 +822,14 @@ public:
         {
             return Status::would_block("raw PTY queue is empty or full");
         }
-        std::array<std::byte, 256> chunk{};
+        if (!(terminal.termios.oflag & tty::oflag::opost))
+        {
+            const auto count = pair->master_input.write(input);
+            terminal.ldisc.raw_output();
+            advance_revision(*pair);
+            return Transfer{count, observe(handle.slot, *pair, true, wake_master_read)};
+        }
+        std::array<std::byte, 256> chunk;
         std::size_t consumed = 0;
         while (consumed < input.size() && pair->master_input.size < QueueCapacity)
         {

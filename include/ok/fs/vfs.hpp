@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/bytes.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/path.hpp"
 #include "ok/core/types.hpp"
@@ -322,10 +323,7 @@ class Node
             {
                 return Status::io_error("provider exceeded output capacity");
             }
-            for (usize i = 0; i < bytes.size; ++i)
-            {
-                out[i] = bytes.data[i];
-            }
+            bulk::copy(out.data(), bytes.data.data(), bytes.size);
             return bytes.size;
         }
         return Status::no_memory("provider read pool exhausted");
@@ -336,6 +334,23 @@ public:
     [[nodiscard]] virtual std::string_view name() const = 0;
     [[nodiscard]] virtual Metadata metadata() const = 0;
     virtual Result<FileBuffer> read(usize offset, usize count) const = 0;
+
+    // One provider chunk into private kernel storage. Discard it on failure.
+    virtual Result<usize> read_chunk(usize offset, std::span<std::byte> out) const
+    {
+        auto data = read(offset, out.size());
+        if (!data)
+        {
+            return data.status();
+        }
+        const auto count = data.value().size < out.size() ? data.value().size : out.size();
+        if (count > data.value().data.size())
+        {
+            return Status::io_error("provider exceeded file buffer capacity");
+        }
+        bulk::copy(out.data(), data.value().data.data(), count);
+        return count;
+    }
 
     virtual Result<usize> read_link(std::span<std::byte> out) const
     {
@@ -954,6 +969,7 @@ public:
 
     [[nodiscard]] Metadata metadata() const override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
     Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;

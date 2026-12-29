@@ -167,7 +167,13 @@ competing collector. Native parents receive no SIGCHLD. See
 `ok/uapi/job_control.h` for the wait flags.
 
 Threads share the process's descriptor table. Separate opens and duplicates
-observe the same level. Each ready poll entry counts once. Closing one leaves
+observe the same level. Each ready poll entry counts once. The first poll
+or epoll probe holds descriptor references in local storage. A ready result
+or immediate timeout publishes no wait, consumes no ticket generation and
+needs no poll object. Wide and nested probes may need scratch pages.
+A blocking call moves the probe into an owned object before linking and
+rechecking. Select masks and TCP transfer storage are initialized only for
+calls that use them. Closing one descriptor leaves
 the others intact. An armed poll pins its original descriptions across close
 and fd reuse. Polling an epoll descriptor also takes the kernel lock before
 probing its registrations, which can include a child event source.
@@ -300,10 +306,10 @@ in the caller's timespec layout. The [scheduler](scheduler.md) measures
 CPU residency and tracks user entry separately. Total process CPU time
 includes live residency. For getrusage and times, each thread contributes
 only through the start of any pending entry. Under the task lock, a
-returned trap commits the interval as user time and a refusal leaves it
-as system time. Neither figure includes a tentative charge. The measured
-interval includes the backend's entry and return work, with task-lock
-waits outside it. Parked time is excluded.
+returned trap commits the backend interval as user time. A refused entry
+charges the thread only through the last successful immediate trap, if any.
+The rest counts as system time. The interval includes entry and immediate
+return work. Ordinary dispatch and task-lock waits stay outside it. Parked time is excluded.
 A process clock includes the last slice of an exiting thread until the
 scheduler adds it to the process total. On exec the executing thread keeps
 its own CPU time, including when it takes the leader's identity. The process
