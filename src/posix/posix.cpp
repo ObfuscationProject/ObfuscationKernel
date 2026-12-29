@@ -497,7 +497,24 @@ Result<fs::PathReference> PosixService::resolve_node(
     for (usize attempt = 0;; ++attempt)
     {
         auto resolved = vfs_->resolve(context.value(), path, policy);
-        if (!resolved || !alias || !fs::notify::watches.load(std::memory_order_acquire) || fs::notify::follow(*alias))
+        if (!resolved || !alias || !fs::notify::watches.load(std::memory_order_acquire))
+        {
+            return resolved;
+        }
+        // A move finds the name by the file's identity. "." and ".." end
+        // without one, and nobody may write it once the name is listed.
+        if (!alias->self.filesystem)
+        {
+            const auto metadata = resolved.value().node()->query_metadata();
+            if (!metadata)
+            {
+                alias->reset(); // The call itself decides what this means.
+                return resolved;
+            }
+            alias->self = fs::notify::identify(*resolved.value().node(), metadata.value());
+            alias->directory = metadata.value().type == fs::NodeType::directory;
+        }
+        if (fs::notify::follow(*alias))
         {
             return resolved;
         }

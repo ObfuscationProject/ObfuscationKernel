@@ -364,6 +364,8 @@ Result<Fd> PosixService::openat_limited(
     if (device)
     {
         // The slot could have changed between lookup and the first generation read.
+        // Moves may write the listed name by now: this lookup must not.
+        context.value().alias = nullptr;
         auto again = vfs_->resolve(context.value(), path, policy);
         if (!again)
         {

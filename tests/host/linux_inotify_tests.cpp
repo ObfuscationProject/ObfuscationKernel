@@ -784,7 +784,7 @@ class RaceNode final : public fs::Node
 public:
     RaceNode* owner{};
     std::array<RaceNode*, 2> named{}; // "f" and "g"
-    bool race{};
+    bool race{}, folder{};
     usize lookups{};
 
     std::string_view name() const override
@@ -795,7 +795,7 @@ public:
     fs::Metadata metadata() const override
     {
         fs::Metadata result;
-        result.type = owner ? fs::NodeType::regular : fs::NodeType::directory;
+        result.type = owner && !folder ? fs::NodeType::regular : fs::NodeType::directory;
         result.mode = fs::mode_for(result.type, 0755);
         result.link_count = 1;
         return result;
@@ -816,15 +816,27 @@ public:
         auto* found = child == "f" ? named[0] : child == "g" ? named[1] : nullptr;
         if (std::exchange(race, false))
         {
-            // f moves to g, and a new file takes the name f.
-            std::swap(named[0], named[1]);
-            n::Change move{n::moved_from, n::identify(*this, metadata()), "f"};
-            move.source = n::identify(*named[1], named[1]->metadata());
-            move.destination = move.parent;
-            move.replacement = "g";
-            move.commit();
+            move();
         }
         return found;
+    }
+
+    // f moves to g, and another file takes the name f.
+    void move()
+    {
+        std::swap(named[0], named[1]);
+        n::Change change{n::moved_from, n::identify(*this, metadata()), "f"};
+        change.source = n::identify(*named[1], named[1]->metadata());
+        change.destination = change.parent;
+        change.replacement = "g";
+        change.commit();
+    }
+
+    Result<PathString> directory_path(const Node&) const override
+    {
+        PathString path;
+        assert(path.assign(owner->named[0] == this ? "/f" : "/g"));
+        return path;
     }
 
     Result<fs::FileBuffer> read(usize, usize) const override
@@ -844,6 +856,10 @@ public:
 
     Status chmod(u32) override
     {
+        if (folder && std::exchange(race, false))
+        {
+            owner->move();
+        }
         return {};
     }
 
@@ -881,6 +897,13 @@ void raced(const lu::ProfileData& profile)
     assert(files.chmod("/race/f", 0700) && root.lookups == 2);
     moved();
     s.expect(dir, n::attrib, "f");
+    // "." has no last name, yet a move during the call finds it as well.
+    root.named = {&first, &second};
+    first.folder = second.folder = first.race = true;
+    assert(files.chdir("/race/f") && files.chmod(".", 0700) && !first.race);
+    moved();
+    s.expect(dir, n::attrib | n::isdir, "g");
+    assert(files.chdir("/"));
     assert(n::Batch{}.remove(s.h, dir));
     s.expect(dir, n::ignored);
 }
