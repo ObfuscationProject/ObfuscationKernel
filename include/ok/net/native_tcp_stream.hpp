@@ -36,7 +36,7 @@ enum class TcpSocketState : u8
 // listener's options, as `sk_clone` copies them.
 struct TcpSocketOptions
 {
-    bool reuse_address{}, keep_alive{}, no_delay{};
+    bool reuse_address{}, keep_alive{}, no_delay{}, reuse_port{};
     u64 send_timeout_us{}, receive_timeout_us{};
     friend constexpr bool operator==(const TcpSocketOptions&, const TcpSocketOptions&) = default;
 };
@@ -264,7 +264,7 @@ public:
         {
             return Status::invalid_argument("TCP bind requires a specified unicast endpoint");
         }
-        auto reserved = table_.local_reserved(local);
+        auto reserved = table_.reserved_for_bind(local, entry->uid, entry->options.reuse_port && !automatic);
         if (!reserved)
         {
             return reserved.status();
@@ -275,7 +275,11 @@ public:
         }
         for (const auto& other : streams_)
         {
-            if ((other.used || other.closing) && other.local.overlaps(local))
+            if ((other.used || other.closing) && other.local.overlaps(local)
+                && !(
+                    entry->options.reuse_port && !automatic && other.options.reuse_port && !other.automatic
+                    && other.uid == entry->uid
+                ))
             {
                 return Status::already_exists("TCP local endpoint is reserved by a stream owner");
             }
@@ -296,7 +300,7 @@ public:
         {
             return Status::invalid_argument("TCP stream has already started");
         }
-        auto endpoint = table_.listen(entry->local, backlog, entry->uid);
+        auto endpoint = table_.listen(entry->local, backlog, entry->uid, entry->options.reuse_port);
         if (!endpoint)
         {
             return endpoint.status();
@@ -391,6 +395,10 @@ public:
         if (!entry)
         {
             return stale();
+        }
+        if ((entry->local.port || entry->endpoint) && entry->options.reuse_port != options.reuse_port)
+        {
+            return Status::invalid_argument("TCP reuse group is fixed at bind");
         }
         entry->options = options;
         return {};

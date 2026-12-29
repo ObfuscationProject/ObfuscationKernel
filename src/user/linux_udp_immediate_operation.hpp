@@ -109,6 +109,15 @@ template <abi::linux_user::Profile Selected>
 {
     const auto operation = linux_udp_immediate_operation_for_frame<Selected>(frame);
     const auto raw = abi::linux_user::NativeBridge<Selected>::decode_call(frame, 1);
+    using Op = LinuxUdpImmediateOperation;
+    if (raw
+        && ((operation == Op::socket && raw.value().arguments[0] == 16)
+            || ((operation == Op::sendto || operation == Op::recvfrom)
+                && scheduler.socket_provider(process.resources(), static_cast<i32>(raw.value().arguments[0]))
+                       == sched::SchedulerState::SocketProvider::route)))
+    {
+        return Op::none;
+    }
     if (operation != LinuxUdpImmediateOperation::none || !raw)
     {
         return operation;

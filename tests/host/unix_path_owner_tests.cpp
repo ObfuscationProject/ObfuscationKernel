@@ -578,7 +578,7 @@ void system_slots_survive_an_ordinary_user()
                             ++claimed;
                             continue;
                         }
-                        if (status.code() == StatusCode::system_file_limit)
+                        if (status.code() == StatusCode::system_file_limit || claimed == sched::descriptions_per_uid)
                         {
                             return claimed;
                         }
@@ -685,10 +685,10 @@ void system_slots_survive_an_ordinary_user()
                         return f.scheduler.install_reserved_descriptor(holder, reserved.value(), made.value(), false);
                     }
                 )
-                == sched::max_open_descriptions - sched::system_open_descriptions - 4
+                == sched::descriptions_per_uid
             );
-            CHECK(f.scheduler.create_pipe(client).status().code() == StatusCode::system_file_limit);
-            CHECK(f.scheduler.create_unix_socketpair(client).status().code() == StatusCode::system_file_limit);
+            CHECK(f.scheduler.create_pipe(client).status().code() == StatusCode::process_file_limit);
+            CHECK(f.scheduler.create_unix_socketpair(client).status().code() == StatusCode::process_file_limit);
             exchange(sched::system_open_descriptions / 2);
             drain();
             CHECK(f.posix.activate(0));

@@ -436,7 +436,9 @@ private:
              .flags = request.flags,
              .message = request.message,
              .vectors = request.vectors,
-             .vector_count = request.vector_count}
+             .vector_count = request.vector_count,
+             .control = request.control,
+             .control_length = request.control_length}
         );
         if (!access.live())
         {

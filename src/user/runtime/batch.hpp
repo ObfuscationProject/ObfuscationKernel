@@ -1,0 +1,376 @@
+#pragma once
+#include "ok/abi/linux_mmsg.hpp"
+#include "private.hpp"
+
+namespace ok::user::native
+{
+inline namespace runtime_detail
+{
+// The locked dispatch owns the current image until it returns or parks.
+struct BatchAccess
+{
+    const hw::AddressSpace& space;
+    bool active{true};
+
+    bool live() const
+    {
+        return active;
+    }
+
+    void reset()
+    {
+        active = false;
+    }
+
+    Status read(u64 address, std::span<std::byte> bytes)
+    {
+        return uaccess::copy_from_user(space, bytes.data(), address, bytes.size());
+    }
+
+    Status write(u64 address, std::span<const std::byte> bytes)
+    {
+        return uaccess::copy_to_user(space, address, bytes.data(), bytes.size());
+    }
+
+    Status range(uptr address, usize size, bool output)
+    {
+        return uaccess::user_range(space, address, size, output) ? Status{} : Status::fault();
+    }
+};
+
+template <lu::Profile P>
+i64 tcp_batch_message(
+    Kernel& kernel,
+    net::TcpStreamHandle stream,
+    BatchAccess& access,
+    const lu::UdpRequest& request,
+    bool receive
+)
+{
+    using Message = lu::UnixMessageCodec<P>;
+    if ((!receive && (request.address || request.control_length)) || (request.flags & ~(receive ? 0x42u : 0x4040u)))
+    {
+        return -95;
+    }
+    auto& service = kernel.native_tcp();
+    const auto snapshot = service.snapshot(stream);
+    if (!snapshot || !snapshot.value().endpoint || snapshot.value().endpoint->kind != net::tcp::HandleKind::connection)
+    {
+        return receive ? -107 : -32;
+    }
+    const auto pump = [&]()
+    {
+        auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer)
+        { return kernel.native_tcp_iss(local, peer); };
+        return service.endpoints().loopback(service.now(), iss);
+    };
+    if (!pump())
+    {
+        return -5;
+    }
+    std::array<std::byte, 1024> buffer{};
+    auto copy = [&](u64 at, std::span<u8> bytes) { return access.read(at, std::as_writable_bytes(bytes)); };
+    usize total{};
+    for (usize i = 0; i < request.vector_count; ++i)
+    {
+        auto vector = lu::UdpCallDecoder<P>::message_vector(request.vectors, i, copy);
+        if (!vector)
+        {
+            return total ? static_cast<i64>(total) : -14;
+        }
+        auto address = vector.value().address;
+        auto left = vector.value().length;
+        while (left)
+        {
+            const usize count = left < buffer.size() ? left : buffer.size();
+            auto piece = std::span{buffer}.first(count);
+            if (!receive && !access.read(address, piece))
+            {
+                return total ? static_cast<i64>(total) : -14;
+            }
+            auto moved =
+                receive ? service.peek(stream, piece, (request.flags & 2) ? total : 0) : service.write(stream, piece);
+            if (!moved)
+            {
+                if (!total)
+                {
+                    return -syscall::ErrnoMapper::errno_for(moved.status());
+                }
+                break;
+            }
+            const auto n = moved.value();
+            if (receive && n)
+            {
+                if (!access.write(address, piece.first(n)))
+                {
+                    return total ? static_cast<i64>(total) : -14;
+                }
+                if (!(request.flags & 2) && !service.read(stream, piece.first(n)))
+                {
+                    return -5;
+                }
+            }
+            total += n;
+            if (n && snapshot.value().local.address.loopback() && !(receive && (request.flags & 2)) && !pump())
+            {
+                return static_cast<i64>(total);
+            }
+            left -= n;
+            address += n;
+            if (n < count)
+            {
+                break;
+            }
+        }
+        if (left)
+        {
+            break;
+        }
+    }
+    if (receive)
+    {
+        std::array<std::byte, Message::word_bytes> zeros{};
+        if (!access.write(request.message + Message::control_length_offset, zeros)
+            || !access.write(request.message + Message::name_length_offset, std::span{zeros}.first(4))
+            || !access.write(request.message + Message::flags_offset, std::span{zeros}.first(4)))
+        {
+            return -14;
+        }
+    }
+    return static_cast<i64>(total);
+}
+
+template <lu::Profile P>
+i64 batch_messages(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    linux_udp::OperationScratch& scratch,
+    bool& complete
+)
+{
+    using Codec = lu::Codec<P>;
+    using Bridge = lu::NativeBridge<P>;
+    using Message = lu::UnixMessageCodec<P>;
+    constexpr auto calls = lu::batch_numbers<P>;
+    const auto& frame = thread.native_frame;
+    const auto number = Bridge::snapshot(frame).integer[Codec::profile.number_register];
+    const bool receive = number != calls.send;
+    auto& space = process.resources().native_space;
+    const auto copy = [&](u64 at, std::span<u8> bytes)
+    { return uaccess::copy_from_user(space, bytes.data(), at, bytes.size()); };
+    const auto args = Bridge::decode_call_copying_stack(frame, receive ? 5 : 4, copy);
+    if (!args)
+    {
+        return -14;
+    }
+    const auto& a = args.value().arguments;
+    const auto fd = static_cast<i32>(a[0]);
+    const auto flags = static_cast<u32>(a[3]);
+    auto& scheduler = kernel.scheduler();
+    u64 installation{};
+    const auto pin = scheduler.pin_descriptor(process.resources(), fd, true, {}, &installation);
+    if (!pin || (thread.batch_installation && thread.batch_installation != installation))
+    {
+        return -9;
+    }
+    const bool local = pin->unix_endpoint || pin->unix_write_pipe != sched::invalid_description;
+    if (!local && !pin->native_udp_handle && !pin->native_tcp_handle)
+    {
+        return -88;
+    }
+    const bool timed = receive && a[4];
+    const auto format = number == calls.time64 ? lu::TimeFormat::kernel_timespec : lu::TimeFormat::legacy_timespec;
+    std::array<u8, 16> timeout{};
+    auto record = std::span{timeout}.first(Codec::timespec_size(format));
+    constexpr u64 second = 1'000'000'000;
+    u64 deadline = thread.batch_deadline;
+    if (timed && !thread.batch_installation)
+    {
+        if (!copy(a[4], record))
+        {
+            return -14;
+        }
+        auto duration = Codec::decode_timespec(record, format);
+        if (!duration || duration.value().seconds < 0)
+        {
+            return -22;
+        }
+        const auto now = arch::monotonic_nanoseconds();
+        if (!now)
+        {
+            return -5;
+        }
+        const u64 seconds = duration.value().seconds, nanos = duration.value().nanoseconds;
+        deadline = now.value() > ~u64{0} - nanos || seconds > (~u64{0} - nanos - now.value()) / second
+                       ? ~u64{0}
+                       : now.value() + seconds * second + nanos;
+    }
+    const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pin);
+    bool short_write = false;
+    const auto one = [&](u64 header, u32 options) -> i64
+    {
+        if (local)
+        {
+            return unix_message<P>(
+                kernel.posix(),
+                receive,
+                fd,
+                header,
+                options,
+                copy,
+                [&](u64 address, std::span<const u8> bytes)
+                { return uaccess::copy_to_user(space, address, bytes.data(), bytes.size()); },
+                [&](u64 address, usize size) { return uaccess::user_range(space, address, size, true); },
+                [&] { return scheduler.unix_name(pin.id(), true); }
+            );
+        }
+        const net::ServiceScope gate{net::ServiceScope::Access::update};
+        auto raw = Bridge::snapshot(frame);
+        raw.integer[Codec::profile.argument_registers[1]] = header;
+        raw.integer[Codec::profile.argument_registers[2]] = options;
+        auto decode = [&] { return lu::UdpCallDecoder<P>::decode_message(raw, receive, copy); };
+        BatchAccess access{space};
+        if (pin->native_tcp_handle)
+        {
+            const auto request = decode();
+            if (!request)
+            {
+                return -syscall::ErrnoMapper::errno_for(request.status());
+            }
+            const auto moved = tcp_batch_message<P>(kernel, pin->native_tcp_handle, access, request.value(), receive);
+            if (!kernel.native_tcp_waits().notify_changed() && moved <= 0)
+            {
+                return -5;
+            }
+            short_write = !receive && moved >= 0 && static_cast<u64>(moved) < request.value().count;
+            return moved;
+        }
+        i64 result{};
+        auto publish = [&](i64 value)
+        {
+            result = value;
+            return Status{};
+        };
+        Status release{};
+        const auto status = scratch.run<P>(kernel, process, access, decode, publish, release);
+        if (!status || !release)
+        {
+            return status.code() == StatusCode::message_size ? -90 : -5;
+        }
+        // The immediate UDP adapter has already translated the profile's errno.
+        if constexpr (P == lu::Profile::mips || P == lu::Profile::mips64)
+        {
+            for (u32 i = 0; i < static_cast<u32>(lu::UdpErrno::count); ++i)
+            {
+                const auto error = static_cast<lu::UdpErrno>(i);
+                if (result == -static_cast<i64>(*lu::UdpConstants<P>::errno_number(error)))
+                {
+                    return -static_cast<i64>(*lu::UdpConstants<lu::Profile::x86_64>::errno_number(error));
+                }
+            }
+            if (result == -static_cast<i64>(lu::tcp_errno_econnrefused[static_cast<usize>(P)]))
+            {
+                return -111;
+            }
+        }
+        return result;
+    };
+
+    constexpr usize stride = Message::header_bytes + Message::word_bytes;
+    const u32 count = static_cast<u32>(a[2]);
+    u32 done{};
+    while (done < count && done < 1024)
+    {
+        const u64 offset = done * stride;
+        if (!Message::range(a[1], offset + stride))
+        {
+            return done ? static_cast<i64>(done) : -14;
+        }
+        const u64 header = a[1] + offset;
+        // The batch owns the wait and timeout. Each receive is an immediate
+        // attempt, including the first on a blocking description.
+        const u32 options = receive ? (flags & ~0x10000u) | Message::dontwait : flags;
+        const i64 moved = one(header, options);
+        if (moved < 0)
+        {
+            if (moved == -32 && !(flags & Message::nosignal))
+            {
+                queue_pipe_sigpipe(kernel, process, thread.tid);
+            }
+            if (done)
+            {
+                break;
+            }
+            if (moved != -11 || (flags & Message::dontwait) || (pin->flags & posix::o_NONBLOCK))
+            {
+                return moved;
+            }
+            const auto now = arch::monotonic_nanoseconds();
+            if (!now)
+            {
+                return -5;
+            }
+            if (timed && now.value() >= deadline)
+            {
+                break;
+            }
+            // Recheck under the service gate on the next tick. No pin crosses a park.
+            const auto key = 0x4d00000000000000ULL | thread.tid;
+            auto ticket = scheduler.register_current_wait(sched::ThreadWaitReason::device_read, key);
+            if (!ticket)
+            {
+                return -11;
+            }
+            auto retry = now.value() + 1'000'000;
+            if (timed && deadline < retry)
+            {
+                retry = deadline;
+            }
+            const sched::AddressSpaceGate::Hold hold(process.resources().mm);
+            const auto identity = syscall_origins.identity(process, thread);
+            if (!syscall_origins.bind_module_call(identity, frame, {ticket.value(), fd, key})
+                || !scheduler.arm_wait_deadline(ticket.value(), retry, sched::DeadlineAction::retry))
+            {
+                scheduler.cancel_current_wait(ticket.value());
+                return -11;
+            }
+            thread.batch_installation = installation;
+            thread.batch_deadline = deadline;
+            complete = false;
+            return -11;
+        }
+        std::array<u8, 4> length{};
+        Message::store(length, moved);
+        if (!uaccess::copy_to_user(space, header + Message::header_bytes, length.data(), 4))
+        {
+            if (!done)
+            {
+                return -14;
+            }
+            break;
+        }
+        ++done;
+        if (pin->native_tcp_handle && ((!moved && receive) || short_write))
+        {
+            break;
+        }
+    }
+    if (timed)
+    {
+        const auto now = arch::monotonic_nanoseconds();
+        if (!now)
+        {
+            return -5;
+        }
+        const u64 left = deadline > now.value() ? deadline - now.value() : 0;
+        if (!Codec::encode_timespec(record, format, {static_cast<i64>(left / second), static_cast<i64>(left % second)})
+            || !uaccess::copy_to_user(space, a[4], record.data(), record.size()))
+        {
+            return -14;
+        }
+    }
+    return done;
+}
+} // namespace runtime_detail
+} // namespace ok::user::native

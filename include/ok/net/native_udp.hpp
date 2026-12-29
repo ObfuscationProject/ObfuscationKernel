@@ -77,10 +77,10 @@ struct NativeUdpPeerSnapshot
 // Per-socket options (Linux SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE and
 // SO_BINDTODEVICE to the one interface). The runtime applies the receive timeout.
 // Sending or connecting to a broadcast address needs `broadcast`. Overlapping
-// bindings remain exclusive, so `reuse_address` is remembered and reported only.
+// bindings require reuse_port on every member and the same socket owner.
 struct NativeUdpOptions
 {
-    bool broadcast{}, reuse_address{}, keep_alive{}, bound_device{};
+    bool broadcast{}, reuse_address{}, keep_alive{}, bound_device{}, reuse_port{}, packet_info{};
     u64 receive_timeout_us{};
     [[nodiscard]] bool operator==(const NativeUdpOptions&) const = default;
 };
@@ -99,6 +99,7 @@ struct NativeUdpDatagram
     IpAddress source{};
     u16 source_port{};
     wire::Bytes payload{};
+    IpAddress destination{};
 };
 
 class NativeUdpService final
@@ -176,7 +177,8 @@ public:
         IpAddress destination,
         u16 port,
         wire::Bytes payload,
-        std::span<std::byte> frame
+        std::span<std::byte> frame,
+        IpAddress requested_source = {}
     );
     Result<NativeUdpFrame> ingest(wire::Bytes frame, std::span<std::byte> reply);
     // An ICMP error quoting a datagram local -> peer. As Linux does without
@@ -301,7 +303,7 @@ private:
 
     struct Datagram
     {
-        IpAddress source{};
+        IpAddress source{}, destination{};
         u16 source_port{};
         usize size{};
         std::array<std::byte, datagram_capacity> bytes{};
@@ -319,7 +321,7 @@ private:
         NativeUdpOptions options{};
         usize head{}, count{};
         std::array<u8, burst_capacity> queue{};
-        usize owner{};
+        usize owner{}, next_receiver{};
     };
 
     struct Owner
@@ -330,7 +332,7 @@ private:
 
     [[nodiscard]] Socket* find(u32 handle);
     [[nodiscard]] const Socket* find(u32 handle) const;
-    [[nodiscard]] bool port_used(const IpAddress& address, u16 port) const;
+    [[nodiscard]] bool port_used(const IpAddress& address, u16 port, const Socket* joining = nullptr) const;
     [[nodiscard]] bool local_writable(const IpAddress& address) const;
     Status select_address(Socket& socket, const IpAddress& address);
     [[nodiscard]] Result<IpAddress> local_source(const IpAddress& address, const IpAddress& destination) const;

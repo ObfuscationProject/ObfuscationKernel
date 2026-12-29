@@ -415,10 +415,12 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     CHECK(statx(basic) == 0 && mock::outputs == copies + 1);
     CHECK(mock::path_copies == 1u);
     CHECK(mock::stack_word_copies == (P == lu::Profile::mips ? 1u : 0u));
-    CHECK(get(0, 4) == 0x7ff && get(4, 4) == 1024 && get(20, 4) == 37 && get(24, 4) == 73);
+    CHECK(get(0, 4) == 0x17ff && get(4, 4) == 1024 && get(20, 4) == 37 && get(24, 4) == 73);
     CHECK(get(28, 2) == 0100755 && get(32, 8) == 27 && get(40, 8) == 33 && get(48, 8) == 2);
     CHECK(get(64, 8) == ~u64{0} && get(72, 4) == 999999999 && get(112, 8) == 2208988800ull && get(120, 4) == 1234);
-    for (usize i = 144; i < 256; ++i)
+    const auto mounted = kernel.posix().fstat(opened.value());
+    CHECK(mounted && mounted.value().mount_id && get(144, 8) == mounted.value().mount_id);
+    for (usize i = 152; i < 256; ++i)
     {
         CHECK(get(i, 1) == 0);
     }

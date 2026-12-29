@@ -316,3 +316,44 @@ without one. A full control queue defers new solicitations until
 space returns, while expiry still runs. A link without a bound line
 requests a poll within 10 ms. RX budget exhaustion reposts the device
 immediately.
+
+## Linux interface enumeration and socket options
+
+The musl 1.2.5 paths in `src/network/if_nameindex.c`, `getifaddrs.c`
+and `netlink.c` use a raw NETLINK_ROUTE socket. Each description can
+hold one request. A direct sendto of RTM_GETLINK or RTM_GETADDR with
+REQUEST and DUMP queues the selection and sequence. One recvfrom returns
+the multipart records and NLMSG_DONE in target byte order. There are no
+subscriptions or routing updates. A second outstanding dump gives EBUSY,
+an empty queue EAGAIN. Link records supply names, indices, types, flags
+and link addresses. Address records include prefix, scope, address and
+IPv4 labels and broadcasts where applicable. Ethernet is eth0 at 1 when
+configured. IPv4 loopback is lo at 2. SIOCGIFINDEX and SIOCGIFNAME on
+the Unix datagram socket used by musl also recognize these links.
+
+A Linux IPv6 socket requires IPv6 configured on the interface after the
+activation attempt. Otherwise creation returns EAFNOSUPPORT. IPv4 UDP
+IP_PKTINFO supplies the receiving index, local address and packet
+destination on recvmsg, with MSG_CTRUNC for insufficient control space.
+Sendmsg accepts a single IP_PKTINFO, checks the interface against the
+route and checks a requested source against local addresses.
+
+Set SO_REUSEPORT before binding. Each overlapping owner must opt in and
+have the same effective UID at socket creation. UDP rotates among equally
+specific eligible receivers. TCP selects a listener in turn for new SYNs
+and routes further segments by connection tuple. This is round robin,
+without Linux's flow hashing or BPF selection. TCP_QUICKACK, TCP_KEEPIDLE,
+TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT and SO_LINGER return
+ENOPROTOOPT. No per-socket probe schedule, user timeout, delayed ACK
+override or close-time wait is offered. SO_KEEPALIVE stores a preference.
+
+The Linux sendmmsg and recvmmsg adapters use the target msghdr stride,
+write each completed length and return the completed prefix on a later
+failure. A batch processes at most 1024 messages. UDP shares the immediate
+message path. Unix sockets use their existing message handler. TCP copies
+a stream through bounded chunks. A blocking first operation retries on
+the scheduler clock, checking the descriptor installation after a wait.
+Recvmmsg accepts relative legacy and time64 timeouts where numbered.
+After progress it returns on backpressure, including with MSG_WAITFORONE.
+The adapter does not implement a separate blocking wait to fill the rest
+of a partially received batch. It refuses a MIPS delay slot.

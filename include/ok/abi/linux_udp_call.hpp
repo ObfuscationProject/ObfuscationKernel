@@ -34,6 +34,7 @@ struct UdpRequest
     // `count` is their total and `payload` stays 0. `message` is the header.
     u64 message{}, vectors{};
     u32 vector_count{};
+    u64 control{}, control_length{};
     [[nodiscard]] bool operator==(const UdpRequest&) const = default;
 };
 
@@ -281,6 +282,8 @@ public:
         result.flags = static_cast<u32>(a[2]);
         result.message = a[1];
         result.address = field(0);
+        result.control = field(Message::control_offset);
+        result.control_length = field(Message::control_length_offset);
         // As on Linux: no name has no length, and a name without one is none.
         const i32 name_length = result.address ? signed32(field(Message::name_length_offset, 4)) : 0;
         if (!name_length && !receive)
@@ -289,16 +292,11 @@ public:
         }
         if (receive)
         {
-            // No control data ever arrives, so none has a flag to carry.
             result.flags &= ~Message::cmsg_cloexec;
             result.source_length = a[1] + Message::name_length_offset;
         }
         else
         {
-            if (field(Message::control_length_offset))
-            {
-                return Status::unsupported("Linux UDP messages carry no control data");
-            }
             // Linux cuts a longer name to its sockaddr_storage.
             constexpr auto sockaddr_limit = static_cast<i32>(udp_sockaddr_input_limit);
             result.address_length = name_length > sockaddr_limit ? sockaddr_limit : name_length;

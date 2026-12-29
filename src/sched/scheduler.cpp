@@ -3071,6 +3071,32 @@ Status SchedulerState::inherit_descriptors(ProcessResources& parent, FileDescrip
     }
 }
 
+// Task creation and credential changes are serialized by the kernel lock.
+// A zombie leader counts until wait, a reaped record held by a pin does not.
+bool SchedulerState::exceeds_nproc(const ProcessControlBlock& process, bool creating) const
+{
+    const auto uid = process.credentials().uid;
+    const auto limit = process.resources().limits.tasks.current;
+    if (!uid || limit == ~u64{0})
+    {
+        return false;
+    }
+    usize total = creating ? 1 : 0;
+    for (const auto& member : processes())
+    {
+        if (member.credentials().uid == uid)
+        {
+            const auto live = member.live_count();
+            total += live ? live : 1;
+        }
+    }
+    for (auto index : staged_forks_.indices())
+    {
+        total += slots_[index].block().credentials().uid == uid;
+    }
+    return total > limit;
+}
+
 Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
 {
     smp::check_bkl("SchedulerState::fork_process");
@@ -3097,7 +3123,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     }
     // Fork capacity is a retryable process-resource limit (EAGAIN), not an
     // arithmetic overflow. Check before retaining cwd or descriptor ownership.
-    if (!process_charges_.admits(source->credentials().uid))
+    if (!process_charges_.admits(source->credentials().uid) || exceeds_nproc(*source, true))
     {
         return Status::would_block("real UID process limit reached");
     }
@@ -3174,6 +3200,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child->set_cpu_affinity_mask(source->cpu_affinity_mask());
     task_slot(*child).affinity.store(source->cpu_affinity_mask(), std::memory_order_release);
     auto& child_thread = child->leader();
+    child_thread.no_new_privs = calling_thread->no_new_privs;
     child_thread.priority = calling_thread->priority;
     child_thread.nice = calling_thread->nice;
     // Forking yields no CPU time either (install_thread).
@@ -3295,6 +3322,7 @@ Status SchedulerState::publish_fork(ProcessId parent, ProcessId child, const Pin
         process->leader().state = ProcessState::runnable;
         staged_forks_.set(process->process_slot(), false);
         auto& slot = task_slot(*process);
+        source->block().resources().nproc_exceeded = false;
         publish_slot(slot, child);
         ++created_processes_;
         TaskGuard guard{slot};
@@ -3597,6 +3625,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         auto& current = cpu_slots_[cpu];
         auto& caller = *current.thread;
         // Move the running slice with its owner before freeing the worker.
+        thread.no_new_privs = caller.no_new_privs;
         thread.cpu_ns = caller.cpu_ns;
         thread.user_ns = caller.user_ns;
         thread.user_since_ns = caller.user_since_ns;

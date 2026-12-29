@@ -36,6 +36,7 @@
 #include "ok/user/linux_interface_ioctl.hpp"
 #include "ok/user/linux_record_lock.hpp"
 #include "ok/user/linux_robust.hpp"
+#include "ok/user/linux_route_dump.hpp"
 #include "ok/user/native_child_wait.hpp"
 #include "ok/user/native_futex.hpp"
 #include "ok/user/native_owned_stat_request.hpp"
@@ -731,6 +732,67 @@ i64 dispatch(
     using Sockets = lu::SocketPairCodec<Profile>;
     using Messages = lu::UnixMessageCodec<Profile>;
     using Memfd = lu::MemfdCodec<Profile>;
+    const auto network = lu::tcp_call<Profile>(number);
+    if (network == lu::TcpCall::socket || network == lu::TcpCall::sendto || network == lu::TcpCall::recvfrom)
+    {
+        const bool opening = network == lu::TcpCall::socket;
+        const auto call = Bridge::decode_call(frame, opening ? 3 : 4);
+        if (!call)
+        {
+            return -14;
+        }
+        const auto& args = call.value().arguments;
+        if (opening ? args[0] == 16
+                    : kernel.scheduler().socket_provider(process->resources(), static_cast<i32>(args[0]))
+                          == sched::SchedulerState::SocketProvider::route)
+        {
+            return route_dump<Profile>(kernel, *process, opening, network == lu::TcpCall::sendto, args);
+        }
+    }
+    constexpr u32 close_range_number = Profile == lu::Profile::mips     ? 4436
+                                       : Profile == lu::Profile::mips64 ? 5436
+                                                                        : 436;
+    if (number == close_range_number)
+    {
+        auto call = Bridge::decode_call(frame, 3);
+        if (!call)
+        {
+            return -14;
+        }
+        const auto& args = call.value().arguments;
+        const u32 first = args[0], last = args[1], flags = args[2];
+        if (first > last || (flags & ~6u))
+        {
+            return -22;
+        }
+        if (first >= sched::max_process_fds)
+        {
+            return 0;
+        }
+        const u32 end = last < sched::max_process_fds ? last : sched::max_process_fds - 1;
+        // Only threads of this process can share its table.
+        if ((flags & 2) && process->live_count() > 1)
+        {
+            return -95;
+        }
+        if (flags & 4)
+        {
+            auto& resources = process->resources();
+            const sched::FilesLock::Lock::Guard files(resources.files_lock.lock());
+            for (u32 fd = first; fd <= end; ++fd)
+            {
+                if (auto* slot = resources.files.entry(fd); slot && slot->used)
+                {
+                    static_cast<void>(resources.files.set_close_on_exec(fd, true));
+                }
+            }
+        }
+        else
+        {
+            static_cast<void>(kernel.posix().close_range(first, end));
+        }
+        return 0;
+    }
     const bool memfd_create = number == Memfd::number;
     const bool direct_socketpair = number == Sockets::numbers.direct;
     const bool direct_message = number == Messages::numbers.sendmsg || number == Messages::numbers.recvmsg;
@@ -1650,7 +1712,9 @@ i64 dispatch(
             // memory), which a free ioctl does not hold otherwise (its family
             // is fd), as the link poller and the socket services do.
             const net::ServiceScope net_service{net::ServiceScope::Access::update};
-            if (description && (description->native_udp_handle || description->native_tcp_handle))
+            if (description
+                && (description->native_udp_handle || description->native_tcp_handle || description->unix_endpoint
+                    || description->unix_write_pipe != sched::invalid_description || description->route.socket))
             {
                 return native::linux_interface_ioctl<Profile>(
                     kernel.network_interface(),
@@ -1769,7 +1833,16 @@ i64 dispatch(
     }
     if (memfd_create)
     {
-        auto flags = Memfd::decode_flags(static_cast<u32>(a[1]));
+        const u32 requested = static_cast<u32>(a[1]);
+        if ((requested & 0x18) == 0x18 || (requested & ~(0x1fu | ((requested & 4) ? 0xfc000000u : 0u))))
+        {
+            return -22;
+        }
+        if (requested & 0x1c)
+        {
+            return -95;
+        }
+        auto flags = Memfd::decode_flags(requested);
         if (!flags)
         {
             return -syscall::ErrnoMapper::errno_for(flags.status());
@@ -1777,7 +1850,13 @@ i64 dispatch(
         FixedString<256> name;
         if (auto copied = uaccess::copy_string(space, static_cast<uptr>(a[0]), name); !copied)
         {
-            return copied.code() == StatusCode::overflow ? -36 : -syscall::ErrnoMapper::errno_for(copied);
+            return copied.code() == StatusCode::overflow || copied.code() == StatusCode::name_too_long
+                       ? -22
+                       : -syscall::ErrnoMapper::errno_for(copied);
+        }
+        if (name.view().size() > 249)
+        {
+            return -22;
         }
         auto created = kernel.posix().memfd_create(name.view(), flags.value());
         return created ? static_cast<i64>(created.value()) : -syscall::ErrnoMapper::errno_for(created.status());
@@ -1873,13 +1952,19 @@ i64 dispatch(
         }
         if (credential_call)
         {
-            return linux_credentials::dispatch<Profile>(
+            const auto uid = process->credentials().uid;
+            const auto changed = linux_credentials::dispatch<Profile>(
                 *process,
                 *credential_call,
                 a,
                 [&](u64 address, std::span<const u8> bytes)
                 { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
             );
+            if (!changed && uid != process->credentials().uid)
+            {
+                process->resources().nproc_exceeded = kernel.scheduler().exceeds_nproc(*process, false);
+            }
+            return changed;
         }
         if (const auto groups = linux_credentials::groups<Profile>(
                 *process,
@@ -2946,7 +3031,7 @@ i64 dispatch(
         }
         if (flags & ~no_replace)
         {
-            return -95;
+            return -22;
         }
         hw::Syscall call{static_cast<uptr>(syscall::Number::renameat2), {}};
         for (usize i = 0; i < 4; ++i)
@@ -3127,6 +3212,14 @@ i64 dispatch(
             return -14;
         }
         return clone_thread<Profile>(kernel, pid, frame, arguments.value(), std::forward<PrepareThread>(prepare));
+    }
+    if ((is(Operation::execve) || is(Operation::execveat)) && process->resources().nproc_exceeded)
+    {
+        if (kernel.scheduler().exceeds_nproc(*process, false))
+        {
+            return -11;
+        }
+        process->resources().nproc_exceeded = false;
     }
     if (is(Operation::execve))
     {
@@ -3569,7 +3662,42 @@ i64 dispatch(
         auto* thread = kernel.scheduler().current_thread();
         auto* process = kernel.scheduler().find(pid);
         const auto option = static_cast<u32>(a[0]);
-        if (!process || !thread || thread->owner != pid || (option != set_name && option != get_name))
+        if (!process || !thread || thread->owner != pid)
+        {
+            return -22;
+        }
+        if (option == 38 || option == 39)
+        {
+            const auto args = Bridge::decode_call_copying_stack(
+                frame,
+                5,
+                [&](uptr at, std::span<u8> bytes)
+                { return uaccess::copy_from_user(space, bytes.data(), at, bytes.size()); }
+            );
+            if (!args)
+            {
+                return -14;
+            }
+            const auto& words = args.value().arguments;
+            if (words[1] != (option == 38 ? 1u : 0u) || words[2] || words[3] || words[4])
+            {
+                return -22;
+            }
+            if (option == 39)
+            {
+                return thread->no_new_privs;
+            }
+            thread->no_new_privs = true;
+            return 0;
+        }
+        if (option == 40)
+        {
+            using Message = lu::UnixMessageCodec<Profile>;
+            std::array<u8, Message::word_bytes> bytes{};
+            Message::store(bytes, thread->tls.clear_tid_address);
+            return uaccess::copy_to_user(space, a[1], bytes.data(), bytes.size()) ? 0 : -14;
+        }
+        if (option != set_name && option != get_name)
         {
             return -22;
         }

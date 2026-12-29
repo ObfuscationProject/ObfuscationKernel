@@ -3878,7 +3878,12 @@ Result<Metadata> VirtualFileSystem::stat(std::string_view path)
     return stat_at({}, path, FinalComponent::follow);
 }
 
-Result<Metadata> VirtualFileSystem::stat_at(const ResolveContext& context, std::string_view path, FinalComponent policy)
+Result<Metadata> VirtualFileSystem::stat_at(
+    const ResolveContext& context,
+    std::string_view path,
+    FinalComponent policy,
+    usize* mount_id
+)
 {
     if (policy != FinalComponent::follow && policy != FinalComponent::no_follow)
     {
@@ -3889,13 +3894,14 @@ Result<Metadata> VirtualFileSystem::stat_at(const ResolveContext& context, std::
     {
         return operation.status();
     }
-    return stat_unlocked(context, path, policy);
+    return stat_unlocked(context, path, policy, mount_id);
 }
 
 Result<Metadata> VirtualFileSystem::stat_unlocked(
     const ResolveContext& context,
     std::string_view path,
-    FinalComponent policy
+    FinalComponent policy,
+    usize* mount_id
 )
 {
     auto resolved = resolve_unlocked(context, path, policy);
@@ -3914,6 +3920,10 @@ Result<Metadata> VirtualFileSystem::stat_unlocked(
                 return metadata.status();
             }
             complete_metadata(*node, metadata.value());
+            if (mount_id)
+            {
+                *mount_id = resolved.value().object.mount_id;
+            }
             return metadata;
         }
     );
