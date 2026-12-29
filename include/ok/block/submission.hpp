@@ -1,11 +1,15 @@
 #pragma once
 
+#include "ok/arch/arch.hpp"
+#include "ok/block/contention.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/block_queue.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>
+#include <optional>
 #include <span>
+#include <utility>
 
 namespace ok::driver
 {
@@ -54,8 +58,15 @@ public:
         return {};
     }
 
-    bool poll(driver::BlockQueue& queue)
+    // A waiter that polls another volume's batch is `helping`. It neither
+    // makes way nor polls further volumes.
+    bool poll(driver::BlockQueue& queue, bool helping = false)
     {
+        starved_ = false;
+        if (!issued_ && !helping && !std::exchange(polite_, true))
+        {
+            make_way();
+        }
         const auto depth = queue.limits().depth;
         if (!depth)
         {
@@ -67,9 +78,10 @@ public:
             auto tag = queue.submit(slot.request);
             if (!tag)
             {
-                if (pending_
-                    && (tag.status().code() == StatusCode::busy || tag.status().code() == StatusCode::would_block))
+                if (refused(tag.status()))
                 {
+                    // With nothing in flight here, another volume has the slots.
+                    starved_ = !pending_;
                     break;
                 }
                 slot.status = status_ = tag.status();
@@ -101,17 +113,37 @@ public:
                 status_ = slot.status;
             }
         }
+        if (starved_ && !helping)
+        {
+            poll_holders();
+        }
         return !pending_ && (!status_ || issued_ == count_);
     }
 
     Status drain(driver::BlockQueue& queue)
     {
         const smp::SpinningScope spinning;
+        std::optional<SlotWaiter> waiter;
         while (!poll(queue))
         {
+            if (!starved_)
+            {
+                waiter.reset();
+            }
+            else if (!waiter)
+            {
+                waiter.emplace();
+            }
             smp::serve_while_spinning();
+            arch::ArchOperations::spin_pause();
         }
         return status_;
+    }
+
+    // The last poll was refused with no request of this batch in flight.
+    [[nodiscard]] bool starved() const
+    {
+        return starved_;
     }
 
     Status status() const
@@ -134,6 +166,7 @@ public:
         {
             issued_ = count_ = 0;
             status_ = {};
+            starved_ = polite_ = false;
         }
     }
 
@@ -149,5 +182,6 @@ private:
     std::array<Slot, capacity> slots_{};
     usize count_{}, issued_{}, pending_{};
     Status status_{};
+    bool starved_{}, polite_{};
 };
 } // namespace ok::block

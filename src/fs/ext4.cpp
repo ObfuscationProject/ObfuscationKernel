@@ -43,7 +43,7 @@ Status Ext4Volume::mount(std::span<const std::byte> image)
 
     info_ = candidate.info_;
     image_ = image;
-    device_ = nullptr;
+    device_ = {};
     mounted_ = true;
     return Status::success();
 }
@@ -60,7 +60,8 @@ Status Ext4Volume::mount(driver::BlockDevice& device)
         return Status::invalid_argument("block device is too small for an ext4 superblock");
     }
     Ext4Volume candidate;
-    if (auto status = device.read_blocks(ext4_superblock_offset / driver::block_sector_size, candidate.superblock_);
+    if (auto status = block::PatientDevice(&device)
+                          .read_blocks(ext4_superblock_offset / driver::block_sector_size, candidate.superblock_);
         !status.ok())
     {
         return status;
@@ -153,7 +154,7 @@ Status Ext4Volume::read_block(u64 block, std::span<std::byte> out) const
     {
         return Status::invalid_argument("ext4 block read is out of range");
     }
-    if (device_ != nullptr)
+    if (device_)
     {
         if ((info_.block_size % driver::block_sector_size) != 0)
         {

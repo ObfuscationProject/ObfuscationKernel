@@ -552,6 +552,10 @@ revocation through publication of the new mapped size, including when
 the mount must finish freeing blocks later. Both gates drop before a
 scheduler wait. Poll and resume need only `fs_provider` because the checkpoint
 borrows no VM frames. Never call a provider under `shm_gate`, `mm` or `page_cache`.
+A volume that waits for the block slots of another mount holds its own
+`fs_provider` gate and polls the parked checkpoint of the other one through
+`try_enter_peer`. That entry never waits, so the two gates need no order.
+The registry lock of `ok/block/contention.hpp` is a leaf.
 
 A write fault holds mm and takes `page_cache` only to queue its page.
 Admission and retirement update the alias links and per-process counts
@@ -822,6 +826,7 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_kernel_work.py` | The BKL checks, the mode bits, the free-work evidence and the retry request |
 | `scripts/test_owed_wakes.py` | The owed-wake marks of the exact poll audit: a producer racing an auditor is never counted while its wake is owed, the same race without marks is, and a lost wake always is |
 | `scripts/test_ext4_gate_concurrency.py` | Provider gates, concurrent VFS replacement and permission changes before ext4 commit |
+| `scripts/test_shared_queue.py` | Two provider gates of one rank while one volume waits for the block slots of the other |
 | `scripts/test_ext4_mounted_rename.py` | The mounted ext4 provider: conflicts, access and the name gate at the commit of a rename, creation or removal |
 | `scripts/test_linux_file_io_equivalence.py` | Free and BKL file paths on ten profiles, plus hosted races over offsets, descriptor replacement, append and status flags |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |

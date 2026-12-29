@@ -3,6 +3,7 @@
 // ext4 layout module: ext4 superblock and inode layout, timestamps, block accounting, the
 // checked read-only view and the VFS filesystem.
 
+#include "ok/block/patient_device.hpp"
 #include "ok/block/submission.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/types.hpp"
@@ -57,7 +58,7 @@ private:
 
     bool mounted_{false};
     std::span<const std::byte> image_{};
-    driver::BlockDevice* device_{nullptr};
+    block::PatientDevice device_{};
     Ext4MountInfo info_{};
     std::array<std::byte, 1024> superblock_{};
 };
@@ -747,7 +748,7 @@ private:
         bool submitted{}, retired{};
         Status status{};
 
-        bool poll(Ext4FileSystem& mount);
+        bool poll(Ext4FileSystem& mount, bool helping = false);
     };
 
     struct HomeBitmap
@@ -787,6 +788,7 @@ private:
     Status start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce);
     void bind_checkpoint(SyncTicket& ticket);
     bool poll_submission(u64 serial, u64 request);
+    void poll_for_peer();
     Status advance_checkpoint(SyncTicket* ticket);
     Status resume_checkpoint(u64 serial, SyncTicket* ticket);
     Status finish_checkpoint(SyncTicket* ticket);
@@ -982,7 +984,7 @@ private:
     // A special inode the durable writer accepts: no flags, size, blocks or
     // block map (what Linux and e2fsck expect of a special inode).
     [[nodiscard]] static bool blockless_inode(const Inode& inode);
-    driver::BlockDevice* device_{nullptr};
+    block::PatientDevice device_{};
     u64 write_sequence_{0};
     bool mounted_{false};
     bool writable_{false};
@@ -1143,6 +1145,8 @@ private:
     // CPUs. Opened by its holder with identity_lock_ held, after it drained
     // the detached nodes; a release that finds it held leaves them to it.
     smp::ServingGate<smp::LockRank::fs_provider> gate_{};
+    // Last, so that no other volume polls a mount which is going away.
+    block::SlotHolder holder_{};
 };
 
 // Pure candidate qualification for the existing plain, nonjournalled subset.

@@ -1,4 +1,5 @@
 #pragma once
+#include "ok/block/patient_device.hpp"
 #include "ok/driver/driver.hpp"
 #include "ok/fs/media.hpp"
 
@@ -115,7 +116,7 @@ private:
     Status read(const IsoNode& node, u64 at, std::span<std::byte> out) const;
     void initialize(IsoNode& node, u32 parent, NodeType type);
     smp::ServingGate<smp::LockRank::fs_provider> gate_{};
-    driver::BlockDevice* device_{};
+    block::PatientDevice device_{};
     MediaOptions options_{};
     u64 bytes_{};
     u32 block_size_{}, used_{}, extent_count_{}, link_bytes_{}, skip_{}, budget_{65536};

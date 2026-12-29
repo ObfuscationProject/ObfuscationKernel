@@ -870,6 +870,8 @@ discarded allocation or size change.
 When a batch fails, the description position includes earlier completed
 chunks and any checkpointed prefix within the current chunk. An accepted
 write can still require a later sync for durability.
+Another mounted volume can own the slots of a [shared queue](drivers.md#shared-slots).
+The mount then waits and does not quarantine itself.
 See the [pending SDK layout changes](../qualification/ASTRA_4_BLOCKIO.md).
 The hosted model does not exercise the ObfuscationOS virtio-blk transport.
 
@@ -924,6 +926,11 @@ separate lane does so for every such write in both orders, cuts samples of
 the repair at each of its own operations, and checks that other damage is
 refused without a write.
 These are hosted models.
+
+`python3 scripts/test_shared_queue.py` mounts two volumes over one queue of
+depth 1, 2 and 32 and over a bus without tagged I/O. Pairs of ext4, FAT32 and
+exFAT write and sync on one and on two hosted CPUs, while one of them meets a
+medium error or is removed. The other one must finish and keep its data.
 
 `python3 scripts/test_ext4_fs.py` builds a hosted file-backed block adapter,
 mutates/reopens images at all three block sizes and checks each with `e2fsck -fn`.

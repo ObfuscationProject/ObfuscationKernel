@@ -279,7 +279,7 @@ private:
     bool interrupted_{};
     FatVolume volume_;
     FatMountInfo info_{};
-    driver::BlockDevice* device_{};
+    block::PatientDevice device_{};
     std::array<FatNode, max_nodes> nodes_{};
     std::array<u32, (max_nodes + 31) / 32> orphans_{};
     usize used_{1};

@@ -113,6 +113,19 @@ public:
         return true;
     }
 
+    // For a CPU that may hold another gate of this rank. It never waits, so
+    // the two need no order. The caller leaves this one first.
+    [[nodiscard]] bool try_enter_peer() noexcept
+    {
+        const auto cpu = current_cpu();
+        if (owner_.load(std::memory_order_relaxed) == detail::gate_owner(cpu) || !take(cpu))
+        {
+            return false;
+        }
+        lock_debug_hold(this, Rank);
+        return true;
+    }
+
     void leave() noexcept
     {
         const auto cpu = current_cpu();

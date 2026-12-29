@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/block/patient_device.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/driver.hpp"
@@ -57,7 +58,7 @@ private:
 
     bool mounted_{false};
     std::span<const std::byte> image_{};
-    driver::BlockDevice* device_{nullptr};
+    block::PatientDevice device_{};
     FatMountInfo info_{};
     u32 blocks_per_sector_{};
 };
