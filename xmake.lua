@@ -579,8 +579,16 @@ target("kernel-sdk")
         for _, flag in ipairs(spec.freestanding_ldflags or {}) do
             table.insert(argv, "--ldflag=" .. flag)
         end
-        for _, define in ipairs(image:get("defines") or {}) do
+        local exported = {}
+        for _, define in ipairs(table.wrap(image:get("defines"))) do
+            exported[define] = true
             table.insert(argv, "--define=" .. define)
+        end
+        -- A macro only the library sees gives a header two meanings. These two
+        -- select sources and are in no exported header.
+        local private = {OK_DISABLE_RESCUE_APPS = true, OK_RAM_DIRECTORY_INDEX = true}
+        for _, define in ipairs(table.wrap(core:get("defines"))) do
+            assert(exported[define] or private[define], "the kernel library's " .. define .. " is missing from the SDK")
         end
         for _, flag in ipairs(module_fixture_flags) do
             table.insert(argv, "--module-cxxflag=" .. flag)

@@ -212,10 +212,9 @@ handle and binds the retained description to dispatch.
   It is a leaf: no other lock is taken inside it, no module code runs under
   it, wakes are sent after it is dropped. A count is a plain integer under
   the lock, not an atomic, for i386. The lock is a `RankedSpinLock` on every
-  profile rather than a `FineLock`: a `FineLock`'s type follows
-  `OK_ARCH_SMP_START`, which kernel units see and the SDK's flags do not, and
+  profile rather than a `FineLock`, whose type follows `OK_ARCH_SMP_START`:
   the distribution's boot glue includes the table's header through the
-  device filesystem, so the table must have one layout in both.
+  device filesystem, and SDKs before 2026-12-29 did not carry the macro.
 - **Release** runs from the unlocked phase of `release_description` (no
   scheduler lock held), which may be a free close, a locked close or process
   teardown under the BKL. The same wait restrictions apply to `release`.

@@ -2796,4 +2796,9 @@ Status Kernel::shutdown_verify_producers_stopped() const
     return display::settle_rescue_console(false);
 }
 
+template <>
+void CurrentKernelLayout::agreed() noexcept
+{
+}
+
 } // namespace ok

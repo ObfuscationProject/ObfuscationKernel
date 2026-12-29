@@ -584,4 +584,21 @@ private:
     StaticVector<GuiCloseAttempt, gui::max_gui_surfaces> gui_close_attempts_{};
 };
 
+// kernel.cpp defines this for the sizes it was built with. A unit built with
+// other macros asks for other sizes and does not link, instead of reading the
+// kernel's objects at wrong offsets.
+template <usize KernelSize, usize Memory, usize Files, usize Scheduler, usize Posix, usize Network>
+struct KernelLayout
+{
+    static void agreed() noexcept;
+};
+
+using CurrentKernelLayout = KernelLayout<
+    sizeof(Kernel),
+    sizeof(memory::MemoryManager),
+    sizeof(fs::VirtualFileSystem),
+    sizeof(sched::Scheduler),
+    sizeof(posix::PosixService),
+    sizeof(net::EthernetInterface)>;
+
 } // namespace ok
