@@ -125,8 +125,9 @@ A slice without a start timestamp contributes no time.
 - `PID/stat` still reports the combined slot time in `utime`. The process
   counters exclude the intervals between slots. `cutime` and `cstime` are zero.
 - `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
-  the entry attempt through trap return or refusal. Only a trapped
-  interval also contributes user time to the process and thread in
+  a backend invocation through its final trap or refusal, including any
+  intermediate immediate returns. The process and thread count through
+  the last successful trap, as described in
   [Linux CPU accounting](process-resources.md#cpu-accounting).
   Idle spans only the CPU 0 scheduler halt or
   the secondary loop's local wait, including an ongoing wait. The interrupt

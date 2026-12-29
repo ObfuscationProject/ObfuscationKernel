@@ -632,11 +632,10 @@ public:
                 {
                     const auto& frame = file->frames[(offset + done) / page_size];
                     const auto* bytes = reinterpret_cast<const std::byte*>(frame.address);
-                    usize within = (offset + done) % page_size;
-                    while (within < page_size && done < count)
-                    {
-                        output[done++] = bytes[within++];
-                    }
+                    const usize within = (offset + done) % page_size;
+                    const usize chunk = count - done < page_size - within ? count - done : page_size - within;
+                    __builtin_memmove(output.data() + done, bytes + within, chunk);
+                    done += chunk;
                 }
                 return count;
             },
@@ -785,10 +784,7 @@ private:
             const usize start = offset % page_size;
             const usize amount = input.size() < page_size - start ? input.size() : page_size - start;
             auto* bytes = reinterpret_cast<std::byte*>(index[offset / page_size].address);
-            for (usize i = 0; i < amount; ++i)
-            {
-                bytes[start + i] = input[i];
-            }
+            __builtin_memmove(bytes + start, input.data(), amount);
             offset += amount;
             input = input.subspan(amount);
         }

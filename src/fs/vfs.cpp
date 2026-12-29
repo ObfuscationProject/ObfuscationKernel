@@ -1002,7 +1002,8 @@ Result<FileBuffer> RamNode::read(usize offset, usize count) const
 {
     if (const auto handle = backing())
     {
-        FileBuffer out{};
+        Result<FileBuffer> result(std::in_place);
+        auto& out = result.value();
         const auto& storage = owner_->storage_;
         auto read = storage.read(
             *storage.owner,
@@ -1015,7 +1016,7 @@ Result<FileBuffer> RamNode::read(usize offset, usize count) const
             return read.status();
         }
         out.size = read.value();
-        return out;
+        return result;
     }
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::regular && metadata_.type != NodeType::device
@@ -1042,13 +1043,12 @@ Result<FileBuffer> RamNode::read(usize offset, usize count) const
     const usize available = metadata_.size - offset;
     const usize requested = count < available ? count : available;
     const usize length = requested < max_file_data ? requested : max_file_data;
-    FileBuffer out{};
+    Result<FileBuffer> result(std::in_place);
+    auto& out = result.value();
     out.size = length;
-    for (usize i = 0; i < length; ++i)
-    {
-        out.data[i] = readonly_ ? readonly_data_[offset + i] : data_->data[offset + i];
-    }
-    return out;
+    const auto* source = readonly_ ? readonly_data_.data() : data_->data.data();
+    __builtin_memcpy(out.data.data(), source + offset, length);
+    return result;
 }
 
 Status RamNode::read_image(usize offset, ImageBuffers buffers) const
@@ -1144,10 +1144,7 @@ Status RamNode::write_locked(usize offset, std::span<const std::byte> data)
     {
         data_->data[i] = std::byte{0};
     }
-    for (usize i = 0; i < data.size(); ++i)
-    {
-        data_->data[offset + i] = data[i];
-    }
+    __builtin_memmove(data_->data.data() + offset, data.data(), data.size());
     if (offset + data.size() > metadata_.size)
     {
         metadata_.size = offset + data.size();

@@ -9,6 +9,8 @@
 
 namespace ok::user::native
 {
+template <abi::linux_user::Profile Selected>
+class SharedNativeCapture;
 
 // Private serialized service-loop prototype. This owns copied statx requests;
 // it neither parks a kernel stack nor publishes a signal instruction restart.
@@ -143,19 +145,36 @@ public:
         sched::SchedulerState& scheduler
     )
     {
+        return observe_impl<false>(stage, observation, process, thread, view, scheduler);
+    }
+
+private:
+    friend class SharedNativeCapture<Selected>;
+
+    template <bool Joint>
+    Status observe_impl(
+        CaptureStage& stage,
+        const BackendCapture::Observation& observation,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        const arch::execution::KernelEntryStackView& view,
+        sched::SchedulerState& scheduler
+    )
+    {
         smp::check_owner_or_bkl(thread.owner, thread.tid, "VfsStatContinuation::observe");
         auto* record = owned(thread);
         if (stage.owner_ != this || !stage.image_ || !record || record->image != stage.image_
             || stage.lease_ != thread.entry_stack || stage.lease_ != observation.lease()
             || stage.epoch_ != observation.epoch()
-            || !BackendCapture::claim(
-                observation,
-                BackendCapture::Observer::vfs_continuation,
-                scheduler,
-                process,
-                thread,
-                view
-            ))
+            || (!Joint
+                && !BackendCapture::claim(
+                    observation,
+                    BackendCapture::Observer::vfs_continuation,
+                    scheduler,
+                    process,
+                    thread,
+                    view
+                )))
         {
             return Status::denied("VFS continuation has no shared owned capture stage");
         }
@@ -165,6 +184,13 @@ public:
             || process.resources().personality != sched::UserPersonality::linux)
         {
             return {};
+        }
+        if constexpr (Joint)
+        {
+            if (Codec::syscall_number(abi::linux_user::Operation::statx) != Bridge::syscall_number(observation.frame()))
+            {
+                return {};
+            }
         }
         if (captures_.exhausted())
         {
@@ -178,6 +204,7 @@ public:
         return {};
     }
 
+public:
     struct Ownership
     {
         usize prepared{}, pending{}, captured{};

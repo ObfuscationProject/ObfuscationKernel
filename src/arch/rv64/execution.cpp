@@ -924,10 +924,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         }
         const auto offset = (source + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        for (usize j = 0; j < chunk; ++j)
-        {
-            output[i + j] = input[j];
-        }
+        __builtin_memcpy(output + i, input, chunk);
         i += chunk;
     }
     return Status::success();
@@ -957,10 +954,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         }
         const auto offset = (destination + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        for (usize j = 0; j < chunk; ++j)
-        {
-            output[j] = input[i + j];
-        }
+        __builtin_memcpy(output, input + i, chunk);
         i += chunk;
     }
     return Status::success();

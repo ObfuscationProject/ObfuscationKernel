@@ -122,6 +122,12 @@ Status native_udp_receive_invariant(Status status)
 }
 } // namespace
 
+memory::ObjectHandle native_udp_receive_object(const sched::ThreadControlBlock& thread)
+{
+    const net::ServiceScope net_service;
+    return native_receivers ? thread_wait_object(native_udp_receive_waits, thread) : memory::ObjectHandle{};
+}
+
 memory::ObjectHandle native_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid)
 {
     const net::ServiceScope net_service;
@@ -443,7 +449,7 @@ i64 begin_native_udp_receive(
     {
         return immediate ? static_cast<i64>(immediate.value()) : error(immediate.status());
     }
-    if (native_udp_receive_object(process.pid(), thread.tid).pool)
+    if (native_udp_receive_object(thread).pool)
     {
         return error(native_udp_receive_invariant(Status::fault("duplicate UDP receive owner")));
     }
@@ -1755,10 +1761,15 @@ bool udp_executor_wake_owed(Kernel& kernel, bool credit)
            || (credit && state.can_transmit() && state.credit_sequence != udp_credit_seen);
 }
 
-Status service_udp_receives(Kernel& kernel)
+Status service_udp_receives(Kernel& kernel, bool review)
 {
     const net::ServiceScope net;
-    // Live owners still need descriptor and cancellation checks.
+    // A failed enlistment needs a rescan only when readiness could have changed.
+    if (!review
+        && !(udp_receive_rescan && (kernel.native_udp().changes_pending() || udp_executor_wake_owed(kernel, true))))
+    {
+        return notify_udp_receives(kernel);
+    }
     if (native_receivers)
     {
         if (auto status = scan_native_udp_receives(kernel); !status)
@@ -1800,18 +1811,20 @@ Status notify_udp_receives(Kernel& kernel)
         {
             return false;
         }
+        auto* thread = kernel.scheduler().find_thread(ticket.owner, ticket.thread);
+        if (!thread)
+        {
+            return true;
+        }
         if (native_receivers)
         {
-            for (const auto& entry : native_udp_receive_waits)
+            const auto object = thread_wait_object(native_udp_receive_waits, *thread);
+            if (object.pool)
             {
-                if (!entry.pid)
-                {
-                    continue;
-                }
-                auto resolved = native_udp_receive_objects.resolve(entry.object);
+                auto resolved = native_udp_receive_objects.resolve(object);
                 if (!resolved || resolved.value()->ticket != ticket)
                 {
-                    continue;
+                    return true;
                 }
                 const auto& wait = *resolved.value();
                 if (wait.phase != NativeUdpOwnerPhase::published)
@@ -1829,16 +1842,13 @@ Status notify_udp_receives(Kernel& kernel)
         }
         if (linux_receivers)
         {
-            for (const auto& entry : linux_udp_receive_waits)
+            const auto object = thread_wait_object(linux_udp_receive_waits, *thread);
+            if (object.pool)
             {
-                if (!entry.pid || !entry.object.pool)
-                {
-                    continue;
-                }
-                auto resolved = linux_udp_receive_objects.resolve(entry.object);
+                auto resolved = linux_udp_receive_objects.resolve(object);
                 if (!resolved || resolved.value()->ticket != ticket)
                 {
-                    continue;
+                    return true;
                 }
                 const auto& wait = *resolved.value();
                 if (wait.phase != LinuxUdpReceivePhase::published)

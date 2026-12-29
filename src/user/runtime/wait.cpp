@@ -993,7 +993,10 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
         };
     }
     usize count = 0;
-    wait.ready_sets = {};
+    if (wait.select_sets)
+    {
+        wait.ready_sets = {};
+    }
     usize timers = 0;
     // Sample channel stamps before checking readiness.
     if (wait.epoll)
@@ -1904,7 +1907,7 @@ i64 start_child_wait(Kernel& kernel, sched::ProcessId pid, const ChildWaitReques
     {
         return -22;
     }
-    if (const auto previous = child_wait_object(pid, thread->tid); previous.pool)
+    if (const auto previous = thread_wait_object(child_waits, *thread); previous.pool)
     {
         return resume_child_wait(kernel, *process, previous, complete);
     }
@@ -2084,42 +2087,15 @@ static i64 begin_readiness_wait(
     {
         return finish(-22);
     }
-    for (const auto& candidate : poll_waits)
+    if (thread_wait_entry(poll_waits, *current))
     {
-        if (candidate.pid == pid && candidate.tid == current->tid)
-        {
-            return finish(-22);
-        }
+        return finish(-22);
     }
-    // Process-local, console and display checks need the kernel lock. An epoll
-    // set can acquire any of them after this scan. Retry before pinning.
-    if (!original && smp::in_kernel_free())
+    // An epoll set can acquire a locked target while it is watched.
+    const bool check_targets = !original && smp::in_kernel_free();
+    if (check_targets && request.epoll.epoll != sched::invalid_description && smp::request_locked_retry())
     {
-        if (request.epoll.epoll != sched::invalid_description && smp::request_locked_retry())
-        {
-            return 0;
-        }
-        for (usize i = 0; i < request.size(); ++i)
-        {
-            const auto& descriptor = request.at(i);
-            if (auto pin = kernel.scheduler().pin_descriptor(process->resources(), descriptor.fd, true); pin)
-            {
-                if (const auto* open = pin.get();
-                    open
-                    && (open->pid_target || open->process_local() || open->console || open->input_console
-                        || open->desktop.kind == sched::DesktopKind::epoll
-                        || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
-                    && smp::request_locked_retry())
-                {
-                    return 0;
-                }
-            }
-        }
-    }
-    PollWaitIndex* entry = lease_wait_slot(poll_waits, *current);
-    if (!entry)
-    {
-        return finish(-12);
+        return 0;
     }
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status)
@@ -2127,26 +2103,10 @@ static i64 begin_readiness_wait(
         return finish(error(status));
     }
 #endif
-    auto allocated = poll_objects.create();
-    if (!allocated)
-    {
-        return finish(error(allocated.status()));
-    }
-    const auto object = allocated.value();
-    auto resolved = poll_objects.resolve(object);
-    if (!resolved)
-    {
-        if (auto status = poll_objects.destroy(object); !status)
-        {
-            runtime_failure = status;
-        }
-        if (auto status = poll_objects.trim_empty_pages(); !status)
-        {
-            runtime_failure = status;
-        }
-        return finish(error(resolved.status()));
-    }
-    auto* wait = resolved.value();
+    // Probe with local buffers. Only a park needs a published owner's storage.
+    PollWait probe;
+    auto* wait = &probe;
+    memory::ObjectHandle object{};
     wait->pid = pid;
     wait->tid = current->tid;
     wait->console_epoch = process->console_epoch();
@@ -2157,7 +2117,7 @@ static i64 begin_readiness_wait(
     wait->read_normal = request.read_normal;
     wait->write_normal = request.write_normal;
     wait->linux_events = request.linux_events;
-    wait->select_sets = sets != nullptr;
+
     wait->tcp_endpoint = connect;
     if (connect.generation)
     {
@@ -2173,11 +2133,25 @@ static i64 begin_readiness_wait(
     }
     if (sets)
     {
-        wait->sets = *sets;
+        wait->select(*sets);
     }
     auto done = [&](i64 result)
     {
-        cancel_poll(kernel, object);
+        if (object.pool)
+        {
+            cancel_poll(kernel, object);
+        }
+        else
+        {
+            release_poll_targets(kernel, *wait);
+            if (wait->epoll)
+            {
+                if (auto status = kernel.scheduler().release_description(wait->epoll_description); !status)
+                {
+                    runtime_failure = status;
+                }
+            }
+        }
         return finish(result);
     };
     if (request.epoll.epoll != sched::invalid_description)
@@ -2210,6 +2184,16 @@ static i64 begin_readiness_wait(
             {},
             connect.generation ? &wait->installation : nullptr
         );
+        if (const auto* open = pin.get();
+            check_targets && open
+            && (open->pid_target || open->process_local() || open->console || open->input_console
+                || open->desktop.kind == sched::DesktopKind::epoll
+                || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
+            && smp::request_locked_retry())
+        {
+            release_poll_targets(kernel, *wait);
+            return 0;
+        }
         // A close and reinstall may have preserved both the fd and the stream.
         if (original && (!pin || !original->matches(pid, wait->fds[i].fd)))
         {
@@ -2277,6 +2261,26 @@ static i64 begin_readiness_wait(
             return done(output(0));
         }
     }
+    auto* entry = lease_wait_slot(poll_waits, *current);
+    if (!entry)
+    {
+        return done(-12);
+    }
+    auto allocated = poll_objects.create(std::move(probe));
+    if (!allocated)
+    {
+        return done(error(allocated.status()));
+    }
+    auto resolved = poll_objects.resolve(allocated.value());
+    if (!resolved)
+    {
+        runtime_failure = resolved.status();
+        static_cast<void>(poll_objects.destroy(allocated.value()));
+        return done(error(resolved.status()));
+    }
+    object = allocated.value();
+    wait = resolved.value();
+    wait->nested = &wait->results;
     auto armed = arm_poll(kernel, *current, object, *wait, false);
     if (!armed)
     {
@@ -2708,7 +2712,7 @@ void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen)
     {
         return;
     }
-    const auto object = poll_object(chosen.pid, chosen.tid);
+    const auto object = thread_wait_object(poll_waits, *thread);
     if (!object.pool)
     {
         return;

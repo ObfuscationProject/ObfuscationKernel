@@ -1,40 +1,50 @@
 # Bounded syscall return
 
-This is a design and cost model for the kernel loop. The baseline is the
-one-vCPU x86_64 release icount run at `968292c4`. No guest result for the
-changed kernel is implied. Module ABI 106 and UAPI 0.23.0 are unchanged.
-There are no exported layout changes. The new FP argument belongs to private
-assembly entry points. Neither the user frame nor the CPU slot gained a field.
+The second pass uses the joined one-vCPU x86_64 release run at `e414249c`.
+Hosted checks do not measure guest instructions. The module ABI number is
+unchanged. `KernelEntryStackAccounting` and `KernelEntryStackPool` gain an
+activation counter. `SchedulerState` gains an atomic wait-review word,
+affecting the derived scheduler and embedding kernel. The stack state and
+observer enums gain values without changing storage. The hardware frame,
+CPU slot and user interfaces keep their layouts.
 
 ## What crosses a trap
 
-The [scheduler](../modules/scheduler.md#bounded-return-on-cpu-0) already
-supports a bounded CPU 0 turn. Only the unlocked kernel loop uses it.
-Public single steps, forced-lock dispatch and secondary CPUs retain the
-single-trap contract. Every profile shares the same admission code.
+The [scheduler](../modules/scheduler.md#bounded-return) supports a bounded
+turn on every admitted CPU. Public single steps and forced-lock dispatch
+retain the single-trap contract. Every profile shares the same admission.
 
-* A successful native or Linux `getpid` or `gettid` can complete on the
-  backend's private frame. The hardware must report a syscall at a valid
+* Native and Linux identity reads can complete on the backend's private
+  frame. The hardware must report a syscall at a valid
   privileged SP in the active view. The adapter excludes unsuitable traps
   including delay slots. The private MIPS and PPC paths check their hardware
   observations too. The pinned slot supplies the process and thread, which
   must still be running with the same IDs, owner, lease, top and generation.
-  Neither identity call can block, change user memory or need restart state.
-  Only the final trap is copied back and claimed by the restart and VFS
-  observers. Both claims still compare every register and FP byte, in blocks
-  of eight machine words. Failed admission leaves the syscall for dispatch.
-* Ordinary completed calls can keep the pick but need their own lease
-  activation and capture. A wait arm, deferred trap, yield, signal operation,
-  process replacement, interrupt or fault takes the ordinary boundary.
-  Cancellation, stops, exit, exec, deferred delivery and retirement remain
-  with their owners there. There is no enabled ptrace or seccomp interceptor
-  in this path. Adding one requires gating the identity shortcut before
-  reading or encoding a result.
+  Monotonic time can use the admission sample for a resident output.
+  Private WAKE can return zero when its locked bucket is empty. A private
+  untimed WAIT can reject an atomic mismatch on a resident word. A plain
+  pipe can transfer up to 64 bytes for a sole thread using resident
+  memory. Its normal pipe lock and wake path still apply. Failure before
+  transfer returns to dispatch for recovery, waiting or SIGPIPE. After
+  commit a post or copy failure settles the result once, even on freeze.
+* The final trap reaches the TCB. The restart and VFS observers share a
+  single claim over the frame, CPU pin, lease, epoch, sequence and space.
+  The space hold covers both when siblings can replace the mapping.
+  Independent claims still verify the complete observation. Only statx
+  needs the VFS observer's saved image.
+* Ordinary calls detach the hardware view while retaining the activation.
+  Dispatch can create restart and wait records. Resuming the same slot
+  issues a fresh view epoch. A wait arm, deferred trap, yield, pending
+  delivery, signal return, stop, process replacement, interrupt or fault
+  takes the full boundary. No ptrace or seccomp interceptor is enabled.
+  Any future interceptor must veto the shortcut before execution.
 * An occupied turn ends at the first competing eligible thread, work post,
   due deadline, missing or backwards time sample, 2 ms fair granule or 32
   entries. The scheduler charges the whole interval once at `put_prev`.
-  Every hardware entry still brackets actual user time, publishes the root,
-  enters and resumes RCU, and closes the user window, even on refusal.
+  Every hardware entry publishes the root, enters and resumes RCU, and
+  closes the user window, even on refusal. Immediate returns share a
+  backend accounting interval. An ordinary dispatch separates two user
+  intervals so the dispatcher itself is charged as system work.
   A shootdown waits for that window. The next attempt revalidates the root
   and executable mapping, TLS, flags and stack on the selected backend.
   Repeats count as calls in entry and identity statistics, with one step
@@ -44,14 +54,14 @@ single-trap contract. Every profile shares the same admission code.
 
 The kernel entry pool on all ten profiles has two mapped supervisor canary
 pages per stack. The unmapped guard below the initial **user** stack is
-separate. Ordinary release transitions check four 64-bit words at the inner
-edge of each lane. Contiguous stack growth must cross that edge to reach
-the rest. A discontinuous write can skip the sample. Both full lanes are
-checked on first activation, CPU handoff, inactive preflight, retirement
-(including exit) and reuse, and at every transition in debug builds. A
-repeat joins exit and entry at one check by the pinned active owner. A bad
-edge returns through deactivation and quarantine. A stale handle, copied
-view from another epoch, wrong CPU, owner or top cannot authorize a repeat.
+separate. Full scans cover every activation and deactivation, preflight,
+retirement and reuse. Each inner transition checks the 32 bytes next to
+each end of the stack. A contiguous overflow crosses that edge. A skipped
+edge can delay detection until deactivation. Test-point builds scan both
+pages on every inner transition. An inactive epoch lookup validates the
+pool, slot, generation, owner, state and quarantine under the lock. It
+does not rescan memory. No hardware writer owns that view. A stale handle,
+expired epoch, foreign view, wrong CPU or wrong stack top cannot resume.
 
 ## Work that ends a turn
 
@@ -85,16 +95,18 @@ a file refer to `tests/host/loop_cost_tests.cpp`.
 | CPU requests in `smp/hotplug.hpp`, power commit in `core/shutdown_commit.hpp`, admission closure in `runtime/smp.cpp` | `service_posts` submits and abandons a hotplug operation, commits a model shutdown and closes admission. `native_power_dispatch_tests` exercises shutdown paths. |
 
 The injection model posts 42 ways at each of 18 ordinary handoffs and 7
-identity handoffs. A post before the final load must prevent the next entry.
+handoffs each for identity and monotonic time. A post before the final load must prevent the next entry.
 A post after that load must prevent a third entry. These interleavings check
 the decision and persistence of the word. They cannot establish hardware
 IPI delivery, weak-memory correctness or CPU hot-unplug behavior.
 
 The empty tty path reads one pending flag before taking the tty lock.
 Storage polling needs a registered request. UDP readiness delivery needs
-a changed socket, new credit or a failure transition. Live receive owners
-still require cancellation and descriptor checks. Display polling skips an
-unchanged inactive seat with no retirement, input or due work. An active
+a changed socket, new credit or a failure transition. A receive ticket
+selects the thread's lease slot, then validates the object and ticket.
+Owner cancellation and socket close or flag changes request targeted
+reviews. Deadline and channel completion stay independent of these reviews.
+Display polling skips an unchanged inactive seat with no retirement, input or due work. An active
 lease retains periodic service for vblank. The post-service clock sample
 still drives deadline expiry.
 
@@ -129,46 +141,45 @@ space discards the previous match. Executable synchronization remains,
 including the MIPS executable-page walk. The TLB model checks selection and
 invalidation decisions. The FP model counts transfers at the C++ boundary.
 
-## Cost projections
+## Joined baseline and next checks
 
-The caller's `2026-12-29-968292c4-icount-1.md` gives median virtual ns per
-operation, approximately instructions at this icount setting. Only the
-baseline column is measured. The estimates are ranges for the same
-single-CPU release workload. They assume no active display lease and no
-persistent work. They are especially sensitive to scheduling in paired tests.
+The caller's `2026-12-29-e414249c-icount-1.md` reports median virtual ns per
+operation, approximately instructions in this run. The two traces identify
+return and poll costs. The other attributions below follow the code paths.
+They need fresh traces to establish the dominant remaining cost.
 
-| Operation | Measured before | Estimated after |
-| --- | ---: | ---: |
-| getpid | 30,924 | 1,800–2,200 |
-| gettid | 31,179 | 1,800–2,200 |
-| getpid_pair, per call | 39,502 | 4,000–23,000 |
-| clock | 33,903 | 13,000–18,000 |
-| clock_sys | 33,907 | 13,000–18,000 |
-| yield | 40,377 | 22,000–26,000 |
-| futex_mismatch | 35,438 | 17,000–21,000 |
-| futex_wake_empty | 30,795 | 13,000–17,000 |
-| futex_roundtrip | 82,234 | 45,000–55,000 if two wake traps dominate |
+| Operation | Joined median | Work removed or shared |
+| --- | ---: | --- |
+| getpid | 2,783 | Per-entry accounting and repeated PC timer preparation inside the backend |
+| clock_sys | 10,490 | Observer work for intermediate traps, duplicate sampling, repeated x86_64 leaf lookup |
+| futex wake empty | 14,232 | Full dispatch for an empty private bucket, repeated key resolution on fallback |
+| futex mismatch | 30,002 | Wait allocation and rollback on a resident mismatch. Matches still compare under the bucket |
+| pipe1 round trip | 42,739 | Repeated dispatch, full staging buffers and continuation setup on small plain transfers |
+| poll1 / epoll1 | 44,128 / 53,361 | Wait object initialization, publication and teardown on ready results, duplicate descriptor pins |
+| open + close | 44,796 | Observer decoding around path resolution and installation, second description-table lookup on close |
+| stat | 21,421 | Capture validation and unrelated socket decoding before lookup and metadata encoding |
+| pread / pwrite 4 KiB | 83,887 / 59,796 | Byte loops across the user boundary, RAM file staging copies, slice clock on a single chunk |
+| signal self | 69,606 | Repeated owner lookup and unrelated syscall decoding. Frame delivery and restore retain the full boundary |
+| sigmask pair | 44,051 | Wait and timer probes and generic dispatch on a four-register mask change under the signal gate |
 
-The old trace includes a timer interruption. Its entry, trap, accounting
-and RCU portions around the first call total about 1,220 instructions.
-Allow 250–450 more for identity, ownership, time, work and result handling,
-plus 10,000–16,000 once per full turn. The two 4 KiB lane scans on each
-side formerly cost about 15,000 instructions per trip. Expect about
-100–230 for two edge checks or 60–120 for the joined check, with 16 or 8
-64-bit loads instead of 2,048. Full capture comparisons cost about 3,100
-instructions before, an estimated 700–1,600 at the boundary and zero on
-intermediate returns. The other rows chiefly subtract these common costs.
-Paired calls can force a pick on every trap. A futex wait or retry changes
-the number of traps per exchange.
+Scalar read and write share the staged and page-bounded copy changes with
+positioned I/O. Open and stat still resolve the name and check permissions.
+Close still runs locks, job, stream and module retirement. No readiness
+cache changes poll results or epoll ordering.
 
-In the eight-call hosted identity model, single steps versus a bounded turn
-take 8 versus 1 picks, activations and captures, 32 versus 4 kernel lock
-acquisitions, 48 versus 28 clock reads, and 8 versus 2 FP load/spill pairs.
-Eight clock reads still take eight captures, with 1 pick and 36 clock samples
-instead of 8 picks and 56 samples. These counts do not establish the
-2,000-instruction target. Recheck root validation and switches, TLS MSRs,
-per-entry accounting, RCU and the full boundary at least once per 32 calls
-in the next trace.
+For eight synthetic calls the unlocked loop picks and activates once, with
+four kernel lock acquisitions instead of 32. Ordinary calls retain eight
+captures. Immediate calls need one. The clock model counted 14 reads for
+eight immediate calls including step housekeeping, slot accounting and the
+final boundary. Eight ordinary getuid or mask changes used 20. Ordinary
+dispatch needs separate user-to-system and system-to-user timestamps.
+Admission reuses these samples to check the slice, including time consumed
+by dispatch. CPU time readers still sample inside their sequence checks.
+
+Measure the real targets on the same
+release guest with one CPU and icount. Check fewer than 2,500 instructions
+for clock_sys, 3,500 for an empty private wake and 8,000 for each one-byte
+pipe operation. Trace the two halves separately.
 
 Build and boot all ten profiles, then run native and Linux ABI smoke tests,
 FP/TLS pattern changes across alternating calls, faults, signals and other

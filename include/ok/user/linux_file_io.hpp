@@ -864,7 +864,13 @@ i64 file_sync(A& access, i32 fd)
 // identities 0 (realtime) and 1 (monotonic); a NULL getres record validates
 // the identity only.
 template <lu::Profile Profile>
-i64 linux_clock_record(const hw::AddressSpace& space, const lu::Call& call, bool resolution, bool time64)
+i64 linux_clock_record(
+    const hw::AddressSpace& space,
+    const lu::Call& call,
+    bool resolution,
+    bool time64,
+    u64 monotonic = 0
+)
 {
     using Codec = lu::Codec<Profile>;
     const auto& a = call.arguments;
@@ -878,7 +884,11 @@ i64 linux_clock_record(const hw::AddressSpace& space, const lu::Call& call, bool
         return 0;
     }
     // NULL getres validates identity only; output requires a live provider.
-    auto now = time::public_clock(identity, resolution);
+    auto now = identity == 1 && !resolution && monotonic ? Result<time::EpochTime>{time::EpochTime{
+                                                               static_cast<i64>(monotonic / 1000000000),
+                                                               static_cast<u32>(monotonic % 1000000000)
+                                                           }}
+                                                         : time::public_clock(identity, resolution);
     if (!now)
     {
         return -5;

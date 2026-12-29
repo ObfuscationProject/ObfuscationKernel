@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CPU 0 return path with a synthetic x86_64 trap backend. No guest execution."""
+"""Boot and secondary CPU returns with a synthetic x86_64 trap backend. No guest execution."""
 import argparse
 import os
 from pathlib import Path

@@ -31,6 +31,13 @@ There is no measured post-change guest result here.
 
 ## Timers and wakeups
 
+The original estimates above predate the [joined syscall measurements](SYSCALL_RETURN.md).
+Within an unlocked turn a managed PC user shot survives syscall traps.
+Each repeat publishes user entry. A work post, a changed target or limit,
+expiry or the end of the turn invalidates reuse. Relative limits do not
+restart with each syscall. Verify countdown and watchdog behavior on both
+the boot CPU and a secondary.
+
 [Interrupts](../modules/interrupts.md#i386-and-x86_64) describes the
 hardware arms. [Scheduler](../modules/scheduler.md#publication-and-return-ordering)
 describes queue publication. The PC boot lines `OK_TSC` and `OK_TIMER`

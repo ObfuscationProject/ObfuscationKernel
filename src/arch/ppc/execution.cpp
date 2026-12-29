@@ -565,10 +565,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         const auto offset = source & (page_size - 1);
         const auto count = size < page_size - offset ? size : page_size - offset;
         const auto* in = reinterpret_cast<const u8*>(mapping(*storage(space), source)->physical_address + offset);
-        for (usize i = 0; i < count; ++i)
-        {
-            out[i] = in[i];
-        }
+        __builtin_memcpy(out, in, count);
         out += count;
         source += count;
         size -= count;
@@ -588,10 +585,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         const auto offset = destination & (page_size - 1);
         const auto count = size < page_size - offset ? size : page_size - offset;
         auto* out = reinterpret_cast<u8*>(mapping(*storage(space), destination)->physical_address + offset);
-        for (usize i = 0; i < count; ++i)
-        {
-            out[i] = in[i];
-        }
+        __builtin_memcpy(out, in, count);
         in += count;
         destination += count;
         size -= count;

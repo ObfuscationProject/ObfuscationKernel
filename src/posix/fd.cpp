@@ -1318,10 +1318,7 @@ Result<usize> PosixService::read_node(const FileDescriptor& entry, std::span<std
             return data.status();
         }
         const auto chunk = data.value().size < wanted ? data.value().size : wanted;
-        for (usize i = 0; i < chunk; ++i)
-        {
-            out[count + i] = data.value().data[i];
-        }
+        __builtin_memcpy(out.data() + count, data.value().data.data(), chunk);
         count += chunk;
         if (chunk < (wanted < fs::max_file_data ? wanted : fs::max_file_data))
         {
@@ -1638,10 +1635,7 @@ Result<usize> PosixService::pread(const FileDescriptor& entry, std::span<std::by
         return result.status();
     }
     const auto count = result.value().size < out.size() ? result.value().size : out.size();
-    for (usize i = 0; i < count; ++i)
-    {
-        out[i] = result.value().data[i];
-    }
+    __builtin_memcpy(out.data(), result.value().data.data(), count);
     return count;
 }
 
@@ -2197,6 +2191,10 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
             // Keep append changes serialized with position-dependent writes.
             const sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
             entry->flags.update(o_APPEND | o_NONBLOCK, static_cast<u32>(argument));
+            if (entry->native_udp_handle)
+            {
+                scheduler_->request_wait_review(sched::SchedulerState::review_udp);
+            }
             return 0;
         }
         default:

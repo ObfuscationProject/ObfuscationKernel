@@ -20,6 +20,11 @@ public:
         pending_.set_active(slot, active);
     }
 
+    bool published(usize slot) const
+    {
+        return pending_.active(slot);
+    }
+
     usize next(usize first) const
     {
         return pending_.next(first);

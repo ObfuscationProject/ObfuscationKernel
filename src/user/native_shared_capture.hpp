@@ -58,10 +58,36 @@ public:
             return observation.status();
         }
         origins.prepare_words(observation.value(), *process, space_hold);
-        auto status = origins.observe(restart_stage.value(), observation.value(), *process, *thread, view, scheduler);
+        // No handoff between observers. The CPU pin and space hold cover both.
+        if (!BackendCapture::claim(
+                observation.value(),
+                BackendCapture::Observer::both,
+                scheduler,
+                *process,
+                *thread,
+                view
+            ))
+        {
+            return Status::denied("shared observation no longer names the captured frame");
+        }
+        auto status = origins.template observe_impl<true>(
+            restart_stage.value(),
+            observation.value(),
+            *process,
+            *thread,
+            view,
+            scheduler
+        );
         if (status)
         {
-            status = vfs.observe(vfs_stage.value(), observation.value(), *process, *thread, view, scheduler);
+            status = vfs.template observe_impl<true>(
+                vfs_stage.value(),
+                observation.value(),
+                *process,
+                *thread,
+                view,
+                scheduler
+            );
         }
         if (!status)
         {

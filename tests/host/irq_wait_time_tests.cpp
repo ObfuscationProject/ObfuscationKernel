@@ -194,6 +194,14 @@ static void check_pit()
     CHECK(!local_rate(1000000000, 2000000, 0, 2).hz);
     CHECK(!local_rate(1000000000, 2000000, 125000, 40000).hz);
 
+    UserShot user;
+    CHECK(!user.matches(busy));
+    user.remember(busy);
+    CHECK(user.matches(busy));
+    CHECK(!user.matches({busy.target - 1, busy.limit}));
+    CHECK(!user.matches({busy.target, busy.limit - 1}));
+    user.live = false;
+    CHECK(!user.matches(busy));
     TimerWatch watch;
     usize kicks = 0;
     const auto kick = [&] { ++kicks; };

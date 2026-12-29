@@ -33,7 +33,7 @@ def check_entry(root):
             "idle_window.valid()", "idle_until_interrupt(target)", "idle_window.end()")
     ordered("../user/runtime/smp.cpp", "enter_unlocked(", "account_user_mode(Entry::begin)", "begin_user(",
             "rcu_enter(smp::RcuMode::user)", "fp.enter(", "hw::enter_owned(", "rcu_resume()", "end_user()",
-            "account_user_mode(trap ? Entry::trapped : Entry::refused)", "repeat_identity(")
+            "repeat_immediate(", "account_user_mode(trap ? Entry::trapped : Entry::refused, last_trap)")
     ordered("aarch64/execution.S", "ok_arm_user_trap:", "mrs x1, tpidr_el1",
             "ldr x1, [x1, #CPU_ACTIVE_FRAME]", "bl ok_arm_execution_trap")
     ordered("aarch64/execution.cpp", "void ok_arm_execution_trap(", "rcu_resume()", "GicV2::claim()")

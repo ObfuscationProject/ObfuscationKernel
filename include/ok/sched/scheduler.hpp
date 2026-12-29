@@ -1293,7 +1293,7 @@ public:
         trapped,
         refused
     };
-    void account_user_mode(UserEntry entry);
+    u64 account_user_mode(UserEntry entry, u64 last_trap = 0);
     [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
     // With publish=false only the builder, under the kernel lock, can address the embryo.
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
@@ -1871,6 +1871,49 @@ public:
     // drops whatever its previous wait left linked. Tokens never identify a
     // TCB address.
     Result<WaitTicket> register_current_wait(ThreadWaitReason reason, u64 key, WaitClass initial = WaitClass::unknown);
+
+    // Only lifecycle and socket policy changes need a sweep outside channel delivery.
+    static constexpr u32 review_owners = 1, review_udp = 2, review_tcp = 4;
+
+    void request_wait_review(u32 sources)
+    {
+        if constexpr (smp::concurrent_locks)
+        {
+            wait_reviews_.fetch_or(sources, std::memory_order_release);
+        }
+        else
+        {
+            wait_reviews_.store(wait_reviews_.load(std::memory_order_relaxed) | sources, std::memory_order_release);
+        }
+        smp::return_work[0].post();
+    }
+
+    u32 take_wait_reviews()
+    {
+        if constexpr (smp::concurrent_locks)
+        {
+            return wait_reviews_.exchange(0, std::memory_order_acquire);
+        }
+        const auto sources = wait_reviews_.load(std::memory_order_acquire);
+        wait_reviews_.store(0, std::memory_order_relaxed);
+        return sources;
+    }
+
+    void post_group_work(const ProcessControlBlock& process)
+    {
+        smp::return_work[0].post();
+        if (cpu_count_ > 1 && in_table(process))
+        {
+            for (const auto& owner : task_slot(process).on_cpu)
+            {
+                const auto cpu = owner.load(std::memory_order_acquire);
+                if (cpu && cpu < cpu_count_)
+                {
+                    smp::return_work[cpu].post();
+                }
+            }
+        }
+    }
 
     // The owner continues in the same syscall, even if a wake beat cancellation.
     void cancel_current_wait(WaitTicket ticket)
@@ -3043,7 +3086,7 @@ private:
     WaitChannels wait_channels_{};
     OwedWakes owed_wakes_{};
 
-    std::atomic<u32> unqueued_waits_{};
+    std::atomic<u32> unqueued_waits_{}, wait_reviews_{};
     // Deadlines (spec 4.6): the heap, the wait each thread key belongs to,
     // and the earliest deadline for lock-free checks.
     DeadlineLock deadline_lock_{};

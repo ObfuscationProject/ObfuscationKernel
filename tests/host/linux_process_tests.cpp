@@ -761,6 +761,16 @@ int main()
         CHECK(settled.system == start.system + (outcome == Entry::refused ? 10'000'000 : 0));
     }
 
+    // A later refusal still accounts through the last successful immediate trap.
+    const auto before_batch = scheduler.cpu_usage(process, 0);
+    scheduler.account_user_mode(Entry::begin);
+    mock::entry_clock += 400;
+    const auto last = mock::entry_clock;
+    mock::entry_clock += 100;
+    scheduler.account_user_mode(Entry::refused, last);
+    const auto after_batch = scheduler.cpu_usage(process, 0);
+    CHECK(after_batch.user == before_batch.user + 400 && after_batch.system == before_batch.system + 100);
+
     // A usage reader runs after the trap timestamp but before the task lock.
     static auto* owner = &scheduler;
     static auto* group = &process;

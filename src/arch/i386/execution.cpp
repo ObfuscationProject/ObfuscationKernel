@@ -824,10 +824,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         const auto offset = source & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
         const auto* in = reinterpret_cast<const u8*>((lookup(space, source) & address_mask) + offset);
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        __builtin_memcpy(out, in, length);
         out += length;
         source += length;
         size -= length;
@@ -847,10 +844,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         const auto offset = destination & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
         auto* out = reinterpret_cast<u8*>((lookup(space, destination) & address_mask) + offset);
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        __builtin_memcpy(out, in, length);
         in += length;
         destination += length;
         size -= length;
@@ -931,7 +925,10 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_cr3(space.root);
     ok_i386_execution_enter(&frame, resident);
     write_cr3(old_root);
-    pc_timer().cancel();
+    if (!stack_top || !pc_timer().managed || last_trap.kind != TrapKind::syscall)
+    {
+        pc_timer().cancel();
+    }
     masks.restore(outb);
     executing = false;
     ok_i386_execution_active_frame = nullptr;
