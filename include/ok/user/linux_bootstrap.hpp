@@ -5,6 +5,7 @@
 #include "ok/abi/linux_console_ioctl.hpp"
 #include "ok/abi/linux_desktop.hpp"
 #include "ok/abi/linux_directory.hpp"
+#include "ok/abi/linux_dispatch.hpp"
 #include "ok/abi/linux_memfd.hpp"
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_open.hpp"
@@ -577,7 +578,8 @@ i64 dispatch(
     hw::UserFrame& frame,
     bool& complete,
     NativeCall&& native,
-    PrepareThread&& prepare = {}
+    PrepareThread&& prepare = {},
+    lu::ClassifiedCall<Profile> classified = {}
 )
 {
     using Bridge = lu::NativeBridge<Profile>;
@@ -623,7 +625,14 @@ i64 dispatch(
             wait_key
         );
     };
-    const auto unix_operation = native::linux_unix_path_call<Profile>(frame, kernel.scheduler(), *process);
+    const u64 number = Bridge::syscall_number(frame);
+    if (classified.number() != number)
+    {
+        classified = lu::ClassifiedCall<Profile>{number};
+    }
+    const auto unix_operation = classified.socket() != lu::TcpCall::none
+                                    ? native::linux_unix_path_call<Profile>(frame, kernel.scheduler(), *process)
+                                    : lu::UnixPathCall::none;
     if (unix_operation != lu::UnixPathCall::none)
     {
         const auto* caller = kernel.scheduler().current_thread();
@@ -733,12 +742,10 @@ i64 dispatch(
         );
         return unix_operation == lu::UnixPathCall::sendto ? send_result(result, first.value().arguments[3]) : result;
     }
-    const auto snapshot = Bridge::snapshot(frame);
-    const u64 number = snapshot.integer[Codec::profile.number_register];
     using Sockets = lu::SocketPairCodec<Profile>;
     using Messages = lu::UnixMessageCodec<Profile>;
     using Memfd = lu::MemfdCodec<Profile>;
-    const auto network = lu::tcp_call<Profile>(number);
+    const auto network = classified.socket();
     if (network == lu::TcpCall::socket || network == lu::TcpCall::sendto || network == lu::TcpCall::recvfrom)
     {
         const bool opening = network == lu::TcpCall::socket;
@@ -803,11 +810,147 @@ i64 dispatch(
     const bool direct_socketpair = number == Sockets::numbers.direct;
     const bool direct_message = number == Messages::numbers.sendmsg || number == Messages::numbers.recvmsg;
     const bool legacy_socketcall = Sockets::numbers.legacy_socketcall && number == Sockets::numbers.legacy_socketcall;
-    auto is = [&](Operation operation)
+    const auto is = [&](Operation operation) __attribute__((always_inline)) { return classified.is(operation); };
+    if (is(Operation::poll) || is(Operation::ppoll) || is(Operation::ppoll_time64))
     {
-        const auto expected = Codec::syscall_number(operation);
-        return expected && number == *expected;
-    };
+        auto decoded = Bridge::decode_call_copying_stack(
+            frame,
+            is(Operation::poll) ? 3 : 5,
+            [&](uptr address, std::span<u8> destination)
+            { return uaccess::copy_from_user(space, destination.data(), address, destination.size()); }
+        );
+        if (!decoded)
+        {
+            return -14;
+        }
+        const auto& a = decoded.value().arguments;
+        using Poll = lu::PollCodec<Profile>;
+        const bool precise = !is(Operation::poll);
+        const auto format = Codec::profile.word_bytes == 8 || is(Operation::ppoll_time64)
+                                ? lu::TimeFormat::kernel_timespec
+                                : lu::TimeFormat::legacy_timespec;
+        native::PollRequest request{};
+        request.output = static_cast<uptr>(a[0]);
+        request.big_endian = Codec::profile.big_endian;
+        request.linux_events = true;
+        request.read_normal = Poll::read_normal;
+        request.write_normal = Poll::write_normal;
+        lu::Timespec interval{};
+        bool finite{};
+        if (precise)
+        {
+            if (a[2])
+            {
+                std::array<u8, 16> bytes{};
+                const auto size = Codec::timespec_size(format);
+                if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[2]), size))
+                {
+                    return -14;
+                }
+                auto time = Codec::decode_timespec({bytes.data(), size}, format);
+                if (!time || time.value().seconds < 0)
+                {
+                    return -22;
+                }
+                interval = time.value();
+                finite = true;
+            }
+        }
+        else
+        {
+            const auto milliseconds = static_cast<i32>(static_cast<u32>(a[2]));
+            if (milliseconds >= 0)
+            {
+                interval = {milliseconds / 1000, (milliseconds % 1000) * 1000000};
+                finite = true;
+            }
+        }
+        request.immediate = finite && !interval.seconds && !interval.nanoseconds;
+        request.timed = finite && !request.immediate;
+        if (request.timed)
+        {
+            auto now = arch::monotonic_nanoseconds();
+            if (!now)
+            {
+                return -syscall::ErrnoMapper::errno_for(now.status());
+            }
+            const auto end = Poll::end_time(now.value(), interval);
+            const auto deadline = lu::linux_sleep_deadline(0, {end.seconds, end.nanoseconds}, true);
+            request.timeout = {static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
+            request.absolute = true;
+            if (precise)
+            {
+                request.timeout_output = {
+                    static_cast<uptr>(a[2]),
+                    end,
+                    static_cast<u8>(Codec::timespec_size(format) / 2),
+                    Codec::profile.big_endian
+                };
+            }
+        }
+        // Linux validates timeout, then mask, then nfds and descriptor input.
+        native::PollSignalMaskScope mask_scope{kernel, pid, complete};
+        if (precise && a[3])
+        {
+            using Mask = native::SignalMaskCodec<Profile>;
+            if (a[4] != Mask::bytes)
+            {
+                return -22;
+            }
+            std::array<std::byte, Mask::bytes> mask{};
+            if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(a[3]), mask.size()))
+            {
+                return -14;
+            }
+            if (const auto result = mask_scope.begin(Mask::sanitize(Mask::decode(mask))); result)
+            {
+                return result;
+            }
+        }
+        auto failed_poll = [&](i64 error)
+        {
+            if (request.timeout_output.address)
+            {
+                if (auto now = arch::monotonic_nanoseconds(); now)
+                {
+                    native::finish_poll_timeout(space, request.timeout_output, now.value());
+                }
+            }
+            return error;
+        };
+        // The Linux syscall takes unsigned int even where musl nfds_t is long.
+        const auto nfds = static_cast<u32>(a[1]);
+        if (nfds > static_cast<u32>(process->resources().limits.descriptors()))
+        {
+            return failed_poll(-22);
+        }
+        sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 16> input;
+        if (!input.ensure(kernel.scheduler().file_pages(), nfds))
+        {
+            return failed_poll(-12);
+        }
+        constexpr usize chunk = 16;
+        std::array<u8, Poll::record_size * chunk> bytes{};
+        for (usize offset = 0; offset < nfds; offset += chunk)
+        {
+            const auto n = nfds - offset < chunk ? nfds - offset : chunk;
+            const auto address = request.output + offset * Poll::record_size;
+            if (address < request.output
+                || !uaccess::copy_from_user(space, bytes.data(), address, n * Poll::record_size))
+            {
+                return failed_poll(-14);
+            }
+            for (usize i = 0; i < n; ++i)
+            {
+                input[offset + i] = Poll::decode(
+                    std::span<const u8, Poll::record_size>{bytes.data() + i * Poll::record_size, Poll::record_size}
+                );
+            }
+        }
+        request.input = &input;
+        request.input_count = nfds;
+        return native::begin_poll(kernel, pid, request, complete);
+    }
     constexpr std::array<u32, static_cast<usize>(lu::Profile::count)>
         msync_numbers{144, 26, 227, 144, 227, 227, 227, 4144, 5025, 144};
     if (number == msync_numbers[static_cast<usize>(Profile)])
@@ -855,6 +998,7 @@ i64 dispatch(
         return now ? static_cast<i64>(record.ticks(now.value()) & Codec::word_mask) : -5;
     }
     // The desktop ABI (ok/abi/linux_desktop.hpp, docs/modules/desktop-abi.md).
+    if (classified.desktop())
     {
         using D = lu::DesktopCodec<Profile>;
         auto named = [&](u32 call) { return D::available(call) && number == call; };
@@ -1275,7 +1419,7 @@ i64 dispatch(
     {
         access_call = lu::AccessCall::faccessat2;
     }
-    const auto credential_call = linux_credentials::select<Profile>(number);
+    const auto credential_call = classified.credentials() ? linux_credentials::select<Profile>(number) : std::nullopt;
     const bool changing_ids =
         (credential_call && !credential_call->getter) || is(Operation::setgroups) || is(Operation::setgroups32);
     if (credential_call || changing_ids || access_call || is(Operation::ioctl))
@@ -1321,6 +1465,14 @@ i64 dispatch(
     )
     {
         count = 0;
+    }
+    else if (is(Operation::inotify_add_watch) || is(Operation::inotify_rm_watch))
+    {
+        count = is(Operation::inotify_add_watch) ? 3 : 2;
+    }
+    else if (is(Operation::inotify_init) || is(Operation::inotify_init1))
+    {
+        count = is(Operation::inotify_init1) ? 1 : 0;
     }
     else if (is(Operation::ioctl))
     {
@@ -1391,10 +1543,6 @@ i64 dispatch(
     {
         count = 4;
     }
-    else if (is(Operation::poll))
-    {
-        count = 3;
-    }
     else if (is(Operation::getdents64))
     {
         count = 3;
@@ -1432,10 +1580,6 @@ i64 dispatch(
         count = 4;
     }
     else if (is(Operation::renameat2))
-    {
-        count = 5;
-    }
-    else if (is(Operation::ppoll) || is(Operation::ppoll_time64))
     {
         count = 5;
     }
@@ -1641,6 +1785,32 @@ i64 dispatch(
         return -14;
     }
     const auto& a = decoded.value().arguments;
+    if (is(Operation::inotify_add_watch) || is(Operation::inotify_rm_watch))
+    {
+        return native::inotify_watch(
+            kernel,
+            static_cast<i32>(a[0]),
+            static_cast<uptr>(a[1] & Codec::word_mask),
+            static_cast<u32>(a[2]),
+            count == 2
+        );
+    }
+    if (is(Operation::inotify_init) || is(Operation::inotify_init1))
+    {
+        using Flags = lu::OpenCodec<Profile>;
+        const auto flags = count ? static_cast<u32>(a[0]) : 0;
+        if (flags & ~(Flags::cloexec | Flags::nonblock))
+        {
+            return -22;
+        }
+        return native::inotify_init(
+            kernel,
+            process->credentials().uid,
+            Codec::profile.big_endian,
+            flags & Flags::cloexec,
+            flags & Flags::nonblock
+        );
+    }
     if (is(Operation::fchmod) || is(Operation::fchown) || is(Operation::fchown32) || is(Operation::fsync)
         || is(Operation::fdatasync) || is(Operation::ioctl))
     {
@@ -1694,6 +1864,14 @@ i64 dispatch(
                 }
                 open->flags.update(posix::o_NONBLOCK, lu::UnixPathCodec<Profile>::load(bytes) ? posix::o_NONBLOCK : 0);
                 return 0;
+            }
+            if (open->desktop.kind == sched::DesktopKind::inotify)
+            {
+                lu::UnixPathCodec<Profile>::store(
+                    bytes,
+                    native::inotify_bytes(open->desktop.slot, open->desktop.generation)
+                );
+                return uaccess::copy_to_user(space, address, bytes.data(), 4) ? 0 : -14;
             }
             if (open->pipe != sched::invalid_description && open->unix_write_pipe == sched::invalid_description)
             {
@@ -2566,135 +2744,6 @@ i64 dispatch(
                 Select::mask(std::span<const u8>{bytes}.first(bytes_count), request.sets.count);
         }
         return native::begin_select(kernel, pid, request, complete);
-    }
-    if (is(Operation::poll) || is(Operation::ppoll) || is(Operation::ppoll_time64))
-    {
-        using Poll = lu::PollCodec<Profile>;
-        const bool precise = !is(Operation::poll);
-        const auto format = Codec::profile.word_bytes == 8 || is(Operation::ppoll_time64)
-                                ? lu::TimeFormat::kernel_timespec
-                                : lu::TimeFormat::legacy_timespec;
-        native::PollRequest request{};
-        request.output = static_cast<uptr>(a[0]);
-        request.big_endian = Codec::profile.big_endian;
-        request.linux_events = true;
-        request.read_normal = Poll::read_normal;
-        request.write_normal = Poll::write_normal;
-        lu::Timespec interval{};
-        bool finite{};
-        if (precise)
-        {
-            if (a[2])
-            {
-                std::array<u8, 16> bytes{};
-                const auto size = Codec::timespec_size(format);
-                if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[2]), size))
-                {
-                    return -14;
-                }
-                auto time = Codec::decode_timespec({bytes.data(), size}, format);
-                if (!time || time.value().seconds < 0)
-                {
-                    return -22;
-                }
-                interval = time.value();
-                finite = true;
-            }
-        }
-        else
-        {
-            const auto milliseconds = static_cast<i32>(static_cast<u32>(a[2]));
-            if (milliseconds >= 0)
-            {
-                interval = {milliseconds / 1000, (milliseconds % 1000) * 1000000};
-                finite = true;
-            }
-        }
-        request.immediate = finite && !interval.seconds && !interval.nanoseconds;
-        request.timed = finite && !request.immediate;
-        if (request.timed)
-        {
-            auto now = arch::monotonic_nanoseconds();
-            if (!now)
-            {
-                return -syscall::ErrnoMapper::errno_for(now.status());
-            }
-            const auto end = Poll::end_time(now.value(), interval);
-            const auto deadline = lu::linux_sleep_deadline(0, {end.seconds, end.nanoseconds}, true);
-            request.timeout = {static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
-            request.absolute = true;
-            if (precise)
-            {
-                request.timeout_output = {
-                    static_cast<uptr>(a[2]),
-                    end,
-                    static_cast<u8>(Codec::timespec_size(format) / 2),
-                    Codec::profile.big_endian
-                };
-            }
-        }
-        // Linux validates timeout, then mask, then nfds and descriptor input.
-        native::PollSignalMaskScope mask_scope{kernel, pid, complete};
-        if (precise && a[3])
-        {
-            using Mask = native::SignalMaskCodec<Profile>;
-            if (a[4] != Mask::bytes)
-            {
-                return -22;
-            }
-            std::array<std::byte, Mask::bytes> mask{};
-            if (!uaccess::copy_from_user(space, mask.data(), static_cast<uptr>(a[3]), mask.size()))
-            {
-                return -14;
-            }
-            if (const auto result = mask_scope.begin(Mask::sanitize(Mask::decode(mask))); result)
-            {
-                return result;
-            }
-        }
-        auto failed_poll = [&](i64 error)
-        {
-            if (request.timeout_output.address)
-            {
-                if (auto now = arch::monotonic_nanoseconds(); now)
-                {
-                    native::finish_poll_timeout(space, request.timeout_output, now.value());
-                }
-            }
-            return error;
-        };
-        // The Linux syscall takes unsigned int even where musl nfds_t is long.
-        const auto nfds = static_cast<u32>(a[1]);
-        if (nfds > static_cast<u32>(process->resources().limits.descriptors()))
-        {
-            return failed_poll(-22);
-        }
-        sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 16> input;
-        if (!input.ensure(kernel.scheduler().file_pages(), nfds))
-        {
-            return failed_poll(-12);
-        }
-        constexpr usize chunk = 16;
-        std::array<u8, Poll::record_size * chunk> bytes{};
-        for (usize offset = 0; offset < nfds; offset += chunk)
-        {
-            const auto n = nfds - offset < chunk ? nfds - offset : chunk;
-            const auto address = request.output + offset * Poll::record_size;
-            if (address < request.output
-                || !uaccess::copy_from_user(space, bytes.data(), address, n * Poll::record_size))
-            {
-                return failed_poll(-14);
-            }
-            for (usize i = 0; i < n; ++i)
-            {
-                input[offset + i] = Poll::decode(
-                    std::span<const u8, Poll::record_size>{bytes.data() + i * Poll::record_size, Poll::record_size}
-                );
-            }
-        }
-        request.input = &input;
-        request.input_count = nfds;
-        return native::begin_poll(kernel, pid, request, complete);
     }
     if ((is(Operation::nanosleep) || is(Operation::nanosleep_time32))
         || (is(Operation::clock_nanosleep) || is(Operation::clock_nanosleep_time32))
@@ -3827,7 +3876,7 @@ Status complete(hw::UserFrame& frame, i64 result)
         // Scalar IDs are unsigned values with no Linux errno interpretation.
         // Preserve valid high uid32/gid32 values without weakening the generic
         // syscall return codec's reserved-negative-error-range contract.
-        const auto number = Bridge::snapshot(frame).integer[Codec::profile.number_register];
+        const auto number = Bridge::syscall_number(frame);
         auto identity = [&](Operation legacy, Operation wide)
         {
             const auto selected =

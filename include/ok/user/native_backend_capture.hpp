@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/abi/linux_profile_data.hpp"
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 #include "ok/sched/scheduler.hpp"
 
@@ -25,14 +26,15 @@ public:
         both = 3
     };
 
-    class Observation final
+    template <bool Joint>
+    class BasicObservation final
     {
     public:
-        Observation(const Observation&) = delete;
-        Observation& operator=(const Observation&) = delete;
-        Observation& operator=(Observation&&) = delete;
+        BasicObservation(const BasicObservation&) = delete;
+        BasicObservation& operator=(const BasicObservation&) = delete;
+        BasicObservation& operator=(BasicObservation&&) = delete;
 
-        Observation(Observation&& other) noexcept
+        BasicObservation(BasicObservation&& other) noexcept
             : authority_(std::exchange(other.authority_, nullptr))
             , lease_(other.lease_)
             , sequence_(std::exchange(other.sequence_, 0))
@@ -88,7 +90,7 @@ public:
     private:
         friend class BackendCapture;
 
-        Observation(
+        BasicObservation(
             BackendCapture& owner,
             Lease lease,
             u64 sequence,
@@ -115,9 +117,11 @@ public:
         Lease lease_{};
         u64 sequence_{}, epoch_{}, pid_{}, tid_{};
         Space space_{};
-        Frame frame_{};
+        std::conditional_t<Joint, const Frame&, Frame> frame_;
         Trap trap_{};
     };
+
+    using Observation = BasicObservation<false>;
 
     // The backend entry. The native runtime installs one that leaves the
     // kernel lock while user code runs on this CPU; the thread is named by its
@@ -158,7 +162,40 @@ public:
         SpaceHold* space_hold = nullptr
     )
     {
-        if (!process || !thread || !canonical(scheduler, *process, *thread) || thread->syscall_pending
+        return enter_impl<false>(scheduler, process, thread, view, space_hold, 0, smp::current_cpu());
+    }
+
+private:
+    template <abi::linux_user::Profile>
+    friend class SharedNativeCapture;
+
+    [[nodiscard]] Observation save(const auto& borrowed)
+    {
+        return Observation(
+            *this,
+            borrowed.lease(),
+            borrowed.sequence(),
+            borrowed.epoch(),
+            borrowed.pid(),
+            borrowed.tid(),
+            borrowed.space(),
+            borrowed.frame(),
+            borrowed.trap()
+        );
+    }
+
+    template <bool Joint>
+    Result<BasicObservation<Joint>> enter_impl(
+        sched::SchedulerState& scheduler,
+        sched::ProcessControlBlock*& process,
+        sched::ThreadControlBlock*& thread,
+        const View& view,
+        SpaceHold* space_hold,
+        u64 validated_epoch,
+        smp::CpuId cpu
+    )
+    {
+        if (!process || !thread || (!Joint && !canonical(scheduler, *process, *thread, cpu)) || thread->syscall_pending
             || !thread->native_active || thread->state != sched::ProcessState::running
             || thread->entry_stack.pool != pool_)
         {
@@ -168,7 +205,8 @@ public:
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(epoch);
 #endif
-        const auto epoch = pool_->active_epoch(thread->entry_stack, {pid, tid}, view);
+        const auto epoch =
+            Joint ? Result<u64>{validated_epoch} : pool_->active_epoch(thread->entry_stack, {pid, tid}, view);
         if (!epoch)
         {
             return epoch.status();
@@ -205,16 +243,21 @@ public:
         // The records never move; a slot that another CPU retired or reused
         // while this thread ran no longer carries these identities.
         if (process->pid() != pid || thread->owner != pid || thread->tid != tid
-            || thread->slot_state == sched::ThreadSlotState::free || scheduler.find(pid) != process)
+            || thread->slot_state == sched::ThreadSlotState::free || (!Joint && scheduler.find(pid) != process))
         {
             return Status::no_process("native thread retired during its user entry");
         }
         thread->native_frame = frame;
         // The backend ran on the copy; its capture now names the canonical frame.
         arch::execution::rebind_owned_capture(frame, thread->native_frame);
-        const auto after = pool_->active_epoch(lease, {pid, tid}, view);
-        if (!after || after.value() != epoch.value() || !canonical(scheduler, *process, *thread)
-            || thread->entry_stack != lease)
+        // Only the pinned CPU can end this activation. valid() compares the minted epoch.
+        const auto after =
+            Joint ? Result<u64>{view.valid() ? validated_epoch : 0} : pool_->active_epoch(lease, {pid, tid}, view);
+        if (!after || after.value() != epoch.value() || cpu != smp::current_cpu()
+            || !canonical(scheduler, *process, *thread, cpu) || thread->entry_stack != lease
+            || (Joint
+                && (thread->syscall_pending || !thread->native_active
+                    || thread->state != sched::ProcessState::running)))
         {
             return Status::denied("shared backend capture changed canonical owner or lease");
         }
@@ -258,19 +301,11 @@ public:
         {
             return Status::denied("shared backend capture lacks its privileged stack");
         }
-        return Observation(
-            *this,
-            lease,
-            entry.sequence,
-            entry.epoch,
-            pid,
-            tid,
-            space,
-            thread->native_frame,
-            trap.value()
-        );
+        return BasicObservation<
+            Joint>(*this, lease, entry.sequence, entry.epoch, pid, tid, space, thread->native_frame, trap.value());
     }
 
+public:
     Result<Observation> enter(
         sched::SchedulerState& scheduler,
         sched::ProcessControlBlock& process,
@@ -361,10 +396,10 @@ private:
     static bool canonical(
         sched::SchedulerState& scheduler,
         sched::ProcessControlBlock& process,
-        sched::ThreadControlBlock& thread
+        sched::ThreadControlBlock& thread,
+        smp::CpuId cpu = smp::current_cpu()
     )
     {
-        const auto cpu = smp::current_cpu();
         if (cpu >= scheduler.cpu_count())
         {
             return false;

@@ -297,7 +297,8 @@ Result<usize> copy_native_udp_datagram(
     Kernel& kernel,
     const hw::AddressSpace& space,
     u32 endpoint,
-    const SyscallOrigins::NativeUdpReceiveRequest& operation
+    const SyscallOrigins::NativeUdpReceiveRequest& operation,
+    bool* local = nullptr
 )
 {
     const usize name_size = operation.source_address ? native_udp_name_size(kernel, endpoint) : 0;
@@ -371,6 +372,10 @@ Result<usize> copy_native_udp_datagram(
     {
         return status;
     }
+    if (local)
+    {
+        *local = received.value().destination.loopback();
+    }
     return copied;
 }
 
@@ -428,7 +433,8 @@ i64 begin_native_udp_receive(
     sched::ThreadControlBlock& thread,
     sched::PinnedDescription& pin,
     const SyscallOrigins::NativeUdpReceiveRequest& operation,
-    bool& complete
+    bool& complete,
+    bool& local
 )
 {
     // Network service state (net/service_gate.hpp).
@@ -439,7 +445,8 @@ i64 begin_native_udp_receive(
         return -9;
     }
     const u32 endpoint = description->native_udp_handle;
-    const auto immediate = copy_native_udp_datagram(kernel, process.resources().native_space, endpoint, operation);
+    const auto immediate =
+        copy_native_udp_datagram(kernel, process.resources().native_space, endpoint, operation, &local);
     if (immediate || immediate.status().code() != StatusCode::would_block || (description->flags & posix::o_NONBLOCK))
     {
         return immediate ? static_cast<i64>(immediate.value()) : error(immediate.status());
@@ -502,7 +509,8 @@ i64 begin_native_udp_receive(
         {
             return error(runtime_failure);
         }
-        const auto received = copy_native_udp_datagram(kernel, process.resources().native_space, endpoint, operation);
+        const auto received =
+            copy_native_udp_datagram(kernel, process.resources().native_space, endpoint, operation, &local);
         return received ? static_cast<i64>(received.value()) : error(received.status());
     }
     wait.retained_description = pin.take_reference();
@@ -792,12 +800,42 @@ Result<LinuxUdpReceiveBegin> begin_linux_udp_receive(
 );
 } // namespace
 
-// Only this concrete private authority supplies the runtime begin/publisher.
+// Keep the normal service pass for overflow, executor transitions and errors.
+static Status settle_local_udp(Kernel& kernel, net::ServiceScope& service, bool* local = nullptr)
+{
+    if (udp_receive_rescan || udp_executor_wake_owed(kernel, true) || !kernel.native_udp().status())
+    {
+        return {};
+    }
+    if (kernel.native_udp().changes_pending())
+    {
+        if (auto status = notify_udp_receives(kernel); !status)
+        {
+            return status;
+        }
+    }
+    if (!kernel.native_udp().changes_pending() && !native_receivers && !linux_receivers)
+    {
+        service.settled();
+        if (local)
+        {
+            *local = true;
+        }
+    }
+    return {};
+}
+
 // OperationScratch exposes no arbitrary callback injection seam for handoff.
 class LinuxUdpOperationRuntimeAuthority final
 {
 public:
-    static Status dispatch(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+    static Status dispatch(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        net::ServiceScope& service,
+        bool* local
+    )
     {
         using Access = LinuxUdpImmediateAccess<lu::configured_native_profile()>;
         auto admitted = Access::acquire(syscall_origins, process, thread);
@@ -806,32 +844,51 @@ public:
             return admitted.status();
         }
         auto& access = admitted.value();
+        using Op = LinuxUdpImmediateOperation;
+        const auto op = access.operation();
+        const SyscallOrigins::ImmediateScope proof{
+            access.capture_,
+            op == Op::sendto || op == Op::recvfrom || op == Op::sendmsg || op == Op::recvmsg
+        };
+        bool delivered{};
         auto begin = [&](Access& current,
                          linux_udp::OriginalUdpDescription& original,
                          LinuxUdpReceiveAdmissionToken&& admission) -> Result<LinuxUdpReceiveBegin>
         { return begin_linux_udp_receive(kernel, process, thread, current, original, std::move(admission)); };
         auto publish = [&](i64 value) -> Status
         {
-            if (!access.live() || kernel.scheduler().find(process.pid()) != &process
-                || kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread
-                || kernel.scheduler().current_thread() != &thread)
+            if (!access.live())
             {
                 return Status::denied("Linux UDP result lost its original captured frame");
             }
+            delivered = access.local_ && value >= 0;
             thread.syscall_pending = false;
             return set_linux_udp_result(process, thread.native_frame, value);
         };
         NetworkFailure failure;
-        return linux_udp_operations()
-            .dispatch<lu::configured_native_profile()>(kernel, process, thread, access, begin, publish, failure.status);
+        const auto result = linux_udp_operations().dispatch<lu::configured_native_profile()>(
+            kernel,
+            process,
+            thread,
+            access,
+            begin,
+            publish,
+            failure.status
+        );
+        return result && delivered ? settle_local_udp(kernel, service, local) : result;
     }
 };
 
-Status dispatch_linux_udp(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+Status dispatch_linux_udp(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool* local
+)
 {
     // Network service state (net/service_gate.hpp).
-    const net::ServiceScope net_service{net::ServiceScope::Access::update};
-    return LinuxUdpOperationRuntimeAuthority::dispatch(kernel, process, thread);
+    net::ServiceScope net_service{net::ServiceScope::Access::update};
+    return LinuxUdpOperationRuntimeAuthority::dispatch(kernel, process, thread, net_service, local);
 }
 
 TcpImmediateRuntime tcp_immediate_runtime;
@@ -1917,7 +1974,7 @@ i64 native_udp_call(
 )
 {
     // Network service state (net/service_gate.hpp).
-    const net::ServiceScope net_service{net::ServiceScope::Access::update};
+    net::ServiceScope net_service{net::ServiceScope::Access::update};
     using N = syscall::Number;
     // Native UAPI numbers and sockaddr layout are not Linux ABI values on
     // the ten supported targets. A Linux decoder must be added separately.
@@ -2131,6 +2188,13 @@ i64 native_udp_call(
         // Already delivered locally or held for neighbour resolution.
         if (!length.value())
         {
+            if (destination.loopback())
+            {
+                if (auto status = settle_local_udp(kernel, net_service); !status)
+                {
+                    return error(native_udp_receive_invariant(status));
+                }
+            }
             return static_cast<i64>(a[2]);
         }
         // Try-transmit: a frame the NIC cannot take now waits in the kernel's
@@ -2170,7 +2234,16 @@ i64 native_udp_call(
     }
     const SyscallOrigins::NativeUdpReceiveRequest
         request{static_cast<i32>(a[0]), a[1], a[2], a[3], a[4], a[5], address_capacity};
-    return begin_native_udp_receive(kernel, *process, *caller, pin, request, complete);
+    bool local{};
+    const auto result = begin_native_udp_receive(kernel, *process, *caller, pin, request, complete, local);
+    if (complete && local)
+    {
+        if (auto status = settle_local_udp(kernel, net_service); !status)
+        {
+            return error(native_udp_receive_invariant(status));
+        }
+    }
+    return result;
 }
 } // namespace runtime_detail
 } // namespace ok::user::native

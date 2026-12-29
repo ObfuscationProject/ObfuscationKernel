@@ -78,6 +78,14 @@ static void volatile_shared_file()
             status.blocks = length / 512;
             actual.fill(0xa5);
             check(C::encode(status, layout, {actual.data(), size}).ok());
+            std::array<u8, 258> unaligned{};
+            unaligned.fill(0xa5);
+            check(C::encode(status, layout, {unaligned.data() + 1, size}).ok());
+            check(unaligned[0] == 0xa5 && unaligned[size + 1] == 0xa5);
+            for (usize i = 0; i < size; ++i)
+            {
+                check(unaligned[i + 1] == actual[i]);
+            }
             if (layout == StatLayout::statx)
             {
                 check(get(0, 4) == 0x71f && !(get(0, 4) & 0xe0));

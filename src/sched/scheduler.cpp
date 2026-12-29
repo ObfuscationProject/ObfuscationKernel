@@ -12,6 +12,7 @@
 #include "resource_drain.hpp"
 #if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
 #include <cstdlib>
+#include "../fs/inotify.hpp"
 #endif
 #include "../smp/cpu_time.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
@@ -2657,6 +2658,25 @@ void SchedulerState::release_block(u16 index, ProcessControlBlock* block)
 #if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
 SchedulerState::~SchedulerState()
 {
+    // Hosted fixtures can discard a scheduler with live files.
+    descriptions_.visit(
+        [](const OpenFileDescription& file)
+        {
+            if (file.alias)
+            {
+                const fs::notify::Lock::Guard hold(fs::notify::lock);
+                auto& slot = fs::notify::aliases[file.slot_id];
+                if (slot.alias.load() == file.alias)
+                {
+                    slot.alias.store(nullptr);
+                }
+            }
+            if (file.desktop.kind == DesktopKind::inotify)
+            {
+                fs::notify::release(file.desktop);
+            }
+        }
+    );
     for (auto* ring : pipe_rings_)
     {
         if (ring)

@@ -82,6 +82,14 @@ void timespec_tests()
     std::array<u8, 16> output{};
     CHECK(C::encode_timespec(output, TimeFormat::kernel_timespec, {0x0102030405LL, 0x11223344}));
     CHECK(output == wire64);
+    std::array<u8, 18> unaligned{};
+    unaligned.fill(0xa5);
+    CHECK(C::encode_timespec({unaligned.data() + 1, 16}, TimeFormat::kernel_timespec, {0x0102030405LL, 0x11223344}));
+    CHECK(unaligned.front() == 0xa5 && unaligned.back() == 0xa5);
+    for (usize i = 0; i < wire64.size(); ++i)
+    {
+        CHECK(unaligned[i + 1] == wire64[i]);
+    }
     parsed = C::decode_timespec(C::profile.big_endian ? negative64_be : negative64_le, TimeFormat::kernel_timespec);
     CHECK(parsed && parsed.value().seconds == -2 && parsed.value().nanoseconds == 5);
     CHECK(C::encode_timespec(output, TimeFormat::kernel_timespec, {-2, 5}));

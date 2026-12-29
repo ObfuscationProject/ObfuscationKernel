@@ -131,6 +131,15 @@ public:
         return find(handle) != nullptr;
     }
 
+    [[nodiscard]] Result<std::optional<tcp::Handle>> transfer_endpoint(TcpStreamHandle handle) const
+    {
+        if (const auto* entry = find(handle))
+        {
+            return entry->endpoint;
+        }
+        return stale();
+    }
+
     [[nodiscard]] Result<TcpStreamSnapshot> snapshot(TcpStreamHandle handle) const
     {
         const auto* entry = find(handle);

@@ -172,17 +172,13 @@ private:
         KernelOperationBackend backend{kernel};
         OriginalUdpDescription original{kernel.scheduler(), release_failure};
         ImmediateLifetimeScope lifetime{access, original};
-        if (!access.live() || !backend.current(process)
-            || kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread
-            || kernel.scheduler().current_thread() != &thread || thread.owner != process.pid())
+        if (!access.live() || thread.owner != process.pid() || kernel.posix().getpid() != process.pid())
         {
             return failed(Status::denied("Linux UDP concrete dispatch has no current captured thread"));
         }
         auto immediate = [&](i64 value) -> Status
         {
-            if (!access.live() || !backend.current(process)
-                || kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread
-                || kernel.scheduler().current_thread() != &thread)
+            if (!access.live() || kernel.posix().getpid() != process.pid())
             {
                 return failed(lost());
             }
@@ -1023,12 +1019,26 @@ private:
             {
                 return error<Target>(Error::e_io);
             }
-            // Already delivered locally or held for neighbour resolution.
+            // Neighbour resolution also consumes a frame without submitting it.
             if (!built.value())
             {
+                if constexpr (std::same_as<Access, LinuxUdpImmediateAccess<Target>>)
+                {
+                    if (destination.loopback())
+                    {
+                        access.delivered_locally();
+                    }
+                }
                 return static_cast<i64>(count);
             }
             const auto submitted = backend.submit({frame_.data(), built.value()});
+            if constexpr (std::same_as<Access, LinuxUdpImmediateAccess<Target>>)
+            {
+                if (!access.revalidate())
+                {
+                    return error<Target>(Error::e_io);
+                }
+            }
             // A full transmit backlog is ENOBUFS (spec 4.13); Linux would count
             // the drop and report success unless IP_RECVERR is set. A full
             // device ring is EAGAIN when nonblocking, else ENOBUFS (Linux UDP

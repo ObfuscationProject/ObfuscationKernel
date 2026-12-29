@@ -38,6 +38,11 @@ retain the single-trap contract. Every profile shares the same admission.
   delivery, signal return, stop, process replacement, interrupt or fault
   takes the full boundary. No ptrace or seccomp interceptor is enabled.
   Any future interceptor must veto the shortcut before execution.
+* A completed captured loopback transfer can rejoin the ordinary return
+  after publication under its original description. The dispatcher skips
+  a second result write. Forced-lock and deferred dispatch keep their
+  original boundary. [Network handoff](NETPATH.md) details the ownership
+  checks and the conditions for omitting the network post.
 * An occupied turn ends at the first competing eligible thread, work post,
   due deadline, missing or backwards time sample, 2 ms fair granule or 32
   entries. The scheduler charges the whole interval once at `put_prev`.
@@ -88,7 +93,7 @@ a file refer to `tests/host/loop_cost_tests.cpp`.
 | Shared and directed signals and SIGPIPE in `runtime/signals.cpp`, owed job signals in `runtime/jobctl.cpp`, file stop in `runtime/file_io.hpp` | `late_posts` and `interrupt_return` cover queueing and delivery, including work posted during an entry. |
 | TTY outbox append in `sched/terminal.hpp`, seat acquisition in `runtime/display.cpp`, input IRQ device mask in `interrupt/platform_irq.cpp` | `late_posts` exercises four signal types and acquisition. `seat_post` clears the top-half post before invoking the real bottom half with and without an active device. `service_turn` and `display_turn` check service counts. |
 | Event bits, timer tick and IRQ top halves in `interrupt/platform_irq.cpp`, republished bottom halves in `interrupt/irq_chip.hpp` | `service_posts` covers each event, tick, edge and both drain races. `irq_wait_time_tests` covers idle and remote wakes. |
-| Network updates in `net/service_gate.hpp`, including changes to UDP readiness, send credit and failure | `service_posts` uses local and remote updates. `service_turn` opens and closes a socket. Native and Linux UDP owner models check retained waits. |
+| Network updates in `net/service_gate.hpp`, including changes to UDP readiness, send credit and failure | `service_posts` uses local and remote updates. `service_turn` opens and closes a socket. Native and Linux UDP owner models check retained waits. `network_turns` checks settled local transfers over four consecutive calls. |
 | File poll registration in `runtime/file_io.hpp`, mapped file work in `runtime/mapped_pages.inc` via `post_drain`, audio drain in `audio/node.cpp` | `service_posts` checks pending, retry and removal. `split_file_io_tests` and `audio_node_tests` exercise the service paths. |
 | Timer reviews with no heap key in `runtime/timers.cpp`, wall time adjustment in `arch/realtime.cpp` | `service_posts` queues an owed real timer. `realtime_set_concurrency_tests` checks invalidation and refused updates. |
 | Module timer, task readiness and yield in `sched/kernel_tasks.hpp`, RCU period request and callback work in `smp/rcu.hpp` | `task_posts`, `rcu_link_tests` and the concurrent RCU models cover the sources. |
@@ -176,10 +181,68 @@ dispatch needs separate user-to-system and system-to-user timestamps.
 Admission reuses these samples to check the slice, including time consumed
 by dispatch. CPU time readers still sample inside their sequence checks.
 
-Measure the real targets on the same
-release guest with one CPU and icount. Check fewer than 2,500 instructions
-for clock_sys, 3,500 for an empty private wake and 8,000 for each one-byte
-pipe operation. Trace the two halves separately.
+## Third pass on ordinary calls
+
+The supplied x86_64 profiles at `f53fc140` are the baseline. Each Linux
+profile has a constant syscall table. A row holds the first generated
+operation and the overlapping socket, batch, desktop, credential and
+restart classifications. It preserves aliases, MIPS bases and the sparse
+ARM TLS call. The bounded turn passes the classification from the backend
+to capture, routing and dispatch. A resumed frame or a direct model entry
+without that row classifies its own number. The descriptor, subcall and
+user arguments still determine the actual provider.
+
+| Work omitted on the short path | Invariant and remaining check |
+| --- | --- |
+| Repeating the process and thread searches during staging | The occupied CPU slot must name both canonical pointers and both IDs. The prepared records must match the lease and image. Entry and return check the slot. Retirement, changed ownership or a changed lease still fails. |
+| Five full active-epoch lookups | The observers and backend use the same pool. One lookup validates the active lease and owner. Only the pinned CPU can retire it. The returned view must still be valid for that epoch, and the backend checks the privileged SP. The outer step repeats the SP range check in debug and at test points. |
+| Copying and comparing the published frame for a joint claim | The backend keeps a private execution frame across possible retirement. After publication the CPU owns the frame, siblings cannot replace the space under the hold, and no callback separates validation from claiming both observer bits. Independent claims and legacy socketcall argument recovery keep a saved frame and full validation. Debug and test-point builds also take the checked path. |
+| Saving unusable restart and VFS images | Only admitted operations can restart. A valid executable site and instruction are required before saving the original frame. Rewinding it belongs to restart. Only statx can enter the deferred VFS executor. |
+| Register-file snapshots for scalar results and register arguments | The bridge reads only the selected argument slots. O32 still checks and copies stacked words. Returns update the result slot, MIPS error register or PPC condition bit as applicable. Stat validation finishes before the first output store and padding is cleared. |
+| Probing unrelated signal, socket and credential handlers | The profile row excludes those families. Signal waits and timers retain their gates. Unknown numbers keep the unsupported route. |
+| Repeated CPU selection and unused free-call accounting slots | A live turn stays on its CPU. The repeat path and free-call scope take the caller's CPU. Freestanding x86_64 can reuse its stable GS index within a function. A free scope samples only configured scheduler slots, still checking available peers at entry and exit. |
+| Publishing a one-fd poll owner | A sole thread with no pending owner can poll an anonymous pipe at zero timeout using resident memory and the normal pipe readiness rules. The only output is revents. Other calls retain ordinary pin, recovery and wait handling. |
+
+The clock codec validates the complete timespec before storing its two
+target-width words, including for unaligned outputs. The PC timer uses
+the backend's CPU and timer record throughout preparation.
+
+Exported layout changes include `FreeSyscallScope`'s CPU bound,
+`EpollRegistration`, `EpollObject::Page`, `EpollObject`, `DesktopObjects`,
+`EpollCursor` and `EpollSnapshot`. The pipe watch heads and desktop state
+change `SchedulerState`, its derived scheduler and the embedding kernel.
+`EpollTicket` and `ClassifiedCall<P>` are new types. The owned
+`BackendCapture::Observation` names the owning template specialization.
+The borrowed specialization is internal to joint capture. The hardware
+frame, user records and module ABI number are unchanged.
+
+For [epoll](../modules/desktop-abi.md#publication-and-wake-ordering),
+the lock-debug model drives eight traps per row. Each of 16, 64 and 1024
+distinct registration keys on a shared pipe gave the same totals. The
+ready case replaces one key with a writable end. These counts include
+step housekeeping and measure work, not guest cycles or instructions.
+
+| Eight calls | Picks | Kernel lock acquisitions | OFD table acquisitions | Captures | Target visits | Page pool acquisitions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| poll, one idle pipe | 1 | 4 | 12 | 1 | 8 | 0 |
+| epoll, all idle | 1 | 12 | 32 | 8 | 0 | 0 |
+| epoll, one ready | 1 | 12 | 64 | 8 | 8 | 0 |
+
+The flat profiles attribute large infrequent copies to
+`runtime_detail::copy_bytes`. The rounded costs times the trap counts
+give about 223,300 instructions in each of poll1 and epoll16 despite 211
+versus 163 traps, and 202,800 in stat. The difference is consistent with
+one 4 KiB page at five instructions per byte. Its direct callers are loader, mapped file
+and VM paths. The aggregate has no caller stacks or byte counts. Trace
+return addresses and sizes in the guest before attributing that sample
+to a particular object. The frame and stat copies removed here have
+separate call sites.
+
+Measure the same one-CPU release guest with icount. The goals in
+instructions per operation are below 1,200 for getpid and clock_gettime
+as a syscall, 4,000 for poll1, 5,000 for epoll16 and the byte pipe round
+trip, and 9,000 for stat. Record pread4K too. Vary the number of distinct
+idle pipes, include scan sources separately and trace the two pipe halves.
 
 Build and boot all ten profiles, then run native and Linux ABI smoke tests,
 FP/TLS pattern changes across alternating calls, faults, signals and other

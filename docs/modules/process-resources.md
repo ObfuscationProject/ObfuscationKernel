@@ -65,8 +65,9 @@ only. The ceiling is 1024. A hosted build may set
 `OK_HOSTED_MAX_PROCESS_FDS` to a value from 64 through 1024 in all units.
 
 Descriptor slots hold a stable pointer and ID in the scheduler's open-file-description pool.
-A bootstrap page holds stdio. Further groups of eight descriptions and their
-position locks use native object frames, returned when the last slot retires.
+A bootstrap page holds stdio. Each additional native object frame holds
+four descriptions, their position locks and their [inotify](inotify.md)
+parent and basename records. The last slot to retire returns the frame.
 Of 4096 slots, 64 are reserved for system callers. Their pages are always resident:
 a system caller that finds no frame for an ordinary page takes a reserved slot, so
 ordinary users who hold every object frame cannot refuse it one. Each class has a

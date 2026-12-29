@@ -85,7 +85,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     source = output / 'source'
     root = Path(__file__).resolve().parents[1]
-    names = ['include/ok/fs/fat.hpp', 'include/ok/fs/fat_fs.hpp', 'src/fs/fat.cpp', 'src/fs/fat_fs.cpp',
+    names = ['include/ok/fs/fat.hpp', 'include/ok/fs/fat_fs.hpp', 'src/fs/fat.cpp', 'src/fs/fat_fs.cpp', 'src/memory/memory.cpp',
              'src/fs/path_metrics.hpp', 'src/fs/ram_directory.hpp', 'src/fs/ram_lookup_stats.hpp',
              'src/smp/rcu_pool.hpp', 'src/arch/x86_64/cpu_local.hpp', 'src/arch/tlb_tags.hpp',
              'tests/host/fat_fs_tests.cpp', 'scripts/test_fat_fs.py', 'src/fs/vfs.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp', 'src/arch/x86_64/ops.cpp', 'src/arch/ops_private.hpp']
@@ -99,7 +99,7 @@ def main():
     project = ['set_project("fat-vfs")', 'set_languages("c++23")', 'target("fat-vfs")',
                'set_kind("binary")', 'set_targetdir("artifacts")', 'add_defines("OK_ARCH_TARGET_X86_64")',
                'add_includedirs("include")',
-               'add_files("tests/host/fat_fs_tests.cpp", "src/fs/fat.cpp", "src/fs/fat_fs.cpp", "src/fs/vfs.cpp", "src/smp/smp.cpp", "src/arch/arch.cpp", "src/arch/terminal_power.cpp", "src/arch/x86_64/ops.cpp")',
+               'add_files("tests/host/fat_fs_tests.cpp", "src/fs/fat.cpp", "src/fs/fat_fs.cpp", "src/memory/memory.cpp", "src/fs/vfs.cpp", "src/smp/smp.cpp", "src/arch/arch.cpp", "src/arch/terminal_power.cpp", "src/arch/x86_64/ops.cpp")',
                'add_cxxflags("-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-ffunction-sections", "-fdata-sections", "-fstack-usage", {force=true})']
     project += ['add_ldflags("-Wl,--gc-sections", {force=true})']
     if args.sanitize:

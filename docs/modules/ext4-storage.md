@@ -43,6 +43,21 @@ stay at stable addresses until the filesystem object is destroyed.
 Allocation failure leaves existing identities intact. Creation reserves
 its slot before changing the namespace.
 
+[Inotify](inotify.md) watches use the filesystem and inode number. A watch
+does not retain an idle node. A namespace operation carries the affected
+inode numbers and basenames to the gate handoff. After successful batch
+processing it stages records before opening the gate. A failed operation
+or failed batch stages nothing. The identity lock joins a racing last
+release to the pending removal. A later last release retires the watch
+before making the detached inode available for cleanup. Publication and
+reader wakes happen after provider admission ends. A suspended write or
+truncate reports its completed change when the sync ticket settles.
+
+The separate `Ext4MountedMetadata` provider orders successful namespace
+publications and orphan retirement at the verified epoch transition.
+It takes the queue lock before the mount lock. After dropping the mount
+lock it stages the accepted change and unlocks before waking readers.
+
 ## Clean metadata cache
 
 Maintained mounts decode timestamps while validating the inode. Metadata
