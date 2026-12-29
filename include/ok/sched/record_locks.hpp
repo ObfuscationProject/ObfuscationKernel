@@ -7,6 +7,7 @@ namespace ok::sched
 {
 struct RecordLock
 {
+    static constexpr u64 ofd_pid = ~u64{};
     u64 key{}, pid{};
     const void* owner{};
     i64 first{}, last{};
@@ -84,6 +85,7 @@ public:
             }
             if (held.type == request.type && held.first - 1 <= request.last && request.first - 1 <= held.last)
             {
+                request.uid = held.uid;
                 if (held.first < request.first)
                 {
                     request.first = held.first;
@@ -101,6 +103,12 @@ public:
                     return false;
                 }
                 continue;
+            }
+            // Reuse the charge of a wholly replaced interval, even if
+            // another UID now holds this description through SCM_RIGHTS.
+            if (held.first >= request.first && held.last <= request.last)
+            {
+                request.uid = held.uid;
             }
             if (held.first < request.first)
             {
@@ -172,7 +180,7 @@ public:
                 wait = {};
             }
         }
-        if (request.pid == ~u64{})
+        if (request.pid == RecordLock::ofd_pid)
         {
             return false; // OFD waits do not participate in deadlock detection.
         }
@@ -180,7 +188,7 @@ public:
         {
             for (usize i = 0; i < count_; ++i)
             {
-                if (locks_[i].conflicts(wanted))
+                if (locks_[i].pid != RecordLock::ofd_pid && locks_[i].conflicts(wanted))
                 {
                     auto owner = locks_[i].owner;
                     if (owner == request.owner)

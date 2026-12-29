@@ -410,23 +410,31 @@ Classic Linux fcntl record locks use process ownership and a separate table of
 conflict with its PID or F_UNLCK. A zero length covers the rest of the file.
 A negative length covers the preceding bytes. F_SETLK reports EAGAIN on
 conflict. F_SETLKW checks the graph of pending requests against all
-conflicting owners for EDEADLK before parking. Exhaustion returns ENOLCK.
+conflicting process owners for EDEADLK before parking. The graph excludes
+OFD locks and waits. Exhaustion returns ENOLCK.
 Splits and replacements commit together under `ofd_table`. Closing any
 descriptor for that file releases the process's record locks, including on
-dup replacement, exec close and exit. Fork does not copy record locks.
+dup replacement, exec close and exit. Removal drops the locks under
+`files` then `ofd_table` before a sibling can grant a new lock through
+a surviving alias. Fork does not copy process locks.
 
 F_OFD_GETLK, F_OFD_SETLK and F_OFD_SETLKW use the wide record and require
 zero in l_pid. They share the conflict table with classic locks. A conflict
 owned by a description reports PID -1. Duplicate and inherited descriptors
-share the owner until final release. An OFD wait skips deadlock detection.
+share the owner with descriptors retained across exec or passed through
+SCM_RIGHTS. A queued right or syscall pin keeps the lock alive until final
+release. This also applies to permanent standard description slots.
+On 32-bit profiles use fcntl64 with flock64. The record is 24 bytes on
+i386 and 32 bytes on the other profiles. There is no /proc/locks node.
 An F_UNLCK probe with F_OFD_GETLK returns F_UNLCK without releasing locks.
 F_OFD_SETLKW uses the same signal interruption and restart handling as F_SETLKW.
 
 Blocking calls retain the original open description in one per-thread
 continuation. A wake retries the saved operation. F_SETLKW uses the original
 absolute range even if the guest changes its request, file position or size.
-The descriptor must still name the pinned description at grant or the call
-returns EBADF. Flock stays with the pinned description across replacement.
+Classic setters return EBADF if the descriptor no longer names the pinned
+description at grant. OFD calls, queries and flock stay with the original
+pin across descriptor replacement, including during user copy.
 A UNIX socket keeps its lock identity across connect. Interruption, exec
 and exit drop the continuation. A caught signal uses the descriptor restart
 binding for EINTR or a new syscall under SA_RESTART.
@@ -434,8 +442,9 @@ binding for EINTR or a new syscall under SA_RESTART.
 The last 32 ranges, 32 record waits and 16 flock slots are reserved for
 system accounts (effective UID below 1000) and the kernel. Each ordinary
 effective UID can hold up to 32 entries in each table across processes.
-Only growth requires space. A split that would exceed a limit fails with
-ENOLCK and preserves the original range.
+Only growth requires space. Reusing an interval retains its charge even
+after a change of effective UID. A split that would exceed a limit fails
+with ENOLCK and preserves the original range.
 
 On MIPS O32, legacy fcntl locks copy all 36 bytes, preserving the system ID
 and padding on F_GETLK. The wide commands have their own layout.

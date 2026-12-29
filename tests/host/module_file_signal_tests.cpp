@@ -70,6 +70,8 @@ struct Device final : ModuleFileOperations
     u32 signal{};
     unsigned restart_read{};
     bool wake_read{};
+    sched::RecordLock relock{};
+    sched::WaitTicket contender{};
     bool signal_first{}; // The signal arrives after the call entered, before the wait.
 
     Status open(ModuleFile& opened, const ModuleCall&) override
@@ -81,6 +83,12 @@ struct Device final : ModuleFileOperations
 
     void release(ModuleFile&) override
     {
+        if (relock.owner)
+        {
+            CHECK(!kernel_ptr->scheduler().wait_pending(contender));
+            CHECK(kernel_ptr->scheduler().record_lock(relock, false, false));
+            relock = {};
+        }
     }
 
     static bool condition(void* data)
@@ -435,6 +443,7 @@ void parked_lock(Kernel& kernel, bool record, bool restart, bool ofd = false)
     enter(kernel, pid, pid, record ? 72 : 73, fd, ofd ? 38 : record ? 7 : 1, record ? read_at : 0);
     expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
     const auto target = process.fd_table().entry(fd)->description;
+    const auto original_ticket = thread.wait_registration.ticket();
     expect(kernel.scheduler().open_description(target)->references == 2);
     enqueue(kernel, pid, pid, 10);
     expect(native::private_terminal_signal_ready(kernel, process, thread));
@@ -470,6 +479,15 @@ void parked_lock(Kernel& kernel, bool record, bool restart, bool ofd = false)
     {
         blocker.type = 2;
         expect(kernel.scheduler().record_lock(blocker, false, false).ok());
+    }
+    if (restart && ofd)
+    {
+        // Model handler return and a fresh syscall instruction.
+        enter(kernel, pid, pid, 72, fd, 38, read_at);
+        CHECK(!thread.syscall_pending && result_of(kernel, pid, pid) == 0);
+        CHECK(!kernel.scheduler().complete_wait(original_ticket, sched::WaitCompletion::ready));
+        blocker.type = 1;
+        CHECK(kernel.scheduler().record_lock(blocker, true, false) && blocker.pid == sched::RecordLock::ofd_pid);
     }
     release(kernel, pid);
 }
@@ -533,17 +551,18 @@ void resume_parked_lock(Kernel& kernel, bool record, bool replace, bool ofd = fa
         CHECK(s.flock(key, reader, 8, false));
     }
     resume(kernel, pid, pid);
-    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == (record && replace ? -9 : 0));
+    const bool stale = record && replace && !ofd;
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == (stale ? -9 : 0));
     expect(s.open_description(id)->references == (replace ? 1u : 2u));
     if (record)
     {
         conflict.type = 1;
         CHECK(s.record_lock(conflict, true, false));
         expect(
-            replace ? !conflict.owner
-                    : (ofd ? conflict.owner == s.open_description(id) && conflict.pid == ~u64{}
-                           : conflict.owner == &process.resources())
-                          && conflict.first == 25 && conflict.last == 29
+            stale ? !conflict.owner
+                  : (ofd ? conflict.owner == s.open_description(id) && conflict.pid == ~u64{}
+                         : conflict.owner == &process.resources())
+                        && conflict.first == 25 && conflict.last == 29
         );
     }
     else
@@ -553,6 +572,150 @@ void resume_parked_lock(Kernel& kernel, bool record, bool replace, bool ofd = fa
         expect(s.flock_count() == 0);
     }
     release(kernel, pid);
+}
+
+// Release of the first descriptor runs after the entire batch was detached.
+// A sibling using the remaining alias may already have taken a new lock.
+void close_and_relock(Kernel& kernel)
+{
+    const auto pid = create(kernel);
+    const auto first = open_node(kernel, pid);
+    auto& service = kernel.posix();
+    auto& s = kernel.scheduler();
+    auto& files = s.find(pid)->resources();
+    auto pipe = service.pipe();
+    CHECK(pipe);
+    const auto reader = pipe.value()[0], writer = pipe.value()[1];
+    const auto id = files.files.entry(writer)->description;
+    const auto key = sched::lock_file_key(id, *s.open_description(id));
+    sched::RecordLock held{key, pid, &files, 0, 9, 1};
+    CHECK(s.record_lock(held, false, false, &files, writer, id));
+    const auto other = create(kernel);
+    activate(kernel, other, other);
+    sched::RecordLock waiting{key, other, &s.find(other)->resources(), 0, 9, 1};
+    CHECK(s.record_lock(waiting, false, true).code() == StatusCode::would_block);
+    device.contender = s.current_thread()->wait_registration.ticket();
+    activate(kernel, pid, pid);
+    device.relock = {key, pid, &files, 20, 29, 1};
+    CHECK(service.close_range(first, reader) && !device.relock.owner);
+    sched::RecordLock query{key, pid + 1, &device, 0, 29, 1};
+    CHECK(s.record_lock(query, true, false) && query.owner == &files && query.first == 20);
+    release(kernel, other);
+    release(kernel, pid);
+}
+
+void inherited_lock(Kernel& kernel)
+{
+    const auto parent = create(kernel);
+    activate(kernel, parent, parent);
+    auto& service = kernel.posix();
+    auto& s = kernel.scheduler();
+    auto file = service.open("/inherited-lock", posix::o_RDWR | posix::o_CREAT, 0600);
+    CHECK(file);
+    const auto fd = file.value();
+    auto alias = service.duplicate(fd, 0, posix::o_CLOEXEC);
+    auto pair = service.unix_socketpair();
+    CHECK(alias && pair);
+    const auto id = s.find(parent)->fd_table().entry(fd)->description;
+    const auto key = sched::lock_file_key(id, *s.open_description(id));
+    std::memset(user(read_at), 0, 32);
+    *user(read_at) = std::byte{1};
+    enter(kernel, parent, parent, 72, fd, 37, read_at);
+    CHECK(result_of(kernel, parent, parent) == 0);
+    const auto child = fork(kernel, parent);
+    auto& inherited = s.find(child)->resources();
+    CHECK(service.close(fd) && service.close(alias.value()));
+    CHECK(s.close_on_exec_descriptors(inherited));
+    CHECK(!inherited.files.contains(alias.value()) && inherited.files.entry(fd)->description == id);
+    activate(kernel, child, child);
+    std::array<std::byte, 1> byte{};
+    CHECK(service.send_unix_rights(pair.value()[0], byte, std::array{fd}));
+    CHECK(service.close(fd));
+    CHECK(s.open_description(id)->references == 1 && s.open_description(id)->unix_queue_references == 1);
+    auto blocked = [&]
+    {
+        sched::RecordLock query{key, parent, &s.find(parent)->resources(), 0, 10, 1};
+        CHECK(s.record_lock(query, true, false));
+        return query.owner && query.pid == sched::RecordLock::ofd_pid;
+    };
+    CHECK(blocked());
+    activate(kernel, parent, parent);
+    auto received = service.prepare_unix_receive(pair.value()[1], byte, 1);
+    CHECK(received);
+    const auto received_fd = received.value().descriptors()[0];
+    CHECK(received.value().commit() && s.find(parent)->fd_table().entry(received_fd)->description == id);
+    enter(kernel, parent, parent, 72, received_fd, 36, read_at);
+    CHECK(result_of(kernel, parent, parent) == 0 && *user(read_at) == std::byte{2} && blocked());
+    activate(kernel, parent, parent);
+    CHECK(service.close(received_fd) && !blocked() && !s.open_description(id));
+    release(kernel, child);
+    release(kernel, parent);
+}
+
+enum class LockExit
+{
+    kill_blocked,
+    kill_ready,
+    exhausted
+};
+
+void finish_lock_waiter(Kernel& kernel, bool ofd, LockExit end)
+{
+    const auto sender = create(kernel), pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& s = kernel.scheduler();
+    auto& files = s.find(pid)->resources();
+    auto pair = kernel.posix().pipe();
+    CHECK(pair);
+    const auto fd = pair.value()[1];
+    const auto id = files.files.entry(fd)->description;
+    const auto reader = files.files.entry(pair.value()[0])->description;
+    const auto key = sched::lock_file_key(id, *s.open_description(id));
+    sched::RecordLock held{key, sender, &s.find(sender)->resources(), 0, 99, 1};
+    CHECK(ofd ? s.record_lock(held, false, false) : s.flock(key, reader, 2, false));
+    std::memset(user(read_at), 0, 32);
+    *user(read_at) = std::byte{1};
+    enter(kernel, pid, pid, ofd ? 72 : 73, fd, ofd ? 38 : 2, read_at);
+    CHECK(bound(kernel, pid));
+    const auto ticket = s.find(pid)->leader().wait_registration.ticket();
+    CHECK(s.close_descriptor(files, fd) && s.open_description(id)->references == 1);
+    held.type = 2;
+    if (end != LockExit::kill_blocked)
+    {
+        CHECK(ofd ? s.record_lock(held, false, false) : s.flock(key, reader, 8, false));
+        CHECK(!s.wait_pending(ticket));
+    }
+    if (end == LockExit::exhausted)
+    {
+        // A different task can fill the table between wake and grant.
+        const usize limit = ofd ? sched::RecordLocks::limit : sched::max_flock_entries;
+        for (usize i = 0; i < limit; ++i)
+        {
+            const auto other = s.allocate_description({.writable = true});
+            CHECK(other && s.install_descriptor(files, 10 + i, other.value()));
+            const auto other_key = sched::lock_file_key(other.value(), *s.open_description(other.value()));
+            sched::RecordLock fill{other_key, pid, &files, 0, 1, 1};
+            CHECK(ofd ? s.record_lock(fill, false, false) : s.flock(other_key, other.value(), 2, false));
+        }
+        resume(kernel, pid, pid);
+        CHECK(!s.find(pid)->leader().syscall_pending && result_of(kernel, pid, pid) == -37);
+    }
+    else
+    {
+        CHECK(native::private_process_kill(kernel, *s.find(sender), pid, 9) == 0);
+        CHECK(s.exit_pending(pid) && native::deliver_pending_exit(kernel, pid));
+        CHECK(s.find(pid)->wait_status() == 9);
+    }
+    CHECK(!s.open_description(id));
+    release(kernel, pid);
+    CHECK(!s.flock_count() && !s.complete_wait(ticket, sched::WaitCompletion::ready));
+    if (ofd)
+    {
+        CHECK(s.record_lock(held, false, false));
+        held.type = 1;
+        CHECK(s.record_lock(held, true, false) && !held.owner);
+    }
+    release(kernel, sender);
 }
 
 void retire_parked_lock(Kernel& kernel, bool exec)
@@ -859,7 +1022,6 @@ int main()
 {
     static Kernel kernel;
     kernel_ptr = &kernel;
-    [[maybe_unused]] u64 (*const forks)(Kernel&, u64, u64) = &fork; // The fixture's; nothing forks here.
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     mock::spaces_enabled = true;
@@ -875,8 +1037,14 @@ int main()
         + family_rows<lu::Profile::loongarch64>(11, {4, 5, 6}) + family_rows<lu::Profile::mips>(2, {4, 5, 6})
         + family_rows<lu::Profile::mips64>(2, {4, 5, 6}) + family_rows<lu::Profile::ppc>(0, {3, 4, 5});
     sysv_runtime(kernel);
+    close_and_relock(kernel);
+    inherited_lock(kernel);
     for (bool record : {false, true})
     {
+        for (auto end : {LockExit::kill_blocked, LockExit::kill_ready, LockExit::exhausted})
+        {
+            finish_lock_waiter(kernel, record, end);
+        }
         parked_lock(kernel, record, false);
         parked_lock(kernel, record, true);
         resume_parked_lock(kernel, record, true);

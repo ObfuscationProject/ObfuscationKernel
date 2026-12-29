@@ -102,16 +102,41 @@ It checks handler state, EINTR, restoration and ticket retirement.
 
 The terminal codec model checks the generated TCXONC numbers. The PTY
 runtime model checks stop, start, poll, nonblocking writes and control
-bytes on both ends. For tcsetpgrp the report records Linux success but
-attributes a different expectation to the suite. The supplied test
-requires success and reads back the member PID. The model also checks
-ESRCH, EPERM and the existing native group rule.
+bytes on both ends. The comparison host accepted a same-session PID
+without a group. The kernel requires a group in both personalities.
+The PTY model checks EPERM and an unchanged foreground group for that
+PID, ESRCH for an absent target and success after setpgid.
 
 In guests run basic/signal, the AIO completion cases, both
 ppoll-block-sleep orderings, basic/termios/tcflow and
 pty/tcsetpgrp-wrong-member. Verify queued values in SA_SIGINFO handlers
 and sigtimedwait, including MIPS and big-endian targets. Check a blocking
 writer wakes on TCOON and a background slave ioctl takes SIGTTOU.
+
+## File locks
+
+The joined branch already decoded the three OFD commands. The hosted
+Linux pipe model checks wide ranges, target record sizes, conflicts and
+dup2 during copy-in on all ten profiles. The scheduler wait model covers
+mixed and classic wait graphs, release at zero references and quota
+failures. The module file signal model uses synthetic x86_64 traps. It
+checks a close batch racing with reacquisition, fork and close-on-exec
+descriptor handling, queued rights, interrupted waits, retry and SIGKILL
+before and after wakeup. It also fills the record or flock table after a
+wake and checks that ENOLCK releases the last pin. The socketpair debug
+point checks that a pin holds the lock until final release.
+
+The scheduler lock cases ran separately because an earlier assertion in
+`test_resource_visits` failed with both the original and changed sources.
+Failed fork calls `discard_fork`, which drains the embryo even when its
+descriptor references have already rolled back. The assertion expects
+the drain count to stay unchanged.
+
+Repeat the 32 OFD cases in guests. Race dup2, signal delivery and close
+on separate CPUs. Exercise actual execve and sigreturn with 32-bit
+flock64 records and large offsets. The hosted checks cannot establish
+those paths or hardware ordering. The module ABI stays at 108 in this
+worktree. Review exported headers and rebuild the paired SDK at merge.
 
 ## SDK layout review
 

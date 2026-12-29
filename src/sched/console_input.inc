@@ -447,29 +447,27 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
         return reply;
     case Op::set_foreground:
     {
-        // Linux tiocspgrp order: EINVAL, ENOTTY, ESRCH, EPERM.
+        // Check the terminal before resolving the requested group.
         const auto value = request.scalar;
         if (value < 0) return Status::invalid_argument("foreground group is negative");
         auto *caller = console_caller();
         if (const auto ctty = controlling_terminal(*caller); !ctty || *ctty != subject.terminal)
             return Status::not_terminal("terminal is not the caller's controlling terminal");
-        bool group = false, same_session = false;
-        // Retained zombie membership reserves a PGID until normal reap.
-        for (const auto &member : process_range())
-            if (member.process_group_id() == static_cast<ProcessId>(value))
-            {
-                group = true;
-                same_session |= member.session_id() == tty.session;
-            }
-        // Linux also accepts a live PID without a PGID of its own.
-        if (!group && value && caller->resources().personality == UserPersonality::linux)
-            if (const auto *member = find(static_cast<ProcessId>(value)))
-            {
-                group = true;
-                same_session = member->session_id() == tty.session;
-            }
-        if (!value || !group) return Status::no_process("foreground group does not exist");
-        if (!same_session) return Status::permission("foreground group belongs to another session");
+        {
+            const TableHold table{task_table_};
+            bool group = false, same_session = false;
+            // Retained zombie membership reserves a PGID until normal reap.
+            for (const auto &member : process_range())
+                if (member.process_group_id() == static_cast<ProcessId>(value))
+                {
+                    group = true;
+                    same_session |= member.session_id() == tty.session;
+                }
+            if (!group && value && find(static_cast<ProcessId>(value)))
+                return Status::permission("foreground target is a PID without a matching group");
+            if (!value || !group) return Status::no_process("foreground group does not exist");
+            if (!same_session) return Status::permission("foreground group belongs to another session");
+        } // Drop task_table before revoke_pty takes the window lock.
         // Background callers were gated before the copy-in (SIGTTOU). Blocked
         // readers keep their wait (Linux checks at entry); parked ones re-check.
         if (tty.foreground != static_cast<ProcessId>(value))

@@ -3132,7 +3132,7 @@ i64 dispatch(
         {
             return -22;
         }
-        const auto pinned = kernel.scheduler().pin_descriptor(process->resources(), fd, true);
+        auto pinned = kernel.scheduler().pin_descriptor(process->resources(), fd, true);
         const auto* description = pinned.get();
         if (!description)
         {
@@ -3169,6 +3169,7 @@ i64 dispatch(
                 kernel.scheduler(),
                 kernel.posix(),
                 *process,
+                pinned,
                 fd,
                 command,
                 complete,
