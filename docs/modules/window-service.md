@@ -552,7 +552,7 @@ unless a successful new activation already superseded it.
   an exclusive layer, the old program gets its unanswered presses back
   before FOCUS, tagged and with values[2] zero. The new focus never sees them.
 - The seat holds at most 64 intercepted presses and releases. On capacity
-  pressure, one second of waiting for the oldest pending press, engine
+  pressure, three seconds of waiting for the oldest pending press, engine
   queue loss or engine disappearance, the kernel forwards undecided input
   in order and returns to direct typing. Already decided presses are never
   replayed. An unread offer is withdrawn. A release may arrive before
@@ -596,7 +596,7 @@ preferred extent is retained for later growth.
 
 Candidate BUTTON and WHEEL records wait for KEY_DISPATCHED on every
 earlier press and precede the next offer. Motion alone is advisory.
-At most 64 actions can wait for one second. Overflow reports SYNC_LOST.
+At most 64 actions can wait, for three seconds. Overflow reports SYNC_LOST.
 Field termination discards pending and unread candidate actions.
 Bind pointer actions to the current candidate window and field. Sequence
 candidate edits on the same authenticated socket after earlier key

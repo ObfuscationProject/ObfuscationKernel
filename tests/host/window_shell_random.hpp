@@ -109,7 +109,7 @@ void random_field_orders(u32 seed)
             const bool forward = coin();
             CHECK(desk.answer(offered.serial, forward ? OK_WINDOW_KEY_FORWARD : OK_WINDOW_KEY_CONSUME));
             CHECK(desk.only(e, OK_WINDOW_EVENT_KEY).empty());
-            s.tick(1'000'000'000ULL + random() % 1000);
+            s.tick(method_patience_milliseconds * 1'000'000ULL + random() % 1000);
             CHECK(!valid() && !desk.dispatched(offered.serial));
             desk.release(32);
             desk.release(33);
@@ -186,7 +186,7 @@ void random_field_orders(u32 seed)
         const bool tab = order % 2;
         if (order == 5)
         {
-            s.tick(1'000'000'000ULL);
+            s.tick(method_patience_milliseconds * 1'000'000ULL);
         }
         if (!tab)
         {

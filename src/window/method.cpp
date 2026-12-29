@@ -437,8 +437,12 @@ void Service::check_method()
     }
     const auto& owner = *focused_->connection;
     if (owner.queue_lost || owner.desktop->method->queue_lost
-        || (action_count_ && static_cast<u32>(milliseconds_) - actions_[first_action_].event.queued_ms >= 1000)
-        || (key_count_ && static_cast<u32>(milliseconds_) - intercepted_[first_key_].event.queued_ms >= 1000))
+        || (action_count_
+            && static_cast<u32>(milliseconds_) - actions_[first_action_].event.queued_ms
+                   >= method_patience_milliseconds)
+        || (key_count_
+            && static_cast<u32>(milliseconds_) - intercepted_[first_key_].event.queued_ms
+                   >= method_patience_milliseconds))
     {
         end_field(!owner.queue_lost);
     }

@@ -491,7 +491,7 @@ void input_method()
     CHECK(s.show_desktop(desk.manager, desk.desktop_number));
     desk.enable();
     desk.press(38);
-    s.tick(1'000'000'000);
+    s.tick(method_patience_milliseconds * 1'000'000ULL);
     desk.release(38);
     CHECK(desk.only(program, OK_WINDOW_EVENT_KEY).size() == 2);
     desk.enable();
