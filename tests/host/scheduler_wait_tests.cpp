@@ -1139,7 +1139,7 @@ void test_resource_visits()
         CHECK(r.files.open_count() == n && visits(r.files) == n);
         auto* open = s.open_description(1);
         const auto refs = open->references;
-        const auto drains = s.resource_drain_report().operations;
+        const auto closed = s.resource_drain_report().descriptors_consumed;
         if (n > 3)
         {
             open->references = ~usize{0} - 1;
@@ -1151,7 +1151,8 @@ void test_resource_visits()
         }
         const auto child = s.fork_process(pid);
         CHECK(child && open->references == refs + n - 2);
-        CHECK(s.resource_drain_report().operations == drains);
+        // Discarding the embryo drains its record, but no descriptor of it.
+        CHECK(s.resource_drain_report().descriptors_consumed == closed && !s.resource_drain_report().failed_releases);
         CHECK(visits(s.processes().indices()) == 2);
         auto& copy = s.find(child.value())->resources();
         CHECK(visits(copy.files) == n);
