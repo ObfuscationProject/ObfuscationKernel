@@ -539,18 +539,13 @@ PtySession pty_session(Kernel& kernel, const Session& s, std::array<i32, 2>& fds
     std::memcpy(user(argument_at), &absent, 4);
     expect(linux_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == -3);
     std::memcpy(user(argument_at), &p.job, 4);
-    expect(fd_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == -3);
-    expect(linux_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == 0);
+    expect(fd_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == -1);
+    expect(linux_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == -1);
     expect(
         linux_ioctl(kernel, p.shell, fds[1], OK_TIOCGPGRP, argument_at) == 0
-        && int_at(argument_at) == static_cast<i32>(p.job)
+        && int_at(argument_at) == static_cast<i32>(p.shell)
     );
     expect(scheduler.find(p.job)->process_group_id() == p.shell);
-    // Taking the foreground back is now a background operation.
-    disposition(kernel, p.shell, OK_SIGTTOU, OK_SIG_IGN);
-    std::memcpy(user(argument_at), &p.shell, 4);
-    expect(linux_ioctl(kernel, p.shell, fds[1], OK_TIOCSPGRP, argument_at) == 0);
-    disposition(kernel, p.shell, OK_SIGTTOU, OK_SIG_DFL);
     expect(native_call(kernel, p.shell, N::setpgid, {p.job, p.job}) == 0);
     scheduler.find(p.job)->resources().personality = sched::UserPersonality::linux;
     for (const u32 signal : {u32{OK_SIGINT}, u32{OK_SIGWINCH}})

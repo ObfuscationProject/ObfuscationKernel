@@ -1664,8 +1664,6 @@ public:
         return {bool(mask & 1), bool(mask & 2)};
     }
 
-    // flock(2) of the file `key` by `owner`: 1 LOCK_SH, 2 LOCK_EX, 8 LOCK_UN.
-    // would_block on a conflict; with `park` the caller waits for its key.
     Status record_lock(
         RecordLock& request,
         bool query,
@@ -1674,6 +1672,8 @@ public:
         i32 fd = -1,
         u16 description = invalid_description
     );
+    // flock(2) of the file `key` by `owner`: 1 LOCK_SH, 2 LOCK_EX, 8 LOCK_UN.
+    // would_block on a conflict; with `park` the caller waits for its key.
     Status flock(u64 key, u16 owner, u32 operation, bool park);
     [[nodiscard]] usize desktop_live_objects() const;
     [[nodiscard]] usize flock_count() const;
@@ -1937,7 +1937,7 @@ public:
     void cancel_descriptor_slot(ProcessResources& resources, DescriptorSlot& slot);
     // Clears matching slots in [first, last] (close_range,
     // exec's close-on-exec pass) under the files lock, a batch at a time, and
-    // releases each batch's descriptions after dropping the lock (RetireList).
+    // releases each batch's descriptions after dropping the lock.
     Status close_descriptors(ProcessResources& resources, i32 first, i32 last, bool exec);
     Status close_descriptor_range(ProcessResources& resources, i32 first, i32 last);
     Status close_on_exec_descriptors(ProcessResources& resources);
@@ -3347,6 +3347,7 @@ private:
         return rights_in_flight_.load(std::memory_order_acquire);
     }
 
+    struct ClosedDescriptor;
     // A slot cleared under the files lock: the TCP close notice, then the release.
     Status retire_closed_slot(ProcessResources& resources, i32 fd, u16 description);
     u64 next_unix_receive_token_{1}; // ABI58 diagnostic name; shared by UNIX receive, TCP accept and fd installation.

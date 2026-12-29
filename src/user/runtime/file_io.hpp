@@ -813,6 +813,7 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
                 scheduler,
                 kernel.posix(),
                 process,
+                pin,
                 fd,
                 call.size,
                 complete,
@@ -834,7 +835,6 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
                     );
                 },
                 nullptr,
-                &pin,
                 base
             );
         }

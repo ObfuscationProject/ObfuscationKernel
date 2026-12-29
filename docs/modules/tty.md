@@ -270,10 +270,11 @@ path ignore it. `terminal_status(description)` serves fstat,
   the OS native PTY fixture asserts; Linux reports 0). PIDs above INT32_MAX give
   EOVERFLOW.
 - **TIOCSPGRP** (gated, §9.6). Value < 0: EINVAL. Not the caller's ctty:
-  ENOTTY. A group stays valid while a zombie member remains. When no group
-  matches, Linux also accepts a PID in this session and records the supplied
-  number without moving the process. Native calls still require a group.
-  An absent target gives ESRCH and another session gives EPERM.
+  ENOTTY. A group stays valid while a zombie member remains. Both
+  personalities require an existing group in the controlling session.
+  A PID without a matching group and a group in another session give EPERM.
+  Zero or an absent target gives ESRCH. Failure leaves the foreground group
+  unchanged. This is stricter than the Linux host for a same-session PID.
 - **TIOCNOTTY.** From the session leader: SIGHUP then SIGCONT to the foreground
   group, and the association is cleared. From another member: only that
   process detaches. Not the caller's ctty, or a master: ENOTTY.
