@@ -817,29 +817,34 @@ bool display_read(
     }
 }
 
-bool display_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const std::array<uptr, 6>& a, i64& result)
+bool display_mmap(
+    sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& target,
+    const std::array<uptr, 6>& a,
+    i64& result
+)
 {
-    if (a[3] & posix::map_ANONYMOUS)
+    if ((a[3] & posix::map_ANONYMOUS) || !target || !target->used || !target->node)
     {
         return false;
     }
-    const auto target = target_of(kernel, a[4]);
-    if (target.node.kind == fs::DisplayNodeKind::none)
+    const auto node = target->node->display_node();
+    if (node.kind == fs::DisplayNodeKind::none)
     {
         return false;
     }
     smp::check_bkl("display.mmap");
-    if (target.node.kind != fs::DisplayNodeKind::display || !(a[3] & posix::map_SHARED))
+    if (node.kind != fs::DisplayNodeKind::display || !(a[3] & posix::map_SHARED))
     {
         result = -OK_ENODEV;
         return true;
     }
-    if (!target.description->readable || ((a[2] & posix::prot_WRITE) && !target.description->writable))
+    if (!target->readable || ((a[2] & posix::prot_WRITE) && !target->writable))
     {
         result = -OK_EACCES;
         return true;
     }
-    auto buffer = display::seat().mapped_buffer(process.pid(), target.node.index, a[5], a[1]);
+    auto buffer = display::seat().mapped_buffer(process.pid(), node.index, a[5], a[1]);
     if (!buffer)
     {
         result = error(buffer.status());

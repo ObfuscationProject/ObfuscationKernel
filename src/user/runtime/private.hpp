@@ -213,6 +213,7 @@ void count_entry(std::atomic<uptr> EntryCpu::* counter);
 struct ProcessCost
 {
     void (*after_snapshot)(sched::ProcessResources&){};
+    usize initialized_records{}, saved_records{};
     usize owner_batches{}, checked_frames{}, release_batches{}, zero_batches{}, image_batches{}, image_hits{},
         fault_holds{}, lookups{}, map_rebuilds{};
     usize fork_batches{}, owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{},
@@ -1218,6 +1219,7 @@ extern FutexBucketTable futex_buckets;
 }
 
 [[nodiscard]] u32 futex_bucket_of(const FutexWait::Key& key);
+[[nodiscard]] usize wake_futex_key(Kernel& kernel, const FutexWait::Key& key, u32 value);
 
 // One per thread slot. A ready wake retries the saved request, never the guest registers.
 struct LockWait
@@ -1965,8 +1967,8 @@ i64 signalfd_take(
 );
 bool signalfd_pending(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid, sched::SignalMask mask);
 bool display_mmap(
-    Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& target,
     const std::array<uptr, 6>& arguments,
     i64& result
 );
@@ -2008,6 +2010,7 @@ i64 module_file_vector_io(
 bool module_file_mmap(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& target,
     const std::array<uptr, 6>& arguments,
     i64& result
 );

@@ -245,6 +245,41 @@ struct X86SignalFrame
         const StackPolicy& policy = {}
     )
     {
+        return decode_checked(
+            syscall_sp,
+            current,
+            begin,
+            end,
+            mxcsr_mask,
+            read,
+            {out.frame, out.mask, out.stack},
+            policy,
+            [](u64, u64) { return true; }
+        );
+    }
+
+    struct RestoreTarget
+    {
+        Frame& frame;
+        SignalMask& mask;
+        Stack& stack;
+    };
+
+    // A pinned return can target the current registers. Keep both wire
+    // images private until the last fallible PC and stack checks succeed.
+    template <typename Read, typename StackPolicy, typename Admit>
+    static bool decode_checked(
+        u64 syscall_sp,
+        const Frame& current,
+        u64 begin,
+        u64 end,
+        u32 mxcsr_mask,
+        Read&& read,
+        RestoreTarget out,
+        const StackPolicy& policy,
+        Admit admit
+    )
+    {
         if (syscall_sp < 8 || !range(syscall_sp - 8, prefix_bytes, begin, end))
         {
             return false;
@@ -299,15 +334,25 @@ struct X86SignalFrame
         {
             fp = reset_fp();
         }
+        if (!admit(pc, sp))
+        {
+            return false;
+        }
         // No fallible work remains. Preserve the non-mcontext slots and TLS.
-        out.frame.registers = current.registers;
+        if (&out.frame != &current)
+        {
+#ifdef OK_SIGNAL_REGISTER_COPY
+            OK_SIGNAL_REGISTER_COPY();
+#endif
+            out.frame.registers = current.registers;
+            out.frame.fs_base = current.fs_base;
+            out.frame.gs_base = current.gs_base;
+        }
 #pragma GCC unroll 15
         for (usize i = 0; i < register_slots.size(); ++i)
         {
             out.frame.registers[register_slots[i]] = get(bytes, context_offset + i * 8, 8);
         }
-        out.frame.fs_base = current.fs_base;
-        out.frame.gs_base = current.gs_base;
         out.frame.pc = pc;
         out.frame.sp = sp;
         out.frame.flags =

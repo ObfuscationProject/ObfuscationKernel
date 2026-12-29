@@ -1054,6 +1054,189 @@ struct TimeModel
     }
 };
 
+void test_turn_limits()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    const auto work = [] { return TimeModel::Turn{us, 0}; };
+    for (const auto cpus : {1u, 2u, 4u, 8u})
+    {
+        TimeModel model(cpus);
+        auto& s = model.scheduler;
+        for (usize i = 0; i < 2 * cpus; ++i)
+        {
+            model.add(work);
+        }
+        for (usize round = 0; round < 8; ++round)
+        {
+            for (smp::CpuId id = 0; id < cpus; ++id)
+            {
+                const smp::ScopedHostedCpu bound{id};
+                smp::return_work[id].begin();
+                const auto picked = s.pick(id);
+                CHECK(picked && picked->ref.pid == model.programs[id + (round % 2) * cpus].pid);
+                auto& t = *s.current_thread();
+                u64 deadline = model_now + fair_granule_ns;
+                CHECK(s.limit_turn(id, t, model_now, deadline) && deadline == model_now + contested_turn_ns);
+                deadline = model_now + us;
+                CHECK(s.limit_turn(id, t, model_now, deadline) && deadline == model_now + us);
+            }
+            model_now += contested_turn_ns;
+            for (smp::CpuId id = 0; id < cpus; ++id)
+            {
+                const smp::ScopedHostedCpu bound{id};
+                s.put_prev(id);
+            }
+        }
+        for (auto& p : model.programs)
+        {
+            CHECK(s.find(p.pid)->leader().cpu_ns == 4 * contested_turn_ns);
+        }
+    }
+
+    // An older FIFO entry can win the pick ahead of a credited sleeper.
+    for (u64 sleep : {contested_turn_ns - 1, contested_turn_ns, 10 * ms})
+    {
+        TimeModel model(1);
+        auto& s = model.scheduler;
+        const auto sleeper = model.add(work).pid;
+        const auto hog = model.add(work).pid;
+        CHECK(s.pick(0)->ref.pid == sleeper);
+        const auto wait = s.register_current_wait(ThreadWaitReason::pipe_read, 7);
+        CHECK(wait);
+        s.put_prev(0);
+        model_now += sleep;
+        CHECK(s.complete_wait(wait.value(), WaitCompletion::ready));
+        smp::return_work[0].begin();
+        const auto first = s.pick(0);
+        CHECK(first && first->ref.pid == (sleep > fair_granule_ns ? sleeper : hog));
+        if (first->ref.pid == hog)
+        {
+            u64 deadline = model_now + fair_granule_ns;
+            const bool repeat = s.limit_turn(0, *s.current_thread(), model_now, deadline);
+            CHECK(repeat == (sleep < contested_turn_ns));
+            model_now += repeat ? contested_turn_ns : us;
+            s.put_prev(0);
+            CHECK(s.pick(0)->ref.pid == sleeper);
+        }
+        s.put_prev(0);
+    }
+
+    // No syscalls between timer interrupts. The sleeper waits at most a tick.
+    TimeModel model(1);
+    auto& sleeper = model.add([] { return TimeModel::Turn{100 * us, 11 * ms}; });
+    auto& hog = model.add([] { return TimeModel::Turn{10 * ms, 0}; });
+    model.run(model_now + 1000 * ms);
+    CHECK(sleeper.used >= 4 * ms && sleeper.gap <= 10 * ms && hog.used >= 980 * ms);
+}
+
+void test_turn_migration()
+{
+    const smp::ScopedHostedCpu boot{0};
+    TimeModel model(2);
+    const auto work = [] { return TimeModel::Turn{us, 0}; };
+    auto& s = model.scheduler;
+    const auto runner = model.add(work).pid;
+    const auto sleeper = model.add(work).pid;
+    CHECK(s.pick(0)->ref.pid == runner);
+    WaitTicket ticket;
+    {
+        const smp::ScopedHostedCpu other{1};
+        CHECK(s.pick(1)->ref.pid == sleeper);
+        const auto wait = s.register_current_wait(ThreadWaitReason::pipe_read, 1);
+        CHECK(wait);
+        ticket = wait.value();
+        s.put_prev(1);
+    }
+    u64 deadline = model_now + fair_granule_ns;
+    CHECK(s.limit_turn(0, *s.current_thread(), model_now, deadline) && deadline == model_now + fair_granule_ns);
+    model_now += ms;
+    smp::return_work[0].begin();
+    smp::return_work[1].begin();
+    CHECK(s.complete_wait(ticket, WaitCompletion::ready));
+    CHECK(smp::return_work[0].pending() && smp::return_work[1].pending());
+    CHECK(s.limit_turn(0, *s.current_thread(), model_now, deadline) && deadline == model_now + contested_turn_ns);
+    CHECK(s.set_cpu_affinity(sleeper, 2));
+    deadline = model_now + fair_granule_ns;
+    CHECK(s.limit_turn(0, *s.current_thread(), model_now, deadline) && deadline == model_now + fair_granule_ns);
+    CHECK(s.set_cpu_affinity(sleeper, 3));
+    CHECK(s.set_cpu_affinity(runner, 2));
+    s.put_prev(0);
+    CHECK(s.pick(0)->ref.pid == sleeper && s.current_thread()->fair_lag_ns == -static_cast<i64>(ms));
+    s.put_prev(0);
+    const smp::ScopedHostedCpu other{1};
+    CHECK(s.pick(1)->ref.pid == runner);
+    smp::return_work[1].begin();
+    CHECK(!s.set_cpu_affinity(runner, 0) && !s.set_priority(runner, scheduler_max_priority + 1));
+    CHECK(!smp::return_work[1].pending());
+    CHECK(s.set_priority(runner, 1) && smp::return_work[1].pending());
+    smp::return_work[1].begin();
+    CHECK(s.set_cpu_affinity(runner, 1) && smp::return_work[1].pending());
+    s.put_prev(1);
+    CHECK(s.run_queue(1).empty() && s.run_queue(0).size() == 2);
+}
+
+void test_turn_shares()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    constexpr std::array<i8, 3> levels{-3, 0, 3};
+    for (const bool compute : {false, true})
+    {
+        std::array<u64, 3> reference{};
+        for (const bool batch : {false, true})
+        {
+            TimeModel model(1);
+            auto& s = model.scheduler;
+            for (auto nice : levels)
+            {
+                auto& p = model.add([] { return TimeModel::Turn{5 * us, 0}; });
+                s.find(p.pid)->leader().nice = nice;
+            }
+            const auto end = model_now + 1000 * ms;
+            while (model_now < end)
+            {
+                const auto picked = s.pick(0);
+                CHECK(picked);
+                auto& t = *s.current_thread();
+                auto& p = model.programs[static_cast<usize>(t.nice + 3) / 3];
+                CHECK(p.pid == picked->ref.pid);
+                p.gap = std::max(p.gap, model_now - p.last);
+                u64 deadline = model_now + fair_granule_ns;
+                const auto call = p.next().run;
+                const auto ran = compute && !t.nice                                 ? 10 * ms
+                                 : batch && s.limit_turn(0, t, model_now, deadline) ? deadline - model_now
+                                                                                    : call;
+                model_now += std::min(ran, end - model_now);
+                p.last = model_now;
+                s.put_prev(0);
+            }
+            u64 total{};
+            for (usize i = 0; i < levels.size(); ++i)
+            {
+                auto& p = model.programs[i];
+                const auto used = s.find(p.pid)->leader().cpu_ns;
+                total += used;
+                CHECK(used > 100 * ms && p.gap <= 40 * ms);
+                if (!batch)
+                {
+                    reference[i] = used;
+                }
+                const auto delta = reference[i] > used ? reference[i] - used : used - reference[i];
+                std::printf(
+                    "compute=%u batch=%u nice=%d used_us=%zu gap_us=%zu\n",
+                    compute,
+                    batch,
+                    levels[i],
+                    usize(used / us),
+                    usize(p.gap / us)
+                );
+                CHECK(delta <= (compute ? 12 : 3) * ms);
+            }
+            CHECK(total == 1000 * ms && s.cpu_slot(0).times.read().busy_ns == total);
+            CHECK(reference[0] > reference[1] && reference[1] > reference[2]);
+        }
+    }
+}
+
 void test_ipc_handoff()
 {
     const smp::ScopedHostedCpu cpu{0};
@@ -1420,6 +1603,9 @@ int main()
 {
     active_model();
     test_queue_fifo_overflow_and_removal();
+    test_turn_limits();
+    test_turn_migration();
+    test_turn_shares();
     test_ipc_handoff();
     test_woken_placement();
     test_online_mask();
@@ -1437,5 +1623,5 @@ int main()
     test_refill_turn();
     test_time_fairness(1);
     test_time_fairness(2);
-    std::printf("OK_RUN_QUEUES scope=model checks=%zu model_cpus=4 host_threads=4 guest=0 hardware_smp=0\n", checks);
+    std::printf("OK_RUN_QUEUES scope=model checks=%zu model_cpus=8 host_threads=4 guest=0 hardware_smp=0\n", checks);
 }

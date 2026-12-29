@@ -2103,6 +2103,12 @@ public:
     // Diagnostic collection has the same serialized ownership boundary as fd close.
     Status collect_unix_rights();
     Result<usize> read_pipe(u16 pipe, std::span<std::byte> out, bool nonblocking = false, bool reserve = false);
+
+    Result<usize> try_read_stream_bytes(u16 pipe, std::span<std::byte> out)
+    {
+        return read_pipe_data(pipe, out, true, false, false);
+    }
+
     void finish_splice(u16 pipe, usize consumed);
     Result<usize> write_pipe(
         u16 pipe,
@@ -2591,6 +2597,25 @@ public:
     [[nodiscard]] const SchedulerRunQueue& run_queue(smp::CpuId cpu) const
     {
         return run_queues_.get(cpu);
+    }
+
+    // Earlier deadlines win. A new local placement vetoes the final work check.
+    [[nodiscard]] bool limit_turn(smp::CpuId cpu, const ThreadControlBlock& running, u64 start, u64& deadline) const
+    {
+        const auto& local = run_queue(cpu);
+        if (cpu ? !has_peer(cpu) : local.empty() && (cpu_count_ == 1 || !has_peer(0)))
+        {
+            return true;
+        }
+        if (!local.empty() && local.preempts(running.fair_lag_ns))
+        {
+            return false;
+        }
+        if (deadline > start && deadline - start > contested_turn_ns)
+        {
+            deadline = start + contested_turn_ns;
+        }
+        return true;
     }
 
     // The queue path (spec 4.2). Every transition that leaves a thread
@@ -3182,6 +3207,7 @@ private:
         bool close_on_exec
     );
     [[nodiscard]] bool canonical_unix_description(u16 id) const;
+    Result<usize> read_pipe_data(u16 pipe, std::span<std::byte> out, bool nonblocking, bool reserve, bool rights);
     [[nodiscard]] usize unix_read_count(u16 pipe, usize requested, u16& record) const;
     Status release_unix_record(UnixRightsRecord record);
     Status finish_pipe_close(u16 pipe);

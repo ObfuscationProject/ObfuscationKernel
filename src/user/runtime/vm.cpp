@@ -3088,14 +3088,41 @@ namespace
 {
 constexpr usize small_reservation = 48;
 
+// Construct only the inserted records. A complete undo image needs no
+// preliminary clearing, and never includes the unused end of the buffer.
+struct MappingScratch
+{
+    alignas(Mapping) std::byte storage[small_reservation * sizeof(Mapping)];
+
+    std::span<Mapping> insert(usize count)
+    {
+#ifdef OK_PROCESS_COST_MODEL
+        process_cost.initialized_records += count;
+#endif
+        return {::new (storage) Mapping[count], count};
+    }
+
+    std::span<const Mapping> save(const Pages& pages, usize first, usize count)
+    {
+        static_assert(std::is_trivially_copyable_v<Mapping>);
+#ifdef OK_PROCESS_COST_MODEL
+        process_cost.saved_records += count;
+#endif
+        return {
+            static_cast<Mapping*>(__builtin_memcpy(storage, pages.begin() + first, count * sizeof(Mapping))),
+            count
+        };
+    }
+};
+
 // A cold anonymous range has no aliases or frames to quarantine. Charge
 // before publication and refund a removal only after the backend accepts.
 Status edit_reservations(sched::ProcessResources& resources, usize first, uptr address, usize size, u8 mode)
 {
     auto& pages = resources.native_pages;
     const usize count = size / hw::page_size;
-    std::array<Mapping, small_reservation> records;
-    auto slice = std::span{records}.first(count);
+    MappingScratch scratch;
+    std::span<const Mapping> slice;
     const auto permissions = mode
                                  ? memory::page_user | (mode & 7)
                                        | ((mode & Mapping::demand_shared) ? static_cast<usize>(memory::page_shared) : 0)
@@ -3106,6 +3133,8 @@ Status edit_reservations(sched::ProcessResources& resources, usize first, uptr a
         {
             return status;
         }
+        auto records = scratch.insert(count);
+        slice = records;
         for (usize i = 0; i < count; ++i)
         {
             auto& page = records[i];
@@ -3117,10 +3146,7 @@ Status edit_reservations(sched::ProcessResources& resources, usize first, uptr a
     }
     else
     {
-        for (usize i = 0; i < count; ++i)
-        {
-            records[i] = pages[first + i];
-        }
+        slice = scratch.save(pages, first, count);
     }
     const auto status = resources.memory.edit_native(
         page_pool,
@@ -3575,7 +3601,7 @@ constexpr usize small_protection = small_reservation;
 Status protect_private(sched::ProcessResources& resources, usize first, usize count, u8 flags)
 {
     auto& pages = resources.native_pages;
-    std::array<Mapping, small_protection> saved;
+    MappingScratch scratch;
     std::array<u8, small_protection> exclusive{};
     if (!pages.exact_frames())
     {
@@ -3613,10 +3639,10 @@ Status protect_private(sched::ProcessResources& resources, usize first, usize co
         memory::page_user | flags,
         [&]
         {
+            auto saved = scratch.save(pages, first, count);
             for (usize i = 0; i < count; ++i)
             {
                 auto& page = pages[first + i];
-                saved[i] = page;
                 if (page.deferred)
                 {
                     page.deferred = (page.deferred & ~7) | flags;
@@ -3626,7 +3652,7 @@ Status protect_private(sched::ProcessResources& resources, usize first, usize co
                     settle_access(page, flags, exclusive[i]);
                 }
             }
-            return pages.publish_slice(resources.native_space, first, std::span{saved}.first(count), {});
+            return pages.publish_slice(resources.native_space, first, saved, {});
         }
     );
     if (status)

@@ -607,13 +607,18 @@ i64 module_file_vector_io(
 // mmap of a module file (row 15): MAP_SHARED only; the module validates the
 // request with no lock held, then the kernel places an area that shows the
 // module's object and owns a file reference. No page is mapped until touched.
-bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const std::array<uptr, 6>& a, i64& result)
+bool module_file_mmap(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& target,
+    const std::array<uptr, 6>& a,
+    i64& result
+)
 {
     if (a[3] & posix::map_ANONYMOUS)
     {
         return false;
     }
-    const auto target = module_target(kernel, a[4]);
     if (!target || !target->module_file)
     {
         return false;

@@ -557,6 +557,7 @@ Status SchedulerState::set_priority(ProcessId pid, u8 priority)
     {
         thread.priority = priority;
     }
+    post_group_work(*process);
     return Status::success();
 }
 
@@ -577,7 +578,7 @@ Status SchedulerState::set_cpu_affinity(ProcessId pid, u16 cpu_affinity_mask)
     TaskHold hold{slot};
     process->set_cpu_affinity_mask(effective_mask);
     slot.affinity.store(effective_mask, std::memory_order_release);
-    smp::return_work[0].post();
+    post_group_work(*process);
     return Status::success();
 }
 
@@ -948,7 +949,7 @@ void SchedulerState::notify_cpu(smp::CpuId cpu)
         // idle flag is read; the idle side fences between its store and its
         // queue loads.
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        // Any queued competitor ends a user turn. Never inspect a remote
+        // A new placement interrupts a user turn. Never inspect a remote
         // CPU slot: only the owner may dereference its running thread.
         if (cpu == self
             || (!advertised && !idle_[cpu].load(std::memory_order_relaxed)

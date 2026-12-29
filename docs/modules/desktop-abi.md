@@ -167,6 +167,13 @@ mask, fault recovery, a serving provider or a sleep goes through the
 ordinary dispatcher. A result already copied and committed survives
 return work posted during the call.
 
+For an unshared instance without scan providers or timers, the same
+table hold samples the eventfd and its watch. If it is the only ready
+registration and needs neither edge nor one-shot handling, rotation at
+that instant leaves the list unchanged. The caller can copy the result
+without a second table hold. An arrival after the sample joins the next
+pass. A copy failure consumes nothing.
+
 The ordinary `epoll_wait` pins its instance. Registrations, delivery batches, nested
 probes and channel walks take no references on watched descriptions.
 Duplicates, inherited descriptors and other genuine file owners still

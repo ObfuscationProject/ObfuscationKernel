@@ -94,7 +94,7 @@ public:
 
     static constexpr usize page_size = 4096;
 #ifdef OK_HOSTED_LOCK_MODEL
-    static inline thread_local usize full_checks{}, guard_words{};
+    static inline thread_local usize full_checks{}, guard_words{}, guard_blocks{};
 #endif
     static constexpr usize usable_bytes = 65536;
     static constexpr usize canary_bytes = page_size;
@@ -751,18 +751,20 @@ private:
         static_assert(canary_bytes % period == 0);
         const auto* low = reinterpret_cast<const std::byte*>(record.lower - canary_bytes);
         const auto* high = reinterpret_cast<const std::byte*>(record.top);
-        for (usize lane = 0; lane < period; lane += sizeof(u64))
+        std::array<u64, period / sizeof(u64)> expected;
+        for (usize lane = 0; lane < expected.size(); ++lane)
         {
-            const auto word = canary(slot, record.generation, lane);
-            for (usize i = lane; i < canary_bytes; i += period)
+            expected[lane] = canary(slot, record.generation, lane * sizeof(u64));
+        }
+        for (usize i = 0; i < canary_bytes; i += period)
+        {
+#ifdef OK_HOSTED_LOCK_MODEL
+            ++guard_blocks;
+#endif
+            if (!bulk::equal_words<period>(low + i, expected.data())
+                || !bulk::equal_words<period>(high + i, expected.data()))
             {
-                u64 prefix, suffix;
-                __builtin_memcpy(&prefix, low + i, sizeof(prefix));
-                __builtin_memcpy(&suffix, high + i, sizeof(suffix));
-                if (prefix != word || suffix != word)
-                {
-                    return Status::fault("entry stack canary corruption detected");
-                }
+                return Status::fault("entry stack canary corruption detected");
             }
         }
         return {};

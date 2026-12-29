@@ -887,9 +887,17 @@ private:
 
     bool next_locked(usize& slot, const void* owner) const
     {
+        // Every reservation, including a removed area pinned by a fault, counts.
+        if (!taken_)
+        {
+            return false;
+        }
         const auto bit = owner_bit(owner);
         while (slot < capacity)
         {
+#ifdef OK_MODULE_CHUNK_VISIT
+            OK_MODULE_CHUNK_VISIT();
+#endif
             const auto& chunk = chunks_[slot / module_mapping_chunk];
             const usize end = slot + module_mapping_chunk - slot % module_mapping_chunk;
             if (chunk.owners & bit)
