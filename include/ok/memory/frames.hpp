@@ -3,6 +3,7 @@
 #include "ok/core/concepts.hpp"
 #include "ok/core/types.hpp"
 #include "ok/memory/charges.hpp"
+#include "ok/memory/pressure.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>
@@ -75,6 +76,7 @@ enum class PageKind : u8
     // order and the head bit, pins the owning module slot + 1, and the head's
     // references the run's reference count (under the module_pages lock).
     module_page = 6,
+    compressed = 7,
 };
 
 // Physical frame ownership over runtime-sized metadata. The caller supplies the
@@ -136,7 +138,22 @@ public:
         usize (*evict)(Cache&){};
         const bool* busy{};
         bool requested{};
+        usize goal{};
+        bool second_chance{};
     };
+
+    PressureCounters counters{};
+
+    [[nodiscard]] usize available() const
+    {
+        const Guard guard(lock_);
+        return free_frames() - promised_;
+    }
+
+    bool trim_clean(usize goal)
+    {
+        return reclaim_clean(goal);
+    }
 
     void register_cache(Cache& cache);
     void unregister_cache(Cache& cache);
@@ -215,12 +232,13 @@ private:
     using Guard = Lock::Guard;
     using ReclaimLock = smp::FineLock<smp::LockRank::reclaim>;
 
-    bool reclaim_clean();
+    bool reclaim_clean(usize goal = 1);
     void finish_request(Cache& cache);
 
     template <typename Operation>
-    Result<PhysicalFrame> with_reclaim(usize count, ChargeAccount* account, Operation operation)
+    Result<PhysicalFrame> with_reclaim(usize count, ChargeAccount* account, Operation operation, usize reserve = 0)
     {
+        usize goal = count;
         for (bool retry = false;; retry = true)
         {
             {
@@ -231,9 +249,14 @@ private:
                 {
                     return result;
                 }
+                const auto free = free_frames() - promised_;
+                if (reserve > free && reserve - free <= ~usize{0} - count)
+                {
+                    goal += reserve - free;
+                }
             }
             // A cache returns frames under its own lock, outside lock_.
-            if (!reclaim_clean())
+            if (!reclaim_clean(goal))
             {
                 return Status::no_memory("no reclaimable physical frames");
             }

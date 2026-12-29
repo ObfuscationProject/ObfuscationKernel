@@ -67,13 +67,15 @@ public:
     [[nodiscard]] PageCacheAccounting accounting() const;
 
 private:
+    Result<usize> evict_batch(usize limit, bool age);
+
     struct Entry
     {
         u64 index{};
         memory::PhysicalFrame frame{};
     };
 
-    static constexpr u8 uptodate_flag = 1, dirty_flag = 2, submitted_flag = 4;
+    static constexpr u8 uptodate_flag = 1, dirty_flag = 2, submitted_flag = 4, recent_flag = 8;
 
     [[nodiscard]] usize position(u64 index) const;
     [[nodiscard]] memory::PageDescriptor* state(u64 index) const;

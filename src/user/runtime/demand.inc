@@ -312,6 +312,12 @@ Result<usize> try_populate_batch(sched::ProcessResources& resources, usize first
 
 Result<usize> populate_batch(sched::ProcessResources& resources, usize first, usize limit)
 {
+#ifdef OK_MEMORY_PRESSURE
+    if (resources.native_pages[first].packed())
+    {
+        return restore_block(resources, first);
+    }
+#endif
     const bool image = resources.native_pages[first].image != nullptr;
     auto attempt = [&](bool single)
     {
@@ -362,6 +368,29 @@ Result<usize> populate_access(
             break;
         }
         usize step = 1;
+#ifdef OK_MEMORY_PRESSURE
+        if (page.sampled_access)
+        {
+            if (auto status = restore_sample(resources, i); !status)
+            {
+                return status;
+            }
+            pages[i].recent = true;
+            ++resolved;
+        }
+        else if (fault && page.aged && page.flags)
+        {
+            // Software-managed AF/A may fault on a cleared reference bit.
+            if (auto status = hw::remap(resources.native_space, page); !status)
+            {
+                return status;
+            }
+            pages[i].aged = false;
+            pages[i].recent = true;
+            resources.mm.translations_changed();
+            ++resolved;
+        }
+#endif
         if (page.deferred)
         {
             // Only hardware faults may read ahead. A kernel copy may have
@@ -374,6 +403,9 @@ Result<usize> populate_access(
             {
                 return populated.status();
             }
+#ifdef OK_MEMORY_PRESSURE
+            pages[i].recent = true;
+#endif
             step = populated.value();
             resolved += step;
         }

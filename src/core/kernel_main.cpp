@@ -199,6 +199,12 @@ namespace ok::detail
         // A task may have committed shutdown or completed the pending request.
         if (auto now = ok::arch::monotonic_nanoseconds(); now && !native_shutdown_pending())
         {
+#ifdef OK_MEMORY_PRESSURE
+            if (unlocked)
+            {
+                ok::ok_flush_oom_log();
+            }
+#endif
             if (auto status = ok::fs::run_storage_housekeeping(now.value()); !status)
             {
                 platform_write("OK_STORAGE_HOUSEKEEPING failed=");

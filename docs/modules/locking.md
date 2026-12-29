@@ -314,6 +314,16 @@ generation read. The table checks the generation under `module_files`
 when it opens the file. A withdrawn module slot has generation zero,
 which cannot be used for a checked open.
 
+**Memory pressure.** CPU 0 uses a try-only mm hold per owner under the
+housekeeping token. Translation withdrawal drains old windows before
+reading the victim's bytes. Check futex buckets one at a time, release
+them, then isolate the exact frame under the pool lock. Packed bins
+and codec scratch share one `page_cache` lock (40). A bin can return a
+frame through `page_pool` (70) and `frame` (74). The inverse path never
+enters a bin. The wait-time accumulator takes its own rank 74 lock
+outside the allocator locks. Checkpoint submission and the kernel log
+file mirror run in the main loop outside reclaim.
+
 **Named shared memory.** A retained RAM node keeps its backing handle
 stable. RAM nodes release their leaf locks before entering the store,
 including on last close and unlink. Directory listing on this mount holds

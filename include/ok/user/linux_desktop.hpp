@@ -73,6 +73,9 @@ i64 desktop_signalfd(
 
 inline namespace runtime_detail
 {
+#ifdef OK_MEMORY_PRESSURE
+Status native_mlock(sched::ProcessResources& resources, uptr address, usize length, bool lock);
+#endif
 Status native_madvise(sched::ProcessResources& resources, uptr address, usize length, u32 advice);
 } // namespace runtime_detail
 

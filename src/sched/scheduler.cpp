@@ -3229,6 +3229,8 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     const auto& parent_resources = source->resources();
     auto& child_resources = child->resources();
     child_resources.personality = parent_resources.personality;
+    child_resources.oom.adjustment = parent_resources.oom.adjustment;
+    child_resources.oom.floor = parent_resources.oom.floor;
     child_resources.memory = std::move(memory);
     child_resources.mappings = parent_resources.vm().mappings;
     child_resources.cwd_node = parent_resources.cwd_node;

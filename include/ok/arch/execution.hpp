@@ -54,12 +54,21 @@ struct PageMapping
     u16 image_start{}, image_size{};
     const std::byte* image{};
 
-    static constexpr u8 demand_zero = 8, demand_shared = 16, demand_image = 32;
+    u32 block_id{};
+    u8 sampled_access{};
+    bool locked{}, aged{}, recent{};
+    static constexpr u8 demand_zero = 8, demand_shared = 16, demand_image = 32, demand_packed = 64;
+
+    [[nodiscard]] constexpr bool packed() const
+    {
+        return (deferred & ~7) == demand_packed;
+    }
 
     [[nodiscard]] constexpr bool reservation() const
     {
         const auto kind = deferred & ~7;
-        return (kind == demand_zero || kind == demand_shared || kind == demand_image)
+        return (kind == demand_zero || kind == demand_shared || kind == demand_image
+                || (packed() && private_anonymous && !locked && !attribute))
                && (kind == demand_image) == (image != nullptr)
                && (!image || (image_size && usize(image_start) + image_size <= page_size)) && !physical_address
                && !flags && !copy_on_write && !shm && (deferred & 6) != 6 && virtual_address >= user_begin
@@ -286,6 +295,24 @@ Status destroy_space(AddressSpace& space);
 // the same time. A user access in that gap faults and a kernel copy fails;
 // the runtime resumes the one and retries the other holding mm.
 Status remap(const AddressSpace& space, const PageMapping& mapping);
+
+enum class Reference : u8
+{
+    cold,
+    recent,
+    probe
+};
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)                                                     \
+    && (defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64)              \
+        || defined(OK_ARCH_TARGET_RV32) || defined(OK_ARCH_TARGET_RV64))
+// Under the mm writer. A missing or stale leaf cannot be counted cold.
+Reference sample_reference(const AddressSpace& space, uptr address);
+#else
+inline Reference sample_reference(const AddressSpace&, uptr)
+{
+    return Reference::probe;
+}
+#endif
 // remap() for every record of `mappings` whose access the runtime changed in
 // place (the same frames; fork withholds write access), with one quiesce.
 // Records without access (PROT_NONE) are skipped; every other one needs its

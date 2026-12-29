@@ -5,6 +5,9 @@
 #endif
 #define OK_HOSTED_REMAP
 #include "native_runtime_units.hpp"
+#ifdef OK_MEMORY_PRESSURE
+#include "hosted_race.hpp"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -275,6 +278,20 @@ struct Fixture
     ~Fixture()
     {
         native::release(resources.native_space, resources.native_pages);
+#ifdef OK_MEMORY_PRESSURE
+        if (!native::runtime_failure || mock::live_spaces() || mock::used_frames())
+        {
+            const auto message = native::runtime_failure.message();
+            std::fprintf(
+                stderr,
+                "after retirement %zu spaces %zu frames %.*s\n",
+                mock::live_spaces(),
+                mock::used_frames(),
+                int(message.size()),
+                message.data()
+            );
+        }
+#endif
         CHECK(mock::live_spaces() == 0 && mock::used_frames() == 0);
     }
 
@@ -2614,6 +2631,14 @@ void fork_resources(sched::ProcessResources& parent, sched::ProcessResources& ch
     CHECK(child.native_pages.reserve(native::page_pool, parent.native_pages.size(), true));
     for (const auto& page : parent.native_pages)
     {
+#ifdef OK_MEMORY_PRESSURE
+        if (page.packed())
+        {
+            CHECK(native::packed_pages.retain(native::page_pool, page.block_id));
+            CHECK(child.native_pages.push_back(page, {}));
+            continue;
+        }
+#endif
         const auto* frame = native::owned_frame(parent.native_pages, page);
         CHECK(frame);
         if (native::shared_pool_page(parent.native_pages, page))
@@ -3298,8 +3323,24 @@ void check_large_revocation()
 #ifdef OK_HOSTED_EXT4_MAPPINGS
 #include "mapped_files_tests.hpp"
 #else
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_NATIVE_COW_FORK)
+#include "memory_pressure_checks.hpp"
+#endif
+
 int main(int argc, char** argv)
 {
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_NATIVE_COW_FORK)
+    if (argc > 1 && std::string_view{argv[1]} == "--pressure-turn")
+    {
+        pressure_turn_checks();
+        return 0;
+    }
+    if (argc > 1 && std::string_view{argv[1]} == "--pressure")
+    {
+        memory_pressure_checks();
+        return 0;
+    }
+#endif
     if (argc > 1 && std::string_view{argv[1]} == "--large-revocation")
     {
         check_large_revocation();

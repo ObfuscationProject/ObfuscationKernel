@@ -339,7 +339,21 @@ static void wait_for_progress(u64 timeout_ns, auto pending)
 
 void wait_cache_reclaim()
 {
+    if (!page_pool.reclaim_pending())
+    {
+        return;
+    }
+    const auto begin = arch::monotonic_nanoseconds();
+    if (begin)
+    {
+        memory::memory_stalls.transition(begin.value(), true);
+    }
     wait_for_progress(10'000'000, [] { return page_pool.reclaim_pending(); });
+    if (begin)
+    {
+        const auto end = arch::monotonic_nanoseconds();
+        memory::memory_stalls.transition(end ? end.value() : begin.value(), false);
+    }
 }
 
 sched::SchedulerState::ClaimOutcome freeze_vfork(

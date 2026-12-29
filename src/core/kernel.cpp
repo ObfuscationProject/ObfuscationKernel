@@ -2378,6 +2378,29 @@ Status Kernel::supervise_daemons()
     return Status::success();
 }
 
+std::string_view Kernel::record_oom(const memory::Victim& victim)
+{
+    auto& line = pending_oom_;
+    static_cast<void>(line.assign("Out of memory: killed pid="));
+    static_cast<void>(append_unsigned(line, victim.pid));
+    static_cast<void>(line.append(" pages="));
+    static_cast<void>(append_unsigned(line, victim.pages));
+    static_cast<void>(line.append(victim.score < 0 ? " score=-" : " score="));
+    static_cast<void>(append_unsigned(line, victim.score < 0 ? -victim.score : victim.score));
+    static_cast<void>(console_driver_.write(line.view()));
+    static_cast<void>(console_driver_.write("\n"));
+    return line.view();
+}
+
+void Kernel::flush_oom_log()
+{
+    if (pending_oom_.size() && memory_.frames().available())
+    {
+        static_cast<void>(append_kernel_log_line(pending_oom_.view()));
+        pending_oom_.clear();
+    }
+}
+
 Status Kernel::ensure_kernel_log_file()
 {
     auto stat = vfs_.stat("/tmp/kernel.log");

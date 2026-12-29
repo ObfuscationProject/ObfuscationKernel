@@ -1500,7 +1500,9 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
                 batch_clock_ = true;
                 batch_started_ns_ = now_ns;
             }
-            if (!batch_due())
+            const bool pressure = memory::pressure_enabled && cache_memory_
+                                  && cache_memory_->frames().counters.writeback.load(std::memory_order_acquire);
+            if (!pressure && !batch_due())
             {
                 return Status::success();
             }

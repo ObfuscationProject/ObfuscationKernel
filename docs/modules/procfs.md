@@ -12,7 +12,10 @@ model in the hosted tests.
 | Path below the mount | Content |
 |---|---|
 | `stat` | `cpu` and `cpuN` lines of the online CPUs, `ctxt`, `btime`, `processes`, `procs_running`, `procs_blocked` |
-| `meminfo` | total and free memory; buffers, cache and swap are 0 |
+| `meminfo` | Managed, free and unpromised memory, file cache and dirty bytes, compressed store size and original size in KiB, zero disk swap |
+| `vmstat` | Free, cached, dirty and zero pages, clean evictions, anonymous scans, compressed restores and OOM kills |
+| `pressure/memory` | Measured `some` stalls in the cache handoff path, with time in microseconds and percentages |
+| `PID/oom_score_adj` | Signed victim adjustment in -1000..1000, inherited on fork |
 | `uptime` | uptime, then all CPUs' idle time, in seconds |
 | `loadavg` | load averages 0.00 (not kept), running/total processes, the newest PID |
 | `version` | the kernel's name and release |
@@ -52,13 +55,20 @@ at the next descriptor number. Links show the recorded open path or a
 synthetic name for anonymous files. Path strings do not track later renames
 or implement Linux magic-link reopening.
 
-Every ordinary file is 0444 and belongs to the process's effective user, so every user
+Ordinary files are 0444 except for `oom_score_adj` (0644). A write to
+that file checks the target's effective user again. Root can set any
+adjustment and sets the lower bound for later unprivileged writes.
+`status` carries the OOM reason, score and mapping count through zombie
+state. See [memory pressure](memory-pressure.md) for the limits of these
+counters and the default-off victim policy.
+
+Files belong to the process's effective user. Every user
 may list all processes and read the files above, as on Linux without
 `hidepid`. Ending a process is `kill`, whose own permission rules do not
 change. What Linux puts behind its ptrace check does not exist here:
 `environ`, `maps`, `mem`, `exe`, `cwd` and `root` are absent, and the
 code, stack and register addresses, signal masks and `wchan` in `stat` are 0.
-Opening a file for writing is EACCES, for root too. A name's control
+Opening a read-only file for writing is EACCES, for root too. A name's control
 characters and backslashes are escaped, so a process cannot forge a line of
 `status` through its name.
 

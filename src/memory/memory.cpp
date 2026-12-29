@@ -411,22 +411,35 @@ void FrameAllocator::set_cache_busy(bool& busy, bool value)
     {
         if (cache->busy == &busy && cache->requested)
         {
-            cache->evict(*cache);
+            auto freed = cache->evict(*cache);
+            if (pressure_enabled && freed < cache->goal)
+            {
+                cache->second_chance = false;
+                cache->goal -= freed;
+                freed += cache->evict(*cache);
+            }
+            counters.stolen.fetch_add(static_cast<u32>(freed), std::memory_order_relaxed);
             finish_request(*cache);
         }
     }
 }
 
-bool FrameAllocator::reclaim_clean()
+bool FrameAllocator::reclaim_clean(usize goal)
 {
     const ReclaimLock::Guard guard(reclaim_lock_);
     usize released = 0;
     usize deferred = 0;
     for (auto* cache = caches_; cache; cache = cache->next)
     {
+        cache->goal = pressure_enabled ? goal : ~usize{0};
+        cache->second_chance = pressure_enabled;
         if (!cache->busy || !*cache->busy)
         {
-            released += cache->evict(*cache);
+            if (!pressure_enabled || released < goal)
+            {
+                cache->goal -= released;
+                released += cache->evict(*cache);
+            }
             cache->requested = false;
         }
         else
@@ -435,6 +448,20 @@ bool FrameAllocator::reclaim_clean()
             ++deferred;
         }
     }
+    if (pressure_enabled && released < goal)
+    {
+        for (auto* cache = caches_; cache && released < goal; cache = cache->next)
+        {
+            if (cache->requested)
+            {
+                continue;
+            }
+            cache->second_chance = false;
+            cache->goal = goal - released;
+            released += cache->evict(*cache);
+        }
+    }
+    counters.stolen.fetch_add(static_cast<u32>(released), std::memory_order_relaxed);
     deferred_.store(deferred, std::memory_order_release);
     if (deferred)
     {
@@ -445,17 +472,20 @@ bool FrameAllocator::reclaim_clean()
 
 Status FrameAllocator::promise(usize count)
 {
+    usize deficit{};
     const auto attempt = [&]
     {
         const Guard guard(lock_);
         if (count > free_frames() - promised_)
         {
+            deficit = count - (free_frames() - promised_);
             return false;
         }
         promised_ += count;
         return true;
     };
-    return attempt() || (reclaim_clean() && attempt()) ? Status{} : Status::no_memory("no backing for user pages");
+    return attempt() || (reclaim_clean(deficit) && attempt()) ? Status{}
+                                                              : Status::no_memory("no backing for user pages");
 }
 
 Status FrameAllocator::cancel(usize count)
@@ -549,7 +579,8 @@ Result<PhysicalFrame> FrameAllocator::allocate(ChargeAccount& account, usize res
                 static_cast<void>(account.uncharge(1));
             }
             return frame;
-        }
+        },
+        reserve
     );
 }
 
@@ -560,7 +591,12 @@ Result<PhysicalFrame> FrameAllocator::allocate_contiguous(
     usize reserve
 )
 {
-    return with_reclaim(count, &account, [&] { return contiguous_locked(count, account, alignment, reserve); });
+    return with_reclaim(
+        count,
+        &account,
+        [&] { return contiguous_locked(count, account, alignment, reserve); },
+        reserve
+    );
 }
 
 Result<PhysicalFrame> FrameAllocator::contiguous_locked(

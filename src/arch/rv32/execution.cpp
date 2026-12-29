@@ -355,6 +355,30 @@ static u32* leaf_slot(Table& root, uptr address, LeafPages* leaves)
     return &reinterpret_cast<Table*>((directory_entry >> 10) << 12)->entries[(address >> 12) & 1023u];
 }
 
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)
+Reference sample_reference(const AddressSpace& space, uptr address)
+{
+    auto* value = lookup(space);
+    if (!value)
+    {
+        return Reference::recent;
+    }
+    auto* leaf = leaf_slot(*value->root, address, nullptr);
+    if (!leaf || !(*leaf & 1))
+    {
+        return Reference::recent;
+    }
+    if (!(*leaf & pte_accessed))
+    {
+        return Reference::cold;
+    }
+    *leaf &= ~pte_accessed;
+    user_tlb.changed();
+    asm volatile("fence rw,rw" ::: "memory");
+    return Reference::recent;
+}
+#endif
+
 // Pages that appear, go or change (execution.hpp). One CPU
 // runs this profile and the next entry fences edits.
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)

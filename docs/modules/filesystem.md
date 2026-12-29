@@ -355,7 +355,10 @@ order for write-back, which then marks them clean. `evict_clean()` releases
 unpinned clean pages, `truncate()` drops pages past a new end and refuses while
 one of them is pinned, and `clear()` (node retirement) refuses while any page is
 pinned or dirty. The allocator can evict clean, unpinned pages under
-pressure. During an ext4 operation the allocator records a request for
+pressure. With [memory pressure](memory-pressure.md) enabled, hits get
+one second chance and the allocator requests a page count. CPU 0 can ask
+the existing checkpoint to run early. Only completion clears dirty state.
+During an ext4 operation the allocator records a request for
 the provider to evict eligible pages at handoff. Clean pages remain
 reclaimable between checkpoint steps. Standalone serialized users pin
 a page to keep it across an allocation. The hosted

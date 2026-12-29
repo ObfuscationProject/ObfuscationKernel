@@ -130,6 +130,19 @@ struct Model
                 }
                 static_cast<void>(path.assign("/etc/test"));
                 return start ? 42 : 0;
+            },
+            .adjust =
+                [](void* context, u64 pid, i32 value)
+            {
+                auto& model = *static_cast<Model*>(context);
+                for (usize i = 0; i < model.count; ++i)
+                {
+                    if (model.processes[i].pid == pid)
+                    {
+                        return model.processes[i].oom.adjust(value, model.self == 1);
+                    }
+                }
+                return Status::no_process("ended");
             }
         };
     }
@@ -176,7 +189,24 @@ void tree()
     CHECK(text(at(constant, "uptime")) == "12.34 22.34\n");
     CHECK(text(at(constant, "loadavg")) == "0.00 0.00 0.00 1/3 42\n");
     CHECK(text(at(constant, "version")).starts_with("Linux version "));
+    model.system.available = 1024;
+    model.system.stalls = {123456, {234, 56, 10}};
+    model.system.dirty = 7;
+    CHECK(has(text(at(constant, "meminfo")), "MemAvailable:          1 kB"));
+    CHECK(has(text(at(constant, "vmstat")), "nr_dirty 7\n"));
+    auto* pressure = at(constant, "pressure");
+    CHECK(pressure && pressure->list().value().count == 1 && pressure->lookup("..") == &constant.root());
+    CHECK(text(pressure->lookup("memory")) == "some avg10=2.34 avg60=0.56 avg300=0.10 total=123456\n");
+    auto* adjustment = at(constant, "42", "oom_score_adj");
+    CHECK(adjustment && text(adjustment) == "0\n");
+    const auto adjust = [&](std::string_view value) { return adjustment->write(0, std::as_bytes(std::span{value})); };
+    CHECK(adjust("-900\n") && text(adjustment) == "-900\n");
     model.self = 42;
+    CHECK(!adjust("-901") && !adjust("-1001") && !adjust("+") && !adjust("12x"));
+    CHECK(adjust("+1000") && adjust("-900") && text(adjustment) == "-900\n");
+    shell.oom.killed = true;
+    shell.oom.score = -37;
+    CHECK(has(text(at(constant, "42", "status")), "ExitReason:\tout of memory\nOomPages:\t0\nOomScore:\t-37\n"));
     CHECK(
         text(at(constant, "self")) == "42" && at(constant, "self")->metadata().size == 2
         && at(constant, "self")->metadata().type == fs::NodeType::symlink
@@ -227,11 +257,11 @@ void tree()
     CHECK(at(constant, "42")->lookup("..") == &constant.root() && constant.root().lookup("..") == &constant.root());
     auto listing = constant.root().list();
     CHECK(
-        listing && listing.value().count == 9 && listing.value().entries[6].name.view() == "1"
-        && listing.value().entries[7].name.view() == "7" && listing.value().entries[8].name.view() == "42"
-        && listing.value().entries[8].metadata.uid == 1000
+        listing && listing.value().count == 11 && listing.value().entries[8].name.view() == "1"
+        && listing.value().entries[9].name.view() == "7" && listing.value().entries[10].name.view() == "42"
+        && listing.value().entries[10].metadata.uid == 1000
     );
-    CHECK(at(constant, "42")->list().value().count == 6);
+    CHECK(at(constant, "42")->list().value().count == 7);
     auto* fds = at(constant, "42")->lookup("fd");
     CHECK(fds && fds->list().value().count == 2);
     CHECK(fds->list_from(1).value().entries[0].name.view() == "42");

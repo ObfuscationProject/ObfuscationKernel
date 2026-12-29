@@ -112,7 +112,7 @@ It follows the allocation contract below:
 - Reclamation: a slab page whose last object is released returns to the frame
   allocator unless it is its class's only partially used page; large objects
   return their frames on release. Failure returns `no_memory` and counts in
-  `accounting().failures`; there is no OOM killer.
+  `accounting().failures`. Slab failure never selects a victim.
 
 The node-owned [page cache skeleton](filesystem.md#page-cache-skeleton) draws its
 pages from the same allocator (kind `page_cache`) and its index from this slab.
@@ -224,8 +224,11 @@ while reclaim is deferred, it drops its VM locks and staged ownership,
 allows up to 10 ms for a handoff and tries once more against the current
 mappings. The wait also has an iteration bound. Nested heap edits that
 already hold mm cannot wait here. If a copy still cannot be funded, the
-old mapping and the other process's data remain intact. A user fault
-follows the faulting process's SIGSEGV path. A kernel copy reports a fault or the
+old mapping and the other process's data remain intact. By default an
+unfunded user fault follows the faulting process's SIGSEGV path.
+With [memory pressure](memory-pressure.md) enabled, an unfunded COW or
+compressed fault at zero headroom requests reclaim and retries. Fork
+retains each packed record separately, without buying another promise. A kernel copy reports a fault or the
 prefix transferred. The [hosted pressure checks](../qualification/astra-memfix.md)
 describe the limits of the 64 MiB model.
 

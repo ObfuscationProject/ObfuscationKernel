@@ -118,8 +118,9 @@ Status on `feat/mm-general` (ABI 75; paired OS worktree `chore/sdk75-consumer`):
   `test_page_cache`, `test_native_page_pool`, `test_native_mapping_pages`,
   `test_mapping_view`, `test_native_vm`, `test_process_resources`.
 Carried forward (outside the exit gate):
-- No reclaim or OOM policy beyond fallible failure; IRQ/SMP synchronization of
-  the allocators arrives with WT1.2 and WT2.1.
+- WT1.1 stopped at fallible allocation. See [memory pressure](modules/memory-pressure.md)
+  for later reclaim and the opt-in victim rule. Allocator synchronization
+  follows in WT1.2 and WT2.1.
 - `sched::max_processes` (64) bounds native processes; the remaining constants
   in `include/ok/user` are subsystem object capacities, not memory pools, and
   `include/ok/memory` keeps only the firmware input bound

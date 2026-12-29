@@ -624,6 +624,9 @@ sched::SchedulerState::ClaimOutcome freeze_vfork(
     bool wait
 );
 void wait_cache_reclaim();
+#ifdef OK_MEMORY_PRESSURE
+void service_pressure(Kernel& kernel, u64 now);
+#endif
 // A kill or fatal decision that never waits: pending_exit, probes, queue
 // entries for parked threads and kicks for running ones (spec 4.8).
 void request_group_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest request);

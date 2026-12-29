@@ -146,6 +146,66 @@ void pressure()
     CHECK(cache.mark_clean(0) && cache.clear() && !pages.used());
 }
 
+void ages()
+{
+    auto& manager = memory();
+    auto& frames = manager.frames();
+    ChargeAccount pages;
+    FilePageCache cache;
+    CHECK(cache.bind(manager, pages));
+    CHECK(cache.obtain(0) && cache.obtain(1) && cache.obtain(2) && cache.pin(2));
+    CHECK(cache.lookup(0));
+    CHECK(frames.trim_clean(1));
+    CHECK(!cache.lookup(1) && cache.lookup(2));
+    if constexpr (pressure_enabled)
+    {
+        CHECK(cache.lookup(0) && frames.counters.cached == 2);
+    }
+    CHECK(cache.unpin(2) && cache.clear() && frames.counters.cached == 0);
+}
+
+void pressure_goals()
+{
+    if constexpr (!pressure_enabled)
+    {
+        return;
+    }
+    auto& manager = memory();
+    auto& frames = manager.frames();
+    ChargeAccount pages, request;
+    FilePageCache cache;
+    CHECK(cache.bind(manager, pages));
+    for (usize i = 0; i < 5; ++i)
+    {
+        CHECK(cache.obtain(i));
+    }
+    user::native::NativePagePool pool;
+    CHECK(
+        pool.activate(frames, user::native::NativePagePool::Source::qualified_firmware, 0, frames.total_frames(), true)
+    );
+    const auto promise = frames.available() + 1;
+    CHECK(pool.reserve_user(promise) && pages.used() == 4 && !frames.available());
+    auto frame = frames.allocate(request, 2);
+    CHECK(frame && frames.available() == 2 && pages.used() == 1);
+    CHECK(frames.release(frame.value(), request) && pool.cancel_user(promise) && cache.clear());
+
+    unsigned calls{};
+    fs::set_storage_page_memory(&manager);
+    fs::set_storage_housekeeping(
+        [](void* context, u64) -> Status
+        {
+            ++*static_cast<unsigned*>(context);
+            return {};
+        },
+        &calls
+    );
+    CHECK(fs::run_storage_housekeeping(1) && fs::run_storage_housekeeping(2) && calls == 1);
+    frames.counters.writeback = true;
+    CHECK(fs::run_storage_housekeeping(3) && calls == 2 && !frames.counters.writeback);
+    CHECK(fs::stop_storage_housekeeping());
+    fs::set_storage_page_memory(nullptr);
+}
+
 void limits()
 {
     FilePageCache cache;
@@ -164,6 +224,8 @@ int main()
     lifecycle();
     limits();
     pressure();
+    ages();
+    pressure_goals();
     std::puts("OK_HOST page_cache index=pass dirty=pass pins=pass evict=pass truncate=pass clear=pass limits=pass");
     return 0;
 }

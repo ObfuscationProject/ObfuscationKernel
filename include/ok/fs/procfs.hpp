@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/fs/vfs.hpp"
+#include "ok/memory/pressure.hpp"
 #include "ok/smp/gate.hpp"
 
 #include <array>
@@ -14,10 +15,11 @@ namespace ok::fs
 // pidof, uptime and a task manager read. Where it is mounted (normally
 // /proc) is distribution policy; the tree is
 //
-//   stat, meminfo, uptime, loadavg, version   0444, root
+//   stat, meminfo, uptime, loadavg, version, vmstat, pressure/memory   0444, root
 //   self                                      a symlink to the reader's PID
 //   PID/                                      0555, the process's effective IDs
 //   PID/{stat, statm, status, cmdline, comm}  0444, likewise
+//   PID/oom_score_adj                         0644, checked again at write
 //
 // Everyone may list every process and read these files, as on Linux without
 // hidepid. The source restricts PID/fd to matching credentials or root. environ, maps, mem,
@@ -36,6 +38,7 @@ struct ProcProcess
     i8 nice{};
     u64 cpu_ns{}, start_ns{};
     u64 virtual_pages{}, resident_pages{};
+    memory::OomPolicy oom{};
 };
 
 struct ProcSystem
@@ -52,6 +55,8 @@ struct ProcSystem
     };
 
     std::array<Times, smp::max_cpus> times{};
+    u64 available{}, cached{}, dirty{}, stolen{}, packed{}, zero{}, bins{}, restored{}, kills{}, scanned{};
+    memory::StallSample stalls{};
 };
 
 // Where the facts come from: the kernel (kernel_proc_source), or a hosted
@@ -67,6 +72,7 @@ struct ProcSource
     u64 (*self)(void* context){};
     // First open descriptor at or above start, or -1 at the end.
     Result<i32> (*descriptor)(void*, u64 pid, i32 start, FixedString<96>& target){};
+    Status (*adjust)(void*, u64 pid, i32 value){};
 };
 
 class ProcFileSystem final
@@ -80,6 +86,9 @@ public:
         uptime,
         loadavg,
         version,
+        vmstat,
+        pressure,
+        memory,
         self,
         pid,
         pid_stat,
@@ -87,10 +96,11 @@ public:
         pid_status,
         pid_cmdline,
         pid_comm,
+        oom_adj,
         fd,
         link
     };
-    static constexpr usize system_file_count = 5, pid_file_count = 6;
+    static constexpr usize system_file_count = 7, pid_file_count = 7;
     // Directory pagination is independent of the node cache. PIDs are not
     // reused, so such a descriptor reads ESRCH, never another process.
     static constexpr usize entry_count = 80;
@@ -134,10 +144,7 @@ private:
         Result<FileBuffer> read(usize offset, usize count) const override;
         Result<usize> read_link(std::span<std::byte> out) const override;
 
-        Status write(usize, std::span<const std::byte>) override
-        {
-            return Status::denied("procfs is read-only");
-        }
+        Status write(usize offset, std::span<const std::byte> bytes) override;
 
         Status truncate(usize) override
         {
@@ -198,7 +205,7 @@ private:
 
         [[nodiscard]] bool directory() const
         {
-            return kind_ == Kind::root || kind_ == Kind::pid || kind_ == Kind::fd;
+            return kind_ == Kind::root || kind_ == Kind::pressure || kind_ == Kind::pid || kind_ == Kind::fd;
         }
 
         ProcFileSystem* owner_{};
@@ -230,7 +237,8 @@ private:
     constexpr explicit ProcFileSystem(std::index_sequence<Index...>)
         : root_(*this, Kind::root)
         , self_(*this, Kind::self)
-        , system_{ProcNode{*this, Kind::stat}, ProcNode{*this, Kind::meminfo}, ProcNode{*this, Kind::uptime}, ProcNode{*this, Kind::loadavg}, ProcNode{*this, Kind::version}}
+        , memory_(*this, Kind::memory)
+        , system_{ProcNode{*this, Kind::stat}, ProcNode{*this, Kind::meminfo}, ProcNode{*this, Kind::uptime}, ProcNode{*this, Kind::loadavg}, ProcNode{*this, Kind::version}, ProcNode{*this, Kind::vmstat}, ProcNode{*this, Kind::pressure}}
         , entries_{make_entry(static_cast<u16>(Index))...}
     {
     }
@@ -245,6 +253,7 @@ private:
                 ProcNode{*this, Kind::pid_status, index},
                 ProcNode{*this, Kind::pid_cmdline, index},
                 ProcNode{*this, Kind::pid_comm, index},
+                ProcNode{*this, Kind::oom_adj, index},
                 ProcNode{*this, Kind::fd, index}
             }
         };
@@ -260,7 +269,7 @@ private:
     ProcSource source_{};
     // Which PID an entry names, and its references. A retained entry keeps its PID.
     smp::ServingGate<smp::LockRank::fs_provider> gate_{};
-    ProcNode root_, self_;
+    ProcNode root_, self_, memory_;
     std::array<ProcNode, system_file_count> system_;
     std::array<Entry, entry_count> entries_;
 };

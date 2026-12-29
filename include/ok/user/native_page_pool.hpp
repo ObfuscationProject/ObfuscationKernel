@@ -151,6 +151,45 @@ public:
         return acquire(memory::PageKind::native_user);
     }
 
+    [[nodiscard]] memory::FrameAllocator* backing() const
+    {
+        return frames_;
+    }
+
+    // After quiescence: exclude a racing pin or retain before touching the bytes.
+    bool isolate(const memory::PhysicalFrame& frame)
+    {
+        const Guard guard(lock_);
+        auto* page = state(frame, memory::PageKind::native_user);
+        if (!page || page->references != 1 || page->pins || page->flags)
+        {
+            return false;
+        }
+        page->kind = static_cast<u8>(memory::PageKind::compressed);
+        return true;
+    }
+
+    Status finish_isolated(const memory::PhysicalFrame& frame, bool release)
+    {
+        const Guard guard(lock_);
+        auto* page = state(frame, memory::PageKind::compressed);
+        if (!page)
+        {
+            return Status::fault("compressed backing lost its owner");
+        }
+        page->kind = static_cast<u8>(memory::PageKind::native_user);
+        if (!release)
+        {
+            return {};
+        }
+        auto status = release_frame(frame, *page);
+        if (!status)
+        {
+            page->kind = static_cast<u8>(memory::PageKind::compressed);
+        }
+        return status;
+    }
+
     Status reserve_user(usize count)
     {
         const Guard guard(lock_);

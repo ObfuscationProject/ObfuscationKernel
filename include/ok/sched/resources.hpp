@@ -697,6 +697,11 @@ public:
         gate_.leave();
     }
 
+    [[nodiscard]] bool try_enter() noexcept
+    {
+        return gate_.try_enter();
+    }
+
     [[nodiscard]] bool owned_by_current_cpu() const noexcept
     {
         return gate_.owned_by_current_cpu();
@@ -788,6 +793,11 @@ private:
 
 struct ProcessResources
 {
+    memory::OomPolicy oom{};
+    u64 age_round{};
+    usize age_cursor{};
+    bool age_revisit{};
+    uptr unfunded{};
     usize unix_receive_operations{};        // Prepared UNIX receives/accepts prevent resource retirement.
     usize prepared_descriptor_operations{}; // PID-resolved TCP admission shares descriptor tokens with UNIX receive.
     UserPersonality personality{UserPersonality::native};
@@ -861,6 +871,9 @@ struct ProcessResources
 inline void publish_native_space(ProcessResources& resources, const arch::execution::AddressSpace& space) noexcept
 {
     smp::check_held(resources.mm, "publish_native_space");
+    resources.unfunded = 0;
+    resources.age_cursor = 0;
+    resources.age_revisit = false;
     auto& sequence = resources.mm.space_sequence;
     const auto start = sequence.load(std::memory_order_relaxed);
     sequence.store(start + 1, std::memory_order_relaxed);

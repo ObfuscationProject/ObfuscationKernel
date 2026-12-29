@@ -125,7 +125,17 @@ Status advance_storage(u64 now_ns)
 
 Status run_storage_housekeeping(u64 now_ns)
 {
+    auto* pressure = memory::pressure_enabled && storage_memory ? &storage_memory->frames().counters : nullptr;
+    const bool flush = pressure && pressure->writeback.load(std::memory_order_acquire);
+    if (flush)
+    {
+        housekeeping_ran = false;
+    }
     const auto status = advance_storage(now_ns);
+    if (flush && !periodic.mount && (!housekeeping_hook || housekeeping_ran))
+    {
+        pressure->writeback.store(false, std::memory_order_release);
+    }
     if (!housekeeping_hook)
     {
         storage_deadline = ~u64{0};
@@ -165,7 +175,7 @@ Status FilePageCache::bind(memory::MemoryManager& memory, memory::ChargeAccount&
     busy = provider_busy;
     evict = [](Cache& cache) -> usize
     {
-        auto result = static_cast<FilePageCache&>(cache).evict_clean();
+        auto result = static_cast<FilePageCache&>(cache).evict_batch(cache.goal, cache.second_chance);
         return result ? result.value() : 0;
     };
     return Status::success();
@@ -211,6 +221,13 @@ Result<memory::PhysicalFrame> FilePageCache::lookup(u64 index) const
     if (at == count_ || entries_[at].index != index)
     {
         return Status::not_found("file page is not cached");
+    }
+    if constexpr (memory::pressure_enabled)
+    {
+        if (auto* descriptor = memory_->frames().descriptor(entries_[at].frame))
+        {
+            descriptor->flags |= recent_flag;
+        }
     }
     return entries_[at].frame;
 }
@@ -281,6 +298,7 @@ Result<memory::PhysicalFrame> FilePageCache::obtain(u64 index, memory::Allocatio
     }
     entries_[at] = {index, frame.value()};
     ++count_;
+    frames.counters.cached.fetch_add(1, std::memory_order_relaxed);
     return frame;
 }
 
@@ -305,6 +323,10 @@ Status FilePageCache::mark_dirty(u64 index)
     if (!(descriptor->flags & uptodate_flag))
     {
         return Status::invalid_argument("only an uptodate page can become dirty");
+    }
+    if (!(descriptor->flags & dirty_flag))
+    {
+        memory_->frames().counters.dirty.fetch_add(1, std::memory_order_relaxed);
     }
     descriptor->flags = static_cast<u8>((descriptor->flags | dirty_flag) & ~submitted_flag);
     return Status::success();
@@ -333,6 +355,10 @@ Status FilePageCache::mark_clean(u64 index)
     if (!descriptor)
     {
         return Status::not_found("file page is not cached");
+    }
+    if (descriptor->flags & dirty_flag)
+    {
+        memory_->frames().counters.dirty.fetch_sub(1, std::memory_order_relaxed);
     }
     descriptor->flags &= static_cast<u8>(~(dirty_flag | submitted_flag));
     return Status::success();
@@ -387,9 +413,16 @@ Status FilePageCache::unpin(u64 index)
 
 Status FilePageCache::remove_at(usize at)
 {
+    const auto* descriptor = memory_->frames().descriptor(entries_[at].frame);
+    const bool dirty = descriptor && (descriptor->flags & dirty_flag);
     if (auto status = memory_->frames().release(entries_[at].frame, *pages_); !status.ok())
     {
         return status;
+    }
+    memory_->frames().counters.cached.fetch_sub(1, std::memory_order_relaxed);
+    if (dirty)
+    {
+        memory_->frames().counters.dirty.fetch_sub(1, std::memory_order_relaxed);
     }
     for (usize i = at + 1; i < count_; ++i)
     {
@@ -401,6 +434,11 @@ Status FilePageCache::remove_at(usize at)
 
 Result<usize> FilePageCache::evict_clean()
 {
+    return evict_batch(~usize{0}, false);
+}
+
+Result<usize> FilePageCache::evict_batch(usize limit, bool age)
+{
     if (memory_ == nullptr)
     {
         return Status::not_initialized("page cache is not bound");
@@ -410,8 +448,14 @@ Result<usize> FilePageCache::evict_clean()
     Status status{};
     for (usize at = 0; at < count_; ++at)
     {
-        const auto* descriptor = memory_->frames().descriptor(entries_[at].frame);
-        if (status && descriptor && !descriptor->pins && !(descriptor->flags & dirty_flag))
+        auto* descriptor = memory_->frames().descriptor(entries_[at].frame);
+        if (age && descriptor && (descriptor->flags & recent_flag))
+        {
+            descriptor->flags &= static_cast<u8>(~recent_flag);
+        }
+        else if (
+            at - retained < limit && status && descriptor && !descriptor->pins && !(descriptor->flags & dirty_flag)
+        )
         {
             status = memory_->frames().release(entries_[at].frame, *pages_);
             if (status)
@@ -422,6 +466,7 @@ Result<usize> FilePageCache::evict_clean()
         entries_[retained++] = entries_[at];
     }
     const usize evicted = count_ - retained;
+    memory_->frames().counters.cached.fetch_sub(static_cast<u32>(evicted), std::memory_order_relaxed);
     count_ = retained;
     return status ? Result<usize>{evicted} : Result<usize>{status};
 }

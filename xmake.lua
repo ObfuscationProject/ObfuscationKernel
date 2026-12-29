@@ -28,6 +28,12 @@ option("native_exit_reports")
     set_description("Print per-process exit accounting for guest qualification")
 option_end()
 
+option("memory_pressure")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Enable native pressure reclaim, compressed anonymous pages and OOM handling")
+option_end()
+
 option("native_cow_fork")
     set_default(true)
     set_showmenu(true)
@@ -130,6 +136,9 @@ local function add_ok_terminal_poweroff_policy()
 end
 
 local function add_ok_native_fork_policy()
+    if get_config("memory_pressure") then
+        add_defines("OK_MEMORY_PRESSURE")
+    end
     if get_config("native_cow_fork") then
         add_defines("OK_NATIVE_COW_FORK")
     end

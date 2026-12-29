@@ -17,7 +17,10 @@ Fork copies the ordered memory areas with the scheduler snapshot. The native
 copy takes the parent's `mm` gate and refreshes that snapshot if the translation
 sequence changed, for example during sibling stack growth. The areas describe
 intended permissions even while copy-on-write withholds write access.
-Private reservations pass to the child with their own quota charge. A
+Private zero and image reservations pass to the child with their own
+quota charge. With [memory pressure](memory-pressure.md) enabled, fork
+retains packed records until private restore and clears child memory
+locks. The OOM adjustment and privileged floor survive fork and exec. A
 shared anonymous reservation acquires its common backing before normal
 fork. Each batch of up to 64 resident private frames uses one pool hold
 and one allocator hold to validate exact tokens and take references.

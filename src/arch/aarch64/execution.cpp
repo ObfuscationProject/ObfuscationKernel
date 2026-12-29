@@ -635,6 +635,35 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
     return result;
 }
 
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)
+Reference sample_reference(const AddressSpace& space, uptr address)
+{
+    auto* value = storage(space);
+    if (!value)
+    {
+        return Reference::recent;
+    }
+    auto* leaf = leaf_word(*value, address);
+    if (!leaf)
+    {
+        return Reference::recent;
+    }
+    const auto old = std::atomic_ref<u64>{*leaf}.fetch_and(~accessed, std::memory_order_acq_rel);
+    if (!(old & 1))
+    {
+        return Reference::recent;
+    }
+    if (!(old & accessed))
+    {
+        return Reference::cold;
+    }
+    asm volatile("dsb ishst; tlbi vaae1is, %0; dsb ish" : : "r"(address >> 12) : "memory");
+    publish_leaves(*value);
+    static_cast<void>(smp::quiesce_root(space.root));
+    return Reference::recent;
+}
+#endif
+
 Status remap(const AddressSpace& space, const PageMapping& mapping)
 {
     auto* value = storage(space);

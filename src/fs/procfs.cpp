@@ -6,14 +6,18 @@ namespace
 {
 using Kind = ProcFileSystem::Kind;
 constexpr std::array<std::string_view, ProcFileSystem::system_file_count>
-    system_names{"stat", "meminfo", "uptime", "loadavg", "version"};
+    system_names{"stat", "meminfo", "uptime", "loadavg", "version", "vmstat", "pressure"};
 constexpr std::array<std::string_view, ProcFileSystem::pid_file_count>
-    pid_names{"stat", "statm", "status", "cmdline", "comm", "fd"};
+    pid_names{"stat", "statm", "status", "cmdline", "comm", "oom_score_adj", "fd"};
 constexpr u64 tick_ns = 1000000000 / ProcFileSystem::user_hz;
 constexpr u64 pid_inode_stride = 65536;
 
 [[nodiscard]] std::string_view name_of(Kind kind)
 {
+    if (kind == Kind::memory)
+    {
+        return "memory";
+    }
     if (kind == Kind::self)
     {
         return "self";
@@ -186,8 +190,12 @@ void meminfo(Text& text, const ProcSystem& system)
     };
     line("MemTotal:", system.total_memory);
     line("MemFree:", system.free_memory);
-    line("MemAvailable:", system.free_memory);
-    for (const std::string_view label : {"Buffers:", "Cached:", "SwapCached:", "SwapTotal:", "SwapFree:"})
+    line("MemAvailable:", system.available);
+    line("Cached:", system.cached * system.page_size);
+    line("Dirty:", system.dirty * system.page_size);
+    line("Zswap:", system.bins * system.page_size);
+    line("Zswapped:", system.packed * system.page_size);
+    for (const std::string_view label : {"SwapCached:", "SwapTotal:", "SwapFree:"})
     {
         line(label, 0);
     }
@@ -268,7 +276,7 @@ std::string_view ProcFileSystem::ProcNode::name() const
 
 Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* process) const
 {
-    const bool folder = kind == Kind::root || kind == Kind::pid || kind == Kind::fd,
+    const bool folder = kind == Kind::root || kind == Kind::pressure || kind == Kind::pid || kind == Kind::fd,
                link = kind == Kind::self || kind == Kind::link;
     const auto type = folder ? NodeType::directory : link ? NodeType::symlink : NodeType::regular;
     // Linux gives procfs files size 0; a symlink's size is its target's here,
@@ -278,10 +286,11 @@ Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* proc
         .size = 0,
         .mode = mode_for(
             type,
-            kind == Kind::fd ? 0500u
-            : folder         ? 0555u
-            : link           ? 0777u
-                             : 0444u
+            kind == Kind::oom_adj ? 0644u
+            : kind == Kind::fd    ? 0500u
+            : folder              ? 0555u
+            : link                ? 0777u
+                                  : 0444u
         ),
         .uid = 0,
         .gid = 0,
@@ -479,6 +488,10 @@ Result<Node*> ProcFileSystem::ProcNode::lookup_child_retained(std::string_view c
 Node* ProcFileSystem::ProcNode::find(std::string_view child)
 {
     auto& owner = *owner_;
+    if (kind_ == Kind::pressure)
+    {
+        return child == ".." ? &owner.root_ : child == "memory" ? &owner.memory_ : nullptr;
+    }
     if (kind_ == Kind::fd)
     {
         if (child == "..")
@@ -573,7 +586,7 @@ usize ProcFileSystem::ProcNode::next_directory_cookie(usize current, const Direc
     {
         return entry.metadata.attributes.inode % pid_inode_stride - static_cast<u64>(Kind::link) + 1;
     }
-    if (kind_ != Kind::root || entry.metadata.type != NodeType::directory)
+    if (kind_ != Kind::root || entry.metadata.type != NodeType::directory || entry.name.view() == "pressure")
     {
         return current + 1;
     }
@@ -620,6 +633,11 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         entry.metadata = metadata;
         static_cast<void>(entry.name.assign(name));
     };
+    if (kind_ == Kind::pressure)
+    {
+        add("memory", owner_->memory_.metadata());
+        return result;
+    }
     if (kind_ == Kind::fd)
     {
         const auto pid = owner_->entries_[entry_].pid;
@@ -696,6 +714,11 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
     {
         return path;
     }
+    if (kind_ == Kind::pressure && &root == &owner_->root_)
+    {
+        static_cast<void>(path.append("/pressure"));
+        return path;
+    }
     if ((kind_ != Kind::pid && kind_ != Kind::fd) || &root != &owner_->root_)
     {
         return Status::not_found("directory is outside this root");
@@ -712,11 +735,46 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
 // The kernfs rule of /sys: opening a 0444 file for writing is EACCES for root too.
 ControlNode ProcFileSystem::ProcNode::control_node() const
 {
-    if (directory() || kind_ == Kind::self || kind_ == Kind::link)
+    if (directory() || kind_ == Kind::self || kind_ == Kind::link || kind_ == Kind::oom_adj)
     {
         return {};
     }
     return {.kind = ControlNodeKind::attribute};
+}
+
+Status ProcFileSystem::ProcNode::write(usize offset, std::span<const std::byte> bytes)
+{
+    if (kind_ != Kind::oom_adj || !owner_->source_.adjust)
+    {
+        return Status::denied("read-only procfs file");
+    }
+    if (offset || bytes.empty() || bytes.size() > 32)
+    {
+        return Status::invalid_argument("invalid adjustment write");
+    }
+    if (bytes.back() == std::byte{'\n'})
+    {
+        bytes = bytes.first(bytes.size() - 1);
+    }
+    const bool negative = !bytes.empty() && bytes.front() == std::byte{'-'};
+    if (negative || (!bytes.empty() && bytes.front() == std::byte{'+'}))
+    {
+        bytes = bytes.subspan(1);
+    }
+    if (bytes.empty())
+    {
+        return Status::invalid_argument("missing adjustment");
+    }
+    i32 value{};
+    for (auto byte : bytes)
+    {
+        const int digit = std::to_integer<int>(byte) - '0';
+        if (digit < 0 || digit > 9 || (value = value * 10 + digit) > 1000)
+        {
+            return Status::invalid_argument("invalid adjustment");
+        }
+    }
+    return owner_->source_.adjust(owner_->source_.context, owner_->entries_[entry_].pid, negative ? -value : value);
 }
 
 Result<usize> ProcFileSystem::ProcNode::read_link(std::span<std::byte> out) const
@@ -787,8 +845,24 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
             case Kind::pid_stat:
                 pid_stat(text, process, system.page_size);
                 break;
+            case Kind::oom_adj:
+                if (process.oom.adjustment < 0)
+                {
+                    text.put('-');
+                }
+                text.number(process.oom.adjustment < 0 ? -process.oom.adjustment : process.oom.adjustment).put('\n');
+                break;
             case Kind::pid_status:
                 pid_status(text, process, system.page_size);
+                if (process.oom.killed)
+                {
+                    text.put("ExitReason:\tout of memory\nOomPages:\t").number(process.oom.pages).put("\nOomScore:\t");
+                    if (process.oom.score < 0)
+                    {
+                        text.put('-');
+                    }
+                    text.number(process.oom.score < 0 ? -process.oom.score : process.oom.score).put('\n');
+                }
                 break;
             case Kind::pid_statm:
                 text.number(process.virtual_pages).put(' ').number(process.resident_pages).put(" 0 0 0 ");
@@ -811,6 +885,37 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         case Kind::meminfo:
             meminfo(text, system);
             break;
+        case Kind::vmstat:
+            text.put("nr_free_pages ")
+                .number(system.free_memory / system.page_size)
+                .put("\nnr_file_pages ")
+                .number(system.cached)
+                .put("\nnr_dirty ")
+                .number(system.dirty)
+                .put("\npgsteal ")
+                .number(system.stolen)
+                .put("\npgscan_anon ")
+                .number(system.scanned)
+                .put("\nzswpin ")
+                .number(system.restored)
+                .put("\nzero_pages ")
+                .number(system.zero)
+                .put("\noom_kill ")
+                .number(system.kills)
+                .put('\n');
+            break;
+        case Kind::memory:
+        {
+            text.put("some");
+            usize index{};
+            for (auto label : {" avg10=", " avg60=", " avg300="})
+            {
+                const auto value = system.stalls.percent_hundredths[index++];
+                text.put(label).number(value / 100).put('.').number(value % 100, 2, '0');
+            }
+            text.put(" total=").number(system.stalls.microseconds).put('\n');
+            break;
+        }
         case Kind::uptime:
         {
             // Uptime, then the CPUs' idle time together, in seconds.

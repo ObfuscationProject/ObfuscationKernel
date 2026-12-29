@@ -48,6 +48,8 @@ Implemented baseline syscall groups:
   `futex`, `getrandom`, `getrlimit`, `prlimit64`, `set_tid_address`,
   `set_robust_list`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`,
   `exit`, `exit_group`, `umask`.
+- With [memory pressure](memory-pressure.md) enabled, the Linux personality
+  accepts `mlock` and `munlock` for private anonymous mappings.
 - Kernel debug: `ok_debug`.
 
 Native parents can poll [child events](process-resources.md#native-child-events)

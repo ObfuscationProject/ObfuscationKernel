@@ -2494,6 +2494,12 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     {
         return true;
     }
+#ifdef OK_MEMORY_PRESSURE
+    if (!cpu)
+    {
+        service_pressure(kernel, now);
+    }
+#endif
     // Timers, the tty outbox, owed signals, settle, reap and the signal audit
     // read or write signal state (WP7b).
     const SignalHold signals;

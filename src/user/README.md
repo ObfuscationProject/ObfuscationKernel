@@ -14,7 +14,7 @@ lock helpers.
 | `runtime.cpp` | Service state (entry-stack pool, syscall origins, VFS continuations, failure and shutdown state), the pool report, native thread preparation and retirement, syscall result encoding, process completion, shutdown, termination and release |
 | `runtime/diagnostics.cpp` | Diagnostics output: `emit`, `emit_line`, `emit_number`, `emit_hex` and `flush_emit`, each CPU's line staging and the console writes, a whole line per console hold; the entry-stack report |
 | `runtime/loader.cpp` | ELF admission, the initial stack (argv/envp/auxv), image installation, `/init` installation and `execve` |
-| `runtime/vm.cpp` | Native page pool and backend table storage, address-space quarantine and retirement, an exiting process's memory teardown (with its seat0 retirement), mmap/mprotect/munmap/brk, fork page sharing and copies. `runtime/demand.inc` holds reservation, first-touch and immutable file cache handling |
+| `runtime/vm.cpp` | Native page pool and backend table storage, address-space quarantine and retirement, an exiting process's memory teardown (with its seat0 retirement), mmap/mprotect/munmap/brk, fork page sharing and copies. `runtime/demand.inc` holds reservation, first-touch and immutable file cache handling. The optional `runtime/pressure.inc` scanner uses `packed_pages.hpp` and `page_block.hpp` for compressed ownership and fault restore |
 | `runtime/wait.cpp` | poll/select readiness waits and wait4 child waits |
 | `runtime/futex.cpp` | futex wait/wake/requeue/wake-op, shared futex keys, robust lists and `clear_child_tid` |
 | `runtime/pipe.cpp` | Blocking pipe read/write continuations, including vectored I/O |

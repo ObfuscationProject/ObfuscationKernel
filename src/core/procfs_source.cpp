@@ -130,6 +130,7 @@ bool describe(void* context, u64 pid, fs::ProcProcess& out)
                 .credentials = process->credentials()
             };
             static_cast<void>(out.name.assign(process->shown_name()));
+            out.oom = pin->resources().oom;
             out.threads = static_cast<u32>(process->live_count());
             out.nice = process->leader().nice;
             out.processor = static_cast<u32>(process->last_cpu());
@@ -209,6 +210,18 @@ fs::ProcSystem describe_system(void* context)
     out.page_size = arch::execution::page_size;
     out.total_memory = static_cast<u64>(frames.total_frames()) * out.page_size;
     out.free_memory = static_cast<u64>(frames.free_frames()) * out.page_size;
+    out.available = frames.available() * out.page_size;
+    const auto& stats = frames.counters;
+    out.cached = stats.cached.load();
+    out.dirty = stats.dirty.load();
+    out.stolen = stats.stolen.load();
+    out.packed = stats.packed.load();
+    out.zero = stats.zero.load();
+    out.bins = stats.bins.load();
+    out.restored = stats.restored.load();
+    out.kills = stats.kills.load();
+    out.scanned = stats.scanned.load();
+    out.stalls = memory::memory_stalls.sample(out.uptime_ns);
     {
         const TaskTableHold table{scheduler};
         out.created_processes = scheduler.created_processes();
@@ -316,6 +329,29 @@ Result<i32> descriptor(void* context, u64 pid, i32 start, FixedString<96>& targe
     return fd;
 }
 
+Status adjust_oom(void* context, u64 pid, i32 adjustment)
+{
+    auto& kernel = kernel_of(context);
+    auto& scheduler = kernel.scheduler();
+    auto pin = scheduler.pin(pid);
+    if (!pin)
+    {
+        return Status::no_process("process ended");
+    }
+    const auto uid = kernel.posix().user_credentials().euid;
+    const sched::AddressSpaceGate::Hold hold(pin->resources().mm);
+    const sched::TaskGuard task{*pin.slot()};
+    if (pin->departed())
+    {
+        return Status::no_process("process ended");
+    }
+    if (uid && uid != pin->credentials().euid)
+    {
+        return Status::denied("foreign memory adjustment");
+    }
+    return pin->resources().oom.adjust(adjustment, !uid);
+}
+
 u64 current(void* context)
 {
     return kernel_of(context).scheduler().current_pid();
@@ -332,7 +368,8 @@ fs::ProcSource kernel_proc_source(Kernel& kernel)
         .process = describe,
         .system = describe_system,
         .self = current,
-        .descriptor = descriptor
+        .descriptor = descriptor,
+        .adjust = adjust_oom
     };
 }
 } // namespace ok
