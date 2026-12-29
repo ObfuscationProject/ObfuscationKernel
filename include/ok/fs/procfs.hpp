@@ -517,7 +517,8 @@ private:
     std::array<ProcNode, system_file_count> system_;
     std::array<ProcNode, control_count> controls_;
     std::array<std::byte, 16> boot_id_{};
-    std::atomic<u32> boot_state_{}; // i386 exchanges whole words only
+    // The first reader claims the ID. i386 has an exchange but no compare-exchange.
+    std::atomic<bool> boot_claimed_{}, boot_ready_{};
     std::array<Entry, entry_count> entries_;
 };
 } // namespace ok::fs

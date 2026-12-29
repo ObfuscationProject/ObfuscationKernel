@@ -1529,7 +1529,7 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         {
             const bool boot = kind_ == Kind::boot_id;
             std::array<std::byte, 16> id{};
-            if (boot && owner_->boot_state_.load(std::memory_order_acquire) == 2)
+            if (boot && owner_->boot_ready_.load(std::memory_order_acquire))
             {
                 id = owner_->boot_id_;
             }
@@ -1548,13 +1548,12 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
                 id[8] = (id[8] & std::byte{63}) | std::byte{0x80};
                 if (boot)
                 {
-                    u32 empty = 0;
-                    if (owner_->boot_state_.compare_exchange_strong(empty, 1))
+                    if (!owner_->boot_claimed_.exchange(true, std::memory_order_acq_rel))
                     {
                         owner_->boot_id_ = id;
-                        owner_->boot_state_.store(2, std::memory_order_release);
+                        owner_->boot_ready_.store(true, std::memory_order_release);
                     }
-                    else if (empty == 2)
+                    else if (owner_->boot_ready_.load(std::memory_order_acquire))
                     {
                         id = owner_->boot_id_;
                     }
