@@ -142,6 +142,8 @@ Implemented baseline syscall groups:
   `gettimeofday`, `time`, `uname`, `sysinfo`. Native and Linux `sysinfo`
   read uptime from the live monotonic accounting clock. Without a clock
   sample the POSIX service uses its stored time, as in the hosted model.
+  Linux sysinfo also advances the [load averages](procfs.md) on read and
+  converts the scheduler's hundredths to 16 fractional bits.
 - glibc startup support: `brk`, `mmap`, `mprotect`, `munmap`, `arch_prctl`,
   `futex`, `getrandom`, `getrlimit`, `prlimit64`, `set_tid_address`,
   `set_robust_list`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`,

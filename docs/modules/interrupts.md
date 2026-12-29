@@ -343,9 +343,11 @@ Linux processes' `ITIMER_REAL` and POSIX timers (`src/user/runtime/timers.cpp`)
 can expire on the CPU selecting their owner. The housekeeping pass
 also serves due keys for parked processes. Both recheck the row under
 signal exclusion and the owner lock before publishing an expiry.
-A tick ending an idle wait also serves these timers. Their signals use
-the pending-signal queues and rearm on dequeue. See
-[Linux interval timers](../abi/linux-timers.md).
+CPU 0 includes due process keys in its idle deadline. Local CPU clocks
+and RLIMIT_CPU bound the running owner's PC shot. The interrupt requests
+a fresh sample and the signal queues handle notification. See
+[Linux interval timers](../abi/linux-timers.md) and the
+[progress guarantees](../qualification/CPU_TIMERS.md).
 
 Housekeeping samples monotonic time again after device service, immediately
 before expiring the heap. Process timers use that sample. A finite

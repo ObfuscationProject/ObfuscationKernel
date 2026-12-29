@@ -23,6 +23,7 @@ struct SignalInfoCodec
     static constexpr usize overrun_offset = pid_offset + 4, value_offset = pid_offset + 8;
     static constexpr i32 timer_code = sched::PendingSignalInfo::timer_code(maximum_signal);
     static constexpr u32 alarm_signal = 14;
+    static constexpr u32 cpu_limit = job::translate(job::generic, job::linux_numbering<Profile>, 24);
     static constexpr u32 virtual_alarm = job::translate(job::generic, job::linux_numbering<Profile>, 26);
     static constexpr u32 profiling_alarm = job::translate(job::generic, job::linux_numbering<Profile>, 27);
     static constexpr usize utime_offset = Abi::profile.word_bytes == 8 ? 32 : 24;
@@ -101,7 +102,8 @@ struct SignalInfoCodec
         return valid(info)
                && (info.code != 128 || (AllowKernelFpe && info.signal == 8) || info.signal == 5
                    || static_cast<u32>(info.signal) == alarm_signal || info.signal == virtual_alarm
-                   || info.signal == profiling_alarm || kernel_terminal_signal(static_cast<u32>(info.signal)));
+                   || info.signal == profiling_alarm || info.signal == cpu_limit
+                   || kernel_terminal_signal(static_cast<u32>(info.signal)));
     }
 
     template <typename Info>

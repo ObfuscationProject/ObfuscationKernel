@@ -158,7 +158,9 @@ static void prepare_user_timer(Kernel& kernel, smp::CpuId cpu)
     Shot shot{};
     bool service = !scheduler.run_queue(cpu).empty() || interrupt::platform_irq_pending();
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
-    service |= private_timer_review_pending();
+    // Only a deferred review requires a service pass. An armed CPU
+    // timer limits its own shot, leaving unrelated threads tickless.
+    service |= private_timer_review_pending(false);
     shot.earlier(private_timer_cpu_deadline(kernel));
 #endif
     if (!cpu)
@@ -224,6 +226,8 @@ Result<hw::Trap> enter_unlocked(
     hw::EntryFp fp(frame);
     context.fp = &fp;
 #endif
+    // This CPU may not reach the step destructor for an unbounded interval.
+    flush_emit();
     // A run of immediate traps is one measured backend interval.
     u64 last_trap{};
     const auto begin = scheduler.account_user_mode(Entry::begin);
@@ -466,8 +470,8 @@ Status wait_other_steps(Kernel& kernel)
 {
     // Since WP6 a step runs without the kernel lock, so the lock no longer
     // keeps other CPUs out of their steps. Once shutdown is pending no step
-    // starts (step() returns at its top); one that runs ends in bounded time
-    // (user mode traps at its next tick, sooner on the kick) and may need the
+    // starts (step() returns at its top). Post before the kick so a CPU
+    // serving the IPI before entry cannot run indefinitely. It may need the
     // lock meanwhile, so it is released for the wait (rule W0).
     // Closing before the scan pairs with step()'s store of its active flag
     // before its check (both sequentially consistent): a step either sees
@@ -522,6 +526,7 @@ Status wait_other_steps(Kernel& kernel)
         {
             if (cpu != self && runtime_step_active[cpu].load(std::memory_order_acquire))
             {
+                smp::return_work[cpu].post_queue();
                 kicked |= 1u << cpu;
             }
         }

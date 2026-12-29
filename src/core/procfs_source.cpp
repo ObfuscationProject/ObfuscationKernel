@@ -362,6 +362,7 @@ fs::ProcSystem describe_system(void* context)
     const auto counts = scheduler.task_counts();
     out.running = counts.runnable;
     out.processes = counts.live;
+    scheduler.sample_load(out.uptime_ns, counts.runnable);
     out.load = scheduler.load_average();
     uptr cached = 0, dirty = 0;
     for (const auto& cpu : fs::cache_delta)

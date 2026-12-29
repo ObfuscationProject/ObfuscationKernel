@@ -194,10 +194,13 @@ flag: the queue of an offline CPU refuses pushes.
 
 Under contention each trap ends a turn. Plain FIFO would give a computing
 thread a 10 ms quantum for each short call or fault of a peer. The queues
-share CPU time. Each has a virtual clock that advances by the time its CPU
-gives to threads, divided among those waiting; a thread's `fair_lag_ns` grows
-by the time it runs (system calls and device waits inside them included) and
-shrinks while it sleeps. `pop` takes the thread furthest behind; threads within
+share CPU time. Each has a virtual clock that advances by contested CPU
+time divided among those waiting. A first queued arrival records the
+monotonic time under the queue lock. At switch-out only the overlap of
+that nonempty interval with the slice advances the clock and adds weighted
+debt to the runner's `fair_lag_ns`. A long solo prefix still counts in full
+for usage and budgets. If all waiters leave before switch-out, the queue
+forgets that contention. Lag shrinks while the thread sleeps. `pop` takes the thread furthest behind; threads within
 `fair_granule_ns` (2 ms) of it run in FIFO order, so short calls alternate. A
 sleeper is at most `fair_credit_ns` (5 ms) behind the clock when it wakes, and
 no single call puts a thread more than `fair_debt_ns` (250 ms) ahead. New

@@ -15,7 +15,7 @@ def main():
  resource.setrlimit(resource.RLIMIT_CORE,(0,0))
  root=Path(__file__).resolve().parents[1];out=args.output.resolve();out.mkdir(parents=True,exist_ok=False);source=out/'source'
  arches=ARCHES if args.arch=='all' else (args.arch,)
- record=dict(status='preparing',scope='Hosted actual runtime timers and signal queues with a model clock. Mock trap/copy/mapping backends; no guest, timer interrupt, physical or SMP evidence.',sanitizer=args.sanitize,leak_detection=False,architectures=list(arches),source_sha256={},commands=[],rows=[])
+ record=dict(status='preparing',scope='Hosted actual runtime timers and signal queues with a model clock. 1/2/4 simulated CPUs, hosted locks and mock trap/copy/mapping backends. No guest or hardware interrupt evidence.',sanitizer=args.sanitize,leak_detection=False,architectures=list(arches),source_sha256={},commands=[],rows=[])
  def save():
   p=out/'result.json.tmp';p.write_text(json.dumps(record,indent=2)+'\n');p.replace(out/'result.json')
  def run(argv,label):
@@ -43,7 +43,7 @@ def main():
   if not cxx.is_file() or not xmake.is_file():raise ValueError('xmake and compiler required')
   record['tool_sha256']={str(p):sha(p) for p in (cxx,xmake)}
   # Keep the page pool layout identical in the fixture and kernel units.
-  flags=['-DOK_ENABLE_TEST_POINTS=1','-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-Wl,--gc-sections']
+  flags=['-DOK_HOSTED_LOCK_MODEL','-DOK_ENABLE_TEST_POINTS=1','-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-Wl,--gc-sections']
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
   lua=['set_project("hosted-linux-timers")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']
   for arch in arches:
