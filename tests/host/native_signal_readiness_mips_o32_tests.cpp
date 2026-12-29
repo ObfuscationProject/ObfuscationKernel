@@ -250,6 +250,45 @@ int main()
         == n::MipsO32HandlerGate::unverified
     );
     CHECK(queue.peek(mask, after) && after == ticket);
+    lease.refuse(id);
+    CHECK(lease.state() == R::State::unverified); // Nothing was begun, nothing returns.
+    // An entry turned back before user mode (the turn ended during dispatch)
+    // leaves the frame and its readiness as they were, however often.
+    for (auto [kind, gate] : {
+             std::pair{cpu::CaptureKind::syscall_normalized, n::MipsO32HandlerGate::proceed},
+             std::pair{cpu::CaptureKind::interrupted_non_bd, n::MipsO32HandlerGate::proceed},
+             std::pair{cpu::CaptureKind::interrupted_bd, n::MipsO32HandlerGate::defer_handler},
+         })
+    {
+        CHECK(lease.begin_entry(id, backend.capability()));
+        backend.invalidate();
+        backend.publish(frame, kind);
+        const auto observed = backend.query(frame);
+        CHECK(lease.capture(id, frame, observed));
+        const auto known = lease.state();
+        for (unsigned refusals = 0; refusals < 3; ++refusals)
+        {
+            CHECK(lease.begin_entry(id, backend.capability()));
+            lease.refuse(id);
+            CHECK(lease.state() == known);
+            CHECK(n::mips_o32_handler_gate(queue, actions, mask, lease, id, backend.capability()) == gate);
+            CHECK(!lease.capture(id, frame, observed)); // The old observation is spent.
+            CHECK(lease.state() == R::State::unverified);
+            CHECK(lease.begin_entry(id, backend.capability()));
+            backend.invalidate();
+            backend.publish(frame, kind);
+            CHECK(lease.capture(id, frame, backend.query(frame)));
+        }
+        // A refusal never helps an entry that did run, nor another lease.
+        CHECK(lease.begin_entry(id, backend.capability()));
+        CHECK(!lease.capture(id, frame, observed));
+        lease.refuse(id);
+        CHECK(lease.state() == R::State::unverified);
+        CHECK(lease.begin_entry(id, backend.capability()));
+        CHECK(lease.begin_entry(id, backend.capability()));
+        lease.refuse(id);
+        CHECK(lease.state() == R::State::unverified);
+    }
     // A resolved fault outside a delay slot (the backend publishes it as interrupted_non_bd) proceeds.
     CHECK(lease.begin_entry(id, backend.capability()));
     backend.invalidate();

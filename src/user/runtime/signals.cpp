@@ -100,6 +100,14 @@ bool private_mips_capture(const sched::ThreadControlBlock& thread)
            );
 }
 
+void private_mips_refuse(const sched::ThreadControlBlock& thread)
+{
+    if (auto* state = private_mips_state(thread))
+    {
+        state->refuse(private_mips_identity(thread));
+    }
+}
+
 void private_mips_revoke(const sched::ThreadControlBlock& thread)
 {
     if (auto* state = private_mips_state(thread))
@@ -240,6 +248,14 @@ bool private_n64_begin(
                view,
                private_n64_backend::capability()
            );
+}
+
+void private_n64_refuse(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+{
+    if (auto* state = private_n64_state(process, thread))
+    {
+        state->refuse(private_n64_identity(process, thread), thread.native_frame);
+    }
 }
 
 bool private_n64_capture(

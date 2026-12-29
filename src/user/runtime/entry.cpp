@@ -4997,13 +4997,21 @@ user_entry:
         // A copy-on-write fault resumes the same frame. Its capture keeps the
         // handler readiness; without one the thread stays unverified.
         const bool resumable_fault = captured && trap.value().kind == hw::TrapKind::page_fault;
+        // The entry was turned back before user mode, for instance because the
+        // turn ended during dispatch. A handler that comes due before the next
+        // entry must still find the frame as it was.
+        const bool turned_back = !trap && trap.status().code() == StatusCode::would_block;
 #endif
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
         // The observation expires with view deactivation. Consume it first.
         const bool n64_capture_valid =
             !needs_capture || (!bad_capture && private_n64_capture(*process, *running, view));
         const bool n64_fault_captured = resumable_fault && private_n64_capture(*process, *running, view);
-        if ((!needs_capture && !n64_fault_captured) || !n64_capture_valid)
+        if (turned_back)
+        {
+            private_n64_refuse(*process, *running);
+        }
+        else if ((!needs_capture && !n64_fault_captured) || !n64_capture_valid)
         {
             private_n64_revoke(*running);
         }
@@ -5074,6 +5082,10 @@ user_entry:
                 started = false;
                 return false;
             }
+        }
+        else if (turned_back)
+        {
+            private_mips_refuse(*running);
         }
         else if (!resumable_fault || !private_mips_capture(*running))
         {

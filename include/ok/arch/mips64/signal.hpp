@@ -598,12 +598,14 @@ public:
 private:
     Identity identity_{};
     State state_{};
+    State before_entry_{};
     Capability capability_{};
     const Backend* frame_{};
     Backend saved_{};
     View entry_view_{};
     u64 sequence_floor_{};
     bool initial_allowed_{}, actual_syscall_{}, relocation_pending_{};
+    bool before_actual_syscall_{};
 
     [[nodiscard]] bool owns(Identity id) const noexcept
     {
@@ -685,6 +687,24 @@ public:
         }
     }
 
+    // The entry begun last was turned back before user mode. What was known
+    // about the frame holds again, as long as it is still the same frame.
+    void refuse(Identity id, const Backend& frame) noexcept
+    {
+        if (!owns(id) || state_ != State::awaiting_capture || !unchanged(frame))
+        {
+            revoke(id);
+            return;
+        }
+        state_ = before_entry_;
+        actual_syscall_ = before_actual_syscall_;
+        entry_view_ = {};
+        if (state_ == State::unverified)
+        {
+            frame_ = nullptr;
+        }
+    }
+
     [[nodiscard]] bool ready(Identity id, const Backend& frame, Capability cap) const noexcept
     {
         return owns(id) && capable(cap) && unchanged(frame)
@@ -748,6 +768,10 @@ public:
         Capability cap
     ) noexcept
     {
+        // Kept for an entry that is turned back: see refuse().
+        const bool known = owns(id) && unchanged(frame) && state_ != State::awaiting_capture;
+        before_entry_ = known ? state_ : State::unverified;
+        before_actual_syscall_ = known && actual_syscall_;
         state_ = State::unverified;
         frame_ = nullptr;
         entry_view_ = {};

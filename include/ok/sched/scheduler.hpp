@@ -3034,7 +3034,13 @@ private:
 
     void announce_pipe(u16 pipe, bool readable);
     Status release_slow(u16 id);
-    void announce_counter(u16 description, const EventfdObject& counter, EpollWakes& wakes, OwedWakeBatch& owed);
+    void announce_counter(
+        u16 description,
+        const EventfdObject& counter,
+        u32 event,
+        EpollWakes& wakes,
+        OwedWakeBatch& owed
+    );
     void watch_epoll(EpollRegistration& node, const OpenFileDescription& open, bool added);
     [[nodiscard]] usize epoll_chain(u16 from, bool up, u16 stop);
     static constexpr usize wake_sequence_buckets = 256;
