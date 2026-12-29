@@ -1548,7 +1548,7 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
                 id[8] = (id[8] & std::byte{63}) | std::byte{0x80};
                 if (boot)
                 {
-                    u8 empty = 0;
+                    u32 empty = 0;
                     if (owner_->boot_state_.compare_exchange_strong(empty, 1))
                     {
                         owner_->boot_id_ = id;

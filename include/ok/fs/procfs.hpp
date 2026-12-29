@@ -517,7 +517,7 @@ private:
     std::array<ProcNode, system_file_count> system_;
     std::array<ProcNode, control_count> controls_;
     std::array<std::byte, 16> boot_id_{};
-    std::atomic<u8> boot_state_{};
+    std::atomic<u32> boot_state_{}; // i386 exchanges whole words only
     std::array<Entry, entry_count> entries_;
 };
 } // namespace ok::fs

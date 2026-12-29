@@ -41,6 +41,7 @@
 #include "wait_registration_checks.hpp"
 
 #include <array>
+#include <memory>
 #include <span>
 #endif
 
@@ -460,9 +461,8 @@ Status test_drivers(TestPointRunner& runner)
     );
 }
 
-Status test_filesystem(TestPointRunner& runner)
+Status test_filesystem_model(TestPointRunner& runner, fs::VirtualFileSystem& vfs)
 {
-    fs::VirtualFileSystem vfs;
     if (auto status = runner.check_status("fs", "create", vfs.create("/tmp/debug.txt", fs::NodeType::regular));
         !status.ok())
     {
@@ -506,6 +506,16 @@ Status test_filesystem(TestPointRunner& runner)
         "exact-root-metadata-model",
         tests::check_archive_directory_metadata_model(vfs)
     );
+}
+
+Status test_filesystem(TestPointRunner& runner)
+{
+    // The VFS is as large as the boot stack.
+    alignas(fs::VirtualFileSystem) static std::byte storage[sizeof(fs::VirtualFileSystem)];
+    auto* vfs = std::construct_at(reinterpret_cast<fs::VirtualFileSystem*>(storage));
+    const auto status = test_filesystem_model(runner, *vfs);
+    std::destroy_at(vfs);
+    return status;
 }
 
 Status test_ext4(TestPointRunner& runner)
