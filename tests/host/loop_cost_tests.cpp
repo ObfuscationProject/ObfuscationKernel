@@ -45,9 +45,9 @@ struct
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_FRAME_SYSCALL_MODEL 1
-#include "../../src/arch/tlb_tags.hpp"
 #define OK_POLL_OUTPUT_MODEL 1
 #define OK_WORD_PAIR_MODEL 1
+#include "../../src/arch/tlb_tags.hpp"
 #include "../../src/core/shutdown_commit.hpp"
 #include "../../src/smp/cpu_time.hpp"
 #include "native_child_exit_runtime_fixture.hpp"
@@ -67,14 +67,14 @@ bool live{};
 
 std::byte* read_word_pair(const AddressSpace& space, uptr input, uptr output, void* word)
 {
-    CHECK(smp::in_kernel_window() && same_word_page(input, output));
+    CHECK(::ok::smp::in_kernel_window() && same_word_page(input, output));
     auto* result = user_bytes(space, output, sizeof(u64), true);
     return result && copy_from_user(space, word, input, sizeof(u64)) ? result : nullptr;
 }
 
 bool write_poll_results(const AddressSpace& space, uptr address, std::span<const u16> events)
 {
-    const smp::KernelWindow window(space.root);
+    const ::ok::smp::KernelWindow window(space.root);
     return store_poll_results(
         address,
         events,
