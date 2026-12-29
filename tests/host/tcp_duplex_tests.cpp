@@ -47,6 +47,7 @@ struct End
     usize consumed{};
     u32 start{}, high{}, cursor{};
     std::array<bool, 768> fast{};
+    u32 recover{}; // End of the flight whose recovery is watched, 0 without one.
     u32 route_until{}, pause_until{};
 };
 
@@ -100,9 +101,12 @@ void transfer()
             auto& end = ends[wire[j].destination];
             CHECK(end.core.receive(wire[j].view(), now));
             auto state = end.core.snapshot();
-            if (!state.recovering)
+            // One ACK can end a recovery and begin that of the next flight.
+            const u32 acknowledged = state.send_unacknowledged - end.start;
+            if (!state.recovering || acknowledged >= end.recover)
             {
                 end.fast.fill(false);
+                end.recover = state.recovering ? end.high : 0;
             }
             if (!state.peer_window)
             {
@@ -146,6 +150,7 @@ void transfer()
                 if (!before.recovering)
                 {
                     end.fast.fill(false);
+                    end.recover = 0;
                 }
                 const auto wake = c.next_deadline();
                 Frame f;
@@ -255,8 +260,8 @@ int main(int argc, char** argv)
 {
     if (argc == 1)
     {
-        // Rescue followed by a higher SACK, then two distinct recoveries.
-        for (u32 replay : {8554, 14542})
+        // Rescue followed by a higher SACK, two distinct recoveries, two that touch.
+        for (u32 replay : {8554, 14542, 8432})
         {
             seed = replay;
             transfer();
