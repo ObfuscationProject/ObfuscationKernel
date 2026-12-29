@@ -5472,7 +5472,7 @@ Result<bool> Ext4Node::rename_active(
     }
     const auto type = r16(source.value().data()) & mode_type_mask;
     const bool directory = type == mode_directory;
-    if (!directory && type != mode_regular && type != mode_symlink && type != mode_socket)
+    if (!directory && type != mode_regular && type != mode_symlink && type != mode_socket && type != mode_fifo)
     {
         return Status::unsupported("rename source type unsupported");
     }

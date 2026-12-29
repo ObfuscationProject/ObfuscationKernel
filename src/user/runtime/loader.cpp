@@ -1882,14 +1882,18 @@ Result<bool> script_interpreter(std::span<const std::byte> bytes, Script& out)
 }
 
 // Rewrites `path` and `arguments` through at most four nested interpreters.
+// `name` is what the first interpreter opens. With `through_fd` it leads
+// through `dirfd`, which therefore must stay open.
 Status resolve_scripts(
     Kernel& kernel,
     PathString& path,
+    std::string_view name,
     Arguments& arguments,
     Executable& input,
     i32 dirfd = posix::at_FDCWD,
     u32 flags = 0,
-    bool by_fd = false
+    bool by_fd = false,
+    bool through_fd = false
 )
 {
     for (usize depth = 0;; ++depth)
@@ -1915,7 +1919,7 @@ Status resolve_scripts(
         {
             return {};
         }
-        if (!depth && by_fd)
+        if (!depth && through_fd)
         {
             const auto slot = kernel.posix().fcntl(dirfd, posix::f_GETFD, 0);
             if (slot && slot.value())
@@ -1936,14 +1940,15 @@ Status resolve_scripts(
         {
             return Status::too_many_symlinks("script interpreters nest more than four levels");
         }
+        const auto script_name = depth ? path.view() : name;
         if (arguments.argc())
         {
-            if (auto status = arguments.replace_argv(0, path.view()); !status.ok())
+            if (auto status = arguments.replace_argv(0, script_name); !status.ok())
             {
                 return status;
             }
         }
-        else if (auto status = arguments.push_argv(path.view()); !status.ok())
+        else if (auto status = arguments.push_argv(script_name); !status.ok())
         {
             return status;
         }
@@ -2062,7 +2067,14 @@ i64 exec_image(
         {
             return -9;
         }
-        static_cast<void>(path.assign("/dev/fd/"));
+    }
+    // The name for comm, AT_EXECFN and a script's interpreter, which looks it
+    // up from its own directory.
+    PathString command;
+    const bool through_fd = by_fd || (dirfd != posix::at_FDCWD && path.view().front() != '/');
+    if (through_fd)
+    {
+        static_cast<void>(command.assign("/dev/fd/"));
         char digits[10];
         usize n = 0;
         u32 fd = dirfd;
@@ -2072,17 +2084,20 @@ i64 exec_image(
         } while ((fd /= 10));
         while (n)
         {
-            static_cast<void>(path.append(digits[--n]));
+            static_cast<void>(command.append(digits[--n]));
+        }
+        if (!by_fd)
+        {
+            static_cast<void>(command.append('/'));
         }
     }
-    // Preserve the script name for comm and AT_EXECFN.
-    PathString command;
-    if (auto status = command.assign(path.view()); !status)
+    if (auto status = command.append(path.view()); !status)
     {
         return error(status);
     }
     Executable input;
-    if (auto status = resolve_scripts(kernel, path, arguments, input, dirfd, flags, by_fd); !status.ok())
+    if (auto status = resolve_scripts(kernel, path, command.view(), arguments, input, dirfd, flags, by_fd, through_fd);
+        !status.ok())
     {
         return error(status);
     }

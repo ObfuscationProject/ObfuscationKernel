@@ -594,8 +594,12 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         }
         if (!status || (call.syncing() && !sync.retry))
         {
+            // The data of a synchronous write is in the cache, but a failed
+            // sync fails the call, like in run_sync.
             const auto done = request.progress.done;
-            const auto result = done ? static_cast<i64>(done) : sync_result(status, call.kind == Kind::sync_persistent);
+            const auto result = done && (status || !call.syncing())
+                                    ? static_cast<i64>(done)
+                                    : sync_result(status, call.kind == Kind::sync_persistent);
             release(scheduler, request);
             return result;
         }
@@ -636,7 +640,10 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
     {
         sync.joins = 0;
     }
-    if (request.owns && stop_signal(request).load(std::memory_order_acquire))
+    // Once a synchronous write has its data accepted, only its sync ends it:
+    // neither success nor a second write would be true.
+    const bool written = call.syncing() && request.progress.done;
+    if (request.owns && !written && stop_signal(request).load(std::memory_order_acquire))
     {
         const auto done = request.progress.done;
         if (!done)
@@ -1153,7 +1160,7 @@ struct FileCalls
                 PathString saved;
                 if (pending.defer_create)
                 {
-                    if (auto status = saved.assign(path); !status)
+                    if (auto status = saved.assign_parked(path); !status)
                     {
                         return error(status);
                     }

@@ -464,23 +464,21 @@ Result<Fd> PosixService::openat_limited(
     entry.mount_id = mount_id;
     entry.control = control; // A cpu_online write goes to the hotplug service.
     // Diagnostic only: identity is carried by the retained node and mount.
+    bool known = true;
     if (path.front() != '/')
     {
         const auto start = context.value().start;
         if (start.node)
         {
             const auto base = vfs_->directory_path(*start.node, start.mount_id);
-            if (base)
-            {
-                static_cast<void>(entry.path.assign(base.value().view()));
-            }
+            known = base && entry.path.assign(base.value().view());
         }
-        if (entry.path.empty() || entry.path.view().back() != '/')
+        if (known && (entry.path.empty() || entry.path.view().back() != '/'))
         {
-            static_cast<void>(entry.path.append('/'));
+            known = static_cast<bool>(entry.path.append('/'));
         }
     }
-    if (!entry.path.append(path))
+    if (!known || !entry.path.append(path))
     {
         entry.path.clear();
     }
@@ -489,7 +487,7 @@ Result<Fd> PosixService::openat_limited(
         return status;
     }
     const auto number = fd.fd();
-    if (metadata.type == fs::NodeType::fifo)
+    if (metadata.type == fs::NodeType::fifo && !path_only)
     {
         if (auto status = scheduler_->attach_fifo(description.value(), flags & o_NONBLOCK, euid(), egid()); !status)
         {
