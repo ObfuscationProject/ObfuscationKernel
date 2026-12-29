@@ -31,8 +31,10 @@ unread events together get 224 of them, one user 112 and at most 56
 instances. The smallest reserve gives 64, 32 and 16. From about 128 MiB on
 the page share admits all 128 instances of a user.
 
-The procfs provider has no `/proc/sys/fs` directory. The limits are in
-[the notification service](../../src/fs/inotify.hpp).
+[Procfs](procfs.md) has `/proc/sys/fs/mqueue`. It has no
+`/proc/sys/fs/inotify` controls. See
+[the notification service](../../src/fs/inotify.hpp) for the limits
+and the `inotify` lock at rank 41.
 
 ## Watches and file lifetime
 

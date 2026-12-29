@@ -1,9 +1,8 @@
 # Bounded next initialized data block
 
-SDK48 advertises the separate C++ profile
-`bounded-mounted-dirty-aligned-inline-next-block-ordered-home-v1`.
-The syscall UAPI remains 0.7.0. This private source is under qualification;
-the profile declaration does not imply accepted SDK promotion or M4 completion.
+Follow `Ext4NextDataPlanner` in `include/ok/fs/ext4/extent.hpp` and
+`Ext4NextDataTransaction` in `txn.hpp`. These limits apply to the
+bounded mounted metadata path.
 
 The mounted-dirty writer admits one request wholly within the next 1 KiB block
 of an allocated, single-link regular file with an exactly aligned 1-15-block
@@ -33,9 +32,5 @@ homes or synthesizes an old timestamp. The eight old-inode allocation mixtures
 and all-after cleanup are separate test cases. Final-state validation does not
 prove every potential candidate's prior writer history.
 
-Hosted tests, sanitizers, freestanding object checks, boot-reached negative
-models, actual Virtio service execution and UID1000 ELF integration are distinct
-evidence. No physical power-loss or SMP claim follows from a hosted or QEMU run.
-Arbitrary multiblock requests, extent trees, replacement rename, cleanup unlink,
-directory growth and complete Notes atomic replacement save remain outside
-this slice. Physical/manual acceptance remains separately deferred.
+See `tests/host/ext4_mounted_next_data_tests.cpp` for the mounted model.
+This operation cannot grow a directory or span several new blocks.

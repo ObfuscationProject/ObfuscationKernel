@@ -148,11 +148,14 @@ public:
             {
                 return retire(tcp, waits, Status::io_error("Ethernet TX ledger exceeds its contract"));
             }
-            if (!credit_ && reaped.value().credit)
+            // Free descriptors on an unplugged device are not transmit
+            // credit. A carrier event reopens output with the next sample.
+            const auto usable = reaped.value().carrier ? reaped.value().credit : 0;
+            if (!credit_ && usable)
             {
                 ++credit_returns_;
             }
-            credit_ = reaped.value().credit;
+            credit_ = usable;
             nic->set_carrier(reaped.value().carrier, now);
         }
         usize remaining = budget;

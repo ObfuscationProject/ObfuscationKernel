@@ -95,6 +95,9 @@ enum class PageKind : u8
 class FrameAllocator final : private NonCopyable
 {
 public:
+#ifdef OK_HOSTED_LOCK_MODEL
+    static inline thread_local usize run_charges{}, run_ranges{};
+#endif
     struct FrameRange
     {
         uptr base{0};
@@ -169,9 +172,20 @@ public:
     Status visit_descriptors(std::span<const PhysicalFrame> frames, Visit visit)
     {
         const Guard guard(lock_);
+        // Cache only the address calculation. Each token still needs its own
+        // allocator, generation and exact physical address check under lock.
+        const FrameRange* range = nullptr;
         for (const auto& frame : frames)
         {
-            if (!exact(frame))
+            if (!range || frame.index - range->first_index >= range->count)
+            {
+#ifdef OK_FRAME_RANGE_SEARCH
+                OK_FRAME_RANGE_SEARCH();
+#endif
+                range = range_for(frame.index);
+            }
+            if (!range || !current_generation(frame)
+                || range->base + (frame.index - range->first_index) * page_size_ != frame.address)
             {
                 return Status::fault("frame batch lost exact authority");
             }
@@ -283,6 +297,37 @@ private:
 
     [[nodiscard]] bool used(usize index) const;
     void mark(usize index, bool value);
+
+    [[nodiscard]] bool current_generation(const PhysicalFrame& frame) const
+    {
+        return frame.owner == this && frame.index < frame_count_ && frame.generation != 0
+               && descriptors_[frame.index].generation == frame.generation;
+    }
+
+    [[nodiscard]] const FrameRange* range_for(usize index) const
+    {
+        usize low = 0;
+        usize high = ranges_.size();
+        while (low < high)
+        {
+            const usize middle = low + (high - low) / 2;
+            const auto& range = ranges_[middle];
+            if (index < range.first_index)
+            {
+                high = middle;
+            }
+            else if (index - range.first_index >= range.count)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                return &range;
+            }
+        }
+        return nullptr;
+    }
+
     [[nodiscard]] uptr address_for(usize index) const;
     [[nodiscard]] bool exact(const PhysicalFrame& frame) const;
     PhysicalFrame take(usize index);

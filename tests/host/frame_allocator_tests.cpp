@@ -1,5 +1,8 @@
+static thread_local unsigned range_searches;
+#define OK_FRAME_RANGE_SEARCH() ++range_searches
 #include "../kernel/points/frame_allocator_checks.hpp"
 #include "ok/memory/task_runs.hpp"
+#undef OK_FRAME_RANGE_SEARCH
 #if defined(OK_HOSTED_LOCK_MODEL)
 #include "hosted_race.hpp"
 #endif
@@ -45,6 +48,9 @@ void check_boundaries()
     auto high = frames.allocate();
     CHECK(zero && zero.value().address == 0);
     CHECK(high && high.value().address == ~uptr{0} - 8191);
+    const std::array split{zero.value(), high.value(), zero.value()};
+    range_searches = 0;
+    CHECK(frames.visit_descriptors(split, [](auto&) { return Status{}; }) && range_searches == 3);
     CHECK(frames.release(zero.value()));
     CHECK(frames.release(high.value()));
     const std::array partial{memory::MemoryRegion{1, 4095, memory::RegionType::usable}};
@@ -79,6 +85,20 @@ void check_capacity_and_foreign_handles()
     }
     CHECK(frames.allocate().status().code() == StatusCode::no_memory);
     auto foreign = other.allocate();
+    std::array<memory::PhysicalFrame, 16> batch;
+    std::copy_n(owned.begin(), batch.size(), batch.begin());
+    const auto inspect = [&] { return frames.visit_descriptors(batch, [](auto&) { return Status{}; }); };
+    range_searches = 0;
+    CHECK(inspect() && range_searches == 1);
+    batch.back().address = batch.front().address;
+    CHECK(!inspect());
+    batch.back() = owned[15];
+    ++batch.back().generation;
+    CHECK(!inspect());
+    batch.back() = foreign.value();
+    CHECK(!inspect());
+    batch.back().index = ~usize{0};
+    CHECK(!inspect());
     CHECK(foreign && !frames.release(foreign.value()) && !other.release(owned[0]));
     CHECK(frames.free_frames() == 0 && other.free_frames() == frame_count - 1);
     CHECK(other.release(foreign.value()));
@@ -188,6 +208,20 @@ void local_frame_reuse()
     memory::FrameAllocator frames;
     const memory::MemoryRegion region{0x100000, count * 4096, memory::RegionType::usable};
     CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    {
+        memory::ChargeAccount account;
+        CHECK(account.set_limit(32));
+        frames.run_charges = frames.run_ranges = 0;
+        const auto run = frames.allocate_contiguous(20, account, 4096);
+        CHECK(run && frames.run_charges == 1 && account.used() == 20 && frames.free_frames() == count - 20);
+        for (usize i = 0; i < 20; ++i)
+        {
+            auto token = frames.handle_at(run.value().index + i);
+            CHECK(token && token.value().generation == run.value().generation + i);
+        }
+        CHECK(frames.release_contiguous(run.value(), 20, account) && frames.run_ranges == 1);
+        CHECK(!account.used() && frames.free_frames() == count && !frames.live(run.value()));
+    }
     std::array<memory::PhysicalFrame, 8> old{};
     for (auto& frame : old)
     {

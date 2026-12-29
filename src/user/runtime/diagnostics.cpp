@@ -18,7 +18,7 @@ char console_last{'\n'};
 // theirs at once without the kernel lock: each CPU stages its text and the
 // console takes it a whole line at a time (through the last newline), so
 // lines of different CPUs never interleave. Text that ends no line waits for
-// the CPU's next newline, its next step's end or the report (flush_emit).
+// the next newline, user entry, end of step or report (flush_emit).
 struct alignas(64) EmitStage
 {
     std::array<char, 1024> bytes{};

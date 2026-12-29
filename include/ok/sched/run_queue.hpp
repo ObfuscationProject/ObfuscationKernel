@@ -78,19 +78,18 @@ concept RunQueue = requires(Q& queue, const Q& view, typename Q::Entry ref, AnyT
     { view.size() } -> std::same_as<usize>;
 };
 
-// With competition, each trap ends a turn. Plain FIFO would give a full
-// 10 ms quantum to a computing thread for each short call by its peer.
-//
 // Each queue has a virtual clock that advances by the CPU time its threads
 // use, divided among them. A thread's position is its lag from that clock: it
 // grows by the time the thread runs and shrinks while it sleeps. A pop takes
 // the thread furthest behind; threads within `fair_granule_ns` of it take
-// turns in FIFO order, so short calls alternate as before.
+// turns in FIFO order.
 //
 // An entry's position is fixed while it waits and the clock passes it after a
 // bounded amount of others' work, so no thread that spins or keeps waking can
 // hold another back for good.
 inline constexpr i64 fair_granule_ns = 2'000'000;
+// A small fraction of the FIFO window for completed calls beside a peer.
+inline constexpr u64 contested_turn_ns = 125'000;
 // How far a thread that slept may be behind the clock: it runs soon, and its
 // sleep is no store of CPU time.
 inline constexpr i64 fair_credit_ns = 5'000'000;
@@ -421,7 +420,14 @@ public:
 
     // `preferred`: a later pop that names the entry's thread takes it first
     // among the entries within the fair granule.
-    Status push(Node& node, Entry ref, i64 lag = 0, bool preferred = false, bool handoff = false)
+    Status push(
+        Node& node,
+        Entry ref,
+        i64 lag = 0,
+        bool preferred = false,
+        bool handoff = false,
+        u64 (*now)() noexcept = nullptr
+    )
     {
         const typename Lock::Guard guard(lock_);
         if (closed_.load(std::memory_order_relaxed))
@@ -431,6 +437,10 @@ public:
         if (node.height || tree_.size() == Capacity)
         {
             return Status::overflow("duplicate or full run queue");
+        }
+        if (!tree_.root())
+        {
+            waiting_since_ = now ? now() : 0;
         }
         tree_.set(node, ref, clock_ + bounded_lag(lag));
         if (preferred)
@@ -443,6 +453,17 @@ public:
         }
         count_.store(tree_.size(), std::memory_order_relaxed);
         return {};
+    }
+
+    // A first arrival can interrupt a very long unopposed run. Exclude
+    // that prefix from both the runner's lag and the next pop's clock.
+    u64 contended_runtime(u64 end, u64 ran, u64 served)
+    {
+        const typename Lock::Guard guard(lock_);
+        const auto waiting = tree_.root() && end > waiting_since_ ? end - waiting_since_ : 0;
+        const auto shared = waiting < ran ? waiting : ran;
+        served_ = served - shared;
+        return shared;
     }
 
     bool remove(Node& node, Entry ref)
@@ -562,6 +583,14 @@ public:
         return any([&](Entry other) { return ref == other; });
     }
 
+    // Only compare positions on this queue's clock. A steal carries its lag.
+    bool preempts(i64 running_lag) const
+    {
+        const typename Lock::Guard guard(lock_);
+        const auto* root = tree_.root();
+        return root && root->minimum - clock_ + static_cast<i64>(contested_turn_ns) <= running_lag;
+    }
+
     usize size() const
     {
         return count_.load(std::memory_order_relaxed);
@@ -617,6 +646,7 @@ private:
     std::atomic<bool> closed_{};
     bool bypassed_{};
     i64 clock_{};
+    u64 waiting_since_{};
     u64 served_{};
 };
 

@@ -1,135 +1,112 @@
-# Architecture overview
+# Kernel source guide
 
-ObfuscationKernel provides mechanisms: processes, memory, files, networking,
-terminals, windows and drivers' interfaces. ObfuscationOS decides how they are used.
-Everything a user sees, the picture composition included, is a program outside
-the kernel.
+Start with [the boot loop](../src/core/kernel_main.cpp) for a system problem.
+Start with [the runtime step](../src/user/runtime/entry.cpp) for a program
+problem. Paths below are relative to the kernel checkout. Public kernel
+declarations live under `include/ok/`. Most definitions live under `src/`.
 
-```mermaid
-flowchart TB
-  subgraph OS["ObfuscationOS, user mode"]
-    APPS["applications, desktop shell, compositor, services"]
-    LIBS["musl and okgui, or okcrt"]
-  end
-  subgraph ENTRY["system calls"]
-    LINUX["Linux personality<br/>src/user, include/ok/abi"]
-    NATIVE["native interface<br/>include/ok/uapi"]
-  end
-  subgraph SVC["kernel services"]
-    WINDOW["windows<br/>src/window"]
-    SCHED["processes, scheduler, signals<br/>src/sched, src/user"]
-    TTY["terminals, pipes, sockets, epoll<br/>src/sched, src/posix"]
-    FS["VFS, page cache, ext4<br/>src/fs"]
-    NET["IPv4, IPv6, UDP, TCP<br/>src/net, include/ok/net"]
-  end
-  subgraph PLAT["platform"]
-    MM["frames, slab, address spaces<br/>src/memory, src/user/runtime"]
-    IRQ["interrupts, clocks, CPUs<br/>src/interrupt, src/smp"]
-    ARCH["ten architecture backends<br/>src/arch"]
-  end
-  DRV["driver modules, built by ObfuscationOS"]
-  APPS --> LIBS --> LINUX & NATIVE
-  LINUX & NATIVE --> SVC --> PLAT
-  DRV --> SVC
-  DRV --> IRQ
-```
+## From reset to the first process
 
-## Where things are
+1. [xmake/arch.lua](../xmake/arch.lua) selects one profile. Follow
+   `src/arch/<profile>/boot.S` to `kernel_main`. x86_64 also has
+   `boot16.S`. Both x86 profiles use `src/arch/x86_common/platform.cpp`.
+2. `prepare_memory` in [vm.cpp](../src/user/runtime/vm.cpp) calls
+   [discover_kernel_memory](../src/boot/boot_memory.cpp). For firmware
+   input see `src/boot/raw_handoff.cpp` and `src/boot/fdt.cpp`.
+   x86 uses E820. Malta uses board data. The other boards use
+   device trees, including LoongArch via EFI.
+   `kernel_main` discovers power controls and the realtime source and
+   initializes PCI.
+3. [ok_kernel_entry](../src/core/entry.cpp) calls
+   [Kernel::boot](../src/core/kernel.cpp). Look here for memory initialization,
+   the initial filesystem, driver and module registration, POSIX services
+   and the network stack. Debug builds also run `run_debug_test_suite`.
+   With a debug extension, its self-test and start precede secondary CPU
+   startup. The normal boot path calls the extension's start hook later,
+   after the archive startup attempt.
+4. [start_secondary_cpus](../src/smp/bringup.cpp) handles x86_64, aarch64 and
+   rv64. Check the online mask before assuming another CPU runs. The other
+   seven profiles run on the boot CPU.
+5. If the image supplies `ok_boot_archive`, `kernel_main` starts the window
+   service and calls `ok_start_userland`. In `src/user/runtime/entry.cpp`,
+   `start` initializes the execution backend and attempts platform IRQ
+   setup. Devices can fall back to polling. It mounts the archive, calls
+   the optional `ok_boot_filesystem` hook and starts services including
+   shared memory and optional playback. Follow `install_init` in
+   `src/user/runtime/loader.cpp` to see how the kernel loads
+   `archive.initial_program`. The distribution chooses the root and init path.
+6. `desktop_loop` in `kernel_main.cpp` handles deferred interrupts, kernel
+   tasks, service deadlines, input, user steps and shutdown. Follow
+   `ok_step_userland` through `src/core/entry.cpp`. For another CPU read
+   `src/user/runtime/smp.cpp`. For shutdown read `src/core/native_shutdown.cpp`
+   and [platform power](modules/platform-power.md).
 
-| Directory | Contents | Document |
-| --- | --- | --- |
-| `src/arch`, `include/ok/arch` | Entry, address spaces and CPU operations of each profile | [static dispatch](modules/static-dispatch.md) |
-| `src/core` | Startup, the service loop, module management | [modules](modules/modules.md) |
-| `src/memory` | Physical frames, slab, entry stacks | [memory](modules/memory.md) |
-| `src/sched` | Process and thread records, run queues, waits, pipes and Unix sockets | [scheduler](modules/scheduler.md) |
-| `src/user` | Program start, address spaces, both system call interfaces, signals | [user mode](modules/user-mode.md) |
-| `src/posix`, `src/fs` | Descriptors, path resolution, RAM files, ext4, FAT | [filesystem](modules/filesystem.md) |
-| `src/net` | Protocols and sockets | [network](modules/network.md) |
-| `src/window` | Desktops, windows, focus, input, the clipboard and the lock | [window service](modules/window-service.md) |
-| `src/smp`, `src/interrupt` | Locks, RCU, secondary CPUs, interrupt controllers | [SMP](modules/smp.md), [locking](modules/locking.md), [RCU](modules/rcu.md) |
-| `src/audio` | Playback for one session at a time | [audio](modules/audio.md) |
-| `src/rescue`, `src/gui` | The rescue shell and its screen, built only with `kernel_gui` | [debug shell](modules/debug-shell.md) |
+In debug mode, a successful userland start enters the loop before
+the debug exit hook. In release mode, the boot CPU enters the loop
+through a started extension or `kernel_gui`. Otherwise it halts, even
+if the archive supplied a program. See [the release benchmark fixture](../tests/linux/bench/fixture.cpp).
+The `OK_NATIVE scope=hardware init=loaded` marker precedes user execution.
 
-## Rules of the code
+## Follow a system call
 
-- Freestanding C++23. Architecture operations and the scheduler policy are
-  selected when the kernel is built, through concepts and templates. Virtual
-  interfaces exist only where a provider is chosen while the system runs:
-  devices and modules.
-- Kernel objects have an owner and a charge. Allocation can fail and every
-  caller handles that. Fixed limits are written down with the object.
-- Locks have ranks and a CPU takes them in rising order. Work that may wait does
-  not hold a spin lock.
+- [The loader](../src/user/runtime/loader.cpp) selects the personality.
+  Check `include/ok/abi/linux_exec.hpp` and `linux_dynamic_exec.hpp`
+  for Linux ELF admission. The kernel can load an interpreter. The
+  distribution supplies it and its libraries.
+- Start at `src/arch/<profile>/execution.S` and `execution.cpp` for trap
+  state, return instructions and translations. The shared interface is
+  [execution.hpp](../include/ok/arch/execution.hpp). For CPU primitives
+  follow `ArchOperations` to `ops.cpp` in the selected directory.
+  [Static dispatch](modules/static-dispatch.md) describes the model boundary.
+- In `src/user/runtime/entry.cpp` find `run_step`, `repeat_immediate`,
+  `route_linux` and `route_native`. A completed call can return directly.
+  For a longer call check [dispatch_policy.hpp](../src/user/runtime/dispatch_policy.hpp),
+  descriptor checks and `resume_needs_lock`. A row eligible to run without
+  the big kernel lock can still need it for the actual object or wait.
+- For Linux numbers start with [linux_profile_data.hpp](../include/ok/abi/linux_profile_data.hpp)
+  and [linux_dispatch.hpp](../include/ok/abi/linux_dispatch.hpp).
+  `ClassifiedCall` also recognizes calls outside the generated operation
+  list. Check the socket and desktop codecs before concluding ENOSYS.
+  For native numbers start with [syscall.h](../include/ok/uapi/syscall.h).
+  See [system calls](modules/syscalls.md) and [the runtime file map](../src/user/README.md).
+- For a blocked call follow its owner in `src/user/runtime/`, the ticket
+  in `include/ok/sched/wait_registration.hpp` and the wake in
+  `src/sched/scheduler.cpp`. Check signal interruption and retirement too.
 
-## Interfaces
+## Subsystem entry points
 
-Three version numbers are separate contracts:
-
-| Interface | Consumer | Where |
-| --- | --- | --- |
-| Module ABI | Driver modules and boot extensions of ObfuscationOS, built for one exact SDK | `include/ok/core/module.hpp` |
-| UAPI | Native programs: numbers, errors, records and device requests | `include/ok/uapi` |
-| SDK manifest schema | The build of ObfuscationOS | `tools/export_sdk.py` |
-
-Programs for musl use the Linux system call conventions of their profile. That
-is source compatibility for ports. Running Linux binaries is not promised.
-
-## Start
-
-1. The profile's entry code (`src/arch/<profile>`) enables the kernel's CPU mode.
-   i386 and x86_64 start from a BIOS disk image, the others from the image the
-   board's loader starts.
-2. The kernel reads its memory map (E820 or FDT), sets up the allocators, and
-   finds the interrupt controllers, the clock and the way to switch the power off.
-3. Secondary CPUs come online on x86_64, aarch64 and rv64.
-4. The boot extension of ObfuscationOS loads the driver modules and mounts the root,
-   which replays its journal if the last run ended without a shutdown.
-5. The window service publishes its node and the first program, `/init`, starts.
-
-## Architecture-Specific Operations
-
-The architecture-independent kernel code depends on `ok::arch::ArchOperations`.
-The concrete implementations are separate files:
-
-| Profile | Implementation |
+| Question | Where to look first |
 | --- | --- |
-| `i386` | `src/arch/i386/ops.cpp` |
-| `x86_64` | `src/arch/x86_64/ops.cpp` |
-| `aarch64` | `src/arch/aarch64/ops.cpp` |
-| `arm32` | `src/arch/arm32/ops.cpp` |
-| `rv64` | `src/arch/rv64/ops.cpp` |
-| `rv32` | `src/arch/rv32/ops.cpp` |
-| `loongarch64` | `src/arch/loongarch64/ops.cpp` |
-| `mips` | `src/arch/mips/ops.cpp` |
-| `mips64` | `src/arch/mips64/ops.cpp` |
-| `ppc` | `src/arch/ppc/ops.cpp` |
+| Who runs next? | [Scheduler](modules/scheduler.md) in `src/sched/scheduler.cpp`. Read `include/ok/sched/run_queue.hpp` for queue selection. See `scheduler.hpp` and `SchedulerState::expire_batch` for deadlines. See [process resources](modules/process-resources.md) and [jobs](modules/process-jobs.md). |
+| Who owns a page? | [Memory](modules/memory.md) in `src/memory/memory.cpp` and `slab.cpp`. For faults, COW and mappings read `src/user/runtime/vm.cpp`, `demand.inc` and [pressure](modules/memory-pressure.md) in `pressure.inc`. |
+| Where does a signal go? | `src/user/runtime/signals.cpp`, `jobctl.cpp` and `timers.cpp`. See `include/ok/arch/*/signal.hpp` for frames. rv32 and rv64 share `riscv/`. |
+| Which file or descriptor? | [VFS](modules/filesystem.md) in `src/fs/vfs.cpp`. Follow `src/posix/path.cpp`, `fd.cpp` and `src/sched/descriptions.cpp`. For generated files see [procfs](modules/procfs.md) and [sysfs](modules/sysfs.md). |
+| Where does a write become durable? | `src/fs/page_cache.cpp`, [ext4](modules/ext4-storage.md) in `src/fs/ext4_fs.cpp` and `ext4_journal.cpp`, then [block I/O](modules/block-sessions.md) in `src/driver/block.cpp` and `include/ok/block/sessions.hpp`. For removable media see `volume.cpp`, `fat_fs.cpp` and `iso9660.cpp` under `src/fs/`. |
+| What wakes a reader? | `src/user/runtime/wait.cpp`, [epoll](modules/desktop-abi.md) in `desktop.cpp`, [inotify](modules/inotify.md) in `src/fs/inotify.hpp`. For [IPC](modules/ipc.md) see `pipe.cpp`, `futex.cpp`, [System V](modules/sysv-ipc.md) in `sysv.hpp` and [POSIX queues](modules/mqueue.md) in `mqueue.cpp` under `src/user/runtime/`. |
+| Who owns a terminal? | [TTY](modules/tty.md) in `src/user/runtime/tty.cpp` and `pty.cpp`. Pair and foreground group changes live under `src/sched/`. |
+| Which socket or interface? | [Network](modules/network.md) in `src/user/runtime/net.cpp`, `src/net/` and `include/ok/net/`. Route netlink uses `include/ok/user/linux_route_dump.hpp` and `linux_route_change.hpp`. Local sockets use `src/sched/unix_*.inc`. |
+| Which CPU or interrupt? | [SMP](modules/smp.md) in `src/smp/`. [IRQs](modules/interrupts.md) in `src/interrupt/platform_irq.cpp`. See `src/arch/clock.cpp` and `realtime.cpp` for clocks. Check [lock ranks](modules/locking.md) in `include/ok/smp/lock.hpp` and [RCU](modules/rcu.md) in `rcu.hpp` there. |
+| How does a driver attach? | [Drivers](modules/drivers.md) in `src/driver/`. [Built-ins](modules/modules.md) use `src/core/module.cpp`. [Native ELF](modules/native-module-loader.md) uses `module_loader.cpp`, `module_elf.hpp` and `module_exports.cpp`. See [services](modules/module-services.md) and [module files](modules/module-files.md). |
+| Where are the diagnostics? | `src/core/entry.cpp` emits the boot report. Start with `tests/kernel/debug/suite.cpp` for the test points, `src/gui/gui.cpp` for the compositor and `src/rescue/shell.cpp` for the debug shell. |
+| Where does a frame or event go? | [Display and input](modules/display-input.md) in `src/driver/display_seat.cpp` and `src/user/runtime/display.cpp`. [Window service](modules/window-service.md) in `src/window/node.cpp` and `service.cpp`. [Audio](modules/audio.md) in `src/audio/node.cpp`. |
 
-Inline assembly is used for low-level primitives such as cycle counters, memory
-fences, interrupt control, halt, and early boot entry. The freestanding library
-profile keeps privileged instructions guarded where they must still compile
-under non-system test builds; the bootable kernel target uses the real
-architecture entry files for implemented system targets.
+## Build and evidence
 
-## Distribution boundary
+The ten profiles are i386, x86_64, aarch64, arm32, rv64, rv32, loongarch64,
+mips (O32), mips64 (N64) and ppc (32-bit). The build uses freestanding
+C++23. CPU and scheduling policies bind at compile time. Devices,
+filesystems and module services can choose providers at runtime.
 
-ObfuscationOS consumes an artifact. The `kernel-sdk` target exports a
-self-contained SDK under `build/sdk/<arch>/<mode>`, and the OS checks its
-manifest before it uses a header, a library or a boot artifact. Both repositories
-support the same ten profiles.
+The kernel owns platform support, a [basic compositor](modules/gui.md)
+and [rescue tools](modules/debug-shell.md). ObfuscationOS owns its desktop,
+session policy, external drivers and applications. It consumes the matching
+architecture and mode from `build/sdk/<arch>/<mode>`. See
+[the exporter](../tools/export_sdk.py) for manifest schema 1,
+[module.hpp](../include/ok/core/module.hpp) for module ABI 108 and
+[the C headers](../include/ok/uapi/) for UAPI 0.24.0.
 
-The kernel keeps the window service, the display and input interfaces, essential
-platform support and the rescue shell. ObfuscationOS owns the device drivers, the
-compositor, the desktop, sessions and accounts. Its drivers are relocatable
-modules the kernel links when the system starts.
-
-POSIX interfaces, the Linux system call conventions and Linux driver interfaces
-are three different contracts. Reading the metadata of a Linux module says
-nothing about running it.
-
-## What is tested, and what is not
-
-All ten profiles run their own tests, the desktop and the storage paths in QEMU.
-Secondary CPUs are tested on three. Models that run on the build host say so in
-their output and prove no hardware behaviour. No profile has been qualified on a
-physical machine. Speed against Linux is measured in QEMU
-([study](PERFORMANCE_VS_LINUX.md)).
+Use `tests/host/` for models, `tests/kernel/` for in-kernel checks and
+`scripts/qemu_test.py` for boot marker requirements. A model can run
+inside a guest. Check the specific hardware marker or program result
+before claiming trap delivery, isolation, AP startup or user execution.
+See [the Linux program checklist](qualification/LINUX_PROGRAMS.md).

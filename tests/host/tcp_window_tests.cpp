@@ -289,6 +289,7 @@ void selective_recovery()
             CHECK(std::equal(retry.payload.begin(), retry.payload.end(), data.begin() + 400 + hole));
         }
         CHECK(!next(c, 3) && c.snapshot().in_flight == 800);
+        CHECK(c.snapshot().retransmit_deadline == 3 + c.snapshot().rto_ms);
         if (timeout)
         {
             const auto deadline = c.snapshot().retransmit_deadline;
@@ -302,8 +303,44 @@ void selective_recovery()
             CHECK(!next(c, 4) && c.snapshot().send_buffered == 600);
             input(c, ack(base + 800, 4500), 5);
             CHECK(!c.snapshot().recovering && !c.snapshot().flight && !c.snapshot().send_buffered);
+            // The first byte after the recovery point can also be lost.
+            CHECK(c.write(pattern(400)));
+            CHECK(burst(c, 6, packets).size() == 2);
+            for (u32 i = 1; i <= 3; ++i)
+            {
+                set(0, 900, 900 + 20 * i);
+                set(1, 900, 900 + 20 * i);
+                input(c, peer({0, 0, irs + 1, base + 800, tcp_ack, 4500}, {}, blocks), 7);
+            }
+            CHECK(c.snapshot().recovering && seen(take(c, 7)).fields.sequence == base + 800);
         }
     }
+}
+
+void missing_mtu_feedback()
+{
+    Connection<4096, 4096, 1460> c;
+    CHECK(c.active_open(left, right, iss, 0));
+    take(c, 0);
+    constexpr std::array offer{std::byte{2}, std::byte{4}, std::byte{5}, std::byte{180}};
+    input(c, peer({0, 0, irs, iss + 1, tcp_syn | tcp_ack, 60000}, {}, offer), 1);
+    take(c, 1);
+    const auto data = pattern(3000);
+    CHECK(c.write(data));
+    CHECK(seen(take(c, 2)).payload.size() == 1460);
+    CHECK(seen(take(c, 1002)).payload.size() == 1460);
+    CHECK(!next(c, 3001));
+    Packet refused;
+    auto plan = c.prepare(refused.bytes, 3002);
+    CHECK(plan && plan.value() && c.complete_transmit(plan.value()->token, false, 3002));
+    CHECK(c.snapshot().send_mss == 1460 && c.snapshot().retransmissions == 1);
+    auto small = seen(take(c, 3002));
+    CHECK(small.fields.sequence == iss + 1 && small.payload.size() == 536 && c.snapshot().send_mss == 536);
+    CHECK(std::equal(small.payload.begin(), small.payload.end(), data.begin()));
+    input(c, ack(iss + 537), 3003);
+    auto rest = seen(take(c, 3003));
+    CHECK(rest.fields.sequence == iss + 537 && rest.payload.size() == 536);
+    CHECK(std::equal(rest.payload.begin(), rest.payload.end(), data.begin() + 536));
 }
 
 void minimum_mss()
@@ -2355,6 +2392,7 @@ void delayed_path()
 int main()
 {
     minimum_mss();
+    missing_mtu_feedback();
     half_open();
     restore_buffers();
     partial_restore();

@@ -9,6 +9,7 @@ class SchedulerState;
 
 namespace ok::sched::mqueue
 {
+static_assert(smp::LockRank::ofd_table < smp::LockRank::mqueue && smp::LockRank::mqueue < smp::LockRank::page_pool);
 using Lock = smp::FineLock<smp::LockRank::mqueue>;
 inline constinit Lock lock{};
 using Page = std::array<u8, FilePages::page_size>;
@@ -113,6 +114,15 @@ struct Message
     u16 length{}, slot{};
 };
 
+struct Cookie
+{
+    static constexpr usize size = 32;
+    RouteDump::Packet* packet{};
+    u16 description{invalid_description};
+};
+
+void deliver(SchedulerState&, Cookie, bool fired);
+
 struct Queue
 {
     const SchedulerState* scheduler{};
@@ -125,6 +135,7 @@ struct Queue
         const ProcessResources* owner{};
         u64 subscriber{}, value{};
         u32 notify{}, signal{};
+        Cookie cookie{};
     } registration{};
 
     u32 uid{}, gid{}, creator{}, mode{}, maximum{}, size{}, count{}, bytes{}, opens{};
@@ -182,6 +193,11 @@ inline void reclaim(Queue& q)
     if (q.opens || q.name.size())
     {
         return;
+    }
+    // A hosted scheduler may be discarded with live registrations.
+    if (q.registration.cookie.packet)
+    {
+        release_file_page(q.pool, q.registration.cookie.packet);
     }
     table[q.handle.slot] = nullptr;
     q.storage.clear(q.pool);

@@ -147,7 +147,7 @@ It follows the allocation contract below:
   return their frames on release. Failure returns `no_memory` and counts in
   `accounting().failures`. Slab failure never selects a victim.
 
-The node-owned [page cache skeleton](filesystem.md#page-cache-skeleton) draws its
+The node-owned [page cache](filesystem.md#page-cache) draws its
 pages from the same allocator (kind `page_cache`) and its index from this slab.
 Durable ext4 checks page charges and free frames before a cache miss
 allocates. Its [write-back tickets](ext4-storage.md#what-can-be-pending)
@@ -177,6 +177,11 @@ sized by the PROM environment (MIPS). Firmware reservations, the loader tables,
 the linked image, the boot stack and page tables, page zero and the platform
 device windows are reserved explicitly; RAM outside the profile's managed window
 is recorded as excluded. See [discovered boot memory map](../qualification/BOOT_MEMORY_MAP.md).
+
+The discovery workspaces and the first decoded firmware copy live on
+the boot CPU's 1 MiB stack until discovery returns. Only the qualified
+copy, normalized map and report state persist. The [footprint tables](../qualification/MEMORY_FOOTPRINT.md)
+separate fixed image storage from later page charges.
 
 A freestanding `Kernel::boot` without a product-grade map fails with
 `not_found`. The synthetic 64 MiB map starting at 1 MiB exists only in hosted
@@ -223,9 +228,8 @@ profiles align the destination and use naturally aligned words, assembling
 a misaligned source from bytes without reading outside the interval.
 These operations use integer registers and are unsuitable for device MMIO.
 
-Every allocator has its own lock at its global rank (`ok/smp/lock.hpp`), so
-the memory layer is safe for callers that do not hold the big kernel lock
-(smp-scaling WP3; today every caller still holds it):
+The [ranked locks](locking.md) protect allocation even on paths that
+run without the big kernel lock. See `include/ok/smp/lock.hpp`.
 
 | Rank | Lock | Covers |
 |---|---|---|
@@ -389,6 +393,11 @@ resident. A failed population can leave resident pages without changing
 the previous lock set.
 
 ## Linux file mappings
+
+For Linux System V shared memory see [shared segments](sysv-ipc.md#shared-memory-budget).
+They use shared file pages. The IPC identifier, attachment masks and
+detach rules belong to the IPC service.
+
 
 The Linux mmap and mmap2 adapters recognize MAP_STACK, MAP_NORESERVE,
 MAP_DENYWRITE, MAP_EXECUTABLE and MAP_NONBLOCK as hints. NONBLOCK

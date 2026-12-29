@@ -220,6 +220,11 @@ end
 function add_ok_arch_profile()
     local _, spec = ok_require_arch(ok_current_arch())
     add_defines(spec.define)
+    -- Every kernel unit and every unit built with the SDK sees it: the type of
+    -- a FineLock, and with it the layout of exported objects, depends on it.
+    if os.isfile(path.join(os.projectdir(), "src/arch", spec.source, "smp.cpp")) then
+        add_defines("OK_ARCH_SMP_START")
+    end
 end
 
 function add_ok_arch_files()
@@ -243,9 +248,9 @@ function add_ok_arch_files()
         add_files(path.join(os.projectdir(), "src/arch", "execution_stub.cpp"))
     end
     -- Profiles that start secondary CPUs link their own smp.cpp (and smp.S).
-    -- OK_ARCH_SMP_START lets code that relies on a UP profile refuse to build.
+    -- OK_ARCH_SMP_START (add_ok_arch_profile) lets code that relies on a UP
+    -- profile refuse to build.
     if os.isfile(path.join(os.projectdir(), "src/arch", spec.source, "smp.cpp")) then
-        add_defines("OK_ARCH_SMP_START")
         add_files(path.join(os.projectdir(), "src/arch", spec.source, "smp.cpp"))
         if os.isfile(path.join(os.projectdir(), "src/arch", spec.source, "smp.S")) then
             add_files(path.join(os.projectdir(), "src/arch", spec.source, "smp.S"))

@@ -503,6 +503,15 @@ constexpr bool narrow_change(MappingView& previous, MappingView& next)
     return std::atomic_ref<u64>{entry}.load(std::memory_order_acquire);
 }
 
+// A sibling thread on another CPU can walk to a new leaf as soon as it is
+// stored, before any barrier that follows. The release keeps the fill of the
+// frame (zeroes, an image page, a private copy) ahead of it.
+template <typename Word>
+void publish_leaf(Word word, auto entry)
+{
+    word.store(entry, std::memory_order_release);
+}
+
 // A fresh directory has no active readers. Validate order and access
 // together before allocating anything, then open each leaf table once.
 template <bool Checkpoint = true>
@@ -665,6 +674,51 @@ Status update_tables(MappingView previous, MappingView next, Tables&& tables)
     if (next.empty() || !narrow_change(previous, next))
     {
         return Status::invalid_argument("invalid native mapping directory");
+    }
+    if constexpr (!SyncCode && !PublishNew)
+    {
+        // An admitted, present data page already has its leaf. For a pure
+        // R <-> RW edit, prove that the entire slice keeps those leaves
+        // before the first store. A withheld write can leave a page unchanged.
+        if (!next.empty() && next.size() == previous.size() && previous[0].flags && next[0].flags)
+        {
+            const auto data = [](const PageMapping& page)
+            { return !page.deferred && (page.flags == page_read || page.flags == (page_read | page_write)); };
+            usize i = 0;
+            for (; i < next.size(); ++i)
+            {
+#ifdef OK_TABLE_VISIT
+                OK_TABLE_VISIT();
+#endif
+                const auto& old = previous[i];
+                const auto& page = next[i];
+                if (old.virtual_address != page.virtual_address || old.physical_address != page.physical_address
+                    || !data(old) || !data(page))
+                {
+                    break;
+                }
+            }
+            if (i == next.size())
+            {
+                bool changed = false;
+                for (i = 0; i < next.size(); ++i)
+                {
+#ifdef OK_TABLE_VISIT
+                    OK_TABLE_VISIT();
+#endif
+                    if (previous[i].flags != next[i].flags)
+                    {
+                        tables.write(next[i]);
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    tables.settle();
+                }
+                return {};
+            }
+        }
     }
     const auto new_code = [](const PageMapping* before, const PageMapping* after)
     {

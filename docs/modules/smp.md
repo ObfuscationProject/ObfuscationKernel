@@ -13,6 +13,9 @@ results and limits; `docs/qualification/SMP_SCALING_WP*.md` record how
 `feat/smp-scaling` took kernel work off the big kernel lock, and
 [locking](locking.md) is the lock order that resulted.
 
+`max_cpus` is 16 in `include/ok/smp/smp.hpp`. Xmake accepts
+`--qemu_smp` values from 1 through 8. The default is 1.
+
 `TopologyMode` describes the CPU topology policy:
 
 - `single_core`: only the boot CPU is expected online.
@@ -587,9 +590,7 @@ without it once userland started (`docs/qualification/SMP_SCALING_WP7A.md`).
 Kernel diagnostic text is staged per CPU and written a whole line at a
 time, so lines of free CPUs never interleave on the console. The
 `smp_unlocked=n` build prints the same lines with nothing free. `OK_SMP_KERNEL_CHECKS` lists the assertion counters of
-`docs/qualification/SMP_SCALING_WP0A.md`; the OS gate
-(`scripts/test_smp_stress.py`) requires every one of them, and
-`lock_violations`, to be 0. A non-zero count adds `OK_SMP_KERNEL_VIOLATION`
+`docs/qualification/SMP_SCALING_WP0A.md`; check that each counter and `lock_violations` is zero in the guest. A non-zero count adds `OK_SMP_KERNEL_VIOLATION`
 and `OK_SMP_KERNEL_ASSERT` lines naming the first violation and site per
 CPU.
 
@@ -645,7 +646,7 @@ one leaving the CPU. A remote push interrupts an idle CPU or a CPU
 in a user turn with a reschedule IPI. The queue owns the work even
 if an interrupt is lost or arrives twice. A process stopped by job control is
 never queued, stolen or marked, and an entry queued before the stop is
-discarded when popped ([terminal contract](tty.md#93-stop-and-continue--landed-s2-overlay-s3-generation)).
+discarded when popped ([terminal contract](tty.md#93-stop-and-continue)).
 The entry stack pool keeps one active
 lease per CPU; the scheduler's no-argument current thread and activation act
 for the calling CPU. Activation verifies the cached stack top against the
@@ -794,10 +795,11 @@ The step and most syscalls run without the kernel lock
   - setpgid, setsid, the credential setters, getresuid and getresgid;
   - `clock_settime`;
   - module, mount, reboot and power calls;
-  - the bail-outs: I/O and mm calls of a caller with sibling threads, a file
-    mapping, continuations outside the free paths, console operations other
-    than ordinary output, a poll of child events or jobs, a signal mask
-    for ppoll or pselect6.
+  - Linux System V IPC, POSIX message queue calls, route netlink transfers,
+    memory locking and scheduling policy calls.
+  - Calls refused by the unlocked route. The checks depend on the
+    operation, sibling threads, object, signal mask and continuation.
+    See [the dispatch exceptions](locking.md#what-still-takes-the-big-kernel-lock).
 - **Under one global gate or lock:**
   - all signal state, under the signal gate. Free signal calls of different
     processes therefore run one at a time, though in parallel with

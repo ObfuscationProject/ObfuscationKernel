@@ -71,6 +71,7 @@ i64 sysv_call(
     bool&
 );
 void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadId tid);
+void cpu_limit_changed(Kernel& kernel, sched::ProcessControlBlock& process);
 Status native_msync(sched::ProcessResources& resources, uptr address, usize length, uptr flags);
 } // namespace runtime_detail
 } // namespace ok::user::native
@@ -112,17 +113,24 @@ inline bool cpu_clock(u32 clock)
     return clock == 2 || clock == 3 || (clock >> 31);
 }
 
-// Negative clock IDs encode the complemented target above three selector bits.
-inline std::optional<u64> cpu_time(
-    sched::SchedulerState& scheduler,
-    sched::ProcessId pid,
-    u32 clock,
-    bool sleep = false
-)
+struct CpuClock
+{
+    sched::ProcessId pid{};
+    sched::ThreadId tid{};
+    bool user_only{};
+
+    std::optional<u64> sample(sched::SchedulerState& scheduler) const
+    {
+        return pid ? scheduler.cpu_clock_ns(pid, tid, user_only) : std::nullopt;
+    }
+};
+
+// Resolve "self" at creation. Later reads or dequeues can run on a different thread.
+inline CpuClock cpu_target(sched::ProcessId pid, sched::ThreadId caller, u32 clock)
 {
     const bool named = clock >> 31;
     const u32 which = named ? clock & 3 : 2;
-    if (which == 3)
+    if (!cpu_clock(clock) || which == 3)
     {
         return {};
     }
@@ -130,14 +138,26 @@ inline std::optional<u64> cpu_time(
     const auto id = named ? ~clock >> 3 : 0;
     if (thread)
     {
-        const auto* current = scheduler.current_thread();
-        if (!current || (sleep && (!id || id == current->tid)))
-        {
-            return {};
-        }
-        return scheduler.cpu_clock_ns(pid, id ? id : current->tid, which == 1);
+        return caller ? CpuClock{pid, id ? id : caller, which == 1} : CpuClock{};
     }
-    return scheduler.cpu_clock_ns(id ? id : pid, 0, which == 1);
+    return {id ? id : pid, 0, which == 1};
+}
+
+inline std::optional<u64> cpu_time(
+    sched::SchedulerState& scheduler,
+    sched::ProcessId pid,
+    u32 clock,
+    bool sleep = false
+)
+{
+    const bool thread = (clock >> 31) ? clock & 4 : clock == 3;
+    const auto* current = thread ? scheduler.current_thread() : nullptr;
+    const auto target = cpu_target(pid, current ? current->tid : 0, clock);
+    if (sleep && current && target.tid == current->tid)
+    {
+        return {};
+    }
+    return target.sample(scheduler);
 }
 
 // A CPU clock may stand still, and an absolute TAI deadline follows wall
@@ -240,9 +260,10 @@ inline i64 linux_priority(
             {
                 failure = -13;
             }
-            else
+            else if (thread.nice != value)
             {
                 thread.nice = static_cast<i8>(value);
+                scheduler.post_group_work(*pin.get());
             }
         }
     }
@@ -287,7 +308,7 @@ i64 linux_uname(Kernel& kernel, const hw::AddressSpace& space, uptr output)
 }
 
 // Linux struct sysinfo with this profile's word: memory from the discovered
-// frames, no swap or high memory, load averages zero.
+// frames, no swap or high memory, 16 fractional bits for load averages.
 template <lu::Profile Profile>
 i64 linux_sysinfo(Kernel& kernel, const hw::AddressSpace& space, uptr output)
 {
@@ -316,6 +337,13 @@ i64 linux_sysinfo(Kernel& kernel, const hw::AddressSpace& space, uptr output)
         }
     }
     put(0, static_cast<u64>(info.uptime), word);
+    auto& scheduler = kernel.scheduler();
+    scheduler.sample_load(scheduler.accounting_now());
+    const auto load = scheduler.load_average();
+    for (usize i = 0; i < load.size(); ++i)
+    {
+        put((i + 1) * word, (u64{load[i]} << 16) / 100, word);
+    }
     put(4 * word, total, word);
     put(5 * word, free, word);
     put(10 * word, info.process_count, 2);
@@ -382,6 +410,12 @@ i64 linux_resource_limit(
         {
             return changed;
         }
+#if defined(OK_NATIVE_SIGNAL_RUNTIME)
+        if (*resource == 0)
+        {
+            native::cpu_limit_changed(kernel, *target);
+        }
+#endif
     }
     if (output || !(wide || input))
     {
@@ -3131,7 +3165,7 @@ i64 dispatch(
         {
             return -22;
         }
-        const auto pinned = kernel.scheduler().pin_descriptor(process->resources(), fd, true);
+        auto pinned = kernel.scheduler().pin_descriptor(process->resources(), fd, true);
         const auto* description = pinned.get();
         if (!description)
         {
@@ -3168,6 +3202,7 @@ i64 dispatch(
                 kernel.scheduler(),
                 kernel.posix(),
                 *process,
+                pinned,
                 fd,
                 command,
                 complete,

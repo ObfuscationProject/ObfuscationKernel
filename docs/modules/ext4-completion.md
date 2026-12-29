@@ -13,12 +13,9 @@ resumes and already-clean retries are separate states.
 The owner holds one exclusive synchronous device session from before admission
 until completion or error retirement. It must exclude mounted users, caches,
 other writers and replacement. Geometry checks cannot establish that ownership.
-The native probe establishes this precondition concretely: one boot CPU, one
-fresh private Virtio disk, no filesystem mounts/caches, and a scoped owner that
-allows one active recovery session. It does not claim a general hot-unplug,
-SMP-cache-quiescing or storage-lease subsystem.
+See [exclusive block sessions](block-sessions.md).
 
-`Ext4RecoveryCompletion` is noncopyable, nonmovable and one-shot. It privately owns
+`Ext4RecoveryCompletion` in `include/ok/fs/ext4/txn.hpp` is noncopyable, nonmovable and one-shot. It privately owns
 the checked preview and completion buffers; callers cannot forge an executable
 plan. The entire final preview and every retained action are validated before
 any write or flush. All allocated ordinary inodes and selected directory targets
@@ -65,26 +62,7 @@ journal remains retained until the home flush; after the journal flush, its home
 writes are already durable. Some torn writes are byte-equivalent to a valid old
 or new state and therefore restart successfully.
 
-## Pinned format and ordering references
+## Coverage
 
-The retained reference manifest pins source bytes for Linux 6.13.4 and e2fsprogs
-1.47.0. Linux `fs/jbd2/recovery.c:jbd2_journal_recover` increments the end transaction
-sequence once more and flushes replayed home data. `fs/jbd2/journal.c` orders
-checkpoint completion before marking the journal empty. Linux
-`fs/ext4/super.c:ext4_mark_recovery_complete` flushes the journal before clearing
-filesystem recovery/orphan flags. This implementation rejects orphan state.
-
-e2fsprogs 1.47.0 `e2fsck/recovery.c` uses the same extra sequence increment;
-`e2fsck/journal.c:e2fsck_journal_release` records that sequence, clears `s_start`
-and recalculates the journal checksum before ext4 recovery state is cleared.
-The exact fixture therefore moves journal sequence 2 to 4, while the planner's
-first uncommitted sequence is 3. The clean header follows e2fsprogs 1.47.0's
-noncyclic convention, preserving the zero head field. Linux's newer optional
-cyclic-head behavior is outside this profile; the read-only round-trip verifies
-that the resulting conventional empty journal remains interoperable.
-
-Hosted volatile/durable-store faults, native QEMU scratch-device restarts, and
-physical power loss are separate evidence classes. Neither hosted nor QEMU
-success proves physical controller persistence or atomic-sector behavior. The
-Linux test image has its own pinned binary hash; its prior capture manifest does
-not establish correspondence to the independently pinned Linux source tree.
+See `tests/host/ext4_completion_tests.cpp`. The model exercises ordering
+and failure paths. Device persistence needs a separate test.

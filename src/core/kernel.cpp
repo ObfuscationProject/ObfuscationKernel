@@ -19,6 +19,7 @@
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/process.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/user/linux_route_dump.hpp"
 #include "ok/user/native_futex_wake_operation_sdk_profile.hpp"
 #include "ok/user/runtime.hpp"
@@ -293,6 +294,18 @@ Status Kernel::boot(KernelConfig config)
         {
             return status;
         }
+        if (auto status = gui_module_.compositor().bind_storage(memory_.objects()); !status)
+        {
+            return status;
+        }
+        if (auto status = ram_block_driver_.bind_storage(memory_.objects()); !status)
+        {
+            return status;
+        }
+        if (auto status = virtio_block_driver_.bind_storage(memory_.objects()); !status)
+        {
+            return status;
+        }
         if (auto status = native_tcp_.endpoints().attach_storage(memory_.objects()); !status)
         {
             return status;
@@ -455,7 +468,9 @@ Status Kernel::boot(KernelConfig config)
     {
         return status;
     }
-    if (auto status = gui_module_.compositor().play_startup_animation(); !status.ok())
+    // A missing splash surface must not prevent text boot.
+    if (auto status = gui_module_.compositor().play_startup_animation();
+        !status && status.code() != StatusCode::no_memory)
     {
         return status;
     }
@@ -2406,6 +2421,8 @@ std::string_view Kernel::record_oom(const memory::Victim& victim)
     static_cast<void>(append_unsigned(line, victim.score < 0 ? -victim.score : victim.score));
     static_cast<void>(console_driver_.write(line.view()));
     static_cast<void>(console_driver_.write("\n"));
+    // The log writer has already run this turn. Request its next pass.
+    smp::return_work[0].post();
     return line.view();
 }
 
@@ -2835,5 +2852,18 @@ Status Kernel::shutdown_verify_producers_stopped() const
     // Native owner teardown runs after the last bounded reclaim.
     return display::settle_rescue_console(false);
 }
+
+template <usize KernelSize, usize Memory, usize Files, usize Scheduler, usize Posix, usize Network>
+void KernelLayout<KernelSize, Memory, Files, Scheduler, Posix, Network>::agreed() noexcept
+{
+}
+
+template struct KernelLayout<
+    sizeof(Kernel),
+    sizeof(memory::MemoryManager),
+    sizeof(fs::VirtualFileSystem),
+    sizeof(sched::Scheduler),
+    sizeof(posix::PosixService),
+    sizeof(net::EthernetInterface)>;
 
 } // namespace ok

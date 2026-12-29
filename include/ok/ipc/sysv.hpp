@@ -8,10 +8,22 @@ namespace ok::ipc::sysv
 {
 struct Limits
 {
-    static constexpr usize page = 4096, shmmax = 256 * page, shmall = 1024, shmmni = 16, attachments = 128;
+    static constexpr usize page = 4096, segment_pages = 32768, shmmni = 16, attachments = 128;
     static constexpr usize semmsl = 32, semmni = 16, semmns = semmsl * semmni, semopm = 32, undo = 128;
     static constexpr i32 semvmx = 32767;
     static constexpr usize msgmax = 2048, msgmnb = 8192, msgmni = 16, messages = 64, waiters = 32;
+};
+
+struct ShmLimits
+{
+    usize shmmax{}, shmall{}, per_uid{};
+
+    static constexpr ShmLimits from_pool(usize user_pages)
+    {
+        const auto maximum = user_pages / 4 < Limits::segment_pages ? user_pages / 4 : Limits::segment_pages;
+        const auto total = maximum * Limits::shmmni;
+        return {maximum * Limits::page, user_pages / 2 < total ? user_pages / 2 : total, user_pages / 3};
+    }
 };
 
 enum class Kind : u8
@@ -28,6 +40,7 @@ struct Actor
     const user::GroupList* groups{};
 
     bool privileged{uid == user::root_uid};
+    u32 real_uid{uid};
 
     bool member(u32 id) const
     {
@@ -56,7 +69,8 @@ struct Permission
 struct Segment : Permission
 {
     user::native::SharedFileHandle file{};
-    usize bytes{}, attached{}, pending{};
+    usize bytes{}, attached{}, pending{}, resident{};
+    u32 charged_uid{};
     u64 creator{}, last{}, attach_time{}, detach_time{};
 
     bool removed() const
@@ -76,7 +90,7 @@ struct Attachment
     uptr base{};
     u64 pid{};
     i32 id{};
-    std::array<u64, Limits::shmmax / Limits::page / 64> present{};
+    std::array<u64, Limits::segment_pages / 64> present{};
 
     bool mapped(usize i) const
     {
@@ -259,6 +273,7 @@ struct Service
     std::array<Message, Limits::messages> messages{};
     std::array<Waiter, Limits::waiters> waits{};
     std::array<Adjustment, Limits::undo> adjustments{};
+    ShmLimits limits{};
     usize pages{};
     u64 order{};
 
@@ -296,7 +311,7 @@ struct Service
         {
             return -95; // No huge pages.
         }
-        if (size > Limits::shmmax)
+        if (size > limits.shmmax)
         {
             return -22;
         }
@@ -316,10 +331,23 @@ struct Service
                     return -22;
                 }
                 s.bytes = size;
-                if (s.pages() > Limits::shmall - pages)
+                if (s.pages() > limits.shmall - pages)
                 {
                     return -28;
                 }
+                usize charged{};
+                for (const auto& segment : segments.slots)
+                {
+                    if (segment.id && segment.charged_uid == a.real_uid)
+                    {
+                        charged += segment.pages();
+                    }
+                }
+                if (charged + s.pages() > limits.per_uid)
+                {
+                    return -28;
+                }
+                s.charged_uid = a.real_uid;
                 auto reservation = files.reserve("sysv", a.uid, a.gid);
                 if (!reservation)
                 {
@@ -330,7 +358,7 @@ struct Service
                 {
                     return -12;
                 }
-                if (!files.initialize_size(file.value(), s.pages() * Limits::page))
+                if (!files.initialize_segment(file.value(), s.pages()))
                 {
                     static_cast<void>(files.release_description(file.value()));
                     return -12;
@@ -374,9 +402,14 @@ struct Service
         m.space = space;
         m.base = base;
         m.pid = pid;
-        for (usize i = 0; i < s.pages(); ++i)
+        const auto count = s.pages();
+        for (usize i = 0; i < count / 64; ++i)
         {
-            m.present[i / 64] |= u64{1} << (i % 64);
+            m.present[i] = ~u64{};
+        }
+        if (count % 64)
+        {
+            m.present[count / 64] = (u64{1} << (count % 64)) - 1;
         }
         --s.pending;
         ++s.attached;
@@ -387,32 +420,43 @@ struct Service
     template <class Files>
     void unmap(const void* space, uptr address, usize size, u64 pid, u64 time, Files& files)
     {
+        // A segment owns at least one page through its final detach.
+        if (!pages)
+        {
+            return;
+        }
         for (auto& m : mappings)
         {
+#ifdef OK_SYSV_UNMAP_VISIT
+            OK_SYSV_UNMAP_VISIT();
+#endif
             if (!m.id || m.space != space)
             {
                 continue;
             }
             auto& s = *segments.find(m.id);
-            bool remaining = false;
-            for (usize i = 0; i < s.pages(); ++i)
+            if (size)
             {
-                if (!m.mapped(i))
+                const auto count = s.pages();
+                if (address >= m.base + count * Limits::page || address + size <= m.base)
                 {
                     continue;
                 }
-                if (!size || m.base + i * Limits::page - address < size)
+                const auto first = address > m.base ? (address - m.base) / Limits::page : 0;
+                const auto end = (address + size - m.base) / Limits::page;
+                for (usize i = first; i < count && i < end; ++i)
                 {
                     m.present[i / 64] &= ~(u64{1} << (i % 64));
                 }
-                else
+                bool remaining = false;
+                for (usize i = 0; i < (count + 63) / 64; ++i)
                 {
-                    remaining = true;
+                    remaining |= m.present[i] != 0;
                 }
-            }
-            if (remaining)
-            {
-                continue;
+                if (remaining)
+                {
+                    continue;
+                }
             }
             s.last = pid ? pid : m.pid;
             m = {};
@@ -684,15 +728,25 @@ struct Service
         return nullptr;
     }
 
-    void cancel(u64 pid, u64 tid = 0)
+    template <typename Retire>
+    void cancel(u64 pid, u64 tid, Retire retire)
     {
         for (auto& w : waits)
         {
             if (w.order && w.ticket.owner == pid && (!tid || w.ticket.thread == tid))
             {
+                if (!w.done)
+                {
+                    retire(w.ticket);
+                }
                 w.order = 0;
             }
         }
+    }
+
+    void cancel(u64 pid, u64 tid = 0)
+    {
+        cancel(pid, tid, [](sched::WaitTicket) {});
     }
 
     template <class Wake>

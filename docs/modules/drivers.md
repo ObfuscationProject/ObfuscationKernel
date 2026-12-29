@@ -9,10 +9,11 @@ Built-in drivers:
 - `TimerDriver`: counts timer ticks.
 - `NullBlockDriver`: accepts writes and returns zero-filled reads.
 - `RamBlockDriver`: exposes a writable fixed-size RAM disk through the generic
-  `BlockDevice` sector API for SimpleFS and future block-stack tests.
-- `VirtioBlockDriver`: binds an emulated virtio block PCI device and exposes it
-  through the same `BlockDevice` sector API. QEMU tests attach a temporary
-  virtio-blk disk image so filesystem tests run against the virtual-disk path.
+  `BlockDevice` sector API for SimpleFS.
+- `VirtioBlockDriver` binds a PCI identity in the diagnostic model.
+  Its block operations copy bytes from and to `storage_` in
+  `src/driver/block.cpp`. They issue no disk requests.
+
 - `FramebufferDisplayDriver`: exposes a simple 32-bit RGBA framebuffer with
   clear, pixel, rectangle, GUI-frame present, GUI-pixel fallback, text-line, and
   checksum operations. Kernel boot writes
@@ -22,18 +23,18 @@ Built-in drivers:
   to platform code such as ramfb. The backend tag can be `memory_framebuffer`,
   `vga_text`, `ramfb`, or `virtio_gpu_pci`, and the driver reports whether GUI
   frame composition should use CPU-side render worker threads.
-- `VirtioGpuPciDisplayDriver`: binds the emulated PCI display device and
-  presents the kernel framebuffer through the virtio-gpu-pci path used by QEMU
-  window tests.
+- `VirtioGpuPciDisplayDriver::present` checks state, binding and the
+  framebuffer checksum. It increments a frame counter. See
+  `src/driver/display.cpp` for this model and [display](display-input.md)
+  for scanout through a driver.
 - `KeyboardDriver`: decodes PS/2 set-1 scancodes into key events and ASCII
   characters in polling or interrupt mode.
 - `Ps2MouseDriver`: queues PS/2 mouse packets for pointer/button input.
 - The native PCI service enumerates hardware and provides exclusive
   function claims, BAR mappings, DMA and interrupts to modules.
 - `PciBusDriver`: records PCIe configuration-space style device identities and
-  exposes enumeration to the kernel. The initial model publishes an emulated
-  xHCI controller so bus/device probing is testable before real MMIO access is
-  added.
+  exposes enumeration to the kernel. Its emulated xHCI controller
+  exercises enumeration.
 - `UsbXhciControllerDriver`: owns the USB controller layer and exposes attached
   USB device descriptors.
 - `UsbHidKeyboardDriver`: translates USB HID keyboard reports into kernel key
@@ -44,6 +45,22 @@ Driver I/O mode is represented by `IoMode` with polling, interrupt, and DMA
 variants. The current x86 boot image uses polling for the early keyboard path;
 the mode field is already part of `KernelConfig` so interrupt-backed drivers can
 be enabled without changing the generic kernel entry.
+
+## Diagnostic disk storage
+
+The RAM and VirtIO models keep 512 and 8,192 sectors of 512 bytes. Each
+has an inline 4 KiB page for the SimpleFS header and directory. Other
+pages read as zero until written. The driver owns up to 63 or 1,023
+additional pages, respectively, from the boot memory manager's slab.
+Stop and restart preserve contents. Clear and destruction return the pages.
+
+The caller serializes transfers, as it does for the device counters.
+A write reserves all missing pages first. Failure returns the new pages,
+leaves existing data and successful transfer counters intact and reports
+the error. Under its provider gate, SimpleFS also calls
+`BlockDevice::prepare_write(first_block, bytes)` before overwriting any
+sector of a replacement extent. The default implementation needs no
+reservation. This does not make device I/O failures transactional.
 
 ## Native PCI attachment
 
@@ -215,8 +232,8 @@ It does not establish device DMA, interrupt delivery or OS driver behavior.
 
 ## Driver ABI
 
-`include/ok/driver/abi.hpp` defines the current native driver ABI used by
-roadmap tests and future loadable driver work. It includes:
+`include/ok/driver/abi.hpp` defines the driver interfaces used by the
+roadmap tests. It includes:
 
 - `OkDriverManifest`, `OkDevice`, `OkDeviceId`, bus type, device class, and
   resource descriptors;
@@ -229,10 +246,8 @@ roadmap tests and future loadable driver work. It includes:
   bounded kernel-thread records;
 - native operation interfaces for block, network, input, and display devices.
 
-Linux driver adaptation is owned by ObfuscationOS under `compat/linux`. The
-existing PCI shim and its tests live there as a behavior model, consuming the
-exported native Kernel SDK. The native fake PCI driver is a test fixture under
-`tests/kernel/roadmap`, not part of the public driver interface.
+ObfuscationOS owns Linux driver adaptation. The fake PCI driver in
+`tests/kernel/roadmap` is a fixture.
 
 This registry is an in-kernel, fixed-capacity model. Loadable drivers use
 the [native module loader](native-module-loader.md) and the PCI service above.
@@ -245,24 +260,15 @@ the shell is running as `kernel`.
 
 Block storage uses `BlockDevice`, which reports geometry and performs aligned
 sector reads/writes. `NullBlockDriver`, `RamBlockDriver`, and `VirtioBlockDriver`
-implement that interface today; ATA, NVMe, USB mass storage, and full
-virtio-blk virtqueue transport can share it later.
-
-The PCIe/USB driver plan keeps discovery separate from transport:
-
-- PCIe root/bus drivers own enumeration, BAR metadata, class/subclass/prog-if
-  matching, and interrupt routing policy.
-- Device drivers bind by stable IDs and class codes through `DriverManager`.
-- USB host controller drivers expose controller-independent device, endpoint,
-  keyboard, and mouse report objects.
-- The distribution supplies the xHCI transport and USB class drivers.
+implement that interface. ObfuscationOS supplies external disk and
+USB transports.
 
 ## Tagged block I/O
 
 `BlockDevice::block_queue()` defaults to null. Existing synchronous
 devices and the single-outstanding [submission companion](ext4-storage.md#driver-and-sdk-boundary)
-remain valid after recompilation. For concurrent I/O the ObfuscationOS
-virtio-blk device overrides this accessor to return a stable
+remain valid after recompilation. For concurrent I/O a driver
+overrides this accessor to return a stable
 `driver::BlockQueue*` for the same device. Implement the three methods
 from `ok/driver/block_queue.hpp` as follows.
 
@@ -286,6 +292,29 @@ from `ok/driver/block_queue.hpp` as follows.
    another scheduler turn. On timeout fence DMA before retiring affected
    tags. A reset must account for every outstanding chain and exclude late
    completions from the old ring.
+
+### Shared slots
+
+Two mounted volumes can share a queue or a request gate: namespaces of one
+NVMe controller, partitions of one disk, ports behind one AHCI gate or USB
+disks behind one xHCI controller. `submit` and the synchronous methods may
+answer `busy` or `would_block` in that case, also to a volume with no request
+of its own. The answer promises that the reason goes away without the caller.
+A removed, failed or stopped device must return another error, since the
+filesystems repeat a refused request until it is taken.
+
+A completed request keeps its slot until it is polled. A parked ext4
+checkpoint might have to wait for its owner to run, which on one CPU cannot
+happen while another volume waits. The waiter therefore polls the parked
+submissions of the other mounts (`ok/block/contention.hpp`). It only tries
+their gates, so two waiting volumes cannot block each other. A volume with no
+request in flight owns no slot and takes no lock that reclaim needs.
+
+Captured ext4 calls park while they wait. FAT, ISO 9660 and synchronous ext4
+steps poll under their provider gate and serve interrupts, as they do for
+their own requests. While anyone waits, a volume makes a short pause before
+its next batch, so that a barrier can find the queue empty. Without a waiter
+this costs one load per batch.
 
 Stop new clients, let the filesystem drain and flush, then retire remaining
 tags before releasing the ring or device. Keep the queue alive for the
@@ -328,9 +357,8 @@ fw_cfg/standalone `ramfb`, so `mips`, `mips64`, and `ppc` use the serial VC
 window fallback. The ramfb console uses spaced bitmap glyph rendering for legacy
 boot/debug output, then lets GUI presents take over the full visible framebuffer.
 
-The current driver model still validates virtio-gpu enumeration through the
-internal PCI model; BAR mapping, virtqueues, EDID, scanout resource management,
-and true disk DMA are the next implementation steps.
+The PCI model cannot establish virtqueue completion, scanout or disk DMA.
+Check those paths with the actual driver.
 
 On `aarch64`, `arm32`, `rv64`, and `rv32`, graphical keyboard and mouse input is
 delivered through QEMU virtio-mmio input devices. The platform code supports the

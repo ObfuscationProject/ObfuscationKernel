@@ -189,7 +189,22 @@ void initialization_and_owner_checks()
     auto next = pool.activate_entry(handle, {1, 2}, 0);
     check(next.ok() && next.value().valid() && !view.valid(), "same lease gets a fresh activation epoch");
     check(pool.deactivate_entry(handle, {1, 2}, 0).ok(), "deactivate second epoch");
-    check(pool.release(handle, {1, 2}).ok(), "release inactive owned stack");
+    unsigned detached{};
+    const auto retire = [&]
+    {
+        ++detached;
+        check(!pool.activate_entry(handle, {1, 2}, 0), "detached handle cannot reactivate");
+        check(!pool.activate_entry(handle, {}, 0), "empty identity cannot claim the retiring row");
+    };
+    auto wrong_top = top.value() - 1;
+    check(!pool.release_with(handle, {1, 2}, &wrong_top, retire) && !detached, "reject before retiring row");
+#ifdef OK_HOSTED_LOCK_MODEL
+    const auto scans = Pool::full_checks;
+#endif
+    check(pool.release_with(handle, {1, 2}, &top.value(), retire).ok() && detached == 1, "retire inactive owner once");
+#ifdef OK_HOSTED_LOCK_MODEL
+    check(Pool::full_checks == scans + 1, "one full guard check covers both row retirement and release");
+#endif
     status(pool.release(handle, {1, 2}), StatusCode::not_found, "double release rejected");
     auto reused = pool.reserve({3, 4});
     check(
@@ -399,6 +414,9 @@ void transition_coverage(bool suffix, bool migrate)
     check(pool.activate(backing).ok(), "transition arena");
     const auto lease = pool.reserve(owner).value();
 #ifdef OK_HOSTED_LOCK_MODEL
+    const auto blocks = Pool::guard_blocks;
+    check(KernelEntryStackPoolTestAccess::intact(pool, lease.slot), "both complete guards intact");
+    check(Pool::guard_blocks - blocks == 16, "16 pairs of contiguous periods replace 512 word pairs");
     const auto scans = Pool::full_checks;
 #endif
     const auto view = pool.activate_entry(lease, owner, 0).value();

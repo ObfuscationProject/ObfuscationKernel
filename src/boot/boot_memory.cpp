@@ -11,9 +11,7 @@ KernelBootMemory result;
 
 #ifdef OK_KERNEL_FREESTANDING
 constexpr auto boot_arch = arch::configured_architecture();
-// Serialized boot-CPU storage; large records stay out of the boot stack.
-FirmwareMemory firmware_workspace, firmware_memory;
-QualifiedBootMemory qualified_workspace, qualified_memory;
+QualifiedBootMemory qualified_memory;
 memory::PhysicalMemoryMap kernel_map;
 bool attempted{};
 extern "C" char _kernel_start[], _kernel_end[], _kernel_bootstrap_start[], _kernel_bootstrap_end[];
@@ -115,13 +113,13 @@ std::string_view exclusion_name(ExclusionReason reason)
     return "unknown";
 }
 
-void report(BootMemoryWrite write)
+void report(BootMemoryWrite write, FirmwareFormat format)
 {
     constexpr auto protocol = qemu_process_boot_protocol<boot_arch>();
     write("OK_BOOT_MEMORY version=1 protocol=");
     write(protocol_name(protocol));
     write(" source=");
-    write(format_name(firmware_memory.source.format));
+    write(format_name(format));
     write(result.status.ok() ? " status=pass" : " status=fail");
     write(" image_begin=");
     hex(write, result.image.address);
@@ -236,8 +234,12 @@ const KernelBootMemory& discover_kernel_memory([[maybe_unused]] BootMemoryWrite 
             result.status = Status::fault("ARM loader entry state rejected");
         }
     }
+    // Only the qualified copy escapes discovery. Reuse the 1 MiB boot
+    // stack for the two non-overlapping scratch lifetimes.
+    FirmwareMemory firmware_memory;
     if (result.status.ok())
     {
+        FirmwareMemory firmware_workspace;
         // The reader is the entry mapping authority; nothing has replaced it yet.
         QemuProcessMemoryReader<boot_arch> reader{raw_boot_handoff().arguments[2]};
         const auto discovery = discover_firmware_memory<boot_arch>(
@@ -257,6 +259,7 @@ const KernelBootMemory& discover_kernel_memory([[maybe_unused]] BootMemoryWrite 
     }
     if (result.status.ok())
     {
+        QualifiedBootMemory qualified_workspace;
         result.status = qualify_boot_memory(
             firmware_memory,
             {plan.reservations.begin(), plan.reservations.size()},
@@ -274,7 +277,7 @@ const KernelBootMemory& discover_kernel_memory([[maybe_unused]] BootMemoryWrite 
         result.qualified = &qualified_memory;
         result.map = &kernel_map;
     }
-    report(write);
+    report(write, firmware_memory.source.format);
 #else
     result.status = Status::unsupported("hosted builds do not discover boot memory");
 #endif

@@ -1,16 +1,9 @@
 # Module files: character devices, user copies, anonymous files, sysfs
 
-Stage K2 of the GPU plan (`docs/plans/GPU.md`, branch `docs/graphics-plan`)
-gives native modules what the Linux DRM drivers of ObfuscationOS need to
-serve user processes: character devices with per-open state (row 12), copies
-from and to the calling process (row 13), anonymous file descriptors (row
-14), sysfs nodes for libdrm's device discovery (row 16) and driver-backed
-user mappings (row 15). The kernel interprets
-none of the DRM uAPI: it routes the calls of both personalities to the module
-and supplies the file machinery the ioctls create.
-
-This document is the design the implementation follows (written before it).
-Status per row is in the table; "Not yet" lists what is left.
+`include/ok/core/module_files.hpp` declares the file operations and
+helpers. See `src/core/module_files.cpp` for their implementation.
+The kernel routes both personalities to the module. The driver interprets
+device-specific ioctls. Row numbers match [module services](module-services.md).
 
 | GPU plan row | Status | Exports (`ok/core/module_files.hpp`) |
 | --- | --- | --- |
@@ -212,10 +205,9 @@ handle and binds the retained description to dispatch.
   It is a leaf: no other lock is taken inside it, no module code runs under
   it, wakes are sent after it is dropped. A count is a plain integer under
   the lock, not an atomic, for i386. The lock is a `RankedSpinLock` on every
-  profile rather than a `FineLock`: a `FineLock`'s type follows
-  `OK_ARCH_SMP_START`, which kernel units see and the SDK's flags do not, and
+  profile rather than a `FineLock`, whose type follows `OK_ARCH_SMP_START`:
   the distribution's boot glue includes the table's header through the
-  device filesystem, so the table must have one layout in both.
+  device filesystem, and SDKs before 2026-12-29 did not carry the macro.
 - **Release** runs from the unlocked phase of `release_description` (no
   scheduler lock held), which may be a free close, a locked close or process
   teardown under the BKL. The same wait restrictions apply to `release`.
@@ -710,7 +702,7 @@ outside a call the platform reports nothing. It prints
 in blocking reads and in-place waits, with and without `SA_RESTART`, in both
 personalities, are the ObfuscationOS module files gate's.
 
-## Not yet
+## Limits
 
 - Row 15: device memory (a BAR aperture) as a fault answer; more than 4,096
   ordinary areas, or 8,192 cached driver-backed pages on the record-refill profiles;

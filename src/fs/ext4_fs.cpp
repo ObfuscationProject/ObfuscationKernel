@@ -1096,12 +1096,13 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
     {
         return Status::denied("block device is read-only");
     }
+    const block::PatientDevice disk(&device);
     report_ = {};
     // A journal replay rewrites home metadata; the second pass parses the
     // recovered volume from scratch and must not find more work.
     for (int pass = 0; pass < 2; ++pass)
     {
-        device_ = nullptr;
+        device_ = {};
         failed_ = dirty_ = writable_ = false;
         write_sequence_ = 0;
         profile_ = Ext4WriterProfile::none;
@@ -1122,7 +1123,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
         batch_started_ns_ = clock_ns_ = 0;
         cache_memory_ = nullptr;
         std::array<std::byte, 1024> super{};
-        if (auto status = io_status(device.read_blocks(2, super)); !status.ok())
+        if (auto status = io_status(disk.read_blocks(2, super)); !status.ok())
         {
             return status;
         }
@@ -1216,12 +1217,12 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
         }
         if (writable)
         {
-            if (auto status = io_status(device.flush()); !status.ok())
+            if (auto status = io_status(disk.flush()); !status.ok())
             {
                 return status;
             }
         }
-        device_ = &device;
+        device_ = disk;
         writable_ = writable;
         Block descriptors{};
         for (u32 group = 0; group < groups_; ++group)
@@ -1316,11 +1317,11 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
             if (flag_torn)
             {
                 // One sector goes back, so another cut leaves either version.
-                if (auto status = io_status(device.write_blocks(2, std::span{super}.first(512))); !status)
+                if (auto status = io_status(disk.write_blocks(2, std::span{super}.first(512))); !status)
                 {
                     return status;
                 }
-                if (auto status = io_status(device.flush()); !status)
+                if (auto status = io_status(disk.flush()); !status)
                 {
                     return status;
                 }
@@ -1422,6 +1423,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
     }
     if (durable())
     {
+        holder_.join([](void* mount) { static_cast<Ext4FileSystem*>(mount)->poll_for_peer(); }, this);
         // One mount per object: the provider identity names the session.
         static u64 sessions{};
         if (auto status = root_retention_.bind(&nodes_[0], this, ++sessions, 1); !status)

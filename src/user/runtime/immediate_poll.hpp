@@ -182,14 +182,14 @@ class ImmediatePoll
         return entry && entry->used && entry->open ? entry : nullptr;
     }
 
-    std::optional<u16> poll_events(ok_pollfd item, bool linux)
+    std::optional<u16> poll_events(ok_pollfd item, bool linux, const sched::FileDescriptor* file)
     {
         if (item.fd < 0)
         {
             return 0;
         }
         u16 result = OK_POLLNVAL;
-        if (const auto* file = slot(item.fd))
+        if (file)
         {
             const auto state = probe(file->description, *file->open, linux);
             if (!state)
@@ -212,13 +212,51 @@ class ImmediatePoll
         if (linux && count == 1 && resources.limits.descriptors() > 0)
         {
             std::array<u8, Poll::record_size> input;
-            if (!hw::copy_from_user(space, input.data(), address, input.size()))
+#if defined(OK_ARCH_TARGET_X86_64) && (defined(OK_KERNEL_FREESTANDING) || defined(OK_WORD_PAIR_MODEL))
+            std::optional<smp::KernelWindow> window;
+            std::byte* record{};
+            if (hw::same_word_page(address, address))
+            {
+                static_assert(Poll::record_size == sizeof(u64));
+                window.emplace(space.root);
+                record = hw::read_word_pair(space, address, address, input.data());
+                if (!record)
+                {
+                    return {};
+                }
+            }
+            else
+#endif
+                if (!hw::copy_from_user(space, input.data(), address, input.size()))
             {
                 return {};
             }
-            auto result = poll_events(Poll::decode(input), true);
-            if (!result || (!*result && !immediate)
-                || !hw::copy_to_user(space, address + offsetof(ok_pollfd, revents), &*result, sizeof(u16)))
+            const auto item = Poll::decode(input);
+            const auto* file = slot(item.fd);
+#if defined(OK_ARCH_TARGET_X86_64) && (defined(OK_KERNEL_FREESTANDING) || defined(OK_WORD_PAIR_MODEL))
+            // Only the borrowed eventfd samples readiness without taking a lock.
+            if (file && file->open->desktop.kind != sched::DesktopKind::eventfd)
+            {
+                window.reset();
+                record = nullptr;
+            }
+#endif
+            auto result = poll_events(item, true, file);
+            if (!result || (!*result && !immediate))
+            {
+                return {};
+            }
+#if defined(OK_ARCH_TARGET_X86_64) && (defined(OK_KERNEL_FREESTANDING) || defined(OK_WORD_PAIR_MODEL))
+            if (record)
+            {
+                __builtin_memcpy(record + offsetof(ok_pollfd, revents), &*result, sizeof(u16));
+#ifdef OK_SERVICE_POINT
+                OK_SERVICE_POINT(poll_pairs);
+#endif
+                return *result != 0;
+            }
+#endif
+            if (!hw::copy_to_user(space, address + offsetof(ok_pollfd, revents), &*result, sizeof(u16)))
             {
                 return {};
             }
@@ -259,7 +297,7 @@ class ImmediatePoll
                 {
                     __builtin_memcpy(&item, input.data() + i * stride, sizeof(item));
                 }
-                auto result = poll_events(item, linux);
+                auto result = poll_events(item, linux, slot(item.fd));
                 if (!result)
                 {
                     return {};
@@ -273,6 +311,13 @@ class ImmediatePoll
         {
             return {};
         }
+#if defined(OK_ARCH_TARGET_X86_64) && (defined(OK_KERNEL_FREESTANDING) || defined(OK_POLL_OUTPUT_MODEL))
+        static_assert(stride == 8 && sizeof(ok_pollfd) == stride && offsetof(ok_pollfd, revents) == 6);
+        if (count > 1 && count * stride <= hw::page_size - address % hw::page_size)
+        {
+            return hw::write_poll_results(space, address, {results.data(), count}) ? ResultCount{ready} : ResultCount{};
+        }
+#endif
         for (usize i = 0; i < count; ++i)
         {
             if (!hw::copy_to_user(space, address + i * stride + offsetof(ok_pollfd, revents), &results[i], sizeof(u16)))
@@ -414,6 +459,17 @@ class ImmediatePoll
         if (!listed)
         {
             return {};
+        }
+        // The unshared set had a single level-triggered counter at the
+        // locked sample. Rotating it then would leave the same ready list.
+        if (listed.value() == 1 && fast.counters[0] && !cursor.more && !fast.timers
+            && !(snapshot[0].events & (Desktop::epolloneshot | Desktop::epollet)))
+        {
+#ifdef OK_SERVICE_POINT
+            OK_SERVICE_POINT(descriptions);
+#endif
+            const auto record = epoll_record(fast.counters[0], snapshot[0].data, Desktop::data_offset, swap);
+            return hw::copy_to_user(space, output, record.data(), stride) ? ResultCount{1} : ResultCount{};
         }
         std::array<u32, 8> events{};
         usize count{};

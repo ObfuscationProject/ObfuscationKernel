@@ -230,10 +230,8 @@ public:
     [[nodiscard]] Statistics statistics() const;
 
 private:
-    // A RankedSpinLock on every profile, not a FineLock: FineLock's type
-    // follows OK_ARCH_SMP_START, which the kernel defines and the SDK does
-    // not, and the distribution's boot glue includes this header (through
-    // the device filesystem), so the table's layout must not depend on it.
+    // A RankedSpinLock on every profile, so the table's layout does not
+    // follow OK_ARCH_SMP_START.
     using Lock = smp::RankedSpinLock<smp::LockRank::module_files>;
     using Guard = Lock::Guard;
 

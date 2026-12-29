@@ -76,7 +76,7 @@ Status FatVolume::mount(std::span<const std::byte> image)
         return Status::invalid_argument("FAT volume exceeds image");
     }
     image_ = image;
-    device_ = nullptr;
+    device_ = {};
     mounted_ = true;
     return Status::success();
 }
@@ -97,7 +97,8 @@ Status FatVolume::mount(driver::BlockDevice& device)
         return Status::invalid_argument("short FAT block device");
     }
     std::array<std::byte, 4096> boot{};
-    if (auto status = device.read_blocks(0, std::span{boot}.first(geometry.block_size)); !status.ok())
+    if (auto status = block::PatientDevice(&device).read_blocks(0, std::span{boot}.first(geometry.block_size));
+        !status.ok())
     {
         return status;
     }
@@ -266,7 +267,7 @@ Status FatVolume::read_sector(u64 sector, std::span<std::byte> out) const
     {
         return Status::invalid_argument("FAT sector outside volume");
     }
-    if (device_ != nullptr)
+    if (device_)
     {
         return device_->read_blocks(sector * blocks_per_sector_, out);
     }

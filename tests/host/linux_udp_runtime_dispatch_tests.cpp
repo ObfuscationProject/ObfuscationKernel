@@ -582,8 +582,9 @@ void autobind_order_runtime(Kernel& kernel, Group owner)
     fresh_send_error(kernel, owner, {0, payload_address, 65536, 0, input_address, 16}, E::e_msgsize, true, 1);
     address(0, network_fixture.peer_ip);
     fresh_send_error(kernel, owner, {0, payload_address, 3, 0, input_address, 16}, E::e_inval, true, 1);
+    // Multicast needs no route: the one link carries it, so only the size is wrong.
     address(52001, {224, 0, 0, 1});
-    fresh_send_error(kernel, owner, {0, payload_address, 1473, 0, input_address, 16}, E::e_netunreach, true, 1);
+    fresh_send_error(kernel, owner, {0, payload_address, 1473, 0, input_address, 16}, E::e_msgsize, true, 1);
     address(52001, network_fixture.peer_ip);
     fresh_send_error(kernel, owner, {0, payload_address, 1473, 0, input_address, 16}, E::e_msgsize, true, 1);
     mock::forbidden = payload_address;

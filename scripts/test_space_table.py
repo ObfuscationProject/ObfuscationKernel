@@ -5,6 +5,7 @@ Bookkeeping over a counting table-page mock; no native execution.
 """
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -17,6 +18,13 @@ def main():
     parser.add_argument("--sanitize", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    # The model covers publish_leaf; every new leaf of an SMP backend goes through it.
+    for profile in ("x86_64", "aarch64", "rv64"):
+        text = " ".join((root / f"src/arch/{profile}/execution.cpp").read_text().split())
+        if direct := re.findall(r"\bstore\(\s*(?:leaf_entry|device_leaf)\(", text):
+            raise SystemExit(f"{profile}: {len(direct)} new leaves bypass publish_leaf")
+        if text.count("publish_leaf(") != 3:
+            raise SystemExit(f"{profile}: publication sites changed; review their ordering")
     with tempfile.TemporaryDirectory(prefix="ok-space-table-") as directory:
         output = Path(directory) / "space-table"
         flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []

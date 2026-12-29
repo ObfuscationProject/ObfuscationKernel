@@ -94,7 +94,7 @@ public:
 
     static constexpr usize page_size = 4096;
 #ifdef OK_HOSTED_LOCK_MODEL
-    static inline thread_local usize full_checks{}, guard_words{};
+    static inline thread_local usize full_checks{}, guard_words{}, guard_blocks{};
 #endif
     static constexpr usize usable_bytes = 65536;
     static constexpr usize canary_bytes = page_size;
@@ -464,6 +464,19 @@ public:
 
     Status release(KernelEntryStackHandle handle, KernelEntryStackOwner owner, const uptr* expected_top = nullptr)
     {
+        return release_with(handle, owner, expected_top, [] {});
+    }
+
+    // Once detached the lease cannot reactivate. Its retiring owner can
+    // finish using the row outside the pool lock, before the full scrub.
+    template <class Retire>
+    Status release_with(
+        KernelEntryStackHandle handle,
+        KernelEntryStackOwner owner,
+        const uptr* expected_top,
+        Retire retire
+    )
+    {
         {
             const Guard guard(lock_);
             if (auto status = validate_inactive_locked(handle, owner); !status)
@@ -487,10 +500,12 @@ public:
             {
                 indexes_.set_active(handle.slot, false);
             }
-            if (prepare_)
-            {
-                rows_.set(handle.slot, 0);
-            }
+        }
+        retire();
+        if (prepare_)
+        {
+            const Guard guard(lock_);
+            rows_.set(handle.slot, 0);
         }
         const auto base = records_[handle.slot].lower - canary_bytes;
         scrub(base, provider_ ? run_pages() * page_size : slot_stride);
@@ -702,7 +717,7 @@ private:
         {
             return Status::not_found("entry stack handle is stale");
         }
-        if (owner.pid != record.pid || owner.tid != record.tid)
+        if (!owner.pid || !owner.tid || owner.pid != record.pid || owner.tid != record.tid)
         {
             return Status::denied("entry stack handle belongs to another thread");
         }
@@ -751,18 +766,20 @@ private:
         static_assert(canary_bytes % period == 0);
         const auto* low = reinterpret_cast<const std::byte*>(record.lower - canary_bytes);
         const auto* high = reinterpret_cast<const std::byte*>(record.top);
-        for (usize lane = 0; lane < period; lane += sizeof(u64))
+        std::array<u64, period / sizeof(u64)> expected;
+        for (usize lane = 0; lane < expected.size(); ++lane)
         {
-            const auto word = canary(slot, record.generation, lane);
-            for (usize i = lane; i < canary_bytes; i += period)
+            expected[lane] = canary(slot, record.generation, lane * sizeof(u64));
+        }
+        for (usize i = 0; i < canary_bytes; i += period)
+        {
+#ifdef OK_HOSTED_LOCK_MODEL
+            ++guard_blocks;
+#endif
+            if (!bulk::equal_words<period>(low + i, expected.data())
+                || !bulk::equal_words<period>(high + i, expected.data()))
             {
-                u64 prefix, suffix;
-                __builtin_memcpy(&prefix, low + i, sizeof(prefix));
-                __builtin_memcpy(&suffix, high + i, sizeof(suffix));
-                if (prefix != word || suffix != word)
-                {
-                    return Status::fault("entry stack canary corruption detected");
-                }
+                return Status::fault("entry stack canary corruption detected");
             }
         }
         return {};

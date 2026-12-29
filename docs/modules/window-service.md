@@ -1,15 +1,11 @@
 # Window service
 
-`/dev/windows` gives user programs desktops, windows and window buffers. It is
-the kernel's part of the native desktop, as `win32k.sys` is on Windows; the
-design and its later steps are in ObfuscationOS,
-`docs/plans/NATIVE_WINDOWS.md`. It is not the rescue GUI of `src/gui`.
+`/dev/windows` provides desktops, windows, buffers, input and clipboard
+operations. The current window UAPI is version 3. ObfuscationOS owns
+the session and compositor program. The kernel [rescue GUI](gui.md)
+uses a separate compositor.
 
-Here are desktops, windows, buffers and their events (step 1), input, focus,
-move and resize, the clipboard and the lock (step 2), and what the compositor
-composes from (step 3), plus desktop and session requests (steps 4 and 5). The compositor itself is a program of ObfuscationOS.
-
-| File | |
+| File | Responsibility |
 | --- | --- |
 | `ok/uapi/window.h` | The records, requests, limits and errors |
 | `ok/window/service.hpp`, `src/window/service.cpp` | State, indexes and owner accounting without allocation or user copies |
@@ -650,13 +646,8 @@ The opening PID may identify a bridge shared by several clients.
 Use the full window number for operations and never infer a bridged
 application process from that PID alone.
 
-For `lib/gui/shell.h`, translate SCENE_FOCUSED to GUI_TOPLEVEL_ACTIVATED
-and STATE_MINIMIZED to GUI_TOPLEVEL_MINIMIZED. Pass `application` as the
-app ID. The desktop matches it to the icon in the local launcher entries.
-Diff complete passes by window number for removals. The list covers one
-desktop including minimized tasks, excluding the shell's layers. Use its
-count for logout confirmation. Send the logout request to the session
-manager. Only that manager can END_DESKTOP, which wakes the clients with
+A shell can compare complete passes by window number to find removals.
+Send logout requests to the session manager. Only that manager can END_DESKTOP, which wakes the clients with
 DESKTOP_ENDED and hangup. The shell can ask individual tasks to close.
 Use the output's work rectangle for the area left by the panel. Translate
 the toolkit's anchor bits by edge name, since their numeric values differ.
@@ -807,14 +798,8 @@ picture pinned, redirects faults to the zero page and withholds the wake.
 
 ## Limits and memory
 
-The native GUI in ObfuscationOS (`lib/gui/native/window.c` and `window.h`)
-opens one file per toplevel and has two pictures. A compositor view adds a
-third mapping when both program pictures are mapped. The former system table
-of 256 mappings held at most 85 such windows, or 64 with three program
-buffers and a view, before other mappings and fork copies. The desktop also
-admitted only 64 program connections. A failure around 50 alone does not
-identify which resource ran out. Check the failed operation and errno.
-A program opening one descriptor per window can still hit its file limit.
+Each client picture mapping and each compositor view costs a separate
+mapping slot. A program opening one descriptor per window can still hit its file limit.
 Starting a new process per window can still fill the process table.
 
 `OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 212 programs
@@ -1084,8 +1069,7 @@ outside the terminal and window locks.
   take no terminal lock. The PTY owner and scheduler wait models cover
   input capacity, command characters, stopped groups, group membership and
   endpoint lifetime.
-- Guest checks belong to the paired ObfuscationOS `tests/native/window_steps.h`
-  in the module-files gate. Exercise both personalities and the window
+- Run guest checks with the paired OS. Exercise both personalities and the window
   compositor on all ten profiles. Check the locked scene, engine fallback,
   output changes, client frames and focus with real input. Switch ICANON
   and ECHO without producing output, delay engine decisions and PTY writes, change

@@ -290,6 +290,7 @@ void passive_and_simultaneous()
     none(b, 30);
     Connection<> zero;
     check(bool(zero.active_open(left, right, 100, 0)), "simultaneous zero-window setup");
+    zero.configure_output(false, false, 0, {1, 1, 2, true});
     take(zero, 0);
     auto peer_syn = peer_packet({0, 0, 200, 0, tcp_syn, 32});
     input(zero, peer_syn, 900);
@@ -302,6 +303,7 @@ void passive_and_simultaneous()
         "simultaneous completion refreshes peer flow-control window"
     );
     take(zero, 901);
+    check(zero.next_deadline() == 1901, "crossed SYN ACK starts the idle interval");
     check(bool(zero.write(unexpected_payload)), "zero peer window still admits bounded stream queue");
     none(zero, 902);
     auto reopened = peer_packet({0, 0, 201, 101, tcp_ack, 1});
@@ -536,6 +538,10 @@ void adversarial_and_rto()
     auto ack = peer_packet({0, 0, 2001, 1002, tcp_ack, 60000});
     input(c, ack, 3001);
     check(c.snapshot().rto_ms == 3625, "subsequent RTT variance uses old SRTT");
+    // An old reset sequence remains outside even if its data overlaps.
+    const std::array<std::byte, 2> overlap{};
+    input(c, peer_packet({0, 0, 2000, 0, tcp_rst, 0}, overlap), 3002);
+    none(c, 3002);
     auto rst = peer_packet({0, 0, 2002, 0, tcp_rst, 0});
     input(c, rst, 3002);
     check(c.snapshot().state == State::established, "in-window nonexact reset requires challenge");

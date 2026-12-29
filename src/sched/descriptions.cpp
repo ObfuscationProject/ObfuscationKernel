@@ -211,22 +211,46 @@ using OfdGuard = OfdTableLock::Guard;
 using PipeGuard = PipeLock::Guard;
 using FilesGuard = FilesLock::Lock::Guard;
 
+inline constexpr usize retire_batch = 32;
+} // namespace
+
 // Decide at removal, before a concurrent install can restore a name.
 // The removed description pins the file through the unlocked callback.
-struct LastModuleDescriptor
+struct SchedulerState::ClosedDescriptor
 {
+    i32 fd{};
+    u16 id{};
+    u64 record_wake{};
     ModuleFileHandle file{};
 
     // `at` is the descriptor's old place: closing a run of them finds the next
     // name of the same file right behind it.
-    void removed(const SchedulerState& scheduler, const ProcessResources& resources, i32 at, u16 description)
+    void removed(
+        SchedulerState& scheduler,
+        const ProcessResources& resources,
+        i32 at,
+        u16 description,
+        OwedWakeBatch& owed
+    )
     {
-        if (!audio::lifecycle.last_close)
+        fd = at;
+        id = description;
+        const auto* open = scheduler.open_description(id);
+        // A sibling can acquire a new process lock through another descriptor
+        // as soon as files drops. Never clear that lock during retirement.
         {
-            return;
+            const OfdGuard table(scheduler.ofd_table_);
+            if (open && !scheduler.record_locks_.empty())
+            {
+                const auto key = lock_file_key(id, *open);
+                if (scheduler.record_locks_.close(resources, key))
+                {
+                    record_wake = record_wait_key(key);
+                    owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wake);
+                }
+            }
         }
-        const auto* open = scheduler.open_description(description);
-        if (!open || !open->module_file)
+        if (!audio::lifecycle.last_close || !open || !open->module_file)
         {
             return;
         }
@@ -248,41 +272,23 @@ struct LastModuleDescriptor
         }
     }
 
-    void retire(const ProcessResources& resources) const
+    void wake(SchedulerState& scheduler) const
+    {
+        if (record_wake)
+        {
+            scheduler.wake_waiters(ThreadWaitReason::device_read, record_wake);
+        }
+    }
+
+    Status retire(SchedulerState& scheduler, ProcessResources& resources) const
     {
         if (file)
         {
             audio::lifecycle.last_close(&resources.native_space, file);
         }
+        return scheduler.retire_closed_slot(resources, fd, id);
     }
 };
-
-// The descriptions one files-lock hold took out of their slots, released
-// after the lock is dropped (spec 3.6). A pass over more slots than fit stops
-// at its cursor, releases the batch and continues there (the Linux
-// close_range shape); exec's close-on-exec pass and close_range use it.
-template <usize Capacity>
-struct RetireList
-{
-    std::array<u16, Capacity> descriptions{};
-    std::array<i32, Capacity> fds{};
-    std::array<LastModuleDescriptor, Capacity> closed{};
-    usize count{};
-
-    [[nodiscard]] bool full() const
-    {
-        return count == Capacity;
-    }
-
-    void push(i32 fd, u16 description)
-    {
-        fds[count] = fd;
-        descriptions[count++] = description;
-    }
-};
-
-inline constexpr usize retire_batch = 32;
-} // namespace
 
 Status PinnedDescription::reset()
 {
@@ -403,7 +409,8 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
     }
     FileDescriptor previous{};
     bool installed{};
-    LastModuleDescriptor closed{};
+    OwedWakeBatch owed{owed_wakes_};
+    ClosedDescriptor closed{};
     {
         const FilesGuard files(resources.files_lock.lock());
         if (!slot->reservation
@@ -423,7 +430,7 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
             );
             if (previous.used)
             {
-                closed.removed(*this, resources, fd, previous.description);
+                closed.removed(*this, resources, fd, previous.description, owed);
             }
         }
     }
@@ -434,8 +441,8 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
     }
     if (previous.used)
     {
-        closed.retire(resources);
-        static_cast<void>(retire_closed_slot(resources, fd, previous.description));
+        closed.wake(*this);
+        static_cast<void>(closed.retire(*this, resources));
     }
     return Status::success();
 }
@@ -572,8 +579,25 @@ Status SchedulerState::release_description(u16 id)
                 }
             }
             count_pipe_endpoints(*open, -1);
+            // Stdio slots are permanent, but their locks still end at zero
+            // references, before a new process can attach to the same slot.
+            const auto key = lock_file_key(id, *open);
+            if (record_locks_.close(*open, key))
+            {
+                record_wake = record_wait_key(key);
+                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wake);
+            }
+            if (auto& watches = descriptions_.watches(id); watches || desktop_objects_.flock_count())
+            {
+                OK_PATH_COUNT(desktop_purges);
+                unlocked = desktop_objects_.purge_description(id, watches, unlocked_keys);
+            }
+            for (usize index = 0; index < unlocked; ++index)
+            {
+                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), flock_wait_key(unlocked_keys[index]));
+            }
         }
-        if (open->references == 0 && id >= 3)
+        if (!open->references && id >= 3)
         {
             // Consume the exact external edge before a fallible provider callback.
             // A callback cannot resurrect this old OFD or erase a newly reused slot.
@@ -585,24 +609,7 @@ Status SchedulerState::release_description(u16 id)
             retired = *open;
             retired.alias = nullptr;
             last = true;
-            // Linux drops a released file from every epoll set and releases
-            // its flock locks; its own epoll instance or eventfd goes too.
-            if (auto& watches = descriptions_.watches(id); watches || desktop_objects_.flock_count())
-            {
-                OK_PATH_COUNT(desktop_purges);
-                unlocked = desktop_objects_.purge_description(id, watches, unlocked_keys);
-            }
-            const auto key = lock_file_key(id, *open);
-            if (record_locks_.close(*open, key))
-            {
-                record_wake = record_wait_key(key);
-                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wake);
-            }
             descriptions_.retire(id);
-            for (usize index = 0; index < unlocked; ++index)
-            {
-                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), flock_wait_key(unlocked_keys[index]));
-            }
             desktop_objects_.release(retired.desktop);
         }
     }
@@ -783,9 +790,10 @@ Status SchedulerState::record_lock(
     const auto channel = record_wait_key(request.key);
     constexpr auto reason = ThreadWaitReason::device_read;
     {
-        // Close and dup2 must not detach the name between validation and grant.
+        // Only classic setters require the descriptor at grant. Queries and
+        // OFD locks stay with the syscall pin even across close or dup2.
         std::optional<FilesGuard> guard;
-        if (files)
+        if (files && !query && request.pid != RecordLock::ofd_pid)
         {
             guard.emplace(files->files_lock.lock());
             const auto* slot = files->files.entry(fd);
@@ -848,12 +856,51 @@ Status SchedulerState::record_lock(
     return {};
 }
 
+// The registration transferred its counted socket reference and packet.
+// Neither the OFD table nor the queue lock may nest the network gate.
+void mqueue::deliver(SchedulerState& scheduler, Cookie cookie, bool fired)
+{
+    if (!cookie.packet)
+    {
+        return;
+    }
+    const auto id = cookie.description;
+    const PinnedDescription pin(scheduler, id, scheduler.open_description(id), true);
+    const net::ServiceScope gate(net::ServiceScope::Access::update);
+    auto& socket = pin->route;
+    auto* packet = cookie.packet;
+    socket.pool = scheduler.file_pages();
+    if (socket.packets >= socket.max_packets || socket.queued + Cookie::size > socket.rcvbuf)
+    {
+        release_file_page(socket.pool, packet);
+        socket.overflow = true;
+    }
+    else
+    {
+        packet->bytes[Cookie::size - 1] = fired ? 1 : 2;
+        packet->length = Cookie::size;
+        if (socket.tail)
+        {
+            socket.tail->next = packet;
+        }
+        else
+        {
+            socket.head = packet;
+        }
+        socket.tail = packet;
+        ++socket.packets;
+        socket.queued += Cookie::size;
+    }
+    socket.publish();
+    scheduler.wake_waiters(ThreadWaitReason::device_read, route_wait_key(id));
+}
+
 Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u16 description)
 {
     OwedWakeBatch owed{owed_wakes_};
     JobId job{};
+    mqueue::Cookie cancelled{};
     bool stream{};
-    u64 released{};
     u64 module{};
     {
         const OfdGuard table(ofd_table_);
@@ -864,7 +911,7 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
                 const mqueue::Lock::Guard hold(mqueue::lock);
                 if (auto* q = mqueue::find(open->desktop); q && q->registration.owner == &resources)
                 {
-                    q->registration = {};
+                    cancelled = std::exchange(q->registration, {}).cookie;
                 }
             }
             job = open->process_job;
@@ -878,17 +925,9 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
                 module = fs::module_file_wait_key(open->module_file);
                 owed.owe(static_cast<u8>(ThreadWaitReason::device_read), module);
             }
-            if (!record_locks_.empty())
-            {
-                const auto key = lock_file_key(description, *open);
-                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wait_key(key));
-                if (record_locks_.close(resources, key))
-                {
-                    released = record_wait_key(key);
-                }
-            }
         }
     }
+    mqueue::deliver(*this, cancelled, false);
     if (module)
     {
         // The slot went away even if a duplicate keeps the file alive.
@@ -901,10 +940,6 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
         {
             close_job_control(job);
         }
-    }
-    if (released)
-    {
-        wake_waiters(ThreadWaitReason::device_read, released);
     }
     if (native_tcp_service_ && stream)
     {
@@ -923,7 +958,8 @@ std::optional<Status> SchedulerState::try_close_descriptor(
 {
     fs::Node* node{};
     std::optional<fs::notify::Batch> notices;
-    LastModuleDescriptor closed{};
+    OwedWakeBatch owed{owed_wakes_};
+    ClosedDescriptor closed{};
     u16 id{};
     {
         const FilesGuard files(resources.files_lock.lock());
@@ -960,7 +996,7 @@ std::optional<Status> SchedulerState::try_close_descriptor(
                 return {};
             }
             resources.files.assign(fd, *slot, {});
-            closed.removed(*this, resources, fd, id);
+            closed.removed(*this, resources, fd, id, owed);
         }
     }
     if (node)
@@ -968,8 +1004,8 @@ std::optional<Status> SchedulerState::try_close_descriptor(
         notices.reset();
         return node->release();
     }
-    closed.retire(resources);
-    return retire_closed_slot(resources, fd, id);
+    closed.wake(*this);
+    return closed.retire(*this, resources);
 }
 
 Status SchedulerState::close_descriptor(ProcessResources& resources, i32 fd)
@@ -990,10 +1026,12 @@ Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first,
     Status result{};
     for (i32 cursor = first; cursor <= last;)
     {
-        RetireList<retire_batch> batch{};
+        OwedWakeBatch owed{owed_wakes_};
+        std::array<ClosedDescriptor, retire_batch> batch{};
+        usize count{};
         {
             const FilesGuard files(resources.files_lock.lock());
-            while (cursor <= last && !batch.full())
+            while (cursor <= last && count < batch.size())
             {
                 const auto fd = resources.files.next_open(cursor, exec);
                 if (fd < 0 || fd > last)
@@ -1003,15 +1041,19 @@ Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first,
                 }
                 const auto description = resources.files.entry(fd)->description;
                 resources.files.assign(fd, {});
-                batch.closed[batch.count].removed(*this, resources, fd, description);
-                batch.push(fd, description);
+                batch[count++].removed(*this, resources, fd, description, owed);
                 cursor = fd + 1;
             }
         }
-        for (usize index = 0; index < batch.count; ++index)
+        // No wait may depend on completion of an earlier provider callback.
+        const auto removed = std::span{batch}.first(count);
+        for (const auto& closed : removed)
         {
-            batch.closed[index].retire(resources);
-            const auto released = retire_closed_slot(resources, batch.fds[index], batch.descriptions[index]);
+            closed.wake(*this);
+        }
+        for (const auto& closed : removed)
+        {
+            const auto released = closed.retire(*this, resources);
             if (result && !released)
             {
                 result = released;
@@ -2106,6 +2148,17 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
 
 Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool nonblocking, bool reserve)
 {
+    return read_pipe_data(pipe, out, nonblocking, reserve, true);
+}
+
+Result<usize> SchedulerState::read_pipe_data(
+    u16 pipe,
+    std::span<std::byte> out,
+    bool nonblocking,
+    bool reserve,
+    bool rights
+)
+{
     if (pipe >= pipes_.size())
     {
         return Status::invalid_argument("invalid pipe");
@@ -2149,6 +2202,11 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         }
         u16 record = invalid_description;
         count = unix_read_count(pipe, out.size(), record);
+        // Releasing a queued right can invoke a provider. Leave it for dispatch.
+        if (!rights && record != invalid_description)
+        {
+            return Status::would_block("stream read needs rights retirement");
+        }
         buffer.transfer(0, out.first(count));
         if (reserve)
         {

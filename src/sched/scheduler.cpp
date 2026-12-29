@@ -557,6 +557,7 @@ Status SchedulerState::set_priority(ProcessId pid, u8 priority)
     {
         thread.priority = priority;
     }
+    post_group_work(*process);
     return Status::success();
 }
 
@@ -577,7 +578,7 @@ Status SchedulerState::set_cpu_affinity(ProcessId pid, u16 cpu_affinity_mask)
     TaskHold hold{slot};
     process->set_cpu_affinity_mask(effective_mask);
     slot.affinity.store(effective_mask, std::memory_order_release);
-    smp::return_work[0].post();
+    post_group_work(*process);
     return Status::success();
 }
 
@@ -911,7 +912,8 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
         {
             cpu = spare_cpu(cpu, allowed);
         }
-        if (run_queues_.get(cpu).push(thread.queue_node, handle, thread.fair_lag_ns, refill, handoff))
+        if (run_queues_.get(cpu)
+                .push(thread.queue_node, handle, thread.fair_lag_ns, refill, handoff, accounting_clock_))
         {
             set_queued_locked(slot, thread, cpu);
             if (cpu != 0 && (allowed & 1) && thread.on_cpu == no_cpu)
@@ -948,7 +950,7 @@ void SchedulerState::notify_cpu(smp::CpuId cpu)
         // idle flag is read; the idle side fences between its store and its
         // queue loads.
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        // Any queued competitor ends a user turn. Never inspect a remote
+        // A new placement interrupts a user turn. Never inspect a remote
         // CPU slot: only the owner may dereference its running thread.
         if (cpu == self
             || (!advertised && !idle_[cpu].load(std::memory_order_relaxed)
@@ -1574,18 +1576,24 @@ SchedulerState::TaskCounts SchedulerState::task_counts()
     return result;
 }
 
-// Housekeeping has one owner. Five-second samples, exponential decay over
-// one, five and fifteen minutes in millionths.
-void SchedulerState::sample_load(u64 now)
+// A remote reader can be the first observer after a long quiet interval.
+// Sample outside the table lock, then commit each five-second period once.
+void SchedulerState::sample_load(u64 now, std::optional<u32> runnable)
 {
     constexpr u64 interval = 5'000'000'000, scale = 1'000'000;
-    if (now < load_at_ || now - load_at_ < interval)
+    const auto period = static_cast<u32>(now / interval);
+    if (period <= load_period_.load(std::memory_order_acquire))
     {
         return;
     }
-    const auto active = task_counts().runnable * scale;
-    const auto periods = (now - load_at_) / interval;
-    load_at_ += periods * interval;
+    const auto active = (runnable ? *runnable : task_counts().runnable) * scale;
+    const TableHold table{task_table_};
+    const auto previous = load_period_.load(std::memory_order_relaxed);
+    if (period <= previous)
+    {
+        return;
+    }
+    const auto periods = period - previous;
     constexpr std::array<u64, 3> decay{920044, 983471, 994460};
     for (usize i = 0; i < decay.size(); ++i)
     {
@@ -1603,6 +1611,7 @@ void SchedulerState::sample_load(u64 now)
         value = (value * factor + active * (scale - factor)) / scale;
         load_average_[i].store(static_cast<u32>((value + 5000) / 10000), std::memory_order_relaxed);
     }
+    load_period_.store(period, std::memory_order_release);
 }
 
 CpuUsage SchedulerState::thread_usage(const ProcessControlBlock& process, const ThreadControlBlock& thread)
@@ -2043,8 +2052,9 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
                 thread->state = ProcessState::runnable;
             }
             thread->cpu_ns += ran;
+            const auto shared = run_queues_.get(cpu).contended_runtime(now, ran, times.busy_ns);
             thread->fair_lag_ns =
-                lag_after_run(thread->fair_lag_ns, charged_runtime(ran, thread->nice, thread->sharing));
+                lag_after_run(thread->fair_lag_ns, charged_runtime(shared, thread->nice, thread->sharing));
             placed = enqueue_locked(slot, *thread);
             // Off the queue it sleeps: its lag shrinks until it is queued again.
             if (placed == no_cpu)

@@ -5,6 +5,7 @@
 #include "ok/core/fixed.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/block_queue.hpp"
+#include "ok/memory/diagnostic_buffers.hpp"
 #include "ok/sched/scheduler.hpp"
 
 #include <array>
@@ -222,6 +223,13 @@ public:
     {
         return nullptr;
     }
+
+    // Sparse devices can fund a series of sector writes before the first
+    // overwrite. This makes no guarantee about later device I/O errors.
+    virtual Status prepare_write(u64, usize)
+    {
+        return {};
+    }
 };
 
 class NullBlockDriver final
@@ -259,6 +267,31 @@ private:
     BlockIoStats stats_{};
 };
 
+// The inline page covers SimpleFS formatting, even without free frames.
+// As with the device statistics, the caller serializes transfers and clear.
+template <usize Bytes>
+class DiagnosticDisk final : private memory::DiagnosticBuffers<4096, Bytes / 4096 - 1>
+{
+    static constexpr usize page_size = 4096;
+    static constexpr usize pages = Bytes / page_size;
+    static_assert(Bytes % page_size == 0 && pages > 1);
+
+public:
+    using memory::DiagnosticBuffers<page_size, pages - 1>::bind_storage;
+    ~DiagnosticDisk();
+
+private:
+    friend class RamBlockDriver;
+    friend class VirtioBlockDriver;
+    Status prepare(usize offset, usize bytes);
+    void read(usize offset, std::span<std::byte> out) const;
+    Status write(usize offset, std::span<const std::byte> in);
+    Status clear();
+
+    std::array<std::byte, page_size> first_{};
+    std::array<std::byte*, pages> data_{first_.data()};
+};
+
 class RamBlockDriver final
     : public Driver
     , public BlockDevice
@@ -286,13 +319,20 @@ public:
         return stats_;
     }
 
+    Status prepare_write(u64 first_block, usize bytes) override;
+
+    Status bind_storage(memory::SlabAllocator& slab)
+    {
+        return storage_.bind_storage(slab);
+    }
+
     Status clear();
 
 private:
     [[nodiscard]] Status check_transfer(u64 first_block, usize byte_count) const;
 
     bool started_{false};
-    std::array<std::byte, ram_block_storage_size> storage_{};
+    DiagnosticDisk<ram_block_storage_size> storage_{};
     BlockIoStats stats_{};
 };
 
@@ -342,6 +382,13 @@ public:
         return stats_;
     }
 
+    Status prepare_write(u64 first_block, usize bytes) override;
+
+    Status bind_storage(memory::SlabAllocator& slab)
+    {
+        return storage_.bind_storage(slab);
+    }
+
     Status clear();
 
     [[nodiscard]] bool bound() const
@@ -355,7 +402,7 @@ private:
     bool started_{false};
     bool bound_{false};
     PciDevice device_{};
-    std::array<std::byte, virtio_block_storage_size> storage_{};
+    DiagnosticDisk<virtio_block_storage_size> storage_{};
     BlockIoStats stats_{};
 };
 

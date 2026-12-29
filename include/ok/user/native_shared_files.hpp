@@ -487,6 +487,47 @@ public:
         return {};
     }
 
+    // A segment owns the promises, independently of its attachment count.
+    // The caller holds the unpublished file's only description.
+    Status initialize_segment(SharedFileHandle handle, usize pages)
+    {
+        const Guard guard(lock_);
+        auto* file = live(handle);
+        if (!file || file->named || file->size || !pages || pages > ~usize{} / page_size)
+        {
+            return Status::invalid_argument("invalid shared segment");
+        }
+        if (auto status = pool_->reserve_user(pages); !status)
+        {
+            return status;
+        }
+        for (usize i = 0; i < pages; ++i)
+        {
+            Status status{};
+            if (i % leaf_pages == 0)
+            {
+                status = file->frames.extend(*pool_);
+            }
+#if defined(OK_ENABLE_TEST_POINTS)
+            if (i == refuse_allocation_after_)
+            {
+                status = Status::no_memory("injected segment reservation refusal");
+            }
+#endif
+            if (!status)
+            {
+                const auto cancelled = pool_->cancel_user(pages);
+                const auto trimmed = file->frames.trim(*pool_, 0);
+                return !cancelled ? cancelled : !trimmed ? trimmed : status;
+            }
+            file->frames[i] = {.generation = hole_marker};
+        }
+        file->segment = true;
+        file->pages = file->holes = pages;
+        file->size = pages * page_size;
+        return {};
+    }
+
     Status initialize_size(SharedFileHandle handle, usize size)
     {
         return resize(handle, size);
@@ -502,6 +543,10 @@ public:
                 if (auto allowed = check_write_locked(handle, end - start); !allowed)
                 {
                     return allowed;
+                }
+                if (file->segment)
+                {
+                    return Status::denied("cannot punch a System V segment");
                 }
                 // Aliases and pins keep their canonical frame and see zeros in place.
                 if (end > file->size)
@@ -585,7 +630,7 @@ public:
         );
     }
 
-    [[nodiscard]] Result<memory::PhysicalFrame> page(SharedFileHandle handle, usize index)
+    [[nodiscard]] Result<memory::PhysicalFrame> page(SharedFileHandle handle, usize index, usize* resident = nullptr)
     {
         const Guard guard(lock_);
         auto* file = live(handle);
@@ -599,7 +644,23 @@ public:
         }
         if (file->holes && hole(file->frames[index]))
         {
-            if (auto status = fill_holes(*file, handle, index * page_size, (index + 1) * page_size); !status)
+            if (file->segment)
+            {
+                auto fresh = pool_->commit_user();
+                if (!fresh)
+                {
+                    return fresh.status();
+                }
+                if (auto marked = pool_->mark_file(fresh.value(), handle.slot, index); !marked)
+                {
+                    const auto undone = pool_->undo_commit(fresh.value());
+                    return undone ? marked : undone;
+                }
+                zero_new(reinterpret_cast<std::byte*>(fresh.value().address), page_size);
+                file->frames[index] = fresh.value();
+                --file->holes;
+            }
+            else if (auto status = fill_holes(*file, handle, index * page_size, (index + 1) * page_size); !status)
             {
                 return status;
             }
@@ -607,6 +668,10 @@ public:
         if (!valid_frame(file->frames[index]))
         {
             return Status::fault("shared file lost its canonical page");
+        }
+        if (resident)
+        {
+            *resident = file->pages - file->holes;
         }
         return file->frames[index];
     }
@@ -1107,6 +1172,10 @@ private:
                 {
                     return Status::bad_descriptor("shared file handle is foreign or stale");
                 }
+                if (file->segment)
+                {
+                    return Status::denied("System V segments have a fixed extent");
+                }
                 if (file->pending_end)
                 {
                     if (auto status = release_tail(*file); !status)
@@ -1582,7 +1651,7 @@ private:
         State state{};
         bool description{};
         bool named{};
-        bool sizing{}, writing{};
+        bool sizing{}, writing{}, segment{};
         usize size{}, pages{}, aliases{}, mappings{}, pending_end{}, retained{}, holes{};
         u32 seals{};
         u32 uid{}, gid{};
@@ -1849,6 +1918,14 @@ private:
             return {};
         }
         file.state = State::retiring;
+        if (file.segment && file.holes)
+        {
+            if (auto status = pool_->cancel_user(file.holes); !status)
+            {
+                return status;
+            }
+            file.holes = 0;
+        }
         if (!file.pending_end)
         {
             set_pending(file, file.pages);

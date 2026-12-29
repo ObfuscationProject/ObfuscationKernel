@@ -28,6 +28,8 @@ usize copies{};
 usize outputs{}, output_bytes{};
 bool fail_output{};
 usize fail_output_at{};
+posix::PosixService* replace_on_input{};
+i32 source{}, target{};
 } // namespace mock
 
 namespace ok::arch
@@ -134,6 +136,10 @@ bool user_range(const AddressSpace&, uptr address, usize size, bool)
 Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size)
 {
     ++mock::copies;
+    if (auto* service = std::exchange(mock::replace_on_input, nullptr))
+    {
+        CHECK(service->duplicate_to(mock::source, mock::target));
+    }
     if (!user_range(s, address, size, false))
     {
         return Status::fault();
@@ -358,8 +364,14 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
         CHECK(alias && reopen);
         const auto a = static_cast<uptr>(file.value()), b = static_cast<uptr>(alias.value());
         const auto c = static_cast<uptr>(reopen.value());
+        constexpr usize bytes = P == lu::Profile::i386 ? 24 : 32;
         record(2);
+        mock::forbidden = data + bytes - 1;
+        CHECK(call(fcntl, {a, 36, data}) == -14);
+        mock::forbidden = data + bytes;
         CHECK(call(fcntl, {a, 36, data}) == 0 && field(0, 2) == 2);
+        CHECK(mock::output_bytes == bytes);
+        mock::forbidden = 0;
         record(1);
         lockfield(owner, 4, 1);
         for (uptr command : {36, 37, 38})
@@ -396,7 +408,20 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
         CHECK(call(fcntl, {c, 37, data}) == -11);
         close(alias.value());
         CHECK(call(fcntl, {c, 37, data}) == 0);
+        // dup2 in the copy-in window must not redirect the lock. Keep
+        // the original alive through c and query it from another open.
+        auto other_open = service.open("/ofd-model", posix::o_RDWR);
+        auto target = service.duplicate(reopen.value());
+        CHECK(other_open && target);
+        record(1, 0, 1);
+        mock::source = other_open.value();
+        mock::target = target.value();
+        mock::replace_on_input = &service;
+        CHECK(call(fcntl, {static_cast<uptr>(target.value()), 37, data}) == 0 && !mock::replace_on_input);
+        CHECK(call(fcntl, {static_cast<uptr>(other_open.value()), 36, data}) == 0 && field(owner, 4) == 0xffffffffu);
+        close(target.value());
         close(reopen.value());
+        close(other_open.value());
     }
     CHECK(call(fcntl, {4, 1032}) == 65536);
     CHECK(call(fcntl, {3, 1031, 4097}) == 8192);

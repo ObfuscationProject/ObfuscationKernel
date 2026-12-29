@@ -791,6 +791,23 @@ private:
         {
             return receive_syn(seg, now);
         }
+        // RFC 5961 tests SEG.SEQ alone, even if a reset carries data.
+        if (f.flags & tcp_rst)
+        {
+            if (f.sequence != rcv_nxt_)
+            {
+                return acceptable(f.sequence, 0) ? challenge(now) : Ingress::ignored;
+            }
+            if (state_ == State::syn_received && passive_)
+            {
+                return_to_listen();
+            }
+            else
+            {
+                terminate(Failure::reset);
+            }
+            return Ingress::reset;
+        }
         const u32 length =
             static_cast<u32>(seg.payload.size()) + ((f.flags & tcp_syn) ? 1u : 0u) + ((f.flags & tcp_fin) ? 1u : 0u);
         if (!acceptable(f.sequence, length))
@@ -806,27 +823,11 @@ private:
                     return challenge(now);
                 }
             }
-            else if (!(f.flags & tcp_rst))
+            else
             {
                 pending_ack_ = true;
             }
             return Ingress::ignored;
-        }
-        if (f.flags & tcp_rst)
-        {
-            if (f.sequence != rcv_nxt_)
-            {
-                return challenge(now);
-            }
-            if (state_ == State::syn_received && passive_)
-            {
-                return_to_listen();
-            }
-            else
-            {
-                terminate(Failure::reset);
-            }
-            return Ingress::reset;
         }
         // A simultaneous-open SYN|ACK may repeat the already consumed peer SYN.
         // It is handled below by the dedicated duplicate-SYN path in receive_syn.
@@ -1182,9 +1183,10 @@ public:
         next.fields.window = static_cast<u16>(syn ? min(rx_.size(), 65535) : window() >> receive_shift_);
         std::array<std::byte, 40> header;
         const auto options = output_options(header, next.fields.flags);
-        if (!syn && !options.empty() && next.payload && segment() > options.size())
+        const auto budget = next.fallback_mss ? next.fallback_mss : segment();
+        if (!syn && !options.empty() && next.payload && budget > options.size())
         {
-            next.payload = min(next.payload, segment() - options.size());
+            next.payload = min(next.payload, budget - options.size());
         }
         const usize start = next.payload ? (tx_head_ + next.offset) % tx_.size() : 0;
         const usize first = min(next.payload, tx_.size() - start);
@@ -1340,6 +1342,10 @@ private:
             // RFC 5681 section 3.1 and RFC 6582 section 3.2 step 4: collapse the
             // window, end recovery and resend everything after this segment. A
             // probe of a zero window is not a loss and keeps the window.
+            if (sent.fallback_mss)
+            {
+                path_mss_ = sent.fallback_mss;
+            }
             if (peer_window_)
             {
                 cc_.timeout(outstanding(), segment());
@@ -1353,6 +1359,12 @@ private:
         }
         if (sent.kind == Kind::fast || sent.kind == Kind::rescue)
         {
+            // Give a resubmitted head a full RTO. Sending later holes
+            // must not keep postponing the oldest byte's timer.
+            if (sent.fields.sequence == snd_una_ && rtx_.active)
+            {
+                rtx_.deadline = deadline(now, rto_);
+            }
             if (sack_recovery_)
             {
                 score_.retransmitted(sent.fields.sequence - snd_una_, end - snd_una_, sent.kind == Kind::rescue);
@@ -1436,6 +1448,7 @@ private:
         Endpoint destination{};
         TcpFields fields{};
         usize payload{}, offset{};
+        u16 fallback_mss{};
     };
 
     struct Range
@@ -1751,6 +1764,14 @@ private:
         if (data)
         {
             next.payload = next.kind == Kind::retry ? data : score_.head(static_cast<u32>(data));
+            // Two consecutive data timeouts without feedback may mean
+            // ICMP is filtered. Retry at the family's base packet size.
+            const u16 base = local_.address.v6() ? 1220 : 536;
+            if (next.kind == Kind::retry && rtx_.retries && data > base && !local_.address.loopback())
+            {
+                next.fallback_mss = base;
+                next.payload = base;
+            }
             next.offset = 0;
             next.fields.flags = tcp_ack | tcp_psh;
             return true;
@@ -2067,6 +2088,7 @@ private:
         {
             acknowledge(f.acknowledgment, now);
             state_ = State::established;
+            last_receive_ = now;
             pending_syn_ = false;
             peer_window_ = f.window;
             wl1_ = f.sequence;
@@ -2173,7 +2195,9 @@ private:
             cc_.acknowledged(static_cast<u32>(released), segment());
         }
         // Keep the recovery guard in serial range on long transfers.
-        if (!recovery_ && after(ack, recover_))
+        // recover_ is the exclusive end of the old flight. Its ACK
+        // already permits recovery of the next flight.
+        if (!recovery_ && !before(ack, recover_))
         {
             recover_ = ack - 1;
         }

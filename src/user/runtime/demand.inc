@@ -51,6 +51,22 @@ using Mapping = hw::PageMapping;
 
 constinit ImageCache image_pages{};
 
+// Cold segment records borrow the segment's promise. The one-based page
+// distinguishes them from ordinary anonymous demand_shared records.
+bool cold_segment(const Mapping& page)
+{
+    return (page.deferred & Mapping::demand_shared) && page.shm_page;
+}
+
+Result<memory::PhysicalFrame> segment_frame(u16 slot, usize index)
+{
+    auto& service = ipc::sysv::objects;
+    const ipc::sysv::Service::Lock::Guard guard(service.lock);
+    // A pending attach or a live attachment under mm keeps the slot stable.
+    auto& segment = service.segments.slots[slot];
+    return shared_files.page(segment.file, index, &segment.resident);
+}
+
 Result<memory::PhysicalFrame> supply(const Mapping& page, bool& hit, bool cache_only = false)
 {
     if (page.image)
@@ -185,7 +201,8 @@ Result<usize> populate_zero(sched::ProcessResources& resources, usize first, usi
     while (count < fault_batch && first + count < limit)
     {
         const auto& next = pages[first + count];
-        if (next.virtual_address != base + count * hw::page_size || next.deferred != mode || !next.reservation())
+        if (next.virtual_address != base + count * hw::page_size || next.deferred != mode || !next.reservation()
+            || cold_segment(next))
         {
             break;
         }
@@ -406,7 +423,32 @@ Result<usize> populate_batch(sched::ProcessResources& resources, usize first, us
         return restore_block(resources, first);
     }
 #endif
-    const bool image = resources.native_pages[first].image != nullptr;
+    auto& pages = resources.native_pages;
+    if (cold_segment(pages[first]))
+    {
+        const auto saved = pages[first];
+        auto frame = segment_frame(saved.shm_slot, saved.shm_page - 1);
+        if (!frame)
+        {
+            return frame.status();
+        }
+        if (auto status = shared_files.retain_alias(frame.value()); !status)
+        {
+            return status;
+        }
+        materialize(pages[first], frame.value());
+        if (auto status = pages.publish_slice(resources.native_space, first, {&saved, 1}, {&frame.value(), 1}); !status)
+        {
+            if (auto released = shared_files.release_alias(frame.value()); !released)
+            {
+                runtime_failure = released;
+            }
+            return status;
+        }
+        resources.mm.translations_changed();
+        return usize{1};
+    }
+    const bool image = pages[first].image != nullptr;
     auto attempt = [&](bool single)
     {
         return image ? populate_image(resources, first, limit, single)

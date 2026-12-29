@@ -277,20 +277,16 @@ Every way another CPU can reach module code passes through it first:
 
 A pointer into module code that one CPU hands to another through shared
 memory outside these paths needs the receiver to synchronize before the call;
-nothing in the kernel or the OS does that today (the OS caches driver
-pointers at boot under the lock, and its callers on other CPUs reach them
-from syscalls, which start at the user-mode return).
+the loader cannot see that handoff.
 
-Waiting for the other CPUs inside the publication is not an option: a CPU
-spinning for the big kernel lock does not serve interrupts, so a publisher
-that waited under the lock could deadlock with it. The lazy scheme needs no
-wait. `arch::published_code_pending()` reports the CPUs that have not caught
+Publication does not wait for the other CPUs to pass a synchronization
+point. Interrupt service during kernel lock contention alone cannot
+guarantee that a CPU has synchronized its instruction stream.
+`arch::published_code_pending()` reports the CPUs that have not caught
 up yet. The guest module check reports `code_sync` and `online_cpus` (it runs
 before secondary CPUs start); the debug SMP boot publishes once more with
 every secondary online and prints `OK_SMP_CODE_SYNC scope=hardware cpus=N
-pending=0 code_sync=pass`, which `scripts/qemu_test.py` requires when printed;
-the OS boot glue, which loads its driver modules with every CPU online,
-reports `OK_DRIVER_MODULE code_sync=pass online_cpus=N`.
+pending=0 code_sync=pass`, which `scripts/qemu_test.py` requires when printed.
 
 ## Authority
 
@@ -365,23 +361,20 @@ needed:
   block, entropy and network drivers as modules against the SDK and loads them
   from the boot archive.
 
-## Not yet
+## Limits
 
-- W^X. The layout already puts text, rodata, data and bss on separate pages,
-  but no profile has a kernel page table the loader could change per page:
-  the Arm kernels run with the MMU off outside user entries, x86 maps kernel
-  RAM with 2 MiB identity blocks shared with the kernel image, MIPS runs in
-  unmapped KSEG0/CKSEG0, LoongArch through direct-map windows, RISC-V in
-  M-mode without translation and PowerPC through a few large TLB1 entries.
-  Protecting module pages needs a kernel mapping layer first. GPU stage K1
-  added one for module mappings on x86_64, aarch64 and ppc
-  (`module-services.md`, row 3); module images are not placed through it yet.
-- Module signatures, module parameters, native routing of the `load_module`
-  system call and an unload request from user space.
-- Liveness checks for kernel registries other than interrupt lines (timers,
-  wait queues, kernel processes) once modules use them.
-- Linux `.ko` images are still refused; adapting them is OS-owned work on top
-  of this loader.
+- The loader places text, read-only data, writable data and BSS on
+  separate pages. It does not enforce W^X on the loaded image.
+  The [module mapping windows](module-services.md) on x86_64, aarch64
+  and ppc serve a different path.
+- There is no signature verification, module parameter interface,
+  native user route for `load_module` or user unload request.
+- `NativeModuleLoader::unload` checks dependencies, references and
+  IRQ bindings. The file table can refuse unload. Retirement checks
+  tasks and callbacks, memory, mappings and files. A failed retirement
+  can leave the module defunct. Pointers passed outside the tracked
+  interfaces need an independent lifetime rule.
+- Linux .ko images require an OS adaptation layer.
 
 ## Shutdown inventory
 

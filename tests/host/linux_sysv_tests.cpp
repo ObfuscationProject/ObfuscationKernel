@@ -1,6 +1,9 @@
 // Bounded IPC objects and Linux wire layouts. No guest execution.
 #include "ok/abi/linux_dispatch.hpp"
+static unsigned unmap_visits;
+#define OK_SYSV_UNMAP_VISIT() ++unmap_visits
 #include "ok/ipc/sysv_control.hpp"
+#undef OK_SYSV_UNMAP_VISIT
 
 #include <cassert>
 #include <cstdio>
@@ -45,9 +48,9 @@ struct Files
         return Reservation{this};
     }
 
-    Status initialize_size(File, usize size)
+    Status initialize_segment(File, usize pages)
     {
-        assert(size % 4096 == 0);
+        assert(pages);
         return failure == 3 ? Status::no_memory() : Status{};
     }
 
@@ -67,6 +70,12 @@ i64 control(Kind kind, i32 id, u32 cmd, u64 value = 0, Actor a = owner, u32 inde
 
 void segments()
 {
+    constexpr auto small = ShmLimits::from_pool(16384);
+    static_assert(small.shmmax == 16 * 1024 * 1024 && small.shmall == 8192);
+    service.limits = ShmLimits::from_pool(32768);
+    const auto maximum = service.limits.shmmax;
+    assert(maximum >= 3840 * 2160 * 4);
+    assert(service.shmget(owner, 0, maximum + 1, 0600, 1, files) == -22);
     for (int i = 1; i <= 3; ++i)
     {
         files.failure = i;
@@ -95,28 +104,43 @@ void segments()
     assert(service.inherit(&owner, &other, 42, 11));
     assert(control(Kind::shm, id, 0) == 0 && s.removed() && s.attached == 2);
     assert(service.shmget(owner, 5, 0, 0, 1, files) == -2);
+    unmap_visits = 0;
     service.unmap(&owner, 4096, 4096, 41, 12, files);
+    assert(unmap_visits == Limits::attachments);
     assert(s.attached == 2 && !first->mapped(0) && first->mapped(1));
     service.unmap(&other, 0, 0, 42, 13, files);
     service.unmap(&owner, 8192, 4096, 41, 14, files);
     assert(!files.live && !service.pages && !service.segments.find(id));
-    for (usize i = 0; i < Limits::shmall * Limits::page / Limits::shmmax; ++i)
-    {
-        assert(service.shmget(owner, 0, Limits::shmmax, 0600, 1, files) > 0);
-    }
+    unmap_visits = 0;
+    service.unmap(&owner, 4096, 4096, 41, 15, files);
+    assert(!unmap_visits);
+    const auto large = service.shmget(owner, 0, maximum, 0600, 1, files);
+    assert(large > 0);
+    auto& full = *service.segments.find(large);
+    auto* held = service.reserve(full);
+    assert(held);
+    service.attach(*held, full, &owner, 4096, owner.pid, 10);
+    assert(control(Kind::shm, large, 0) == 0 && full.removed());
+    auto changed = other;
+    changed.real_uid = owner.real_uid;
+    assert(service.shmget(changed, 0, maximum, 0600, 1, files) == -28);
+    assert(service.shmget(other, 0, maximum, 0600, 1, files) > 0);
+    assert(service.pages == service.limits.shmall);
     assert(service.shmget(owner, 0, 1, 0600, 1, files) == -28);
-    auto& full = service.segments.slots[0];
-    for (usize i = 0; i < Limits::attachments; ++i)
+    assert(full.charged_uid == owner.real_uid);
+    for (usize i = 1; i < Limits::attachments; ++i)
     {
-        service.attach(*service.reserve(full), full, &owner, i * Limits::shmmax, 41, 10);
+        service.attach(*service.reserve(full), full, &owner, i * maximum, 41, 10);
     }
     assert(!service.reserve(full) && !service.inherit(&owner, &other, 42, 1) && full.attached == Limits::attachments);
     service.unmap(&owner, 0, 0, 41, 13, files);
+    assert(!service.segments.find(large));
+    assert(service.shmget(owner, 0, maximum, 0600, 1, files) > 0);
     for (auto& row : service.segments.slots)
     {
         if (row.id)
         {
-            assert(control(Kind::shm, row.id, 0) == 0);
+            assert(control(Kind::shm, row.id, 0, 0, row.cuid == owner.uid ? owner : other) == 0);
         }
     }
     assert(!files.live && !service.pages);
@@ -267,6 +291,17 @@ void layout(usize shm, usize sem, usize msg, usize bytes, usize atime, usize cou
     assert(w.size(Kind::shm) == shm && w.size(Kind::sem) == sem && w.size(Kind::msg) == msg);
     constexpr bool big = profile == P::mips || profile == P::mips64 || profile == P::ppc;
     assert(w.big == big);
+    const auto id = service.shmget(owner, 0, 8193, 0600, 1, files);
+    assert(id > 0);
+    service.segments.find(id)->resident = 1;
+    Control info{w, Kind::shm, 0, 0, 14, 0};
+    assert(!info.run(service, owner, 2, files) && info.output == 6 * w.word);
+    assert(w.load(info.data.data(), 4) == 1);
+    assert(w.load(info.data.data() + w.word, w.word) == 3);
+    assert(w.load(info.data.data() + 2 * w.word, w.word) == 1);
+    assert(w.load(info.data.data() + 3 * w.word, w.word) == 0);
+    assert(control(Kind::shm, id, 0) == 0);
+
     using Codec = lu::Codec<profile>;
     for (usize i = static_cast<usize>(Op::shmget); i <= static_cast<usize>(Op::ipc); ++i)
     {

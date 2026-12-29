@@ -47,10 +47,9 @@ The manifest names the compiled backend of each profile
 | mips, mips64 | `malta-piix4-pm-s5-v1` | `malta-fpga-softres-v1` |
 | ppc | `e500-gpio-poweroff-v1` | `e500-guts-rstcr-v1` |
 
-A name states the backend compiled in, not that a given machine has the
-control: discovery decides that at boot. `ok/arch/terminal_power.hpp`,
-`ok/boot/acpi.hpp` and `ok/boot/fdt.hpp` gained declarations, so the module
-ABI moves to 91, restacked over linux-desktop-abi's 90 (`modules.md`).
+These names identify compiled backends. Check discovery at boot.
+The power declarations are in `ok/arch/terminal_power.hpp`,
+`ok/boot/acpi.hpp` and `ok/boot/fdt.hpp`.
 
 ## Ordering and locking
 
@@ -81,5 +80,5 @@ terminal hold, as before.
   arm32, rv64, rv32, loongarch64) and ppce500.
 - QEMU debug boots (`xmake test`): `OK_POWER_PLATFORM` with the board's
   controls on all ten profiles.
-- ObfuscationOS `scripts/test_power_actions.py`: power-off makes QEMU exit by
-  itself and reboot boots the same disk again, against this SDK.
+- In a guest check power-off by observing exit and reboot by observing
+  another boot from the same disk. A discovery marker covers neither.

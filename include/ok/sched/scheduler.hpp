@@ -1046,8 +1046,8 @@ public:
 
 // A queue can hold every thread a process table admits. Lock types are a
 // build-time choice made here, not a runtime queue interface.
-// The queue lock is a spin lock on every profile, not a FineLock, for the
-// reason the task locks are (task_table.hpp): one exported layout.
+// The queue lock is a spin lock on every profile, as the task locks are
+// (task_table.hpp): one exported layout.
 using SchedulerQueueLock = smp::RankedSpinLock<smp::LockRank::run_queue>;
 using SchedulerRunQueue = ActiveRunQueue<max_thread_slots, SchedulerQueueLock>;
 static_assert(RunQueue<SchedulerRunQueue>);
@@ -1664,8 +1664,6 @@ public:
         return {bool(mask & 1), bool(mask & 2)};
     }
 
-    // flock(2) of the file `key` by `owner`: 1 LOCK_SH, 2 LOCK_EX, 8 LOCK_UN.
-    // would_block on a conflict; with `park` the caller waits for its key.
     Status record_lock(
         RecordLock& request,
         bool query,
@@ -1674,6 +1672,8 @@ public:
         i32 fd = -1,
         u16 description = invalid_description
     );
+    // flock(2) of the file `key` by `owner`: 1 LOCK_SH, 2 LOCK_EX, 8 LOCK_UN.
+    // would_block on a conflict; with `park` the caller waits for its key.
     Status flock(u64 key, u16 owner, u32 operation, bool park);
     [[nodiscard]] usize desktop_live_objects() const;
     [[nodiscard]] usize flock_count() const;
@@ -1937,7 +1937,7 @@ public:
     void cancel_descriptor_slot(ProcessResources& resources, DescriptorSlot& slot);
     // Clears matching slots in [first, last] (close_range,
     // exec's close-on-exec pass) under the files lock, a batch at a time, and
-    // releases each batch's descriptions after dropping the lock (RetireList).
+    // releases each batch's descriptions after dropping the lock.
     Status close_descriptors(ProcessResources& resources, i32 first, i32 last, bool exec);
     Status close_descriptor_range(ProcessResources& resources, i32 first, i32 last);
     Status close_on_exec_descriptors(ProcessResources& resources);
@@ -2103,6 +2103,12 @@ public:
     // Diagnostic collection has the same serialized ownership boundary as fd close.
     Status collect_unix_rights();
     Result<usize> read_pipe(u16 pipe, std::span<std::byte> out, bool nonblocking = false, bool reserve = false);
+
+    Result<usize> try_read_stream_bytes(u16 pipe, std::span<std::byte> out)
+    {
+        return read_pipe_data(pipe, out, true, false, false);
+    }
+
     void finish_splice(u16 pipe, usize consumed);
     Result<usize> write_pipe(
         u16 pipe,
@@ -2593,6 +2599,25 @@ public:
         return run_queues_.get(cpu);
     }
 
+    // Earlier deadlines win. A new local placement vetoes the final work check.
+    [[nodiscard]] bool limit_turn(smp::CpuId cpu, const ThreadControlBlock& running, u64 start, u64& deadline) const
+    {
+        const auto& local = run_queue(cpu);
+        if (cpu ? !has_peer(cpu) : local.empty() && (cpu_count_ == 1 || !has_peer(0)))
+        {
+            return true;
+        }
+        if (!local.empty() && local.preempts(running.fair_lag_ns))
+        {
+            return false;
+        }
+        if (deadline > start && deadline - start > contested_turn_ns)
+        {
+            deadline = start + contested_turn_ns;
+        }
+        return true;
+    }
+
     // The queue path (spec 4.2). Every transition that leaves a thread
     // runnable off its CPU queues it under its task lock: completion of a
     // parked wait, put_prev, thread and process creation, continue, the
@@ -2898,7 +2923,7 @@ public:
     };
 
     [[nodiscard]] TaskCounts task_counts();
-    void sample_load(u64 now);
+    void sample_load(u64 now, std::optional<u32> runnable = {});
 
     [[nodiscard]] std::array<u32, 3> load_average() const
     {
@@ -3182,6 +3207,7 @@ private:
         bool close_on_exec
     );
     [[nodiscard]] bool canonical_unix_description(u16 id) const;
+    Result<usize> read_pipe_data(u16 pipe, std::span<std::byte> out, bool nonblocking, bool reserve, bool rights);
     [[nodiscard]] usize unix_read_count(u16 pipe, usize requested, u16& record) const;
     Status release_unix_record(UnixRightsRecord record);
     Status finish_pipe_close(u16 pipe);
@@ -3347,6 +3373,7 @@ private:
         return rights_in_flight_.load(std::memory_order_acquire);
     }
 
+    struct ClosedDescriptor;
     // A slot cleared under the files lock: the TCP close notice, then the release.
     Status retire_closed_slot(ProcessResources& resources, i32 fd, u16 description);
     u64 next_unix_receive_token_{1}; // ABI58 diagnostic name; shared by UNIX receive, TCP accept and fd installation.
@@ -3401,7 +3428,7 @@ private:
     friend struct SchedulerIdentityTestAccess;
     u64 next_task_id_{2};
     std::atomic<u32> published_id_{};
-    u64 load_at_{};
+    std::atomic<u32> load_period_{};
     std::array<u64, 3> load_fixed_{};
     std::array<std::atomic<u32>, 3> load_average_{};
     u64 next_address_space_id_{1};

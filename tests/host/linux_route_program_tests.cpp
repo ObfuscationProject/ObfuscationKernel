@@ -55,7 +55,19 @@ void replay(bool busybox, u8 family)
             put(input, 1 << 20);
             assert(!lb::route_option<P>(socket, true, {3, lu::tcp_sol_socket[i], option, input, 4}, read, write));
         }
-        assert(lb::route_option<P>(socket, true, {3, 270, 11, input, 4}, read, write) == -92);
+        for (u32 option : {10, 11, 12})
+        {
+            put(input, 1);
+            assert(!lb::route_option<P>(socket, true, {3, 270, option, input, 4}, read, write));
+            put(16, 4);
+            assert(!lb::route_option<P>(socket, false, {3, 270, option, output, 16}, read, write));
+            assert(L::load_int(mem, output) == 1 && L::load_int(mem, 16) == 4);
+        }
+        put(input, 5);
+        assert(!lb::route_option<P>(socket, true, {3, 270, 1, input, 4}, read, write) && socket.groups == 16);
+        assert(!lb::route_option<P>(socket, true, {3, 270, 2, input, 4}, read, write) && !socket.groups);
+        put(input, 0);
+        assert(lb::route_option<P>(socket, true, {3, 270, 1, input, 4}, read, write) == -22);
     }
     assert(!lb::route_name<P>(socket, Call::bind, {3, name, 12}, read, write, bind));
     put(16, 12);
@@ -216,6 +228,10 @@ void replay(bool busybox, u8 family)
         attr(2, local);
         if (add)
         {
+            if (v6)
+            {
+                mem[input + 18] = 2; // NODAD makes the source usable immediately.
+            }
             attr(1, local);
         }
         ack();
@@ -254,8 +270,64 @@ void replay(bool busybox, u8 family)
         v6 ? nic.routes6().lookup({}, 0).value().next_hop[15] == 2
            : nic.routes4().lookup({}, 0).value().next_hop[3] == 2
     );
+    auto rules = dump(34, family);
+    assert(rules.size() == (v6 ? 2u : 3u) * 44 + 20 && rules[20] == 255 && rules[64] == 254);
+    assert(L::load_int(rules, 44 + 32) == 32766 && (v6 || rules[108] == 253));
+    const auto lookup = [&]()
+    {
+        start(26, 1, 28, family);
+        mem[input + 17] = v6 ? 128 : 32;
+        put(input + 24, 0x1000);
+        if (v6)
+        {
+            attr(1, net::wire::Ipv6{0x20, 1, 0xd, 0xb9});
+        }
+        else
+        {
+            attr(1, net::wire::Ipv4{203, 0, 113, 4});
+        }
+        word(25, 1000);
+    };
+    lookup();
+    auto one = exchange(false);
+    const usize stride = local.size() + 4;
+    assert(L::load16(one, 4) == 24 && !L::load16(one, 6) && one[17] == local.size() * 8 && one[20] == 254);
+    assert(L::load16(one, 30 + stride) == 5 && one[27 + 2 * stride] == 2 && L::load16(one, 30 + 2 * stride) == 7);
+    assert(std::equal(local.begin(), local.end(), one.begin() + 32 + 2 * stride));
+    assert(
+        L::load16(one, 30 + 3 * stride) == 4 && L::load_int(one, 32 + 3 * stride) == 1 && one.size() == 36 + 3 * stride
+    );
+    const net::wire::Mac mac{2, 1, 2, 3, 4, 6};
+    auto neighbor = local6;
+    neighbor.back() = 7;
+    const net::wire::Ipv4 neighbor4{192, 0, 2, 7};
+    const auto target = v6 ? std::span<const u8>{neighbor} : std::span<const u8>{neighbor4};
+    start(28, 0x605, 28, family);
+    put(input + 20, 1);
+    put(input + 24, 128, 2);
+    attr(1, target);
+    attr(2, mac);
+    ack(-1, false);
+    ack();
+    ack(-17);
+    auto nd = dump(30, family);
+    assert(L::load16(nd, 24) == 128 && std::equal(mac.begin(), mac.end(), nd.begin() + 36 + target.size()));
+    start(28, 0x105, 28, family);
+    put(input + 20, 1);
+    put(input + 24, 4, 2);
+    attr(1, target);
+    attr(2, mac);
+    ack();
+    assert(L::load16(dump(30, family), 24) == 4);
+    start(29, 5, 28, family);
+    put(input + 20, 1);
+    attr(1, target);
+    ack();
+    ack(-2);
     route(5, 2);
     route(5, 2, -3);
+    lookup();
+    ack(P == lu::Profile::mips ? -128 : -101, false);
     address(false);
     links();
     assert(dump(30, v6 ? 10 : 0).size() == 20);

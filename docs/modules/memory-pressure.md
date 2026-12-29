@@ -1,10 +1,10 @@
 # Memory pressure
 
-## Before this change
+## Allocation with the scanner off
 
-| Shortage | Existing ownership and outcome |
+| Shortage | Ownership and outcome |
 |---|---|
-| Anonymous mmap | `reserve_pages` and `edit_reservations` buy mapping records, native user quota and a physical promise for every page. `FrameAllocator::promise` subtracts outstanding promises even for kernel allocations. First touch exchanges one promise for a zeroed frame. A rejected table change rolls back. MAP_NORESERVE does not waive this. A failed admission returns ENOMEM. |
+| Anonymous mmap | For ordinary reservations, `reserve_pages` and `edit_reservations` buy mapping records, native user quota and a physical promise for every page. `FrameAllocator::promise` subtracts outstanding promises even for kernel allocations. First touch exchanges one promise for a zeroed frame. A rejected table change rolls back. MAP_NORESERVE does not waive this. A failed admission can return ENOMEM. Large inaccessible areas can defer the charge until commit. See [mapping limits](memory.md#linux-file-mappings). |
 | File data | A frame shortage drops the frame lock, asks each idle registered cache for **all** clean unpinned pages and retries once. Busy providers return eligible frames at handoff. A dirty or submitted page stays until successful checkpoint. A mapping or I/O pin excludes even a clean page. Dirty ext4 data follows sync, batch limits and periodic commit. The immutable image cache holds only weak handles. |
 | RAM files | SharedMemoryFiles stages real native frames against the mount and user limits. The RAM mount limit is half managed RAM. Growth can fail or a write end short. Detach keeps charges through final unpin. There is no disk copy to evict to. |
 | Kernel storage | Stack and table runs need aligned contiguous unpromised frames. Process and entry stack allocation can trim empty wait pages. Slab keeps an atomic reserve. The native pool limits user charges at activation, leaving at least 256 pages or 1/16 for the kernel. Other owners can borrow unused capacity. Allocation can still fail through fragmentation. |
@@ -15,55 +15,29 @@ Sources are `src/memory/memory.cpp`, `src/fs/{page_cache,ext4_fs}.cpp`,
 `src/user/runtime/{vm.cpp,demand.inc,entry.cpp,smp.cpp}` and the native pool,
 shared file, entry stack and network headers in `include/ok`.
 
-## Design and safety conditions
+## Pressure controls
 
-Use one default-off option, `memory_pressure`. Keep admission fallible.
-An oversized request must never be a way to kill a bystander. Count free
-frames less promises and also watch the remaining user quota. Start below
-a low mark and stop at a higher mark. Keep the allocator's synchronous
-part limited to clean cache eviction. Give recently touched entries a
-second chance. The main loop owns pressure write-back through the existing
-storage checkpoint continuation. Never poll devices, enter another mm,
-or wait for backing from an allocation callback. Advance to anonymous
-reclaim only at a safe user runtime boundary. Bound each pass and rotate
-the scan across processes and pages.
-
-Sample hardware reference bits where the backend supports them. Else
-withdraw access and let a real fault restore it. Hold one mm across
-selection, translation withdrawal, the backend's window drain and
-publication. Recheck private ownership and pins and exclude queued futex
-keys after withdrawal. No direct-map read of mutable user data before
-the drain. Never compress aliases, files, images, devices or memory locked
-by the program. Use fixed scratch and the victim frame itself to open
-a packed frame. Keep exact ownership until successful publication.
-Represent packed pages separately from physical promises. Faults must
-validate and decode before exposure, and keep the old owner if installation
-fails. Share immutable compressed records at fork. Retirement releases
-one record per mapping. Zero needs no payload. Refuse expansion.
-
-Last resort applies only to real unsatisfied demand. Prefer the largest
-share of allocatable memory plus oom_score_adj, exempt -1000, exclude init
-and kernel tasks and prefer ordinary processes over protected services.
-Use the existing group exit mechanism. Keep a reason with the process
-and log the decision. Expose actual measured counters, distinguish free
-from unpromised, and avoid inventing pressure data.
+The allocator checks free frames after outstanding promises. User
+admission also checks the native quota. Synchronous reclaim can evict
+clean pages. The main loop drives write-back. Anonymous reclaim runs
+at a runtime boundary. See `src/user/runtime/pressure.inc`.
 
 Format and behaviour references are the
 [LZ4 block specification](https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md),
 [proc process parameters](https://docs.kernel.org/filesystems/proc.html)
 and [pressure stall information](https://docs.kernel.org/accounting/psi.html).
 
-## What runs in this slice
+## Scanner and compression
 
 `xmake f --memory_pressure=y` enables the experimental scanner and
 compression path. It defaults to off
 on every profile. The records and proc files have the same layout in
-both configurations. Without the option, allocations still use the old
-clean eviction policy and no scanner can take a page or choose a victim.
+both configurations. Without the option, allocations still use clean
+eviction and no scanner can take a page or choose a victim.
 
 ### From free frames to a last resort
 
-1. Admission still buys the entire promise at mmap. A fault on a
+1. An ordinary reservation buys its promise at mmap. A fault on a
    promise can spend it even when the unpromised count is zero. A quota,
    alignment or metadata failure can still return ENOMEM. Direct reclaim
    runs outside the frame lock. It can only reclaim clean, unpinned file

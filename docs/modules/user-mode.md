@@ -1,33 +1,40 @@
-# User Mode
+# User mode
 
-`ok::user::UserSpaceManager` delegates transitions to `UserModeGateway`. The
-baseline gateway is simulated and updates a CPU context to user mode.
+`UserSpaceManager` and the simulated `UserModeGateway` in `src/user/user.cpp`
+exercise context records. A boot archive uses a separate execution path.
 
-`TransitionMode` keeps architecture entry/return variants visible:
+1. `ok_start_userland` calls `user::native::start`. Follow `install_init`
+   and `load` in [loader.cpp](../../src/user/runtime/loader.cpp).
+   EI_OSABI 0 selects the native static executable path. Linux requires
+   EI_OSABI 3 and ABI version 1 on both MIPS profiles or 0 elsewhere.
+   The main image and its PT_INTERP loader have separate admission checks.
+2. The [runtime step](../../src/user/runtime/entry.cpp) picks a thread,
+   checks pending work and enters with an owned kernel stack. See
+   [VM](memory.md), [signals and calls](syscalls.md) and
+   [the bounded return](scheduler.md#bounded-return).
+3. Inspect `src/arch/<profile>/execution.cpp` and `execution.S` for the
+   actual privilege transition. The profile strings describe models.
+   For example, `include/ok/arch/profiles.hpp` names `sret` on RISC-V.
+   Both backends install `mtvec` and return with `mret`.
 
-- `simulated`: debug and freestanding profile transition state.
-- `trap_return`: return-from-interrupt or return-from-exception path.
-- `fast_return`: architecture fast-return path such as `sysret`-style flows.
+| Profile | Return to user |
+| --- | --- |
+| i386, x86_64 | IRET, IRETQ respectively |
+| aarch64, arm32 | ERET, MOVS PC, LR respectively |
+| rv64, rv32 | MRET from machine mode |
+| loongarch64 | ERTN |
+| mips, mips64 | ERET in `src/arch/mips_common/execution_asm.h` |
+| ppc | RFI |
 
-Real architecture implementations will replace this with `iret`, `sysret`,
-`eret`, `sret`, or equivalent return-from-exception sequences.
-
-The debug kernel validates the user-mode manager through the same `kernel_main`
-path as normal boots. POSIX file and filesystem tests currently run inside the
-kernel debug harness; later user ABI tests can reuse the same syscall table and
-POSIX service.
-
-For downstream 0.1.x user-space experiments, the public C header is
-`include/ok/uapi/syscall.h`. It describes the syscall and native ABI constants
-that are stable before the architecture-specific trap-return paths are ready.
-The current gateway still simulates user entry, so a real user ELF loader,
-crt0/sysroot, page-table isolation, and return-from-trap implementation remain
-release blockers for running arbitrary user binaries as isolated programs.
+The [program checklist](../qualification/LINUX_PROGRAMS.md) separates
+source support from guest execution. The loader rejects writable executable
+segments. Hardware permission checks depend on the backend.
 
 ## Native exec image construction
 
 The native loader checks execute permission and retains each resolved file.
-The last 256-byte script probe doubles as the initial ELF prefix. The loader
+`resolve_scripts` follows up to four interpreter hops. The original
+command supplies comm and AT_EXECFN. The last 256-byte script probe doubles as the initial ELF prefix. The loader
 extends it from its previous end through the program headers, the PT_INTERP
 path and any required architecture records. The dynamic interpreter has
 its own retained identity and grows its prefix within the 64 KiB admission

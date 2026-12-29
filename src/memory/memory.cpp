@@ -260,26 +260,8 @@ void FrameAllocator::mark(usize index, bool value)
 
 uptr FrameAllocator::address_for(usize index) const
 {
-    usize low = 0;
-    usize high = ranges_.size();
-    while (low < high)
-    {
-        const usize middle = low + (high - low) / 2;
-        const auto& range = ranges_[middle];
-        if (index < range.first_index)
-        {
-            high = middle;
-        }
-        else if (index - range.first_index >= range.count)
-        {
-            low = middle + 1;
-        }
-        else
-        {
-            return range.base + (index - range.first_index) * page_size_;
-        }
-    }
-    return 0;
+    const auto* range = range_for(index);
+    return range ? range->base + (index - range->first_index) * page_size_ : 0;
 }
 
 Result<usize> FrameAllocator::index_of(uptr address) const
@@ -316,8 +298,7 @@ Result<usize> FrameAllocator::index_of(uptr address) const
 
 bool FrameAllocator::exact(const PhysicalFrame& frame) const
 {
-    return frame.owner == this && frame.index < frame_count_ && frame.generation != 0
-           && descriptors_[frame.index].generation == frame.generation && address_for(frame.index) == frame.address;
+    return current_generation(frame) && address_for(frame.index) == frame.address;
 }
 
 PageDescriptor* FrameAllocator::descriptor(const PhysicalFrame& frame)
@@ -738,7 +719,7 @@ Result<PhysicalFrame> FrameAllocator::contiguous_locked(
     {
         return Status::no_memory("physical frame allocator exhausted");
     }
-    if (count > ~u64{0} - next_generation_)
+    if (!next_generation_ || count > ~u64{0} - next_generation_)
     {
         return Status::overflow("physical frame ownership sequence exhausted");
     }
@@ -779,12 +760,20 @@ Result<PhysicalFrame> FrameAllocator::contiguous_locked(
                 {
                     return status;
                 }
+                // The whole run is free in this range. Issue distinct
+                // generations but publish the usage count only once.
+                const PhysicalFrame head{address, first, this, next_generation_};
                 for (usize i = 0; i < count; ++i)
                 {
-                    static_cast<void>(take(first + i));
+                    mark(first + i, true);
+                    descriptors_[first + i] = PageDescriptor{.generation = next_generation_++};
                 }
+                add_used(count, true);
+#ifdef OK_HOSTED_LOCK_MODEL
+                ++run_charges;
+#endif
                 next_run_ = first + count == frame_count_ ? 0 : first + count;
-                return handle_at_locked(first);
+                return head;
             }
         }
     }
@@ -799,13 +788,28 @@ Status FrameAllocator::release_contiguous(PhysicalFrame first, usize count, Char
 
 Status FrameAllocator::release_contiguous_locked(PhysicalFrame first, usize count, ChargeAccount& account)
 {
-    if (count == 0 || !exact(first) || count > frame_count_ - first.index)
+    if (count == 0 || !current_generation(first) || count > frame_count_ - first.index)
     {
         return Status::invalid_argument("contiguous frame run handle is invalid or stale");
     }
-    for (usize i = 1; i < count; ++i)
+    // A run never crosses a physical gap. Check each used bit and each
+    // range boundary without searching the range table for every page.
+    const FrameRange* range = nullptr;
+    for (usize i = 0; i < count; ++i)
     {
-        if (!used(first.index + i) || address_for(first.index + i) != first.address + i * page_size_)
+        const auto index = first.index + i;
+        if (!range || index - range->first_index >= range->count)
+        {
+#ifdef OK_HOSTED_LOCK_MODEL
+            ++run_ranges;
+#endif
+            range = range_for(index);
+            if (!range || range->base + (index - range->first_index) * page_size_ != first.address + i * page_size_)
+            {
+                return Status::invalid_argument("contiguous frame run crosses a physical gap");
+            }
+        }
+        if (!used(index))
         {
             return Status::invalid_argument("contiguous frame run is not wholly owned");
         }

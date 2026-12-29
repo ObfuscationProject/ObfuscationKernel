@@ -23,8 +23,12 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
   (`EINVAL`) before timer lookup (`EINVAL`); `setitimer` and `timer_settime`
   apply the new setting before copying the old one out, so a bad old pointer
   returns `EFAULT` with the timer already changed.
-- `timer_create` takes `CLOCK_REALTIME` and `CLOCK_MONOTONIC`, the clocks
-  `clock_gettime` serves, and `SIGEV_SIGNAL`, `SIGEV_NONE`, `SIGEV_THREAD`
+- `timer_create` takes `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, the process and
+  thread CPU clocks and the negative PROF, VIRT and SCHED clock IDs accepted by
+  `clock_gettime`. A thread clock names a live thread in the creator's group.
+  A process clock can name another live process. The clock is resolved at
+  creation independently of the notification target.
+  Notification supports `SIGEV_SIGNAL`, `SIGEV_NONE`, `SIGEV_THREAD`
   (process-directed, as the kernel sees it) and `SIGEV_THREAD_ID` with a live
   thread of the caller. A NULL `sigevent` is `SIGALRM` with the timer id as
   `sival_int`. `timer_create` returns 0 and writes the id through its third
@@ -80,7 +84,7 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
   record queued stays signalled and never rearms; one whose record the target
   dequeued first rearmed at that dequeue.
 - `fork` inherits no timer. `exec` deletes the POSIX timers and their queued
-  records and keeps `ITIMER_REAL`; the id sequence continues. Process exit
+  records and keeps all three interval timers. The id sequence continues. Process exit
   deletes everything.
 
 ## Mechanism
@@ -117,14 +121,22 @@ their next expiry. A successful clock setting wakes CPU 0 and requests
 one review of the affected slots, including timers that lacked a wall
 sample. Without a sample those timers contribute no wake target.
 
-Setting a CPU timer interrupts unbounded entries of the owning process.
-On PC profiles user entry limits the next shot to the remaining process
-CPU budget. After a charged slice a secondary reviews the process under
-the signal gate if it holds the kernel lock or can take it immediately.
+Arming a local CPU timer or rearming a POSIX interval at dequeue posts
+work to running owners. On PC profiles a thread budget limits that
+thread's next shot. A process budget uses the remaining CPU time divided
+by the maximum concurrent consumers, rounded up. A sole thread consumes
+at rate one. The shot requests a check. Only a fresh CPU sample can
+expire a timer. After a charged slice a secondary reviews the process under
+the signal gate if it holds the kernel lock.
 Otherwise CPU 0 owns the deferred review. The first remote handoff posts
 return work to CPU 0 and interrupts its idle window, kicking it if needed.
 Only CPU 0 checks the deferred queue before idle. A sleeping process
-with only armed CPU timers has no wall deadline and can remain asleep.
+with only local CPU timers has no wall deadline and can remain asleep.
+A signalling timer on another process uses one shared probe per owner
+every 10 ms while armed. CPU-clock sleeps use 1–10 ms deadline probes.
+Both reuse the scheduler heap on CPU 0 and resample the named clock.
+A quiet `SIGEV_NONE` timer is evaluated on read. Dequeue and overrun
+calculations use the same clock as the original arm.
 Interval and POSIX calls run without the kernel lock. Local accesses
 share signal admission and lock the process slot. Creation and pending
 queue operations take exclusive signal admission. A selected owner may
@@ -135,9 +147,10 @@ checks the current row again before sending. See [locking](../modules/locking.md
 
 - Expiry still runs in a runtime step. Idle hardware can wake that step
   earlier for an armed timer. Running code and interrupt latency can delay it.
-- POSIX timers based on CPU-time clocks
-  remain unsupported. Linux `clock_gettime` can read both CPU-time clocks. `CLOCK_BOOTTIME`, `CLOCK_TAI` and the
-  alarm clocks are not served, like `clock_gettime`.
+- POSIX timers on `CLOCK_BOOTTIME`, `CLOCK_TAI` and alarm clocks are
+  unsupported. If a named CPU clock disappears, sampling fails and
+  service drops the arm. There is no final sample at foreign target exit.
+  See [tickless progress](../qualification/CPU_TIMERS.md) for timing limits.
 - A legacy-numbered timer signal holds one queue slot: a second timer (or a
   `kill`) with the same number waits until the first is dequeued, where Linux
   queues both records.

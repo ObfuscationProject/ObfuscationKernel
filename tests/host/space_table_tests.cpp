@@ -5,6 +5,7 @@
 // tables: random directory pairs must end as a fresh build would, touch only
 // what differs, and never let an address reach two frames.
 #include "../../src/arch/installed_leaves.hpp"
+#include "../../src/arch/x86_64/root_tables.hpp"
 static unsigned table_visits;
 #define OK_TABLE_VISIT() ++table_visits
 #include "ok/arch/execution_spaces.hpp"
@@ -15,14 +16,17 @@ static unsigned table_visits;
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace
 {
 long live_pages = 0;
-bool refuse{};
+bool refuse{}, fragmented{};
+unsigned acquired{}, released{};
 
 } // namespace
 
@@ -30,7 +34,7 @@ namespace ok::arch::execution
 {
 Result<uptr> allocate_table_pages(usize pages, usize)
 {
-    if (refuse)
+    if (refuse || (fragmented && pages > 1))
     {
         return Status::no_memory("mock refusal");
     }
@@ -40,6 +44,7 @@ Result<uptr> allocate_table_pages(usize pages, usize)
         return Status::no_memory("mock table pages");
     }
     std::memset(run, 0, pages * page_size);
+    ++acquired;
     live_pages += static_cast<long>(pages);
     return reinterpret_cast<uptr>(run);
 }
@@ -47,6 +52,7 @@ Result<uptr> allocate_table_pages(usize pages, usize)
 Status release_table_pages(uptr address, usize pages)
 {
     std::free(reinterpret_cast<void*>(address));
+    ++released;
     live_pages -= static_cast<long>(pages);
     return Status::success();
 }
@@ -674,6 +680,54 @@ int patch_update()
     CHECK(hw::update_tables(before, after, model));
     CHECK(table_visits == 32 && !model.publishes);
     CHECK(!model.broken && model.prepares == 16 && model.writes == 16 && model.settles == 1);
+    // Both directions keep the leaves and still drain once per edit.
+    {
+        Tables pair{leaves, tables, 0};
+        table_visits = 0;
+        for (const auto flags : {3, 1})
+        {
+            for (usize i = 0; i < saved.size(); ++i)
+            {
+                saved[i] = pages[first + i];
+                pages[first + i].flags = flags;
+            }
+            CHECK((hw::update_tables<false, false>(before, pages, pair)));
+            for (usize i = 0; i < saved.size(); ++i)
+            {
+                CHECK(leaves.at(pages[first + i].virtual_address).flags == flags);
+            }
+        }
+        CHECK(table_visits == 64 && !pair.prepares && !pair.clears && !pair.publishes);
+        CHECK(!pair.broken && pair.writes == 32 && pair.settles == 2);
+    }
+    // A COW sibling stays read-only. Repeating that edit needs no drain.
+    {
+        Tables rights{leaves, tables, 0};
+        std::copy_n(pages.data() + first, saved.size(), saved.data());
+        for (usize i = 1; i < saved.size(); ++i)
+        {
+            pages[first + i].flags = 3;
+        }
+        pages[first].copy_on_write = 1;
+        table_visits = 0;
+        CHECK((hw::update_tables<false, false>(before, pages, rights)));
+        CHECK(table_visits == 32 && !rights.prepares && rights.writes == 15 && rights.settles == 1 && !rights.broken);
+        CHECK(leaves.at(pages[first].virtual_address).flags == 1);
+        std::copy_n(pages.data() + first, saved.size(), saved.data());
+        CHECK((hw::update_tables<false, false>(before, pages, rights)));
+        CHECK(rights.writes == 15 && rights.settles == 1);
+        // The last page needs a new table. Failure must precede all stores.
+        const auto last = first + saved.size() - 1;
+        pages[first + 1].flags = 1;
+        const auto index = pages[last].virtual_address / (8 * page_size);
+        tables.erase(index);
+        pages[last].flags = hw::page_read | hw::page_execute;
+        CHECK((!hw::update_tables<false, false>(before, pages, rights)));
+        CHECK(rights.prepares && rights.writes == 15 && rights.settles == 1);
+        tables.insert(index);
+        pages[last] = saved.back();
+        pages[first + 1] = saved[1];
+    }
     change.inserted = 15;
     CHECK(!hw::narrow_change(before, after));
     change.inserted = 16;
@@ -798,8 +852,83 @@ int leaf_walks()
     return 0;
 }
 
+// A weakly ordered CPU: plain stores wait in a buffer that only a release
+// drains, and a sibling walks to a new leaf in the moment it is stored.
+int leaf_publication()
+{
+    struct Machine
+    {
+        ok::u64 frame{0xdead}; // What the frame's last owner left.
+        std::optional<ok::u64> buffered{};
+        ok::u64 seen{};
+    } machine;
+
+    struct Word
+    {
+        Machine& cpu;
+
+        void store(ok::u64 leaf, std::memory_order order) const
+        {
+            if (order == std::memory_order_release && cpu.buffered)
+            {
+                cpu.frame = *std::exchange(cpu.buffered, {});
+            }
+            cpu.seen = leaf ? cpu.frame : 0;
+        }
+    };
+
+    machine.buffered = 0; // clear_pages
+    ok::arch::execution::publish_leaf(Word{machine}, ok::u64{0x1003});
+    CHECK(machine.seen == 0 && !machine.buffered);
+    return 0;
+}
+
+int roots()
+{
+    using namespace ok;
+    using namespace ok::arch::execution;
+    using Page = std::array<std::byte, page_size>;
+    ok::arch::execution::x86_tables::RootTables<Page> root;
+    unsigned singles{};
+    auto get = [&]() -> Result<Page*>
+    {
+        if (++singles == 3)
+        {
+            return Status::no_memory("partial failure");
+        }
+        return reinterpret_cast<Page*>(allocate_table_pages(1).value());
+    };
+    auto put = [](Page*& page, Status& status)
+    {
+        if (page)
+        {
+            status = release_table_pages(reinterpret_cast<uptr>(page), 1);
+            page = nullptr;
+        }
+    };
+    Status result{};
+    CHECK(root.acquire(get, ~uptr{}) && root.contiguous && live_pages == 3 && acquired == 1 && !singles);
+    CHECK(reinterpret_cast<uptr>(root.pdpt) == reinterpret_cast<uptr>(root.pml4) + page_size);
+    CHECK(reinterpret_cast<uptr>(root.directory) == reinterpret_cast<uptr>(root.pdpt) + page_size);
+    root.release(result, put);
+    CHECK(result && !live_pages && released == 1 && !root.pml4);
+    // Return an out-of-window run before trying the independent pages.
+    CHECK(!root.acquire(get, 1) && !root.contiguous && live_pages == 2 && released == 2);
+    root.release(result, put);
+    CHECK(result && !live_pages && released == 4);
+    fragmented = true;
+    const auto previous = acquired;
+    CHECK(root.acquire(get) && !root.contiguous && live_pages == 3 && acquired == previous + 3);
+    root.release(result, put);
+    CHECK(result && !live_pages && released == 7);
+    fragmented = false;
+    return 0;
+}
+
 int main()
 {
+    CHECK(!leaf_publication());
+    CHECK(!roots());
     CHECK(!fresh_directory());
     CHECK(!leaf_walks());
     CHECK(!patch_update());

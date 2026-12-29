@@ -200,6 +200,7 @@ struct RouteDump
     u32 packets{};
     bool overflow{};
     u8 events{};
+    bool cap_ack{}, ext_ack{}, strict_check{};
 
     void publish()
     {

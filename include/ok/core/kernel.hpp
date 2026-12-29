@@ -536,6 +536,8 @@ private:
     arch::ArchOperations* arch_{nullptr};
     // Only CPU 0 stages and drains this line.
     FixedString<128> pending_oom_{};
+    // Diagnostic disks and surfaces return their buffers before slab teardown.
+    memory::MemoryManager memory_;
     driver::ConsoleDriver console_driver_{};
     driver::TimerDriver timer_driver_{};
     driver::NullBlockDriver null_block_driver_{};
@@ -557,7 +559,6 @@ private:
     driver::UsbHidKeyboardDriver usb_keyboard_driver_{};
     driver::UsbHidMouseDriver usb_mouse_driver_{};
     interrupt::InterruptDispatcher interrupts_;
-    memory::MemoryManager memory_;
     smp::CpuTopology topology_;
     ipc::IpcRouter ipc_;
     syscall::Table syscalls_;
@@ -588,5 +589,26 @@ private:
     KernelDebugShell debug_shell_;
     StaticVector<GuiCloseAttempt, gui::max_gui_surfaces> gui_close_attempts_{};
 };
+
+// kernel.cpp defines this for the sizes it was built with. A unit built with
+// other macros asks for other sizes and does not link, instead of reading the
+// kernel's objects at wrong offsets.
+template <usize KernelSize, usize Memory, usize Files, usize Scheduler, usize Posix, usize Network>
+struct KernelLayout
+{
+    static void agreed() noexcept;
+};
+
+using CurrentKernelLayout = KernelLayout<
+    sizeof(Kernel),
+    sizeof(memory::MemoryManager),
+    sizeof(fs::VirtualFileSystem),
+    sizeof(sched::Scheduler),
+    sizeof(posix::PosixService),
+    sizeof(net::EthernetInterface)>;
+
+#ifdef OK_KERNEL_FREESTANDING
+[[gnu::used]] inline constexpr auto kernel_layout_agreed = &CurrentKernelLayout::agreed;
+#endif
 
 } // namespace ok

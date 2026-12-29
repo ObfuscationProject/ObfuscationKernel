@@ -1,10 +1,7 @@
 # Kernel services for native modules
 
-Native modules (`native-module-loader.md`) call these kernel exports at run
-time. They are stage K1 of the GPU plan (`docs/plans/GPU.md`, branch
-`docs/graphics-plan`). That plan's Linux kernel-API compatibility layer and
-the DRM modules it serves need kernel memory, page runs, kernel mappings,
-DMA and contexts that can sleep.
+[Native modules](native-module-loader.md) use the kernel exports below.
+Row numbers identify related services in [module files](module-files.md).
 
 | GPU plan row | Status here | Exports |
 | --- | --- | --- |
@@ -627,23 +624,14 @@ and every frame back after unload. It prints `OK_MODULE_TASKS
 scope=hardware ...`; `scripts/qemu_test.py` requires it on all ten
 profiles.
 
-### Row 13: user copies move to K2
+### Row 13. User copies
 
-(Done in K2: `module-files.md`. The calling process is the `ModuleCall` each
-module file operation receives.)
+A module file operation receives a `ModuleCall`. It identifies the
+calling process for `native_module_copy_from_user`,
+`native_module_copy_to_user` and the scalar helpers. See
+[module files](module-files.md) for faults and call lifetime.
 
-Module code runs only from the loader (`init`, `exit`, at boot or from
-`load_module`), from published device interfaces called by the kernel,
-from interrupt bottom halves and, with this stage, from its own tasks. None
-of these runs on behalf of a user process with a user pointer to copy: the
-first such caller is K2's character-device `ioctl`/`read`/`write`, which
-also decides how the calling address space is named (the kernel's copies
-take one, `ok/user/uaccess.hpp`) and how a fault becomes `-EFAULT` across
-the module boundary. Exporting copies now would need an address-space handle
-in the module ABI with no caller to test it in a guest, so row 13 moves to
-K2 with the calls that supply the process.
-
-## Not yet
+## Limits
 
 - **Row 3 on the direct profiles.** arm32 (MMU off), rv64 and rv32
   (M-mode), loongarch64 (DA mode), mips and mips64 (unmapped segments) and
@@ -653,8 +641,7 @@ K2 with the calls that supply the process.
   path for KSEG2/CKSEG2 on MIPS, MPRV or S-mode on RISC-V. Larger windows
   (ppc beyond TLB0, x86_64 and aarch64 beyond 64 MiB, 2 MiB entries for big
   BARs) are later work too.
-- **Rows 8 to 11, later.** Tasks run on CPU 0 only; a runner per CPU is
-  scalability work, not needed for correctness. PC one-shots include
+- **Rows 8 to 11.** Tasks run on CPU 0 only. PC one-shots include
   the next module and storage deadlines. Waits from interrupt bottom halves are not
   detected (they would drive like other non-task contexts on CPU 0; Linux
   forbids them). A kernel task's interruptible wait ends only on a stop

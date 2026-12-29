@@ -1,6 +1,6 @@
 # Bounded ext4 metadata transaction
 
-This design precedes implementation. It permits one ordinary regular inode's
+`Ext4MetadataTransaction` in `include/ok/fs/ext4/txn.hpp` permits one ordinary regular inode's
 mode/owner/ctime/version update in the same 1 KiB, synchronous CRC32C-v3 internal
 journal format admitted by recovery completion. It provides neither a mount nor
 a general filesystem writer. Allocation, data, mappings, links and namespace
@@ -12,8 +12,8 @@ mounts, caches, competing users or replacement until success/error retirement.
 The existing completion profile is sufficient if the journal superblock is
 published last. Only clean+empty, dirty+empty and dirty+complete-two-action states
 become reachable at completed-operation boundaries. Incomplete transactions are
-never published. The existing validation/preparation will be factored privately
-for reuse; no recovery admission state or checksum rule is widened.
+never published. See [completion](ext4-completion.md) for the checks on the
+published view.
 
 The input must be clean with an empty journal. A caller first completes any
 earlier published transaction using a separate completion owner. The writer is
@@ -59,25 +59,8 @@ Invalid torn primary/journal superblocks remain fail-closed under the existing
 completion contract; this slice does not reconstruct them. Geometry checks are
 additional checks, never proof of exclusive ownership or physical media identity.
 
-## Independent format rationale
+## Coverage
 
-Pinned Linux 6.13.4 `fs/jbd2/commit.c` supplies descriptor flags, sequence-seeded
-payload CRC32C, descriptor tail CRC32C and zeroed-field commit CRC32C. Its
-synchronous commit uses PREFLUSH+FUA after payload completion. Separate successful
-payload and commit flushes provide that ordering through this project's API.
-`journal.c:jbd2_journal_update_sb_log_tail` publishes sequence/start with a journal
-superblock checksum. `recovery.c:jbd2_journal_recover` ignores ring records when
-`s_start=0`, and advances the recovered end sequence once more. Linux normally
-publishes a nonempty tail before its transaction completes; this bounded writer
-delays publication to avoid introducing the currently rejected incomplete-tail
-state. Delayed publication is a scope restriction, not a claim to implement
-Linux's complete journal engine.
-
-Pinned e2fsprogs 1.47.0 recovery independently verifies the resulting descriptor,
-payload and commit bytes and cleanup. Source URLs and hashes are retained in the
-batch reference manifest. The Linux binary identity is separately pinned; its
-correspondence to the source tree is not established.
-
-Hosted volatile/durable fault models, SDK-only native QEMU device probes,
-independent Linux/e2fsck recovery and physical power loss remain separate evidence
-classes. No model/native success is presented as physical controller durability.
+`tests/host/ext4_transaction_tests.cpp` exercises the transaction model.
+Check [owner publication and checkpoint](ext4-owned-transaction.md)
+separately from device persistence.

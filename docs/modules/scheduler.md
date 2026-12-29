@@ -3,7 +3,7 @@
 `ok::sched::Scheduler` is the build-time alias
 `BasicScheduler<RoundRobinPolicy>`. `SchedulerPolicy` is a C++ concept requiring
 `pick_next(processes, current_pid, cpu) -> Result<ProcessId>`. Alternative
-algorithms instantiate `BasicScheduler<OtherPolicy>`; they do not inherit a
+algorithms instantiate the template with their own policy; they do not inherit a
 virtual interface. Each scheduler owns its policy by value. `set_policy()`
 replaces policy state of the same concrete type, without switching algorithms
 through a runtime base pointer. The default policy is priority-aware and keeps
@@ -12,24 +12,18 @@ round-robin fairness among equal-priority runnable processes.
 `SchedulerState` provides nonvirtual process/thread storage and shared dispatch
 bookkeeping. The template directly invokes its concrete policy and then this
 shared mechanism, avoiding both a vtable call in task selection and duplicated
-storage code for each policy. These remain scheduling **models**: selecting a
-PID/TID does not restore CPU registers, change stacks, or switch address spaces.
-`SchedulerState` also owns the console and PTY terminals, the terminal
-namespace and the per-process stop/continue overlay; see the
-[terminal contract](tty.md).
+storage code for each policy. This policy chooses process records for
+`schedule_next_on_cpu`. The native step calls `SchedulerState::pick(cpu)`
+on the active user queues. The runtime owns user entry and trap return.
+See [time fairness](#time-fairness) and [bounded return](#bounded-return).
 
-`SchedulingMode` currently records the requested scheduling model; it does not
-enable a hardware scheduling mechanism:
+`SchedulerState` also owns the console and PTY terminals and the
+process stop overlay. See [terminals](tty.md).
 
-- `cooperative`: explicit yield-only scheduling.
-- `round_robin`: baseline global round-robin dispatch.
-- `per_cpu_round_robin`: SMP-aware current-process tracking per CPU.
-
-The baseline creates an idle process during boot, adds one idle thread per
-configured CPU, and marks it runnable. The kernel tick walks every online CPU and
-calls `schedule_next_on_cpu(cpu)`, so per-CPU records advance their current
-PID/TID and dispatch counters in the same execution thread. This does not start
-secondary processors. Process records carry priority, CPU affinity,
+`Kernel::boot` configures one CPU and creates the idle record.
+`Kernel::publish_cpu_topology` updates the configured and online sets.
+`Kernel::tick` skips remote CPUs when several CPUs are online.
+Process records carry priority, CPU affinity,
 dispatch counters, last CPU, and per-thread dispatch accounting.
 `Scheduler::create_thread()` adds additional runnable threads to an existing
 process, and `current_tid(cpu)` exposes the selected thread on each CPU. CPU
@@ -88,15 +82,15 @@ the surviving leader slot under the same lock.
 
 `python3 scripts/test_static_dispatch.py` runs host model tests under all ten
 architecture profile macros. It exercises the default policy and an independent
-stateful policy, priority/affinity, copied policy ownership, invalid CPU IDs,
+stateful policy, priority/affinity, noncopyable scheduler ownership, invalid CPU IDs,
 and compile-time rejection of a policy with an incompatible signature. These
 tests are not hardware preemption or SMP evidence.
 
 ## Task storage
 
 Only the anchors in `include/ok/sched/task_table.hpp` are permanent.
-A PCB and its eight TCBs stay at one address from preparation through last
-unpin. Their address can change when a slot is reused.
+A process block and its allocated thread banks have stable addresses.
+Slot reuse can change the address and always changes the identity.
 
 Debug scheduler fixtures borrow the boot frame allocator. A scope guard
 vacates their simulated CPUs, exits remaining processes and reaps their
@@ -116,7 +110,9 @@ slots on every return, including early test failures.
   the last unpin frees it. A reaped slot is invisible to lookups but keeps
   its pid and PCB. Reap does not refuse while UNIX receives or descriptor
   reservations are prepared elsewhere, because no other record moves.
-- Each PCB has eight TCB slots; slot 0 is the group leader (tid == pid).
+- A PCB holds eight TCBs inline. Three additional banks of eight bring
+  the limit to 32. Use `thread_slot` across bank boundaries.
+  Slot 0 is the group leader (tid == pid).
   `slot_state` is free, embryo (reserved, unused until clone prepares in
   place), live or exited. `live_threads()` yields live slots,
   `thread_records()` live and exited ones, `leader()` slot 0 whatever its
@@ -125,7 +121,7 @@ slots on every return, including early test failures.
   reading siblings' scheduling states. Exit checks the retiring thread's
   state and CPU under its task lock. A later clone reuses the first
   exited record that holds nothing, and exec clears every sibling slot.
-- `ThreadHandle{index = slot * 8 + thread, tid}` names a thread while that
+- `ThreadHandle{index = slot * 32 + thread, tid}` names a thread while that
   slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
   `complete_wait` finds its waiter without a search; a ticket armed outside
   `register_current_wait` (no index) is still found by its identities.
@@ -155,7 +151,7 @@ slots on every return, including early test failures.
   the task lock, so a racing completion cannot leave a retired slot queued.
 - A step can expire due thread tickets under the signal gate before taking
   the kernel lock only when display service is not due. Process timer keys remain
-  in their own tree. Both trees contribute to the published minimum.
+  in separate queues. All published minima contribute to the next deadline.
   When display service is due, the locked pass
   publishes [seat readiness](display-input.md) before expiring tickets.
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
@@ -192,19 +188,22 @@ flag: the queue of an offline CPU refuses pushes.
 
 ### Time fairness
 
-Under contention each trap ends a turn. Plain FIFO would give a computing
-thread a 10 ms quantum for each short call or fault of a peer. The queues
-share CPU time. Each has a virtual clock that advances by the time its CPU
-gives to threads, divided among those waiting; a thread's `fair_lag_ns` grows
-by the time it runs (system calls and device waits inside them included) and
-shrinks while it sleeps. `pop` takes the thread furthest behind; threads within
-`fair_granule_ns` (2 ms) of it run in FIFO order, so short calls alternate. A
+Under contention a turn can hold several calls. Plain FIFO would give a
+computing thread a 10 ms quantum for each short turn of a peer. The queues
+share CPU time. Each has a virtual clock that advances by contested CPU
+time divided among those waiting. A first queued arrival records the
+monotonic time under the queue lock. At switch-out only the overlap of
+that nonempty interval with the slice advances the clock and adds weighted
+debt to the runner's `fair_lag_ns`. A long solo prefix still counts in full
+for usage and budgets. If all waiters leave before switch-out, the queue
+forgets that contention. Lag shrinks while the thread sleeps. `pop` takes the
+thread furthest behind; threads within `fair_granule_ns` (2 ms) of it run in
+FIFO order, so short turns alternate. A
 sleeper is at most `fair_credit_ns` (5 ms) behind the clock when it wakes, and
 no single call puts a thread more than `fair_debt_ns` (250 ms) ahead. New
 threads and forked children start at their creator's lag. An entry's position
 does not move while it waits and the clock reaches it after a bounded amount of
-others' work, so no thread that spins, sleeps and wakes, or forks starves
-another. A steal takes the entry the victim would run next and carries its lag
+others' work. A steal takes the entry the victim would run next and carries its lag
 over. Without an accounting clock (the hosted models) the default is FIFO.
 The `priority` field still orders kernel records only. Linux getpriority
 and setpriority select a thread, process group or real UID. Nice values
@@ -213,7 +212,11 @@ charges about 25 percent more virtual runtime. CPU usage is unweighted.
 The raw getpriority result is 20 minus the lowest matching nice value.
 Raising priority requires root.
 
-The Linux time-sharing policy is per thread. SCHED_OTHER uses the
+The Linux time-sharing policy is per thread. See
+[linux_scheduling.hpp](../../include/ok/user/linux_scheduling.hpp) for
+`sched_setscheduler`, `sched_setparam`, `sched_setattr` and their queries.
+A zero TID selects the caller. The task lock protects the selected
+thread's policy, reset flag and nice value. SCHED_OTHER uses the
 normal wake credit. SCHED_BATCH and SCHED_IDLE resume without negative
 lag or an immediate IPC handoff. IDLE pays five times the virtual charge
 of nice 19. Both still share the bounded fair queue. Fork and clone
@@ -233,10 +236,20 @@ advisory and a racing pick can miss it. File wakeups are independent.
 Each admitted CPU in the unlocked kernel loop can retain the slot, the
 thread pin and the entry-stack activation across completed syscalls. The
 public single step and forced kernel-lock dispatch still yield at the first
-trap. A local competitor or an eligible steal ends the turn. CPU 0 checks
-the queues on admission and uses the work word for subsequent changes.
-Secondaries also check for eligible peers at every return. The next pick
-uses the same policy and the entire interval is charged once at `put_prev`.
+trap. A competing thread already on the queue normally gets a scheduling
+point at the first trap at or after 125 µs from step start. The minimum
+applies only to competition. A local peer behind the running thread by
+at least 125 µs of virtual time ends the turn at the first trap. The
+comparison uses the tree minimum minus the queue clock and the lag at
+pick, under the queue lock. Other CPUs have independent clocks. An eligible
+steal also limits the turn to 125 µs. The next pick uses the same policy
+and `put_prev` charges the entire interval once at the thread's nice value.
+
+CPU 0 checks the queues on admission and uses the work word for subsequent
+changes. Secondaries also check for eligible peers at every return.
+New wake posts always end the turn even inside the minimum. The
+[wait bounds and model](../qualification/SYSCALL_RETURN.md#contested-turns)
+distinguish a scheduling opportunity from actual service.
 
 An ordinary native or Linux call runs through dispatch. A fresh completion
 must encode a result for the same running thread, lease and CPU, with no
@@ -260,10 +273,13 @@ pending signal, wait or work post prevents direct admission. Other deliveries
 use the normal pick path.
 
 The backend itself can complete identity reads, monotonic clock reads,
-empty private Linux futex wakes, untimed private futex mismatches,
-small scalar plain-pipe transfers, immediately ready [local socket
-transfers](network.md), eligible polls and a Linux positioned RAM read
-of at most one page and one transfer chunk. A sole caller proves absence
+private Linux futex wakes, private futex mismatches (including a
+resident timeout for a sole caller), small scalar transfers on plain
+pipes and Linux AF_UNIX stream socket pairs, immediately ready
+[local socket transfers](network.md), eligible polls and a Linux positioned RAM read
+of at most one page and one transfer chunk. See the
+[cached ext4 return path](syscalls.md#other-linux-paths) for positioned
+I/O and sync after the floating-point state is saved. A sole caller proves absence
 of I/O continuations on first use in that backend invocation. Installing
 one or creating a sibling requires leaving the invocation. A sole caller
 can reuse its identity and lease proof across Linux identity, clock,
@@ -282,9 +298,9 @@ Each entry still opens and closes translation and RCU windows. See the
 [producer inventory and model](../qualification/SYSCALL_RETURN.md).
 
 The turn starts at the clock sample before housekeeping. Admission to
-another entry stops at 2 ms, at 256 entries or at the earliest scheduler,
-module timer, storage or network deadline. Child waits use the scheduler
-heap. A missing or backwards sample ends the turn, as do 32 consecutive
+another entry stops at 2 ms, 256 entries or the earliest scheduler
+deadline. CPU 0 also checks module, storage and network deadlines.
+Child waits use the thread deadline tree. A missing or backwards sample ends the turn, as do 32 consecutive
 samples without clock progress.
 These are checks between calls. One call
 or user interval can run longer, as can a single file chunk. A timer trap
@@ -300,7 +316,8 @@ service obligation. Pass-count diagnostics still count passes.
 Secondaries reset before checking hotplug, bottom halves and run queues.
 CPU 0's first repeat checks for peers, pending signals, events, bottom halves,
 hotplug, display service, UDP readiness changes, ready tasks, RCU work,
-storage polling, mapped writeback, audio drain and timer reviews.
+storage polling, mapped writeback, audio drain, job signals, terminal
+outboxes and timer reviews.
 It samples module timers and storage and network deadlines. A nonempty UDP send
 queue makes the network deadline immediate, or 10 ms ahead without NIC credit. A pending
 shutdown stops every repeat. Each repeat checks a
@@ -313,7 +330,7 @@ Consumers still inspect each source under its own synchronization.
   A remote entry that CPU 0 can steal also posts to CPU 0 after both the
   queue and off-CPU mirrors are visible. Continuing a stopped process
   posts even if its entries never left their queues. Terminal outbox
-  appends post before the signal drain. Affinity changes, earlier deadlines,
+  appends post before the signal drain. Affinity and priority changes, earlier deadlines,
   signal generation, deferred stops, display lease acquisition, IRQs
   (including a drain restoring pending work), events, timers, ready
   tasks, RCU requests, network updates, wall clock changes, pending storage
@@ -531,7 +548,7 @@ the previous action back to the caller fails.
   and then halts with the flag published. A push to its own queue after the
   fence sees the flag and wakes it.
 - A remote push that sees a user entry or a running advertisement requests
-  rescheduling too. A queued competitor ends the current turn. The owner
+  rescheduling too. A fresh queue post ends the current turn. The owner
   uses normal pick policy at the trap. PC CPUs retry unacknowledged wake
   reasons before waiting or entering user mode. A retry sends the hardware
   interrupt without setting the reason again.
@@ -687,10 +704,10 @@ The scheduler's state is split across the locks of [locking](locking.md):
 | State | Lock |
 | --- | --- |
 | Slot allocation, ids, lineage, group enumeration, snapshots, the audit | `task_table` (46) |
-| A process's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity | that slot's `task` (52) |
+| A process's dynamic state and up to 32 TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity | that slot's `task` (52) |
 | One CPU's run queue | its `run_queue` (56) |
-| Wait channels | `wait_hash` (50), 64 buckets, 4096 links shared across waits, one page of 40-byte links (102) inline, reuses resident slots before allocating another page |
-| Deadlines | `deadline` (54) |
+| Wait channels | `wait_hash` (50), 64 buckets, two entries per thread, 256 shared entries and additional pages for wide polls |
+| Deadlines | `deadline` (54) for thread waits and expiry, `timer_queue` (55) for partitioned process timer trees |
 | The broken-affinity ring | `affinity_report` (86) |
 | The online mask | an atomic word with one writer, CPU 0 |
 | Descriptions, pipes, terminals | `ofd_table` (32), `pipe` (34), `tty` (36) |
@@ -818,9 +835,11 @@ completion skip the deadline lock. Expiry can leave the bit set until
 completion or teardown, which checks the tree and clears the bit.
 The scheduler publishes the minimum only when its value changes.
 Deadline service detaches up to 32 keys per lock hold and 256 per pass.
-It alternates due threads and timers, taking the oldest due entry in each
-tree. Reinserted timers join the tail even at deadline zero. Both minima
-contribute to the published deadline. The pre-lock pass expires only thread
+`SchedulerState::expire_batch` alternates due threads with process
+timers. It rotates the first timer queue and takes the oldest eligible
+entry within each tree. Process slot modulo queue count selects one
+of 16 queues on shared SMP builds or the single queue on UP builds.
+Reinserted timers join the tail even at deadline zero. The pre-lock pass expires only thread
 tickets, leaving all timer slots for the locked pass. The signal gate
 serializes one-shot reviews of charged CPU slices and clock changes.
 After accounting a slice, a secondary uses a held or immediately
@@ -846,11 +865,18 @@ peer changes its mask or exits. Terminal parks have a separate bitmap.
 The idle check visits registered signal waits only. The periodic queue
 and signal audits still examine all live owners.
 
+## Load samples
+
+`service_deadlines` calls `SchedulerState::sample_load`. Five-second
+samples of runnable user threads feed [procfs](procfs.md). A task
+waiting for disk I/O adds no separate load.
+
 ## Admission
 
-The logical limit is 1,024 processes with eight TCBs each, or 8,192 thread
-slots. There are 9,216 possible deadline keys. PID and TID allocation still
-uses the existing monotonic namespace. Slot reuse requires a new identity.
+The 1,024 process slots each name 32 thread slots. That gives 32,768
+thread indexes and 33,792 deadline keys including one per process.
+The native runtime has a separate limit of 8,192 entry stack leases.
+These are ceilings. Allocation can fail earlier.
 
 A kernel caller can set a lower limit for forks by nonzero real UID with
 `set_uid_process_limit`. The default equals the process ceiling. Hidden

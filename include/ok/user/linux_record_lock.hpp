@@ -43,14 +43,14 @@ struct RecordLockCodec
         sched::SchedulerState& scheduler,
         posix::PosixService& posix,
         sched::ProcessControlBlock& process,
+        sched::PinnedDescription& pin,
         i32 fd,
         u32 command,
         bool& complete,
         Read read,
         Write write,
         Relative relative = nullptr,
-        sched::PinnedDescription* retained = nullptr,
-        i64 position_base = 0
+        std::optional<i64> position_base = {}
     )
     {
         const bool ofd = command >= 36 && command <= 38;
@@ -93,8 +93,6 @@ struct RecordLockCodec
         {
             return -22;
         }
-        auto local = retained ? sched::PinnedDescription{} : scheduler.pin_descriptor(process.resources(), fd, true);
-        auto& pin = retained ? *retained : local;
         if (!pin)
         {
             return -9;
@@ -110,9 +108,9 @@ struct RecordLockCodec
             {
                 return relative(pin, data);
             }
-            if (retained)
+            if (position_base)
             {
-                base = position_base;
+                base = *position_base;
             }
             else
             {
@@ -156,7 +154,7 @@ struct RecordLockCodec
             request{sched::lock_file_key(pin.id(), *pin.get()), process.pid(), &process.resources(), first, last, type};
         if (ofd)
         {
-            request.pid = ~u64{};
+            request.pid = sched::RecordLock::ofd_pid;
             request.owner = pin.get();
         }
         // An unlocked OFD probe must never enter the unlock path.

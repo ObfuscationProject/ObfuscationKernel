@@ -2,6 +2,7 @@
 #define OK_PRIVATE_SIGNAL_DELIVERY_FIXTURE 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
+#define OK_ROUTE_WAIT_MODEL 1
 #define OK_NATIVE_MODEL_MEMORY_BYTES 32768
 #include "native_clock_model.hpp"
 
@@ -228,7 +229,7 @@ void notifications()
     put(event + 12, 4, 4);
     CHECK(call(O::mq_notify, {fd, event}) == -22);
     put(event + 12, 2, 4);
-    CHECK(call(O::mq_notify, {fd, event}) == -95);
+    CHECK(call(O::mq_notify, {fd, event}) == -14);
     put(event + 12, 1, 4);
     CHECK(!call(O::mq_notify, {fd, event}));
     CHECK(call(O::mq_notify, {fd, event}) == -16);
@@ -282,6 +283,146 @@ void notifications()
     CHECK(!call(O::mq_timedsend, {fd, data, 1}));
     CHECK(!call(O::mq_notify, {fd, event}));
     close_queue(fd);
+    cleanup();
+}
+
+void thread_notifications()
+{
+    const auto violations = smp::lock_violation_count(0);
+    setup();
+    const auto fd = open_queue();
+    const auto create_socket = []()
+    {
+        const auto socket = linux_fd(41, {16, 3 | 02000000, 0});
+        CHECK(socket >= 0 && kernel.posix().fcntl(socket, posix::f_GETFD, 0).value() == 1);
+        return static_cast<u64>(socket);
+    };
+    const auto socket = create_socket();
+    put(event, data);
+    put(event + 8, fd, 4);
+    put(event + 12, 2, 4);
+    CHECK(call(O::mq_notify, {fd, event}) == -9);
+    put(event + 8, socket, 4);
+    put(data, 0x1234567887654321);
+    put(data + 24, ~u64{});
+    CHECK(!call(O::mq_notify, {fd, event}));
+    CHECK(call(O::mq_notify, {fd, event}) == -16);
+    put(data, 0);
+    const auto tid = peer();
+    activate(tid);
+    auto& thread = *scheduler.current_thread();
+    auto& f = thread.native_frame;
+    frame(f, O::read, {socket, output, 32, 0x4100});
+    f.registers[14] = 45; // recvfrom(MSG_NOSIGNAL | MSG_WAITALL)
+    bool complete = true;
+    CHECK(native::dispatch_batch(kernel, *process, thread, complete) == -11 && !complete);
+    scheduler.put_prev(0);
+    activate(pid);
+    CHECK(!call(O::mq_timedsend, {fd, data, 1}));
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    activate(tid);
+    complete = true;
+    CHECK(native::dispatch_batch(kernel, *process, thread, complete) == 32 && complete);
+    CHECK(get(output) == 0x1234567887654321 && get(output + 24) == 0x01ffffffffffffff);
+    activate(pid);
+    CHECK(linux_fd(45, {socket, output, 32, 0x4140}) == -11);
+    CHECK(!call(O::mq_notify, {fd, event}));
+    CHECK(!call(O::mq_notify, {fd}));
+    CHECK(linux_fd(45, {socket, output, 32, 0x4100}) == 32 && get(output + 31, 1) == 2);
+    const auto duplicate = kernel.posix().duplicate(socket);
+    CHECK(duplicate && !call(O::mq_notify, {fd, event}));
+    CHECK(kernel.posix().close(socket));
+    CHECK(create_socket() == socket);
+    close_queue(fd);
+    CHECK(linux_fd(45, {static_cast<u64>(duplicate.value()), output, 32, 0x4100}) == 32);
+    CHECK(get(output + 31, 1) == 2 && linux_fd(45, {socket, output, 32, 0x4140}) == -11);
+    CHECK(kernel.posix().close(duplicate.value()) && kernel.posix().close(socket));
+    cleanup();
+    CHECK(smp::lock_violation_count(0) == violations);
+}
+
+// A resumed route call can enter the batch adapter without an outer
+// network hold. Let the link poller run as soon as its gate is free.
+bool link_posted;
+
+void try_link_change()
+{
+    const smp::ScopedHostedCpu poller(1);
+    if (net::service_gate.try_enter())
+    {
+        auto& nic = kernel.network_interface();
+        nic.set_carrier(!nic.carrier(), nic.now());
+        user::linux_bootstrap::RouteNotifications<lu::Profile::x86_64>::publish(kernel);
+        net::service_gate.leave();
+        link_posted = true;
+    }
+}
+
+void route_rearm(bool linked)
+{
+    setup();
+    auto& nic = kernel.network_interface();
+    if (!nic.configured())
+    {
+        CHECK(nic.configure({{2, 1, 2, 3, 4, 5}}));
+    }
+    CHECK(nic.up());
+    const auto fd = linux_fd(41, {16, 3, 0});
+    CHECK(fd >= 0);
+    put(data, 16);
+    put(data + 8, 1, 4);
+    CHECK(!linux_fd(49, {static_cast<u64>(fd), data, 12}));
+    auto& thread = process->leader();
+    frame(thread.native_frame, O::read, {static_cast<u64>(fd), output, 128});
+    bool complete = true;
+    CHECK(native::dispatch_batch(kernel, *process, thread, complete) == -11 && !complete);
+    scheduler.put_prev(0);
+    mock::now += 1000000;
+    scheduler.expire_wait_deadlines(mock::now);
+    activate(pid);
+
+    link_posted = false;
+    // The clock sample follows EAGAIN. A busy mm delays origin binding
+    // after the channel link but before the retry deadline is armed.
+    const auto previous = smp::spin_service;
+    if (linked)
+    {
+        mock::clock_hook = []
+        {
+            const smp::ScopedHostedCpu writer(2);
+            CHECK(process->resources().mm.enter());
+            smp::spin_service = []
+            {
+                smp::spin_service = nullptr;
+                CHECK(process->leader().wait_registration.active());
+                try_link_change();
+                const smp::ScopedHostedCpu writer(2);
+                process->resources().mm.leave();
+            };
+        };
+    }
+    else
+    {
+        mock::clock_hook = try_link_change;
+    }
+    complete = true;
+    const auto result = native::dispatch_batch(kernel, *process, thread, complete);
+    CHECK(!mock::clock_hook && !process->resources().mm.held());
+    smp::spin_service = previous;
+    CHECK(result == -11 && !complete);
+    if (!link_posted)
+    {
+        try_link_change();
+    }
+    CHECK(link_posted && thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    CHECK(!thread.deadline_armed);
+    scheduler.put_prev(0);
+    activate(pid);
+    complete = true;
+    CHECK(native::dispatch_batch(kernel, *process, thread, complete) > 0 && complete);
+    CHECK(get(output + 4, 2) == 16);
+    CHECK(kernel.posix().close(fd));
+    CHECK(!scheduler.route_monitor().listeners.load());
     cleanup();
 }
 
@@ -683,6 +824,9 @@ int main()
     permissions();
     descriptors();
     notifications();
+    thread_notifications();
+    route_rearm(false);
+    route_rearm(true);
     pressure();
     cancelled();
     notify_exit();

@@ -1,12 +1,7 @@
-# Linux desktop ABI (feat/linux-desktop-abi)
+# Linux desktop ABI
 
-The calls a Wayland compositor and its clients need from the Linux
-personality, found missing by ObfuscationOS WT3.2 (`feat/compositor`, its
-`docs/COMPOSITOR.md`): seat0 from musl programs, epoll, eventfd, flock,
-mremap, the usual AF_UNIX address and transfer forms, and resizable,
-unsealed memfds; then (`feat/linux-desktop-abi-2`, for the compositor's
-timers, signal sources and toolkits) timerfd, signalfd, edge-triggered and
-nested epoll, eventfd vectors and blocking flagged AF_UNIX transfers.
+These Linux calls support descriptor-based event loops and shared
+buffers. The window and display device records have their own versions.
 
 | Area | Calls and behavior | Where |
 | --- | --- | --- |
@@ -167,6 +162,13 @@ mask, fault recovery, a serving provider or a sleep goes through the
 ordinary dispatcher. A result already copied and committed survives
 return work posted during the call.
 
+For an unshared instance without scan providers or timers, the same
+table hold samples the eventfd and its watch. If it is the only ready
+registration and needs neither edge nor one-shot handling, rotation at
+that instant leaves the list unchanged. The caller can copy the result
+without a second table hold. An arrival after the sample joins the next
+pass. A copy failure consumes nothing.
+
 The ordinary `epoll_wait` pins its instance. Registrations, delivery batches, nested
 probes and channel walks take no references on watched descriptions.
 Duplicates, inherited descriptors and other genuine file owners still
@@ -325,58 +327,16 @@ dispatches. The page pool has no blocking allocation or reclaim service.
   store, with host threads growing and sealing one file together) and `scripts/test_native_vm.py`
   on ten profiles (`check_mremap_anonymous`,
   `check_resizable_unsealed_shared_file`).
-- Guest: ObfuscationOS `scripts/test_compositor.py`, whose compositor (static
-  musl, Linux personality) opens seat0 itself, runs libwayland's epoll event
-  loop with its timerfd timers and its signalfd SIGCHLD source, and whose
-  clients grow wl_shm pools and repeat keys with a timerfd. The hosted model
-  runs without the signal runtime, so signal delivery through a signalfd is
-  covered by the guest.
+- Guest checks require a program using real descriptors, signals and
+  mappings. The hosted model alone cannot establish desktop integration.
 
 ## ABI
 
-Inotify adds a `DesktopKind` value and four Linux operations. It extends
-`ProfileData::numbers`, `ResolveContext`, `PosixService::Truncation`,
-`Ext4FileSystem` and `OpenFileDescription`. The description page stores
-four slots and their aliases, changing `DescriptionStore` and the enclosing
-scheduler and kernel layouts. The native UAPI and module ABI number stay
-unchanged in this worktree.
-
-The branch changes exported declarations (`include/ok`: `OpenFileDescription`
-gains `desktop`, `SchedulerState` gains the table and its calls,
-`PollRequest` gains `EpollOutput`, new `ok/sched/desktop_objects.hpp`,
-`ok/user/linux_desktop.hpp` and `ok/abi/linux_desktop.hpp`, and
-`SharedMemoryFiles` gains `resize` and `file_page`). It takes module ABI 90,
-restacked over `feat/shared-loader-support`'s 89 (`modules.md`). No UAPI
-header changes: the public UAPI stays 0.17.0.
-
-`feat/linux-desktop-abi-2`, stacked on it, changes exported declarations
-again within the same unmerged generation 90: `DesktopKind` gains `timerfd`
-and `signalfd` and `DesktopObjects` their tables, `EpollEntry` gains the
-edge stamp, `SchedulerState` gains the timerfd, signalfd and epoll-loop
-calls and the wake-sequence counters (its layout changes), `EpollOutput`
-gains `edges`, `ok/user/linux_desktop.hpp` the timerfd and signalfd calls
-and `ok/abi/linux_desktop.hpp` their numbers, and `sched::max_memory_areas`
-grows to 128 (`ProcessResources`' layout changes; shared-loader-support's
-89 had raised it from 16 to 64). No new bump:
-both branches merge as 90. UAPI stays 0.17.0.
-
-The idle-deadline worktree moves registration snapshots out of
-`EpollOutput`. It now describes only the instance and output layout.
-The scheduler owns the readiness generation and the retained snapshot
-operation. These header changes join the worktree's merge-time ABI bump.
-
-The ready lists and reverse channel index change `EpollRegistration`,
-`EpollObject::Page`, `EpollObject`, `DesktopObjects`, `DescriptionStore`,
-its pages and the enclosing scheduler and kernel. Each page still holds
-32 registrations. The scheduler uses channel buckets and two timer heads
-per instance. `epoll_finish` takes an `EpollTicket` with an instance slot
-and generation. `EpollSnapshot` embeds the tickets and `EpollCursor`
-includes the generation. The SDK adds `PollSource`, `EpollChannel`,
-`EpollSource` and scheduler and POSIX operations.
-`ProcessControlBlock` publishes its live mask
-atomically. `TcpWaitObserver` gains an endpoint callback, also changing
-`NativeTcpStreamService`. These changes share the merge-time module ABI
-revision and leave the native UAPI unchanged.
+Use module ABI 108 and UAPI 0.24.0. See [module history](modules.md#abi-history)
+for earlier changes. `DesktopKind` includes inotify and POSIX queues.
+Route sockets keep separate state on the open description. Select, poll
+and epoll consult the corresponding readiness sources in
+`src/user/runtime/wait.cpp` and `desktop.cpp`.
 
 ## Linux shared-file seals
 
@@ -403,23 +363,31 @@ Classic Linux fcntl record locks use process ownership and a separate table of
 conflict with its PID or F_UNLCK. A zero length covers the rest of the file.
 A negative length covers the preceding bytes. F_SETLK reports EAGAIN on
 conflict. F_SETLKW checks the graph of pending requests against all
-conflicting owners for EDEADLK before parking. Exhaustion returns ENOLCK.
+conflicting process owners for EDEADLK before parking. The graph excludes
+OFD locks and waits. Exhaustion returns ENOLCK.
 Splits and replacements commit together under `ofd_table`. Closing any
 descriptor for that file releases the process's record locks, including on
-dup replacement, exec close and exit. Fork does not copy record locks.
+dup replacement, exec close and exit. Removal drops the locks under
+`files` then `ofd_table` before a sibling can grant a new lock through
+a surviving alias. Fork does not copy process locks.
 
 F_OFD_GETLK, F_OFD_SETLK and F_OFD_SETLKW use the wide record and require
 zero in l_pid. They share the conflict table with classic locks. A conflict
 owned by a description reports PID -1. Duplicate and inherited descriptors
-share the owner until final release. An OFD wait skips deadlock detection.
+share the owner with descriptors retained across exec or passed through
+SCM_RIGHTS. A queued right or syscall pin keeps the lock alive until final
+release. This also applies to permanent standard description slots.
+On 32-bit profiles use fcntl64 with flock64. The record is 24 bytes on
+i386 and 32 bytes on the other profiles. There is no /proc/locks node.
 An F_UNLCK probe with F_OFD_GETLK returns F_UNLCK without releasing locks.
 F_OFD_SETLKW uses the same signal interruption and restart handling as F_SETLKW.
 
 Blocking calls retain the original open description in one per-thread
 continuation. A wake retries the saved operation. F_SETLKW uses the original
 absolute range even if the guest changes its request, file position or size.
-The descriptor must still name the pinned description at grant or the call
-returns EBADF. Flock stays with the pinned description across replacement.
+Classic setters return EBADF if the descriptor no longer names the pinned
+description at grant. OFD calls, queries and flock stay with the original
+pin across descriptor replacement, including during user copy.
 A UNIX socket keeps its lock identity across connect. Interruption, exec
 and exit drop the continuation. A caught signal uses the descriptor restart
 binding for EINTR or a new syscall under SA_RESTART.
@@ -427,8 +395,9 @@ binding for EINTR or a new syscall under SA_RESTART.
 The last 32 ranges, 32 record waits and 16 flock slots are reserved for
 system accounts (effective UID below 1000) and the kernel. Each ordinary
 effective UID can hold up to 32 entries in each table across processes.
-Only growth requires space. A split that would exceed a limit fails with
-ENOLCK and preserves the original range.
+Only growth requires space. Reusing an interval retains its charge even
+after a change of effective UID. A split that would exceed a limit fails
+with ENOLCK and preserves the original range.
 
 On MIPS O32, legacy fcntl locks copy all 36 bytes, preserving the system ID
 and padding on F_GETLK. The wide commands have their own layout.

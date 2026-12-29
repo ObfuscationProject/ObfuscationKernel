@@ -241,7 +241,7 @@ public:
         }
     }
 
-    [[nodiscard]] static Status encode_return(Frame& frame, Return value)
+    [[nodiscard, gnu::always_inline]] static Status encode_return(Frame& frame, Return value)
     {
         u64 result{};
         if (auto status = UserCodec::encode_result(result, value); !status)
