@@ -61,7 +61,7 @@ Status shutdown_backend_failure{};
 StatusCode clock_failure = StatusCode::io_error;
 usize clock_reads{};
 u64 after_sample_ns{};
-#ifdef OK_NATIVE_POWER_MODEL
+#if defined(OK_NATIVE_POWER_MODEL) || defined(OK_ROUTE_WAIT_MODEL)
 void (*clock_hook)(){};
 #endif
 bool realtime_fail = true;
@@ -146,7 +146,7 @@ Status initialize_clock()
 Result<u64> monotonic_nanoseconds()
 {
     ++mock::clock_reads;
-#ifdef OK_NATIVE_POWER_MODEL
+#if defined(OK_NATIVE_POWER_MODEL) || defined(OK_ROUTE_WAIT_MODEL)
     if (auto hook = std::exchange(mock::clock_hook, nullptr))
     {
         hook();

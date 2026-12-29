@@ -356,6 +356,13 @@ i64 batch_messages(
         // The batch owns the wait and timeout. Each receive is an immediate
         // attempt, including the first on a blocking description.
         const u32 options = receive ? (flags & ~0x10000u) | Message::dontwait : flags;
+        // A retry can arrive without the dispatcher's network hold. Keep
+        // route producers out from the empty check through the deadline arm.
+        std::optional<net::ServiceScope> route_receive;
+        if (receive && pin->route.socket)
+        {
+            route_receive.emplace();
+        }
         const i64 moved = one(header, options);
         if (moved < 0)
         {
