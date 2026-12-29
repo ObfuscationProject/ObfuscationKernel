@@ -926,6 +926,9 @@ void accounting()
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
     CHECK(pa.executable() == "/usr/bin/a-program-with-a-long-name");
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
+    // A script runs its interpreter's image under its own name.
+    pa.set_command("/bin/sh", std::string_view("/bin/sh\0/usr/bin/tool\0", 22), "/usr/bin/tool");
+    CHECK(pa.executable() == "/bin/sh" && pa.command_name() == "tool");
     const std::string longer(300, 'x');
     pa.set_command("plain", longer);
     CHECK(pa.executable().empty());

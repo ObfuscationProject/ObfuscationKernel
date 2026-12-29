@@ -936,7 +936,9 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
     }
     if (call.kind == Kind::copy && (call.copy.stream || call.copy.pipe_reader))
     {
-        auto* reader = call.copy.pipe_reader ? scheduler.open_description(request.source) : nullptr;
+        // Wait on the end that refused: an empty source pipe or a full target.
+        auto* reader =
+            call.copy.pipe_reader && !call.copy.target_full ? scheduler.open_description(request.source) : nullptr;
         if (result == -32)
         {
             queue_pipe_sigpipe(kernel, process, request.caller.tid);

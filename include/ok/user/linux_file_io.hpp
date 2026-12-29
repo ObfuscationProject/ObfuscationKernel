@@ -677,6 +677,7 @@ struct FileCopy
     uptr source_address{}, target_address{}; // Where the caller's offsets go back.
     u8 width{};
     bool big_endian{}, range{}, source_placed{}, target_placed{}, started{}, stream{}, nonblocking{};
+    bool target_full{}; // The last refusal came from the target, not from the source pipe.
     sched::SchedulerState* pipe_reader{};
 };
 
@@ -756,6 +757,7 @@ i64 copy_files(
         }
         copy.started = true;
     }
+    copy.target_full = false;
     alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
     while (total < size)
     {
@@ -776,8 +778,13 @@ i64 copy_files(
         if (copy.stream)
         {
             const auto moved = posix.copy_to_stream(target, bytes);
+            if (copy.pipe_reader)
+            {
+                copy.pipe_reader->finish_splice(source.pipe, moved ? moved.value() : 0);
+            }
             if (!moved)
             {
+                copy.target_full = moved.status().code() == StatusCode::would_block;
                 return stopped(failure(moved.status()));
             }
             total += moved.value();

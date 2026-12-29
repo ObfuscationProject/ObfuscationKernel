@@ -446,9 +446,11 @@ public:
         return name_.view();
     }
 
-    // The last exec's file name (its last component) and arguments, NUL after
-    // each, cut at max_command_line; empty before the first exec. Fork inherits.
-    void set_command(std::string_view path, std::string_view arguments);
+    // The last exec's file and arguments, NUL after each, cut at
+    // max_command_line; empty before the first exec. Fork inherits. The command
+    // name is the last component of `name`, which differs from the file for a
+    // script: that runs its interpreter under its own name.
+    void set_command(std::string_view path, std::string_view arguments, std::string_view name = {});
 
     [[nodiscard]] std::string_view executable() const
     {

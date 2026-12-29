@@ -2538,7 +2538,8 @@ i64 exec_image(
                 {
                     process->set_command(
                         input.location.empty() ? path.view() : input.location.view(),
-                        arguments.command_line(command_line)
+                        arguments.command_line(command_line),
+                        command.view()
                     );
                     process->resources().replacing_image = false;
                 }
