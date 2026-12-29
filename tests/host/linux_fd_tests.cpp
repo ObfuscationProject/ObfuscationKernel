@@ -482,8 +482,9 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
         }
         else
         {
-            const u32 expected =
-                result == -38 ? *lu::Codec<P>::errno_number(lu::Error::e_nosys) : static_cast<u32>(-result);
+            const u32 expected = result == -38   ? *lu::Codec<P>::errno_number(lu::Error::e_nosys)
+                                 : result == -95 ? *lu::Codec<P>::errno_number(lu::Error::e_opnotsupp)
+                                                 : static_cast<u32>(-result);
             CHECK(returned.value().error == lu::OpenCodec<P>::pathname_errno(expected));
         }
         return result;
@@ -508,7 +509,7 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
         == 1
     );
     CHECK(kernel.posix().close(3));
-    CHECK(raw(Memfd::number, {name, 6, 0, 0}) == -22);
+    CHECK(raw(Memfd::number, {name, 6, 0, 0}) == -95); // Huge pages
     CHECK(raw(Memfd::number, {hw::user_end, 2, 0, 0}) == -14);
     const auto fd = raw(Memfd::number, {name, 3, 0, 0});
     CHECK(fd == 3);
