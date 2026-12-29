@@ -331,6 +331,67 @@ void positional(Kernel& kernel, sched::ProcessId parent, usize number_slot, std:
         }
         return result;
     };
+    auto range_call = [&](lu::Operation op, std::array<u32, 7> args)
+    {
+        hw::UserFrame frame{};
+        frame.sp = stack;
+        frame.registers[number_slot] = *lu::Codec<P>::syscall_number(op);
+        for (usize i = 0; i < args.size(); ++i)
+        {
+            if (P == lu::Profile::mips && i >= 4)
+            {
+                for (usize b = 0; b < 4; ++b)
+                {
+                    mock::memory[1024 + 4 * i + b] = static_cast<std::byte>(args[i] >> (24 - 8 * b));
+                }
+            }
+            else if (i < 6)
+            {
+                frame.registers[slots[i]] = args[i];
+            }
+        }
+        bool done = true;
+        return user::linux_bootstrap::dispatch<P>(
+            kernel,
+            pid,
+            frame,
+            done,
+            [&](hw::Syscall call, bool&) -> i64
+            {
+                CHECK(op == lu::Operation::execveat && call.number == OK_SYS_EXECVE);
+                CHECK(call.arguments[0] == 1 && call.arguments[1] == 2 && call.arguments[2] == 3);
+                CHECK(
+                    call.arguments[3] == args[0] && call.arguments[4] == posix::at_EMPTY_PATH && call.arguments[5] == 1
+                );
+                return -8;
+            }
+        );
+    };
+    CHECK(range_call(lu::Operation::execveat, {static_cast<u32>(fd), 1, 2, 3, 0x1000}) == -8);
+    CHECK(range_call(lu::Operation::execveat, {static_cast<u32>(fd), 1, 2, 3, 0x2000}) == -22);
+    constexpr bool wide = lu::Codec<P>::profile.word_bytes == 8;
+    std::array<u32, 7> args{static_cast<u32>(fd)};
+    constexpr auto advice = P == lu::Profile::arm32 ? lu::Operation::arm_fadvise64_64
+                            : (P == lu::Profile::i386 || P == lu::Profile::rv32 || P == lu::Profile::ppc)
+                                ? lu::Operation::fadvise64_64
+                                : lu::Operation::fadvise64;
+    constexpr usize index = wide                                                 ? 3
+                            : P == lu::Profile::mips                             ? 6
+                            : (P == lu::Profile::ppc || P == lu::Profile::arm32) ? 1
+                                                                                 : 5;
+    args[index] = 3;
+    CHECK(range_call(advice, args) == 0);
+    args[index] = 7;
+    CHECK(range_call(advice, args) == -22);
+    args[index] = 0;
+    args[wide ? 3 : lu::Codec<P>::profile.big_endian ? 5 : 4] = 64;
+    CHECK(range_call(lu::Operation::fallocate, args) == 0);
+    CHECK(kernel.posix().fstat(fd).value().size == 64 && position() == 2);
+    std::array<std::byte, 64> content{};
+    CHECK(kernel.posix().pread(fd, content, 0).value() == 64 && content[0] == initial[0] && content[63] == std::byte{});
+    args[1] = 2;
+    CHECK(range_call(lu::Operation::fallocate, args) == -95);
+    CHECK(kernel.posix().ftruncate(fd, 6));
     auto read = [&](u64 file, u64 address, u64 size, u64 offset)
     { return raw(lu::Operation::pread64, file, address, size, offset); };
     auto write = [&](u64 file, u64 address, u64 size, u64 offset)

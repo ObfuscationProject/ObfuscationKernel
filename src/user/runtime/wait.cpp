@@ -454,7 +454,12 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
     const auto write_normal = depth ? 0x100 : wait.write_normal;
     const bool output = (requested & (OK_POLLOUT | write_normal)) != 0;
     const auto read_normal = depth ? 0x40 : wait.read_normal;
-    if (description->process_local())
+    if (description->pid_target)
+    {
+        // Nonparents receive no child wake. Use the bounded poll rescan.
+        unwatched = true;
+    }
+    else if (description->process_local())
     {
         if (requested & (OK_POLLIN | read_normal))
         {
@@ -813,6 +818,21 @@ Result<posix::DescriptorReadiness> retained_description_readiness(
     if (!description)
     {
         return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
+    }
+    if (description->flags & posix::o_PATH)
+    {
+        return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
+    }
+    if (description->pid_target)
+    {
+        using Events = posix::ReadyEvents;
+        auto target = kernel.scheduler().pin(description->pid_target);
+        if (!target)
+        {
+            return posix::DescriptorReadiness{.events = (requested & Events::readable) | Events::hangup};
+        }
+        const sched::TaskGuard task{*target.slot()};
+        return posix::DescriptorReadiness{.events = target->departed() ? requested & Events::readable : Events::none};
     }
     if (description->process_local())
     {
@@ -1894,6 +1914,10 @@ i64 start_child_wait(Kernel& kernel, sched::ProcessId pid, const ChildWaitReques
     {
         return complete_child_wait(kernel, pid, request, ready, report);
     }
+    if (request.nonblock)
+    {
+        return -11;
+    }
     PollWaitIndex* slot = lease_wait_slot(child_waits, *thread);
     if (!slot)
     {
@@ -2082,7 +2106,7 @@ static i64 begin_readiness_wait(
             {
                 if (const auto* open = pin.get();
                     open
-                    && (open->process_local() || open->console || open->input_console
+                    && (open->pid_target || open->process_local() || open->console || open->input_console
                         || open->desktop.kind == sched::DesktopKind::epoll
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
                     && smp::request_locked_retry())

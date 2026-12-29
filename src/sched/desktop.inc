@@ -339,7 +339,29 @@ usize SchedulerState::epoll_chain(u16 from, bool up, u16 stop)
     return max_epoll_nesting + 1;
 }
 
-Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(u16 description, u64 now, u64 next, u64 interval)
+void SchedulerState::timerfd_clock_changed()
+{
+    for (usize i = 0; i < max_timerfd_objects; ++i)
+    {
+        DesktopHandle handle;
+        {
+            const OfdGuard table(ofd_table_);
+            handle = desktop_objects_.wall_timer(i);
+        }
+        if (handle)
+        {
+            wake_waiters(desktop_wait, timerfd_wait_key(handle));
+        }
+    }
+}
+
+Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(
+    u16 description,
+    TimerfdTime sample,
+    u64 next,
+    u64 interval,
+    bool realtime
+)
 {
     OwedWakeBatch owed{owed_wakes_};
     u64 key{};
@@ -353,20 +375,21 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(u16 descrip
             return Status::bad_descriptor("descriptor is not a timerfd");
         }
         key = timerfd_wait_key(open->desktop);
-        desktop_objects_.expire(description, *timer, now);
-        previous = {timer->next ? timer->next - now : 0, timer->interval};
+        desktop_objects_.expire(description, *timer, timer->now(sample));
+        previous = {timer->next ? timer->next - timer->now(sample) : 0, timer->interval};
         owed.owe(static_cast<u8>(desktop_wait), key);
         // Linux timerfd_setup: a new setting drops unread expirations.
         timer->expirations = 0;
+        timer->realtime = realtime && next;
         timer->next = next;
         timer->interval = next ? interval : 0;
-        desktop_objects_.expire(description, *timer, now);
+        desktop_objects_.expire(description, *timer, timer->now(sample));
     }
     wake_waiters(desktop_wait, key);
     return previous;
 }
 
-Result<SchedulerState::TimerSetting> SchedulerState::timerfd_gettime(u16 description, u64 now)
+Result<SchedulerState::TimerSetting> SchedulerState::timerfd_gettime(u16 description, TimerfdTime sample)
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(description);
@@ -375,11 +398,17 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_gettime(u16 descrip
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    desktop_objects_.expire(description, *timer, now);
-    return TimerSetting{timer->next ? timer->next - now : 0, timer->interval};
+    desktop_objects_.expire(description, *timer, timer->now(sample));
+    return TimerSetting{timer->next ? timer->next - timer->now(sample) : 0, timer->interval};
 }
 
-Result<u64> SchedulerState::timerfd_read(u16 description, u64 now, bool park, u64& wake_at, WaitTicket& ticket)
+Result<u64> SchedulerState::timerfd_read(
+    u16 description,
+    TimerfdTime sample,
+    bool park,
+    u64& wake_at,
+    WaitTicket& ticket
+)
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(description);
@@ -388,8 +417,8 @@ Result<u64> SchedulerState::timerfd_read(u16 description, u64 now, bool park, u6
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    desktop_objects_.expire(description, *timer, now);
-    wake_at = timer->next;
+    desktop_objects_.expire(description, *timer, timer->now(sample));
+    wake_at = timer->deadline(sample);
     if (!timer->expirations)
     {
         if (park)
@@ -408,7 +437,7 @@ Result<u64> SchedulerState::timerfd_read(u16 description, u64 now, bool park, u6
     return count;
 }
 
-Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(u16 description, u64 now)
+Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(u16 description, TimerfdTime sample)
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(description);
@@ -417,8 +446,8 @@ Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(u16 d
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    desktop_objects_.expire(description, *timer, now);
-    return TimerfdReadiness{timer->expirations != 0, timer->next, timer->total};
+    desktop_objects_.expire(description, *timer, timer->now(sample));
+    return TimerfdReadiness{timer->expirations != 0, timer->deadline(sample), timer->total};
 }
 
 Status SchedulerState::signalfd_set_mask(u16 description, SignalMask mask)

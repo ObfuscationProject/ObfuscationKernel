@@ -464,7 +464,18 @@
         "sendfile": 187,
         "sendfile64": 239,
         "copy_file_range": 377,
-        "prctl": 172
+        "prctl": 172,
+        "execveat": 358,
+        "pidfd_open": 434,
+        "pidfd_send_signal": 424,
+        "madvise": 219,
+        "fadvise64": 250,
+        "fadvise64_64": 272,
+        "arm_fadvise64_64": null,
+        "fallocate": 324,
+        "getpriority": 96,
+        "setpriority": 97,
+        "sethostname": 74
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1025,7 +1036,17 @@
         "sendfile",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "fadvise64",
+        "fadvise64_64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1268,7 +1289,18 @@
         "sendfile": 40,
         "sendfile64": null,
         "copy_file_range": 326,
-        "prctl": 157
+        "prctl": 157,
+        "execveat": 322,
+        "pidfd_open": 434,
+        "pidfd_send_signal": 424,
+        "madvise": 28,
+        "fadvise64": 221,
+        "fadvise64_64": null,
+        "arm_fadvise64_64": null,
+        "fallocate": 285,
+        "getpriority": 140,
+        "setpriority": 141,
+        "sethostname": 170
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1789,7 +1821,16 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "fadvise64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2032,7 +2073,18 @@
         "sendfile": 71,
         "sendfile64": null,
         "copy_file_range": 285,
-        "prctl": 167
+        "prctl": 167,
+        "execveat": 281,
+        "pidfd_open": 434,
+        "pidfd_send_signal": 424,
+        "madvise": 233,
+        "fadvise64": 223,
+        "fadvise64_64": null,
+        "arm_fadvise64_64": null,
+        "fallocate": 47,
+        "getpriority": 141,
+        "setpriority": 140,
+        "sethostname": 161
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2526,7 +2578,16 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "fadvise64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2769,7 +2830,18 @@
         "sendfile": 187,
         "sendfile64": 239,
         "copy_file_range": 391,
-        "prctl": 172
+        "prctl": 172,
+        "execveat": 387,
+        "pidfd_open": 434,
+        "pidfd_send_signal": 424,
+        "madvise": 220,
+        "fadvise64": null,
+        "fadvise64_64": null,
+        "arm_fadvise64_64": 270,
+        "fallocate": 352,
+        "getpriority": 96,
+        "setpriority": 97,
+        "sethostname": 74
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3325,7 +3397,16 @@
         "sendfile",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "arm_fadvise64_64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3568,7 +3649,18 @@
         "sendfile": 71,
         "sendfile64": null,
         "copy_file_range": 285,
-        "prctl": 167
+        "prctl": 167,
+        "execveat": 281,
+        "pidfd_open": 434,
+        "pidfd_send_signal": 424,
+        "madvise": 233,
+        "fadvise64": 223,
+        "fadvise64_64": null,
+        "arm_fadvise64_64": null,
+        "fallocate": 47,
+        "getpriority": 141,
+        "setpriority": 140,
+        "sethostname": 161
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4061,7 +4153,16 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "fadvise64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4304,7 +4405,18 @@
         "sendfile": null,
         "sendfile64": 71,
         "copy_file_range": 285,
-        "prctl": 167
+        "prctl": 167,
+        "execveat": 281,
+        "pidfd_open": 434,
+        "pidfd_send_signal": 424,
+        "madvise": 233,
+        "fadvise64": null,
+        "fadvise64_64": 223,
+        "arm_fadvise64_64": null,
+        "fallocate": 47,
+        "getpriority": 141,
+        "setpriority": 140,
+        "sethostname": 161
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4793,7 +4905,16 @@
         "setgroups",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "fadvise64_64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5036,7 +5157,18 @@
         "sendfile": 71,
         "sendfile64": null,
         "copy_file_range": 285,
-        "prctl": 167
+        "prctl": 167,
+        "execveat": 281,
+        "pidfd_open": 434,
+        "pidfd_send_signal": 424,
+        "madvise": 233,
+        "fadvise64": 223,
+        "fadvise64_64": null,
+        "arm_fadvise64_64": null,
+        "fallocate": 47,
+        "getpriority": 141,
+        "setpriority": 140,
+        "sethostname": 161
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5525,7 +5657,16 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "fadvise64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5768,7 +5909,18 @@
         "sendfile": 4207,
         "sendfile64": 4237,
         "copy_file_range": 4360,
-        "prctl": 4192
+        "prctl": 4192,
+        "execveat": 4356,
+        "pidfd_open": 4434,
+        "pidfd_send_signal": 4424,
+        "madvise": 4218,
+        "fadvise64": 4254,
+        "fadvise64_64": null,
+        "arm_fadvise64_64": null,
+        "fallocate": 4320,
+        "getpriority": 4096,
+        "setpriority": 4097,
+        "sethostname": 4074
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6312,7 +6464,16 @@
         "sendfile",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "fadvise64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6555,7 +6716,18 @@
         "sendfile": 5039,
         "sendfile64": null,
         "copy_file_range": 5320,
-        "prctl": 5153
+        "prctl": 5153,
+        "execveat": 5316,
+        "pidfd_open": 5434,
+        "pidfd_send_signal": 5424,
+        "madvise": 5027,
+        "fadvise64": 5215,
+        "fadvise64_64": null,
+        "arm_fadvise64_64": null,
+        "fallocate": 5279,
+        "getpriority": 5137,
+        "setpriority": 5138,
+        "sethostname": 5165
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7078,7 +7250,16 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "fadvise64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7321,7 +7502,18 @@
         "sendfile": 186,
         "sendfile64": 226,
         "copy_file_range": 379,
-        "prctl": 171
+        "prctl": 171,
+        "execveat": 362,
+        "pidfd_open": 434,
+        "pidfd_send_signal": 424,
+        "madvise": 205,
+        "fadvise64": 233,
+        "fadvise64_64": 254,
+        "arm_fadvise64_64": null,
+        "fallocate": 309,
+        "getpriority": 96,
+        "setpriority": 97,
+        "sethostname": 74
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7863,7 +8055,17 @@
         "sendfile",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "execveat",
+        "pidfd_open",
+        "pidfd_send_signal",
+        "madvise",
+        "fadvise64",
+        "fadvise64_64",
+        "fallocate",
+        "getpriority",
+        "setpriority",
+        "sethostname"
       ],
       "linux_errno_crosschecks": [
         "EPERM",

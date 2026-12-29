@@ -230,6 +230,30 @@ void routing(Kernel& kernel)
         t.native_signal_mask.set(10);
         t.native_signal_mask.set(12);
     }
+    auto fd = kernel.scheduler().create_pidfd(sender.pid, g.pid, 0);
+    CHECK(fd);
+    {
+        using Wire = native::SignalInfoCodec<lu::Profile::x86_64>;
+        std::array<std::byte, Wire::bytes> data{};
+        const sched::PendingSignalInfo queued{10, -1, static_cast<u32>(sender.pid), 71, 0, 0, 0, 0x1234567887654321ULL};
+        expect(Wire::encode(queued, data));
+        std::memcpy(mock::memory.data() + (scratch - hw::user_begin), data.data(), data.size());
+        expect(
+            call(
+                kernel,
+                sender,
+                sender.pid,
+                lu::Operation::pidfd_send_signal,
+                {static_cast<u64>(fd.value()), 10, scratch}
+            )
+            == 0
+        );
+        native::PrivateProcessQueue::Delivery ticket;
+        expect(shared(kernel, g).peek({}, ticket) && ticket.info == queued && shared(kernel, g).consume(ticket));
+    }
+    expect(call(kernel, sender, sender.pid, lu::Operation::pidfd_send_signal, {static_cast<u64>(fd.value()), 10}) == 0);
+    expect(shared(kernel, g).pending_mask().contains(10));
+    expect(call(kernel, sender, sender.pid, lu::Operation::pidfd_send_signal, {999, 10}) == -9);
     expect(call(kernel, sender, sender.pid, lu::Operation::kill, {g.peer, 10}) == 0);
     expect(kill(kernel, sender, g.pid, 10) == 0);
     expect(shared(kernel, g).pending_mask().contains(10));

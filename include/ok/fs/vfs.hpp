@@ -711,6 +711,19 @@ enum class FinalComponent : u8
 class PathReference final
 {
 public:
+    static Result<PathReference> retain(PathHandle handle)
+    {
+        if (!handle.node)
+        {
+            return Status::denied("descriptor has no executable node");
+        }
+        if (auto status = handle.node->retain(); !status)
+        {
+            return status;
+        }
+        return PathReference{handle};
+    }
+
     ~PathReference()
     {
         static_cast<void>(release());
@@ -889,6 +902,7 @@ public:
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
+    Status allocate_to(usize end, bool keep);
 
     // Data and metadata change under the node's own lock (WP7a: RAM file
     // I/O runs without the kernel lock).
@@ -1075,6 +1089,12 @@ public:
     {
         const auto* ram = ram_node(node);
         return ram ? ram->backing_ : user::native::SharedFileHandle{};
+    }
+
+    Status allocate_ram(Node* node, usize end, bool keep)
+    {
+        auto* ram = ram_node(node);
+        return ram ? ram->allocate_to(end, keep) : Status::unsupported("provider cannot reserve storage");
     }
 
     [[nodiscard]] bool shm_mounted() const

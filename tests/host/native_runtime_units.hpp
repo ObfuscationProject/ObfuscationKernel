@@ -31,7 +31,7 @@ ok::Status ok::arch::execution::remap(const AddressSpace&, const PageMapping&)
 }
 #endif
 
-#if defined(OK_NATIVE_SIGNAL_RUNTIME)
+#if defined(OK_NATIVE_SIGNAL_RUNTIME) || defined(OK_CLOCK_MODEL_SAMPLE)
 namespace ok::arch
 {
 // The hosted clock is stationary between explicit advances.

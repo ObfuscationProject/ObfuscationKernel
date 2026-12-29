@@ -17,6 +17,7 @@ Status PosixService::initialize(fs::VirtualFileSystem& vfs, driver::ConsoleDrive
     vfs_ = &vfs;
     console_ = &console;
     scheduler_ = &scheduler;
+    scheduler.terminal_namespace().entropy = entropy_source_;
     initialized_ = true;
     monotonic_ticks_ = 0;
     clock_resolution_ = 1000000;

@@ -902,13 +902,16 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             return -14;
         }
-        return error(
-            user::set_realtime_checked(
-                {requested.seconds, requested.nanoseconds},
-                process->credentials(),
-                [](time::EpochTime value) { return arch::set_realtime_now(value); }
-            )
+        auto status = user::set_realtime_checked(
+            {requested.seconds, requested.nanoseconds},
+            process->credentials(),
+            [](time::EpochTime value) { return arch::set_realtime_now(value); }
         );
+        if (status)
+        {
+            kernel.scheduler().timerfd_clock_changed();
+        }
+        return error(status);
     }
     if (number == N::clock_gettime || number == N::clock_getres)
     {

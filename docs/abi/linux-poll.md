@@ -72,3 +72,15 @@ from target execution. Cumulative musl probes preserve prior file, heap, process
 path, descriptor, seek, pipe and sleep suites and add real poll/ppoll timeout and
 two-process pipe wake checks. Evidence remains scoped to QEMU execution on the
 boot CPU; it establishes neither hardware SMP nor physical-device behavior.
+
+## Process descriptors
+
+`pidfd_open` accepts a positive process ID and optional target O_NONBLOCK.
+The descriptor is close-on-exec. Its open description holds the non-recycled
+PID across dup and fork. Poll rescans on the runtime's fallback timer, since
+nonparents receive no child wake. Exit makes it readable and reap adds hangup.
+`pidfd_send_signal` uses the process signal permission checks and supports
+a null info pointer or SI_QUEUE with a target-width payload. Flags must be zero.
+`waitid(P_PIDFD)` selects the named child and retains the original descriptor
+number for restart validation. A nonblocking descriptor returns EAGAIN while
+the child is live unless WNOHANG was requested.

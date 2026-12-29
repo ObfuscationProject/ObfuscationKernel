@@ -1010,11 +1010,15 @@ S5 extends existing runners (hosted model and runtime evidence only):
 - The `native-pty/scheduler-OFD-ownership-model` debug point also runs a
   ptmx-style pair (counted opens, canonical echo, hangup discard).
 
+Devfs also exposes `fd` as a symlink to `/proc/self/fd` and the character
+devices `random` and `urandom` (1:8 and 1:9). Both use the installed entropy
+source and return EAGAIN without one. Writes are discarded.
+
 S6 adds two runners (hosted model evidence only) and extends one:
 
 - `python3 -B scripts/test_devfs_terminals.py --output <dir>` prints
-  `DEVFS_TERMINAL_MODEL_PASS nodes=8 pts_capacity=8 locked_listed=1
-  strict_lookup=1 constinit=1 guest=0`: the root's eight entries with their
+  `DEVFS_TERMINAL_MODEL_PASS nodes=11 pts_capacity=8 locked_listed=1
+  strict_lookup=1 constinit=1 guest=0`: the root's eleven entries with their
   numbers, inodes and modes, a `constinit` instance, an empty `/dev/pts`
   without a namespace, locked entries listed, strict decimal lookup, stale
   references (ENOENT), single attachment, link counts (4 and 2), directory

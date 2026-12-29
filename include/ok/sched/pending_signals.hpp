@@ -40,6 +40,10 @@ struct PendingSignalInfo
         {
             return !sender_pid && !sender_uid && !child_status && timer >= 0 && overrun >= 0;
         }
+        if (code == -1)
+        {
+            return !timer && !overrun && !child_status; // SI_QUEUE
+        }
         if (timer || overrun || value)
         {
             return false;
@@ -134,6 +138,11 @@ public:
             return Enqueue::invalid;
         }
         return enqueue_checked(info);
+    }
+
+    [[nodiscard]] constexpr Enqueue enqueue_value(PendingSignalInfo info)
+    {
+        return info.code == -1 && info.valid(MaximumSignal) ? enqueue_checked(info) : Enqueue::invalid;
     }
 
     // Kernel callers only; no user-supplied siginfo or sender fields enter here.

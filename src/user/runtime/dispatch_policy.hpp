@@ -154,6 +154,10 @@ inline constexpr std::array converted_families{
         case O::umask:
         case O::ftruncate:
         case O::ftruncate64:
+        case O::fadvise64:
+        case O::fadvise64_64:
+        case O::arm_fadvise64_64:
+        case O::fallocate:
         case O::fchdir:
         case O::fchmod:
         case O::fchown:
@@ -232,6 +236,7 @@ inline constexpr std::array converted_families{
         case O::rt_sigprocmask:
         case O::rt_sigreturn:
         case O::sigreturn:
+        case O::pidfd_send_signal:
         case O::kill:
         case O::tkill:
         case O::tgkill:
@@ -260,6 +265,7 @@ inline constexpr std::array converted_families{
         case O::mmap:
         case O::mmap2:
         case O::munmap:
+        case O::madvise:
         case O::mprotect:
         case O::brk:
             return Family::mm;
@@ -268,6 +274,10 @@ inline constexpr std::array converted_families{
         case O::fork:
         case O::vfork:
         case O::clone:
+        case O::getpriority:
+        case O::setpriority:
+        case O::pidfd_open:
+        case O::execveat:
         case O::execve:
         case O::getppid:
         case O::setpgid:
@@ -356,6 +366,7 @@ inline constexpr std::array converted_families{
         case O::mmap:
         case O::mmap2:
         case O::munmap:
+        case O::madvise:
         case O::mprotect:
         case O::brk:
         case O::sched_getaffinity:
@@ -382,6 +393,7 @@ inline constexpr std::array converted_families{
         case O::rt_sigprocmask:
         case O::rt_sigreturn:
         case O::sigreturn:
+        case O::pidfd_send_signal:
         case O::kill:
         case O::tkill:
         case O::tgkill:

@@ -1,3 +1,4 @@
+#define OK_MODEL_REALTIME_SAMPLE 1
 #include "unavailable_realtime.hpp"
 // The Linux desktop ABI (docs/modules/desktop-abi.md) through the actual Linux
 // bootstrap and native runtime with a hosted user-copy backend; no CPU traps.
@@ -51,6 +52,13 @@ Result<u64> monotonic_nanoseconds()
     const auto now = mock::now;
     mock::now += mock::advance;
     return now;
+}
+
+i64 wall_seconds = 4;
+
+Result<time::RealtimeSample> realtime_sample()
+{
+    return time::RealtimeSample{{wall_seconds, 0}, {mock::now, 1}};
 }
 
 u64 clock_resolution_ns()
@@ -1057,6 +1065,10 @@ int main()
     const auto memfd_id = process->fd_table().entry(static_cast<i32>(memfd))->description;
     const auto file = kernel.scheduler().open_description(memfd_id)->native_shared_file;
     CHECK(native::shared_files.info(file).value().seals == native::SharedMemoryFiles::seal_seal);
+    CHECK(linux_call(285 /* fallocate */, memfd, 0, 4096, 512) == 0);
+    CHECK(native::shared_files.info(file).value().size == 4608 && native::shared_files.info(file).value().pages == 2);
+    CHECK(linux_call(285, memfd, 1, 0, 8192) == 0 && native::shared_files.info(file).value().size == 4608);
+    CHECK(linux_call(285, memfd, 1, 0, 8193) == -95);
     CHECK(linux_call(77 /* ftruncate */, memfd, 10000) == 0);
     CHECK(native::shared_files.info(file).value().size == 10000 && native::shared_files.info(file).value().pages == 3);
     CHECK(linux_call(77, memfd, 40000) == 0 && native::shared_files.info(file).value().pages == 10);
@@ -1067,6 +1079,7 @@ int main()
     CHECK(sealable >= 3);
     CHECK(linux_call(77, sealable, 4096) == 0);
     CHECK(linux_call(72, sealable, 1033, 4 /* F_SEAL_GROW */) == 0);
+    CHECK(linux_call(285, sealable, 0, 0, 8192) == -1);
     CHECK(linux_call(77, sealable, 8192) == -1); // EPERM
     CHECK(linux_call(77, sealable, 100) == 0);
     // write and pwrite64 past the end grow an unsealed file, O_APPEND included.
@@ -1449,7 +1462,12 @@ int main()
         CHECK(get<u64>(1028) == 0x71 && linux_call(0, tfd, ua(256), 8) == 8 && get<u64>(256) == 1);
         const auto realtime = linux_call(D::timerfd_create, 0, D::nonblock);
         put_spec(1540, 0, 5000000000);
-        CHECK(linux_call(D::timerfd_settime, realtime, D::tfd_timer_abstime, ua(1540), 0) == -22);
+        CHECK(linux_call(D::timerfd_settime, realtime, D::tfd_timer_abstime, ua(1540), 0) == 0);
+        CHECK(linux_call(D::timerfd_gettime, realtime, ua(1500)) == 0 && spec_value(1500) == 1000000000);
+        arch::wall_seconds = 3;
+        CHECK(linux_call(D::timerfd_gettime, realtime, ua(1500)) == 0 && spec_value(1500) == 2000000000);
+        arch::wall_seconds = 6;
+        CHECK(linux_call(0, realtime, ua(256), 8) == 8 && get<u64>(256) == 1);
         CHECK(linux_call(D::timerfd_settime, realtime, 0, ua(1540), 0) == 0);
         // A blocking read parks; settime wakes it, and it reads once expired.
         const auto blocking_timer = linux_call(D::timerfd_create, 1, 0);

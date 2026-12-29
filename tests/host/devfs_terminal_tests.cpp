@@ -45,6 +45,8 @@ constexpr std::array<Expected, fs::DeviceFileSystem::device_count> devices{{
     {"tty", {5, 0}, 1280, 0666, fs::TerminalNodeKind::controlling},
     {"console", {5, 1}, 1281, 0600, fs::TerminalNodeKind::console},
     {"ptmx", {5, 2}, 1282, 0666, fs::TerminalNodeKind::multiplexer},
+    {"random", {1, 8}, 8, 0666, fs::TerminalNodeKind::none},
+    {"urandom", {1, 9}, 9, 0666, fs::TerminalNodeKind::none},
 }};
 
 bool device_metadata(
@@ -79,7 +81,11 @@ usize root_nodes(fs::DeviceFileSystem& devfs)
         CHECK(node->terminal_node().index == 0 && node->terminal_node().generation == 0);
         // Terminal nodes are names only; the memory devices keep their I/O.
         const auto read = node->read(0, 4);
-        if (expected.kind == fs::TerminalNodeKind::none)
+        if (i >= 6)
+        {
+            CHECK(read.status().code() == StatusCode::would_block);
+        }
+        else if (expected.kind == fs::TerminalNodeKind::none)
         {
             CHECK(read && read.value().size == (i == 0 ? 0u : 4u));
         }
@@ -132,7 +138,7 @@ usize pts_entries(fs::DeviceFileSystem& devfs, std::string_view expected)
 bool unattached()
 {
     static fs::DeviceFileSystem devfs;
-    CHECK(root_nodes(devfs) == 8);
+    CHECK(root_nodes(devfs) == fs::DeviceFileSystem::root_entry_count);
     CHECK(!devfs.terminals() && pts_entries(devfs, "") == 0);
     // Without a namespace every pts name is absent.
     for (const auto name : {"0", "1", "7"})
@@ -296,8 +302,31 @@ bool mounted()
     CHECK(f->vfs.create("/dev/shm/again", fs::NodeType::regular));
     CHECK(f->vfs.detach_shm());
     CHECK(!f->vfs.stat("/dev/shm/again"));
+
+    struct Source final : driver::EntropySource
+    {
+        Status fill(std::span<std::byte> out) override
+        {
+            for (auto& byte : out)
+            {
+                byte = std::byte{37};
+            }
+            return {};
+        }
+    } source;
+
+    f->posix.set_entropy_source(&source);
+    for (auto name : {"random", "urandom"})
+    {
+        auto bytes = f->devfs.root().lookup(name)->read(0, 5);
+        CHECK(bytes && bytes.value().size == 5 && bytes.value().data[4] == std::byte{37});
+    }
+    f->posix.set_entropy_source(nullptr);
     const auto listing = f->vfs.list("/dev");
-    CHECK(listing && listing.value().count == 8);
+    CHECK(listing && listing.value().count == fs::DeviceFileSystem::root_entry_count);
+    std::array<std::byte, 16> link{};
+    auto length = f->posix.readlinkat(-100, "/dev/fd", link);
+    CHECK(length && std::string_view(reinterpret_cast<const char*>(link.data()), length.value()) == "/proc/self/fd");
     CHECK(f->vfs.stat("/dev").value().link_count == 4 && f->vfs.stat("/dev/pts").value().link_count == 2);
     const auto dev_path = f->vfs.directory_path(f->devfs.root());
     const auto pts_path = f->vfs.directory_path(*f->devfs.root().lookup("pts"));

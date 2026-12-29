@@ -125,7 +125,7 @@ void test()
     bad_delivery(begin, end - 4, place, info);
     bad_delivery(begin, begin, {place.address + 1}, info);
     bad_delivery(begin, begin, place, {65, 0, 0, 0});
-    bad_delivery(begin, begin, place, {12, -1, 0, 0});
+    bad_delivery(begin, begin, place, {12, -4, 0, 0});
     auto pristine = expected;
     unsigned reads = 0;
     bool fail = false;

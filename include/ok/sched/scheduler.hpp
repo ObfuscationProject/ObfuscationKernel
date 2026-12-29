@@ -233,6 +233,7 @@ struct ThreadControlBlock
     ThreadWaitReason wait_reason{ThreadWaitReason::none};
     u64 wait_key{0};
     u8 priority{scheduler_default_priority};
+    i8 nice{};
     u64 dispatch_count{0};
     u64 cpu_time_ticks{0};
     u64 cpu_ns{}, user_ns{}, user_since_ns{};
@@ -535,7 +536,7 @@ public:
         return credentials_;
     }
 
-    // Read by the process's own calls; replaced while it has one thread.
+    // Read by the process's own calls; replaced while siblings are quiescent.
     [[nodiscard]] const user::GroupList& groups() const
     {
         return groups_;
@@ -1399,8 +1400,8 @@ public:
     // EPOLLET keeps the stamp of the reported readiness sample.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp);
 
-    // timerfd (Linux timerfd_settime/gettime/read): times are monotonic
-    // nanoseconds, `next` absolute (0 disarms). settime returns the previous
+    // timerfd (Linux timerfd_settime/gettime/read): times are sampled
+    // in nanoseconds, `next` absolute (0 disarms). settime returns the previous
     // setting as (remaining, interval). read takes the expirations, would_block
     // with none; with `park` the caller's wait is registered on the timer's
     // channel and `wake_at` is the deadline its owner arms.
@@ -1409,9 +1410,16 @@ public:
         u64 remaining{}, interval{};
     };
 
-    Result<TimerSetting> timerfd_settime(u16 description, u64 now, u64 next, u64 interval);
-    [[nodiscard]] Result<TimerSetting> timerfd_gettime(u16 description, u64 now);
-    Result<u64> timerfd_read(u16 description, u64 now, bool park, u64& wake_at, WaitTicket& ticket);
+    Result<TimerSetting> timerfd_settime(
+        u16 description,
+        TimerfdTime sample,
+        u64 next,
+        u64 interval,
+        bool realtime = false
+    );
+    void timerfd_clock_changed();
+    [[nodiscard]] Result<TimerSetting> timerfd_gettime(u16 description, TimerfdTime sample);
+    Result<u64> timerfd_read(u16 description, TimerfdTime sample, bool park, u64& wake_at, WaitTicket& ticket);
 
     struct TimerfdReadiness
     {
@@ -1420,7 +1428,7 @@ public:
         u64 stamp{};
     };
 
-    [[nodiscard]] Result<TimerfdReadiness> timerfd_readiness(u16 description, u64 now);
+    [[nodiscard]] Result<TimerfdReadiness> timerfd_readiness(u16 description, TimerfdTime sample);
     // signalfd: the mask a signalfd description selects (SIGKILL and SIGSTOP
     // never; the caller sanitizes).
     Status signalfd_set_mask(u16 description, SignalMask mask);
@@ -1453,6 +1461,7 @@ public:
     [[nodiscard]] usize desktop_live_objects() const;
     [[nodiscard]] usize flock_count() const;
     Result<DescriptorReservation> prepare_descriptor(u64 pid);
+    Result<i32> create_pidfd(ProcessId pid, u32 target, u32 flags);
     Result<i32> create_child_events(ProcessId pid);
     Result<i32> create_job(ProcessId pid, bool kill_on_close);
     Status signal_job(ProcessId pid, i32 fd, u32 signal);

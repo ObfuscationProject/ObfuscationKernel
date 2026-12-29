@@ -174,7 +174,12 @@ Result<Fd> PosixService::openat_limited(
     {
         return Status::not_initialized("POSIX service not initialized");
     }
-    constexpr u32 allowed = o_WRONLY | o_RDWR | o_APPEND | o_NONBLOCK | o_CREAT | o_EXCL | o_NOFOLLOW | o_TRUNC
+    const bool path_only = flags & o_PATH;
+    if (path_only)
+    {
+        flags &= o_PATH | o_DIRECTORY | o_NOFOLLOW | o_CLOEXEC;
+    }
+    constexpr u32 allowed = o_PATH | o_WRONLY | o_RDWR | o_APPEND | o_NONBLOCK | o_CREAT | o_EXCL | o_NOFOLLOW | o_TRUNC
                             | o_CLOEXEC | o_DIRECTORY | o_NOCTTY;
     if ((flags & ~allowed) != 0 || (flags & 3u) == 3u || (flags & (o_CREAT | o_DIRECTORY)) == (o_CREAT | o_DIRECTORY))
     {
@@ -317,11 +322,11 @@ Result<Fd> PosixService::openat_limited(
         }
     }
     auto metadata = queried.value();
-    if (metadata.type == fs::NodeType::socket)
+    if (!path_only && metadata.type == fs::NodeType::socket)
     {
         return Status::unsupported("filesystem socket nodes require the socket interface");
     }
-    if (metadata.type == fs::NodeType::symlink)
+    if (!path_only && metadata.type == fs::NodeType::symlink)
     {
         return Status::too_many_symlinks("open refuses the final symlink");
     }
@@ -338,7 +343,7 @@ Result<Fd> PosixService::openat_limited(
     {
         required_access |= fs::access_write;
     }
-    if (!created)
+    if (!path_only && !created)
     {
         if (auto status = fs::require_access(metadata, credentials(), required_access); !status.ok())
         {
@@ -355,7 +360,7 @@ Result<Fd> PosixService::openat_limited(
     // A terminal node becomes a terminal description through the scheduler,
     // which re-validates it; the description never holds the node. O_TRUNC is
     // ignored and the open-only flags are not kept (Linux do_dentry_open).
-    if (terminal.kind != fs::TerminalNodeKind::none)
+    if (!path_only && terminal.kind != fs::TerminalNodeKind::none)
     {
         if (auto status = resolved.value().release(); !status.ok())
         {
@@ -384,7 +389,7 @@ Result<Fd> PosixService::openat_limited(
         }
         return number;
     }
-    if (metadata.type == fs::NodeType::regular && metadata.size > max_regular_size)
+    if (!path_only && metadata.type == fs::NodeType::regular && metadata.size > max_regular_size)
     {
         return Status::overflow("regular file exceeds selected open size policy");
     }
@@ -399,7 +404,7 @@ Result<Fd> PosixService::openat_limited(
     // this description (docs/modules/module-files.md). Recorded at once, so
     // that a failure below releases it with the description.
     sched::ModuleFileHandle module_file{};
-    if (device)
+    if (!path_only && device)
     {
         const auto identity = user_credentials();
         const ModuleCall call{
@@ -449,15 +454,34 @@ Result<Fd> PosixService::openat_limited(
     }
 
     FileDescriptor entry{};
-    entry.readable = is_readable(flags);
+    entry.readable = !path_only && is_readable(flags);
     entry.writable = is_writable(flags);
-    entry.large_file = max_regular_size > 0x7fff'ffffu;
+    entry.large_file = !path_only && max_regular_size > 0x7fff'ffffu;
     entry.flags = flags & ~(o_CLOEXEC | o_NOCTTY);
     entry.node = node;
     entry.mount_id = mount_id;
     entry.control = control; // A cpu_online write goes to the hotplug service.
     // Diagnostic only: identity is carried by the retained node and mount.
-    static_cast<void>(entry.path.assign(path));
+    if (path.front() != '/')
+    {
+        const auto start = context.value().start;
+        if (start.node)
+        {
+            const auto base = vfs_->directory_path(*start.node, start.mount_id);
+            if (base)
+            {
+                entry.path = base.value();
+            }
+        }
+        if (entry.path.empty() || entry.path.view().back() != '/')
+        {
+            static_cast<void>(entry.path.append('/'));
+        }
+    }
+    if (!entry.path.append(path))
+    {
+        entry.path.clear();
+    }
     if (auto status = scheduler_->finish_file_description(description.value(), entry); !status)
     {
         return status;
@@ -1885,6 +1909,43 @@ Result<usize> PosixService::writev(Fd fd, std::span<const IoVector> vectors)
         }
     }
     return total;
+}
+
+Status PosixService::fallocate(Fd fd, u32 mode, i64 offset, i64 length)
+{
+    auto file = pin(fd);
+    if (!file || !file->writable)
+    {
+        return Status::bad_descriptor("allocation requires write access");
+    }
+    if (offset < 0 || length <= 0)
+    {
+        return Status::invalid_argument("invalid allocation range");
+    }
+    if (mode & ~1u)
+    {
+        return Status::unsupported("unsupported allocation mode");
+    }
+    if (file->pipe != sched::invalid_description)
+    {
+        return Status::not_seekable("pipe has no storage");
+    }
+    const u64 end = static_cast<u64>(offset) + length;
+    if (end > ~usize{0} || end > 0x7fffffffffffffffULL)
+    {
+        return Status::overflow("file range overflow");
+    }
+    const auto handle = file->native_shared_file ? file->native_shared_file : vfs_->shm_file(file->node);
+    if (handle)
+    {
+        auto* service = scheduler_->shared_memory_files();
+        return service ? service->allocate_to(handle, end, mode) : Status::unsupported("missing shared file service");
+    }
+    if (!file->node)
+    {
+        return Status::unsupported("no file storage");
+    }
+    return vfs_->allocate_ram(file->node, end, mode);
 }
 
 Result<usize> PosixService::seek(Fd fd, i64 offset, SeekWhence whence)

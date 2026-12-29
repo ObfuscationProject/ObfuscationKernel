@@ -125,3 +125,9 @@ All ten `build/musl-bootstrap-v2/<arch>/bootstrap.elf` artifacts pass this helpe
 exact PHDR/TLS admission, including the four initial fixtures rejected above.
 Later v4 builds retain those mappings and explicitly mark ELFOSABI_LINUX, retaining
 the linker's MIPS ABI version. Those artifacts are still built-not-executed.
+
+Linux execveat uses the same image admission and credential checks as execve.
+A relative path starts at the supplied directory descriptor. With AT_EMPTY_PATH
+and an empty string, the loader retains the descriptor's VFS node, including
+an O_PATH node, before exec closes descriptors. Scripts need an inherited
+descriptor and use /dev/fd/N. Anonymous files without VFS nodes are unsupported.

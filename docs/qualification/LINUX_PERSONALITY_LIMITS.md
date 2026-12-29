@@ -15,7 +15,7 @@ recipe ([MUSL_USERLAND](../../../ObfuscationOS/docs/qualification/MUSL_USERLAND.
 | `CLONE_VM\|CLONE_VFORK` returned `ENOSYS` | `vfork` and `clone(CLONE_VFORK [\| CLONE_VM])` with the child exit signal run as a copy-on-write fork, on the caller's new stack when one is given. The child has its own copy of memory, so a program cannot tell except that the parent is not suspended |
 | `uname`, `sysinfo`, `link`, `symlink`, `fchownat` not routed | The generated Linux ABI tables gain `uname`, `sysinfo`, `link`, `linkat`, `symlink`, `symlinkat`, `chown`, `lchown`, `fchown`, `fchownat` and their 32-bit-ID variants, `vfork`, `statfs`, `statfs64`, `fstatfs`, `fstatfs64`, `utimensat`, `utimensat_time64`, `mknod` and `mknodat` on all ten profiles. The adapter encodes Linux `utsname` (`Linux`, release `6.13.0-obfuscation`, the profile's machine) and `sysinfo` (discovered frames), forwards links and symlinks to the native calls and maps `chown` IDs (`-1` keeps the current one; profiles with `chown32` keep 16-bit legacy calls) onto `change_owner`. The non-journalled ext4 writer gains `change_owner` (root only; set-ID bits cleared as Linux does) |
 | `utimensat` not routed | `fs::TimestampChange` and `Node::set_times`; the non-journalled ext4 writer sets them on maintained mounts. `PosixService::utimensat` follows Linux permission rules; the adapter decodes time32 and time64 records, `UTIME_NOW`, `UTIME_OMIT` and a NULL path |
-| `statfs` not routed | `Node::filesystem_statistics`; the non-journalled ext4 writer reports its superblock counters. The adapter encodes `statfs` (LP64) and `statfs64` (ILP32) in each architecture's layout, including the mips orderings and arm's packed record |
+| `statfs` not routed | `Node::filesystem_statistics`; the non-journalled ext4 writer reports its superblock counters. The adapter encodes `statfs` and `fstatfs`, including legacy word-sized records and the sized 64-bit-counter forms on ILP32, in each architecture's layout, including the mips orderings and arm's packed record |
 | A directory listing held 64 entries; `getdents` of a larger directory failed with `EOVERFLOW` | `Node::list_from` returns the listing that starts at a stream position; both ext4 providers resume their scan there and the POSIX directory stream fetches pages as it advances |
 | ppc admission read at most 512 KiB, MIPS ABI flags at most 128 KiB | When an admission reports a prefix shortage the loader reads the requested prefix, up to 16 MiB, into a kernel object run |
 
@@ -36,10 +36,17 @@ paired ObfuscationOS branch consumes.
 - **`/proc`.** Processes, CPU time and memory are there since
   docs/modules/procfs.md, enough for `ps`, `top`, `free` and `pidof`. `df`
   still needs a mount table (`/proc/mounts` or `/etc/mtab`) as well as
-  `statfs`, and there is no `/proc/PID/fd`, `maps` or `/proc/net`.
+  `statfs`. Descriptor links are available under `/proc/PID/fd`.
 - **Journalled root.** The journalled ext4 writer still refuses hard links,
   symbolic links, `set_times` and `filesystem_statistics`; the guest's default
   root uses the non-journalled writer.
+
+## Descriptor validation
+
+An invalid descriptor gives EBADF before output copy on fstatfs and
+fstatfs64 with the correct record size. The libc fpathconf function has
+no Linux syscall number. A libc that returns a constant without querying
+the descriptor must validate it in user space.
 
 ## Tests
 

@@ -370,6 +370,17 @@ JobSignalOutcome jobctl_enqueue(
                    ? JobSignalOutcome::accepted
                    : JobSignalOutcome::retry;
     }
+    if (info.code == -1)
+    {
+        using Result = PrivateProcessQueue::Queue::Enqueue;
+        const auto result = state.shared.enqueue_value(info);
+        if (result == Result::full)
+        {
+            return JobSignalOutcome::full;
+        }
+        return result == Result::queued || result == Result::coalesced ? JobSignalOutcome::accepted
+                                                                       : JobSignalOutcome::invalid;
+    }
     const auto result = state.shared.enqueue(info);
     if (result == PrivateProcessQueue::Enqueue::exhausted)
     {

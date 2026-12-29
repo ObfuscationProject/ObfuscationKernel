@@ -45,6 +45,21 @@ SchedulerState::OpenTablesUsage SchedulerState::open_tables_usage() const
     };
 }
 
+Result<i32> SchedulerState::create_pidfd(ProcessId pid, u32 target, u32 flags)
+{
+    auto owner = pin(target);
+    if (!owner)
+    {
+        return Status::no_process("unknown pidfd target");
+    }
+    auto slot = prepare_descriptor(pid);
+    if (!slot)
+    {
+        return slot.status();
+    }
+    return slot.value().publish_checked({.pid_target = target, .flags = flags}, true);
+}
+
 Result<i32> SchedulerState::create_child_events(ProcessId pid)
 {
     auto slot = prepare_descriptor(pid);

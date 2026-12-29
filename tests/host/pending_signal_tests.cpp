@@ -403,7 +403,7 @@ void job_reports()
             const bool signal_code =
                 (code == 2 || code == 5 || code == 6) && status > 0 && static_cast<u32>(status) <= Maximum;
             const bool exit_code = code == 1 && status >= 0 && status <= 255;
-            const bool plain = (code == 0 || code == -6) && status == 0;
+            const bool plain = (code == 0 || code == -1 || code == -6) && status == 0;
             if (code != PendingSignalInfo::timer_code(Maximum) && code != 128)
             {
                 CHECK(info.valid(Maximum) == (signal_code || exit_code || plain));
@@ -419,6 +419,9 @@ void job_reports()
     CHECK(queue.reset({3, 4, 5}));
     typename Q::Delivery ticket{};
     const PendingSignalInfo stopped{child, 5, 9, 0, 1}, continued{child, 6, 9, 0, 1};
+    const PendingSignalInfo queued{child, -1, 9, 7, 0, 0, 0, 0x123456789ULL};
+    CHECK(queue.enqueue_value(queued) == E::queued);
+    CHECK(queue.peek({}, ticket) && ticket.info == queued && queue.consume(ticket));
     CHECK(queue.enqueue(stopped) == E::invalid && queue.enqueue(continued) == E::invalid);
     CHECK(queue.enqueue_child_exit(ChildExitStatus::stopped(Maximum + 1), 9, 0) == E::invalid);
     CHECK(queue.enqueue_child_exit(ChildExitStatus::stopped(Maximum), 9, 7) == E::queued);

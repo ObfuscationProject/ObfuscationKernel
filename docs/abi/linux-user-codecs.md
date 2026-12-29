@@ -108,3 +108,8 @@ acceptance while executing musl programs in a separate qualified lane. SDK expor
 and isolated OS artifact consumption remain required when these interfaces enter
 that runtime boundary. This batch does not update the current native runtime,
 SDK generation, xmake configuration or release capability declarations.
+
+Linux sethostname accepts up to 64 bytes from an effective-root caller.
+The name is shared across processes in the kernel instance. Linux uname
+returns it in the second 65-byte field with a terminating zero. The native
+uname record layout is unchanged.

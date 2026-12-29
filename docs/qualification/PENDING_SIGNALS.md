@@ -55,8 +55,12 @@ operation as described in [NATIVE_CHILD_EXIT_SIGNALS.md](NATIVE_CHILD_EXIT_SIGNA
 See [NATIVE_CHILD_SIGINFO.md](NATIVE_CHILD_SIGINFO.md) for wire encoding.
 Since WT2.2 the same operation also admits CLD_STOPPED and CLD_CONTINUED, whose
 status is the stopping signal or SIGCONT (see the
-[terminal contract](../modules/tty.md)). Other fault, timer and queued-value
-variants remain unavailable.
+[terminal contract](../modules/tty.md)). Timers have their own enqueue path
+([Linux timers](../abi/linux-timers.md)). For pidfd_send_signal,
+`enqueue_value` accepts SI_QUEUE and preserves the target-width value.
+The process queue refuses a full realtime queue with EAGAIN so a queued
+value never degrades to a pending bit. The permission check uses the
+caller’s credentials independently of the supplied siginfo fields.
 
 Signals 1 through 31 coalesce by signal number and preserve the first pending
 record. Signals 32 through the architecture maximum queue independently up

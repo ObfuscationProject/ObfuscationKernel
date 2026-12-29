@@ -9,7 +9,8 @@ namespace
 {
 using Kind = DeviceFileSystem::Kind;
 constexpr std::array<std::string_view, DeviceFileSystem::device_count>
-    device_names{"null", "zero", "full", "tty", "console", "ptmx"};
+    device_names{"null", "zero", "full", "tty", "console", "ptmx", "random", "urandom"};
+constexpr std::string_view fd_target = "/proc/self/fd";
 constexpr std::string_view pts_digits{"0123456789"};
 constexpr u64 directory_inode = 1, pts_directory_inode = 2, input_directory_inode = 3;
 constexpr std::string_view display_names[]{"display0", "display1", "display2", "display3"};
@@ -42,6 +43,10 @@ constexpr FilesystemDevice device_number(Kind kind)
             return {1, 3};
         case Kind::zero:
             return {1, 5};
+        case Kind::random:
+            return {1, 8};
+        case Kind::urandom:
+            return {1, 9};
         case Kind::full:
             return {1, 7};
         default:
@@ -184,11 +189,26 @@ Status DeviceFileSystem::attach_terminals(TerminalNamespace& terminals)
 
 std::string_view DeviceFileSystem::Device::name() const
 {
+    if (kind_ == Kind::fd)
+    {
+        return "fd";
+    }
     return device_names[static_cast<usize>(kind_)];
 }
 
 Metadata DeviceFileSystem::Device::metadata() const
 {
+    if (kind_ == Kind::fd)
+    {
+        Metadata result{
+            .type = NodeType::symlink,
+            .size = fd_target.size(),
+            .mode = mode_for(NodeType::symlink, 0777),
+            .link_count = 1
+        };
+        kernel_attributes(result.attributes, 10);
+        return result;
+    }
     return device_metadata(device_inode(kind_), device_number(kind_), device_mode(kind_), 0, 0);
 }
 
@@ -197,16 +217,36 @@ TerminalNode DeviceFileSystem::Device::terminal_node() const
     return {.kind = terminal_kind(kind_)};
 }
 
-Result<FileBuffer> DeviceFileSystem::Device::read(usize, usize count) const
+Result<FileBuffer> DeviceFileSystem::Device::read(usize offset, usize count) const
 {
     if (terminal_kind(kind_) != TerminalNodeKind::none)
     {
         return Status::unsupported("terminal nodes open through the terminal service");
     }
     FileBuffer bytes{};
+    if (kind_ == Kind::fd)
+    {
+        while (offset < fd_target.size() && bytes.size < count)
+        {
+            bytes.data[bytes.size++] = static_cast<std::byte>(fd_target[offset++]);
+        }
+        return bytes;
+    }
     if (kind_ != Kind::null)
     {
         bytes.size = count < bytes.data.size() ? count : bytes.data.size();
+    }
+    if (bytes.size && (kind_ == Kind::random || kind_ == Kind::urandom))
+    {
+        auto* source = owner_.terminals_ ? owner_.terminals_->entropy : nullptr;
+        if (!source)
+        {
+            return Status::would_block("trusted entropy unavailable");
+        }
+        if (auto status = source->fill({bytes.data.data(), bytes.size}); !status)
+        {
+            return status;
+        }
     }
     return bytes;
 }
@@ -216,6 +256,10 @@ Status DeviceFileSystem::Device::write(usize, std::span<const std::byte>)
     if (terminal_kind(kind_) != TerminalNodeKind::none)
     {
         return Status::unsupported("terminal nodes open through the terminal service");
+    }
+    if (kind_ == Kind::fd)
+    {
+        return Status::denied("fixed symlink");
     }
     return kind_ == Kind::full ? Status::no_space("device is full") : Status::success();
 }
@@ -261,6 +305,9 @@ Result<DirectoryListing> DeviceFileSystem::Directory::list(DirectoryReadIntent) 
         return status;
     }
     shm.metadata = owner_.shm_root_.metadata();
+    auto& fd = listing.entries[listing.count++];
+    static_cast<void>(fd.name.assign("fd"));
+    fd.metadata = owner_.fd_.metadata();
     const Node* seat_nodes[display_node_capacity + 2]{};
     usize seat_count = 0;
     for (const auto& display : owner_.displays_)
@@ -341,6 +388,10 @@ Result<FixedString<96>> DeviceFileSystem::Directory::directory_path(const Node& 
 
 Node* DeviceFileSystem::Directory::lookup(std::string_view child)
 {
+    if (child == "fd")
+    {
+        return &owner_.fd_;
+    }
     for (auto& device : owner_.devices_)
     {
         if (device.name() == child)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/core/types.hpp"
+#include "ok/driver/entropy.hpp"
 #include "ok/fs/attributes.hpp"
 #include "ok/smp/smp.hpp"
 
@@ -78,6 +79,8 @@ struct PtsEntryView
 class TerminalNamespace final
 {
 public:
+    // Boot services shared by the mounted device filesystem.
+    driver::EntropySource* entropy{};
     constexpr TerminalNamespace() = default;
     TerminalNamespace(const TerminalNamespace&) = delete;
     TerminalNamespace& operator=(const TerminalNamespace&) = delete;

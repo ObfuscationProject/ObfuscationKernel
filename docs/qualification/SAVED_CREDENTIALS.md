@@ -48,7 +48,12 @@ including no-op requests. Exited thread slots do not block the single-live-threa
 case. Linux per-thread credential divergence and POSIX libc synchronization
 remain separate gates; shared credential getters do not establish either one.
 
-Supplementary groups, setfsuid/setfsgid, set-ID executable elevation, secure
+Linux setters publish the checked IDs or supplementary list to the shared
+PCB. With multiple threads the runtime uses the reversible group freeze to
+stop sibling readers before the change and resumes them after success or
+failure. This does not emulate Linux raw per-thread ID divergence.
+
+Setfsuid/setfsgid, set-ID executable elevation, secure
 exec/AT_SECURE and full P09 remain unimplemented. Filesystem checks continue to
 use effective IDs. Cross-process signal authorization is unchanged; the current
 private SI_TKILL sender UID still uses effective rather than Linux real UID and
@@ -58,7 +63,7 @@ credential/signal integration.
 The hosted credentials suite exercises all96 setter/getter forms over ten
 profiles through the real adapter and checked-copy boundary, with38 independent
 policy cases, denial atomicity, width/endian canaries, partial/aliased outputs,
-thread refusal, fork independence and exec reset. The adapter rejects mismatched or non-running canonical callers before user
+sibling visibility, fork independence and exec reset. The adapter rejects mismatched or non-running canonical callers before user
 memory decoding or mutation. Reachable debug process tests also cover reversible
 and permanent drop and shell synchronization replacing stale saved root IDs. These tests distinguish hosted models
 from separately collected native musl guest runs and physical acceptance.

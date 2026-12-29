@@ -16,11 +16,13 @@ Result<time::EpochTime> realtime()
     return Status::not_initialized("hosted RTC unavailable");
 }
 
+#ifndef OK_MODEL_REALTIME_SAMPLE
 Result<time::RealtimeSample> realtime_sample()
 {
     return Status::not_initialized("hosted RTC unavailable");
 }
 
+#endif
 time::AnchorInfo realtime_info()
 {
     return {};

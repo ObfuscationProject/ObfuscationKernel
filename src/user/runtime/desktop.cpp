@@ -13,6 +13,32 @@ inline namespace runtime_detail
 {
 namespace
 {
+Result<sched::TimerfdTime> timerfd_sample(sched::SchedulerState& scheduler, u16 id, bool require_wall = false)
+{
+    if (scheduler.desktop_timer_clock(id) == 0)
+    {
+        auto sample = arch::realtime_sample();
+        if (sample)
+        {
+            const auto time = sample.value().value;
+            const auto seconds = time.seconds < 0 ? 0 : static_cast<u64>(time.seconds);
+            constexpr u64 second = 1000000000;
+            const u64 wall = seconds >= ~u64{0} / second ? ~u64{0} : seconds * second + time.nanoseconds;
+            return sched::TimerfdTime{sample.value().monotonic.nanoseconds, wall};
+        }
+        if (require_wall)
+        {
+            return sample.status();
+        }
+    }
+    auto mono = arch::monotonic_nanoseconds();
+    if (!mono)
+    {
+        return mono.status();
+    }
+    return sched::TimerfdTime{mono.value()};
+}
+
 struct DesktopTarget
 {
     u16 id{sched::invalid_description};
@@ -64,7 +90,7 @@ bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& event
             }
             break;
         case sched::DesktopKind::timerfd:
-            if (auto now = arch::monotonic_nanoseconds(); !now)
+            if (auto now = timerfd_sample(kernel.scheduler(), description_id); !now)
             {
                 events = OK_POLLERR;
             }
@@ -150,7 +176,7 @@ i64 desktop_transfer(
         {
             return -22;
         }
-        auto now = arch::monotonic_nanoseconds();
+        auto now = timerfd_sample(scheduler, target.id);
         if (!now)
         {
             return error(now.status());
@@ -624,34 +650,19 @@ i64 desktop_timerfd_settime(
     {
         return -22;
     }
-    auto now = arch::monotonic_nanoseconds();
+    const bool realtime = absolute && value_ns && kernel.scheduler().desktop_timer_clock(target.id) == 0;
+    auto now = timerfd_sample(kernel.scheduler(), target.id, realtime);
     if (!now)
     {
         return error(now.status());
     }
-    u64 next = 0;
-    if (value_ns)
+    const auto mono = now.value().monotonic;
+    u64 next = value_ns;
+    if (value_ns && !absolute)
     {
-        if (absolute)
-        {
-            // An absolute CLOCK_REALTIME time needs the wall clock's offset,
-            // which this timer does not follow (desktop-abi.md).
-            if (kernel.scheduler().desktop_timer_clock(target.id) == 0)
-            {
-                return -22;
-            }
-            next = value_ns > now.value() ? value_ns : now.value();
-            if (!next)
-            {
-                next = 1;
-            }
-        }
-        else
-        {
-            next = now.value() + value_ns;
-        }
+        next = value_ns > ~u64{0} - mono ? ~u64{0} : mono + value_ns;
     }
-    auto previous = kernel.scheduler().timerfd_settime(target.id, now.value(), next, interval_ns);
+    auto previous = kernel.scheduler().timerfd_settime(target.id, now.value(), next, interval_ns, realtime);
     if (!previous)
     {
         return error(previous.status());
@@ -677,7 +688,7 @@ i64 desktop_timerfd_gettime(Kernel& kernel, sched::ProcessId pid, i32 fd, u64& v
     {
         return -22;
     }
-    auto now = arch::monotonic_nanoseconds();
+    auto now = timerfd_sample(kernel.scheduler(), target.id);
     if (!now)
     {
         return error(now.status());

@@ -17,8 +17,7 @@ LP64; the musl public API's size_t parameter does not change that kernel ABI.
 Nonpositive syscall lengths fail with EINVAL. Copies contain exactly the link
 bytes, without a terminating NUL; a shorter positive buffer truncates them.
 The common native path validates only returned bytes, so a successful short
-read can end at a user mapping boundary. O_PATH symlink descriptors and Linux's
-empty-path readlinkat extension remain unsupported. The existing 255-byte path,
+read can end at a user mapping boundary. O_PATH with O_NOFOLLOW retains a symlink for empty-path readlinkat. The existing 255-byte path,
 31-byte component and bounded link payload limits remain explicit.
 
 The generated syscall tables pin Linux 6.13.4 and musl 1.2.5 source inputs.

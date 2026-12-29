@@ -1,6 +1,6 @@
 # Linux interval timers
 
-The Linux personality implements `ITIMER_REAL` (`setitimer`, `getitimer`,
+The Linux personality implements `ITIMER_VIRTUAL`, `ITIMER_PROF`, `ITIMER_REAL` (`setitimer`, `getitimer`,
 `alarm`) and the POSIX timer calls `timer_create`, `timer_settime`
 (`timer_settime32`, `timer_settime64`), `timer_gettime` (`timer_gettime32`,
 `timer_gettime64`), `timer_getoverrun` and `timer_delete` on all ten profiles.
@@ -33,6 +33,10 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
   consumed even when the `sigevent` is then refused or the id cannot be copied
   out. `alarm` returns the old remainder, rounded, as an `unsigned int`.
   Eight POSIX timers per process; the next `timer_create` fails `EAGAIN`.
+- ITIMER_VIRTUAL counts process user CPU time. ITIMER_PROF adds system
+  time. Runtime housekeeping samples active CPU timers and sends SIGVTALRM
+  or SIGPROF in the profile's numbering. Periodic deadlines advance across
+  missed intervals while standard signals coalesce.
 - Bases: `ITIMER_REAL` and `CLOCK_MONOTONIC` timers run on the monotonic clock,
   as does a relative `CLOCK_REALTIME` timer (`common_hrtimer_arm`). A
   `TIMER_ABSTIME` `CLOCK_REALTIME` timer runs on the wall clock, so
@@ -115,7 +119,7 @@ sample they contribute no wake target.
 
 - Expiry still runs in a runtime step. Idle hardware can wake that step
   earlier for an armed timer. Running code and interrupt latency can delay it.
-- `ITIMER_VIRTUAL`, `ITIMER_PROF` and timers based on CPU-time clocks
+- POSIX timers based on CPU-time clocks
   remain unsupported. Linux `clock_gettime` can read both CPU-time clocks. `CLOCK_BOOTTIME`, `CLOCK_TAI` and the
   alarm clocks are not served, like `clock_gettime`.
 - A legacy-numbered timer signal holds one queue slot: a second timer (or a

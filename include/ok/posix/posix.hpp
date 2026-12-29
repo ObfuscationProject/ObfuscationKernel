@@ -32,6 +32,7 @@ inline constexpr u32 o_NOCTTY = 0x0100;
 inline constexpr u32 o_NOFOLLOW = 0x020000;
 inline constexpr u32 o_TRUNC = 0x0200;
 inline constexpr u32 o_CLOEXEC = 0x080000;
+inline constexpr u32 o_PATH = 0x400000;
 inline constexpr u32 o_DIRECTORY = 0x0200000;
 inline constexpr Fd at_FDCWD = -100;
 inline constexpr u32 at_SYMLINK_NOFOLLOW = 0x0100;
@@ -423,6 +424,7 @@ public:
     [[nodiscard]] Result<DescriptorReadiness> ready_description(u16 id, ReadyEvents requested) const;
     template <ReadinessPolicy Policy>
     [[nodiscard]] Result<DescriptorReadiness> poll_description(u16 id, ReadyEvents requested) const;
+    Status fallocate(Fd fd, u32 mode, i64 offset, i64 length);
     Status close(Fd fd);
     Status close_range(Fd first, Fd last);
     Result<Fd> duplicate(Fd fd, Fd minimum = 0, u32 flags = 0);
@@ -535,6 +537,21 @@ public:
     [[nodiscard]] ClockTime clock_getres() const;
     Status nanosleep(ClockTime requested, ClockTime* remaining = nullptr);
     [[nodiscard]] UnameInfo uname() const;
+
+    [[nodiscard]] std::string_view hostname() const
+    {
+        return hostname_.view();
+    }
+
+    Status sethostname(std::string_view name)
+    {
+        if (euid() != 0)
+        {
+            return Status::permission("hostname requires root");
+        }
+        return hostname_.assign(name);
+    }
+
     [[nodiscard]] ResourceLimit resource_limit(u32 resource) const;
     [[nodiscard]] SystemInfo system_info() const;
     Result<uptr> brk(uptr address);
@@ -554,6 +571,10 @@ public:
     void set_entropy_source(driver::EntropySource* source)
     {
         entropy_source_ = source;
+        if (scheduler_)
+        {
+            scheduler_->terminal_namespace().entropy = source;
+        }
     }
 
     Result<usize> getrandom(std::span<std::byte> out, u32 flags = 0);
@@ -623,6 +644,7 @@ private:
     sched::Scheduler* scheduler_{nullptr};
     sched::ProcessResources unbound_resources_{};
     sched::ThreadLocalState boot_tls_{};
+    FixedString<65> hostname_{"obfuscationos"};
     user::Credentials boot_credentials_{user::kernel_credentials()};
     bool initialized_{false};
     u64 monotonic_ticks_{0};
