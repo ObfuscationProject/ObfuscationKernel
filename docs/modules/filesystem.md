@@ -444,7 +444,8 @@ and writes use the ordinary VFS notification path.
 
 With a supplied memory manager or the registered storage page allocator,
 each volume charges up to 64 clean file pages. The provider gate covers
-fills, reads and invalidation. FAT writes through and clears a file's pages
+fills, reads and invalidation. While it is held, the volume is marked busy
+under the reclaim lock, so another CPU cannot evict a page being copied. FAT writes through and clears a file's pages
 before modifying it or reusing its identity. Reads can bypass the cache on
 allocation failure. Neither provider advertises shared mappings. The
 `Node` operations `size64`, `read64`, `write64` and `truncate64` keep offsets

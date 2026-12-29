@@ -679,6 +679,10 @@ Status IsoFileSystem::mount(driver::BlockDevice& device, MediaOptions options)
     bytes_ = g.block_count * g.block_size;
     device_ = &device;
     options_ = options;
+    if (!options_.memory)
+    {
+        options_.memory = storage_page_memory();
+    }
     Sector primary{}, unicode{};
     bool terminated = false;
     for (u32 i = 16; i < 80; ++i)
@@ -784,9 +788,9 @@ Status IsoFileSystem::mount(driver::BlockDevice& device, MediaOptions options)
         }
         if (nodes_[i].metadata_.type == NodeType::regular)
         {
-            if (auto* memory = options_.memory ? options_.memory : storage_page_memory())
+            if (options_.memory)
             {
-                if (auto st = caches_[i].bind(*memory, pages_, &cache_busy_); !st)
+                if (auto st = caches_[i].bind(*options_.memory, pages_, &cache_busy_); !st)
                 {
                     return st;
                 }
@@ -829,7 +833,12 @@ Result<usize> IsoNode::read64(u64 offset, std::span<std::byte> out) const
     {
         return guard.status();
     }
-    fs_->cache_busy_ = true;
+    // Mark under the reclaim lock: a plain store could overlap an eviction.
+    auto* frames = fs_->options_.memory ? &fs_->options_.memory->frames() : nullptr;
+    if (frames)
+    {
+        frames->set_cache_busy(fs_->cache_busy_, true);
+    }
     auto result = media::read_cached(
         fs_->caches_[this - fs_->nodes_.data()],
         size_,
@@ -837,7 +846,10 @@ Result<usize> IsoNode::read64(u64 offset, std::span<std::byte> out) const
         out,
         [&](u64 at, std::span<std::byte> data) { return fs_->read(*this, at, data); }
     );
-    fs_->cache_busy_ = false;
+    if (frames)
+    {
+        frames->set_cache_busy(fs_->cache_busy_, false);
+    }
     return result;
 }
 

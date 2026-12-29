@@ -6,13 +6,17 @@
 #include "ok/memory/physical_map.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ok;
@@ -41,6 +45,7 @@ struct Disk final
     usize queue_bytes{}, submitted{};
     bool pending{};
     bool trace{};
+    std::function<void()> on_read;
     std::map<u64, Data> sectors;
     std::vector<std::pair<u64, Data>> log;
 
@@ -89,6 +94,10 @@ struct Disk final
     Status read_blocks(u64 first, std::span<B> out) override
     {
         ++reads;
+        if (on_read)
+        {
+            on_read();
+        }
         CHECK(first < blocks && out.size() % unit == 0 && out.size() / unit <= blocks - first);
         for (usize at = 0; at < out.size(); at += unit, ++first)
         {
@@ -1078,6 +1087,63 @@ void probe()
     CHECK(!probe_volume(tiny) && tiny.reads == 1);
 }
 
+// A cached read and an eviction exclude each other. The first registered
+// callback runs with the reclaim lock held, before the file's pages go.
+void reclaimed(memory::MemoryManager& manager, Node& file, Disk& disk)
+{
+    using Cache = memory::FrameAllocator::Cache;
+    auto& frames = manager.frames();
+
+    struct Probe final : Cache
+    {
+        Node* node{};
+        std::thread reader;
+        std::atomic<bool> done{};
+        bool overlapped{};
+    } probe;
+
+    probe.node = &file;
+    probe.evict = [](Cache& cache) -> usize
+    {
+        auto& self = static_cast<Probe&>(cache);
+        if (self.reader.joinable())
+        {
+            return 0;
+        }
+        self.reader = std::thread(
+            [&self]
+            {
+                const smp::ScopedHostedCpu cpu(1);
+                CHECK(self.node->read(0, 4));
+                self.done = true;
+            }
+        );
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        while (!self.done && std::chrono::steady_clock::now() < end)
+        {
+            std::this_thread::yield();
+        }
+        self.overlapped = self.done;
+        return 0;
+    };
+    // Another sector each time, so FAT's own last range does not answer.
+    CHECK(file.read(1024, 4));
+    frames.register_cache(probe);
+    CHECK(frames.trim_clean(~usize{0}));
+    probe.reader.join();
+    CHECK(!probe.overlapped);
+    frames.unregister_cache(probe);
+
+    // Pressure during a fill is served when the provider leaves.
+    CHECK(file.read(1024, 4));
+    const auto resident = frames.used_frames();
+    CHECK(frames.trim_clean(~usize{0}));
+    disk.on_read = [&] { static_cast<void>(frames.trim_clean(~usize{0})); };
+    CHECK(file.read(0, 4));
+    disk.on_read = {};
+    CHECK(frames.used_frames() < resident);
+}
+
 void cached()
 {
     using namespace ok::memory;
@@ -1102,6 +1168,8 @@ void cached()
     CHECK(n->write(12, data) && reads == d.reads);
     CHECK(n->read(0, 22).value().data[14] == B{7});
     CHECK(n->truncate(12) && n->truncate(22) && n->read(12, 10).value().data[2] == B{});
+    CHECK(n->write(0, Data(4096, B{5})) && n->write(4096, Data(4096, B{5})));
+    reclaimed(manager, *n, d);
     auto cd = iso(false, false);
     auto optical = std::make_unique<IsoFileSystem>();
     CHECK(optical->mount(cd, opts));
@@ -1109,6 +1177,7 @@ void cached()
     CHECK(n && n->read(2046, 6));
     reads = cd.reads;
     CHECK(n->read(2048, 4).value().data[0] == B{'C'} && reads == cd.reads);
+    reclaimed(manager, *n, cd);
 }
 
 void names()

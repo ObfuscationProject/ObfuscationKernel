@@ -32,7 +32,7 @@ def main():
             *shlex.split(os.environ.get("CXX", "g++")), "-std=c++23", "-O0",
             "-Wall", "-Wextra", "-Werror", "-fno-exceptions", "-ffunction-sections",
             "-fdata-sections", "-Wl,--gc-sections", "-DOK_ARCH_TARGET_X86_64",
-            "-DOK_LOCK_DEBUG", "-Iinclude", *sources, "-o", binary,
+            "-DOK_LOCK_DEBUG", "-DOK_HOSTED_LOCK_MODEL", "-pthread", "-Iinclude", *sources, "-o", binary,
         ], check=True, cwd=root)
         if args.foreign_only:
             subprocess.run([binary, "foreign"], check=True)
