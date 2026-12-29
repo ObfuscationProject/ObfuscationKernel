@@ -9,7 +9,23 @@ the private TLS number separately and aliases select the first generated
 row. Holes retain the locked fallback, including separate socket decoders.
 Positioned vector calls remain locked and count in `other`. Identity reads
 use the selected thread. Realtime and monotonic reads use the clock record
-encoder directly. CPU clocks keep their scheduler accounting path.
+encoder directly. Linux MONOTONIC_RAW, MONOTONIC_COARSE and BOOTTIME
+use the monotonic provider. REALTIME_COARSE uses realtime. There is no
+suspend interval or clock slew to account for. CPU clocks keep their
+scheduler accounting path.
+
+The Linux getrandom adapter accepts NONBLOCK, RANDOM and INSECURE.
+RANDOM with INSECURE or unknown flags gives EINVAL. All valid requests
+use the same trusted source. A missing source returns EAGAIN for a
+nonempty read. The native flag contract is unchanged. See the
+[Linux program comparison](../qualification/LINUX_PROGRAMS.md).
+
+Linux clone checks incompatible thread, signal, namespace and PIDFD
+flags before task admission. Invalid combinations give EINVAL.
+Unsupported sharing patterns give ENOSYS. The Linux adapter also routes
+[epoll_pwait2](desktop-abi.md), [FIOCLEX and FIONCLEX](../abi/linux-pipes.md)
+and [socket FIONREAD](network.md) through the existing services.
+
 The [bounded return](scheduler.md#bounded-return) applies to both
 personalities and preserves the forced kernel-lock option.
 

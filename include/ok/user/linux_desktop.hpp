@@ -73,6 +73,7 @@ i64 desktop_signalfd(
 
 inline namespace runtime_detail
 {
+inline constexpr uptr linux_map_fixed_noreplace = 0x100000;
 Status native_madvise(sched::ProcessResources& resources, uptr address, usize length, u32 advice);
 } // namespace runtime_detail
 

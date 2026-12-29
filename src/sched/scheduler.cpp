@@ -3222,6 +3222,7 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     ++next_task_id_;
     auto* child = &slot.value()->block();
     child->name_thread(child->leader(), source->thread_name(*calling_thread));
+    child->executable_ = source->executable_;
     child->command_line_ = source->command_line_;
     child->command_line_size_ = source->command_line_size_;
     // Native runtime materializes distinct mappings and tables before it makes

@@ -1008,13 +1008,14 @@ Status native_msync(sched::ProcessResources& caller, uptr address, usize length,
     {
         const sched::AddressSpaceGate::Hold mm(resources.mm);
         const auto& pages = resources.native_pages;
-        auto index = record_at(pages, address);
-        for (uptr at = address; at < address + rounded.value(); at += hw::page_size, ++index)
+        const uptr end = address + rounded.value();
+        const usize first = record_at(pages, address), last = record_at(pages, end);
+        if ((last - first) * hw::page_size + resources.memory.unbacked_bytes(address, end) != rounded.value())
         {
-            if (index == pages.size() || pages[index].virtual_address != at)
-            {
-                return Status::no_memory("msync has an unmapped page");
-            }
+            return Status::no_memory("msync has an unmapped page");
+        }
+        for (usize index = first; index < last; ++index)
+        {
             if (ordinary(pages[index]))
             {
                 const auto* file = disk::aliases[pages[index].shm_slot].page->file;

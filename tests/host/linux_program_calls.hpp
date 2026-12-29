@@ -50,6 +50,63 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     { return std::span<u8>{reinterpret_cast<u8*>(mock::memory.data() + at - hw::user_begin), length}; };
     const auto put = [&](uptr at, u64 value, usize length = M::word_bytes) { M::store(bytes(at, length), value); };
     const auto get = [&](uptr at, usize length = M::word_bytes) { return M::load(bytes(at, length)); };
+    constexpr auto clock_read = C::syscall_number(O::clock_gettime64) ? O::clock_gettime64 : O::clock_gettime;
+    constexpr usize time_word = clock_read == O::clock_gettime64 ? 8 : M::word_bytes;
+    for (const u32 clock : {4, 6, 7})
+    {
+        CHECK(
+            !call(clock_read, {clock, output}) && get(output, time_word) == 3
+            && get(output + time_word, time_word) == 42
+        );
+    }
+    CHECK(call(clock_read, {5, output}) == -5);
+    CHECK(call(clock_read, {99, output}) == -22);
+
+    struct Entropy final : driver::EntropySource
+    {
+        Status fill(std::span<std::byte> out) override
+        {
+            for (auto& byte : out)
+            {
+                byte = std::byte{0xa7};
+            }
+            return {};
+        }
+    } entropy;
+
+    auto* source = service.entropy_source();
+    service.set_entropy_source(&entropy);
+    for (u32 flags : {2, 3, 4, 5})
+    {
+        put(output, 0);
+        CHECK(call(O::getrandom, {output, 4, flags}) == 4 && get(output, 4) == 0xa7a7a7a7);
+    }
+    CHECK(call(O::getrandom, {output, 0, 6}) == -22 && call(O::getrandom, {output, 1, 8}) == -22);
+    service.set_entropy_source(source);
+
+    constexpr auto map = C::syscall_number(O::mmap2) ? O::mmap2 : O::mmap;
+    constexpr u32 map_flags = 2 | (mips ? 0x40800u : 0x20020u);
+    constexpr usize size = 1024 * 1024;
+    const auto arena = call(map, {0, size, 0, map_flags, 9, 4096});
+    CHECK(arena > 0);
+    const auto start = static_cast<u64>(arena);
+    CHECK(call(map, {start, size, 0, map_flags | 0x100000, 0, 0}) == -17);
+    CHECK(call(O::mprotect, {start, 0, 1}) == 0 && call(O::mprotect, {start + 1, 0, 1}) == -22);
+    CHECK(call(O::munmap, {start, size}) == 0);
+    CHECK(call(O::clone, {0x50f00 | 0x20000}) == -22);
+    CHECK(call(O::clone, {0x50f00 | 0x20000000}) == -22);
+    CHECK(call(O::clone, {0x50f00 | 0x101000}) == -22);
+    CHECK(model.locked(raw(lu::DesktopCodec<P>::epoll_pwait, {77, output, 0x7fffffff, 0})) == -22);
+
+    constexpr u32 pwait2 = P == lu::Profile::mips ? 4441 : P == lu::Profile::mips64 ? 5441 : 441;
+    put(record, 0, 8);
+    put(record + 8, 1000000000, 8);
+    CHECK(model.locked(raw(pwait2, {~0u, output, 1, record})) == -22);
+    CHECK(model.locked(raw(pwait2, {~0u, output, 1, 1})) == -14);
+    put(record + 8, 0, 8);
+    CHECK(model.locked(raw(pwait2, {~0u, output, 1, record})) == -9);
+    CHECK(model.locked(raw(pwait2, {~0u, output, 1, 0})) == -9);
+
     const auto saved = process.credentials();
     const auto limits = process.resources().limits;
     process.set_credentials(user::root_credentials());
@@ -66,6 +123,7 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     }
     CHECK(call(O::clone, {mips ? 18u : 17u}) == -11);
     CHECK(call(O::clone, {user::linux_bootstrap::clone_flags::shared_group}) == -11);
+    CHECK(call(O::clone, {0x50f00}) == -11); // Go's raw clone reaches task admission.
     CHECK(call(O::execve, {0, 0, 0}) == -11);
     CHECK(call(O::execveat, {0, 0, 0, 0, 0}) == -11);
     put(record, 1, 8);
@@ -78,15 +136,23 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     CHECK(call(O::prlimit64, {0, resource, record}) == 0);
     const auto peer = scheduler.create_thread(pid, t.context);
     CHECK(peer && scheduler.fork_process(pid).status().code() == StatusCode::would_block);
+    const auto proc = kernel_proc_source(kernel);
+    fs::ProcProcess current{};
+    CHECK(proc.task(proc.context, pid, pid, current) && current.pid == pid && current.tid == peer.value());
     CHECK(scheduler.exit_thread(pid, peer.value()));
+    CHECK(!proc.task(proc.context, pid, pid, current));
     CHECK(!scheduler.exceeds_nproc(process, true));
 
     const auto flags = t.no_new_privs;
     CHECK(!call(O::prctl, {39}));
     CHECK(call(O::prctl, {38, 1, 0, 0, 1}) == -22);
     CHECK(!call(O::prctl, {38, 1}) && call(O::prctl, {39}) == 1 && call(O::prctl, {38, 0}) == -22);
+    process.set_command("/bin/worker", "other");
+    auto executable = proc.executable(proc.context, pid);
+    CHECK(executable && executable.value().view() == "/bin/worker");
     const auto child = scheduler.fork_process(pid, false);
     CHECK(child && scheduler.staged_fork(pid, child.value())->leader().no_new_privs);
+    CHECK(scheduler.staged_fork(pid, child.value())->executable() == "/bin/worker");
     CHECK(scheduler.discard_fork(pid, child.value()));
     t.no_new_privs = flags;
     CHECK(call(O::set_tid_address, {input}) > 0 && !call(O::prctl, {40, output}) && get(output) == input);
@@ -116,9 +182,19 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     process.set_credentials(saved);
 
     constexpr u32 close_range = P == lu::Profile::mips ? 4436 : P == lu::Profile::mips64 ? 5436 : 436;
+    constexpr u32 unnamed = 020000000 | lu::OpenCodec<P>::directory;
+    std::memcpy(bytes(input, 2).data(), "/", 2);
+    CHECK(call(O::openat, {0, input, unnamed | 2, 0600}) == -95);
+    CHECK(call(O::openat, {0, input, unnamed, 0600}) == -22);
+    CHECK(call(O::openat, {0, 1, unnamed | 2, 0600}) == -14);
     auto file = service.open("/program-call", posix::o_CREAT | posix::o_RDWR, 0600);
     CHECK(file);
     const u64 fd = file.value();
+    constexpr u32 set_close = mips ? 0x6601 : P == lu::Profile::ppc ? 0x20006601 : 0x5451;
+    constexpr u32 clear_close = mips ? 0x6602 : P == lu::Profile::ppc ? 0x20006602 : 0x5450;
+    CHECK(!call(O::ioctl, {fd, set_close}) && process.fd_table().entry(fd)->close_on_exec);
+    CHECK(!call(O::ioctl, {fd, clear_close}) && !process.fd_table().entry(fd)->close_on_exec);
+    CHECK(call(O::ioctl, {~0u, set_close}) == -9);
     put(record, 0, 1);
     CHECK(call(O::statx, {fd, record, posix::at_EMPTY_PATH, 0x17ff, output}) == 0);
     CHECK((get(output, 4) & 0x17ff) == 0x17ff && get(output + 144, 8) == process.fd_table().entry(fd)->open->mount_id);
@@ -269,6 +345,13 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     }
     {
         const net::ServiceScope gate;
+        const auto pending = [&](i32 fd, u32 count)
+        {
+            put(record, ~0u, 4);
+            CHECK(
+                !call(O::ioctl, {static_cast<u64>(fd), lu::PipeCodec<P>::fionread, record}) && get(record, 4) == count
+            );
+        };
         auto& udp = kernel.native_udp();
         native::BatchAccess access{process.resources().native_space};
         auto decode = []() -> Result<lu::UdpRequest> { return lu::UdpRequest{.domain = 10, .type = U::sock_dgram}; };
@@ -362,6 +445,7 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         CHECK(!udp.peek(idle));
         const auto server = service.install_native_udp(selected, false, true);
         CHECK(server);
+        pending(server.value(), 1);
         put(input + M::control_offset, output + 64);
         put(input + M::control_length_offset, 64);
         const auto receive = numbers.time64 ? numbers.time64 : numbers.receive;
@@ -371,6 +455,7 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         CHECK(get(output + 64 + M::cmsg_header_bytes, 4) == 2 && get(output + 64 + M::cmsg_header_bytes + 8, 1) == 127);
         CHECK(get(input + stride + M::flags_offset, 4) & 8);
         CHECK(batch(receive, server.value(), 1) == -11);
+        pending(server.value(), 0);
         put(record, 0, 8);
         put(record + 8, 0, 8);
         CHECK(service.fcntl(server.value(), posix::f_SETFL, 0));
@@ -401,6 +486,7 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         std::array<std::byte, sched::pipe_capacity> fill{};
         const auto prefix = std::span{fill}.first(fill.size() - 2);
         CHECK(service.write(writer, prefix).value() == prefix.size());
+        pending(reader, prefix.size());
         put(input + 512 + M::word_bytes, 8);
         put(input + stride + M::header_bytes, 0, 4);
         // The reader frees room just as the first msg_len is published.
@@ -426,9 +512,13 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         CHECK(tcp_service.endpoints().loopback(0, seed));
         const auto peer_fd = streams.accept(pid, listening.value(), true);
         CHECK(peer_fd);
+        CHECK(call(O::ioctl, {static_cast<u64>(listening.value()), lu::PipeCodec<P>::fionread, record}) == -22);
+        pending(peer_fd.value(), 0);
         put(output, 17, 1);
         put(output + 1, 23, 1);
         CHECK(batch(numbers.send, sending.value(), 2) == 2);
+        CHECK(tcp_service.endpoints().loopback(0, seed));
+        pending(peer_fd.value(), 2);
         put(output, 0, 2);
         CHECK(batch(receive, peer_fd.value(), 2) == 2 && get(output, 1) == 17 && get(output + 1, 1) == 23);
         CHECK(batch(numbers.send, sending.value(), 1) == 1);

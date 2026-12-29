@@ -12,6 +12,7 @@ template <Profile P>
 struct LinuxNumbers
 {
     static constexpr u32 base = P == Profile::mips ? 4000 : P == Profile::mips64 ? 5000 : 0;
+    static constexpr u32 epoll_pwait2 = base + 441;
     static constexpr auto operations = []() consteval
     {
         std::array<Operation, 512> table{};
@@ -112,6 +113,7 @@ class ClassifiedCall
               D::epoll_ctl,
               D::epoll_wait,
               D::epoll_pwait,
+              Numbers::epoll_pwait2,
               D::eventfd,
               D::eventfd2,
               D::flock,

@@ -439,6 +439,11 @@ public:
     // each, cut at max_command_line; empty before the first exec. Fork inherits.
     void set_command(std::string_view path, std::string_view arguments);
 
+    [[nodiscard]] std::string_view executable() const
+    {
+        return executable_.view();
+    }
+
     [[nodiscard]] std::string_view command_name() const
     {
         return command_name_.view();
@@ -857,6 +862,7 @@ private:
     JobControlState job_{}; // Only the scheduler stops or continues a process.
     FixedString<max_process_name> name_{};
     FixedString<max_command_name> command_name_{};
+    FixedString<path_capacity> executable_{};
     bool command_named_{false};
     std::array<char, max_command_line> command_line_{};
     u8 command_line_size_{};

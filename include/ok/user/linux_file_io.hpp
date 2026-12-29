@@ -875,9 +875,7 @@ i64 file_sync(A& access, i32 fd)
     return status ? 0 : failure(status);
 }
 
-// clock_gettime and clock_getres in all their time32/time64 variants: clock
-// identities 0 (realtime) and 1 (monotonic); a NULL getres record validates
-// the identity only.
+// The time32 and time64 paths share the same two hardware clock providers.
 template <lu::Profile Profile>
 i64 linux_clock_record(
     const hw::AddressSpace& space,
@@ -889,7 +887,9 @@ i64 linux_clock_record(
 {
     using Codec = lu::Codec<Profile>;
     const auto& a = call.arguments;
-    const auto identity = static_cast<u32>(a[0]);
+    // No suspend accounting or frequency slewing. Coarse reads may use full precision.
+    const auto clock = static_cast<u32>(a[0]);
+    const auto identity = clock == 5 ? 0u : clock == 4 || clock == 6 || clock == 7 ? 1u : clock;
     if (identity > 1)
     {
         return -22;

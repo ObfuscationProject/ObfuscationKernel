@@ -15,7 +15,10 @@ resolution and acquisition interval. Boot may enable the LS7A calendar.
 No reader sets the date or time.
 
 Native and Linux clock_gettime/getres support realtime0 and monotonic1 through
-one checked hardware provider. Unsupported IDs return EINVAL. Valid NULL getres
+one checked hardware provider. The Linux adapter also maps MONOTONIC_RAW,
+MONOTONIC_COARSE and BOOTTIME to monotonic time, and REALTIME_COARSE to
+realtime. CPU clocks use the scheduler. Unsupported IDs return EINVAL.
+Valid NULL getres
 is identity-only and succeeds without sampling. Nonnull output requires a live
 provider; uninitialized, unavailable or invalidated clocks return EIO without
 touching output. Resolution reports the interpolating counter's output step,

@@ -21,11 +21,11 @@ namespace ok::fs
 //
 // Everyone may list every process and read these files, as on Linux without
 // hidepid. The source restricts PID/fd to matching credentials or root. environ, maps, mem,
-// cwd, root and exe do not exist, and the addresses in stat are zero.
+// cwd and root do not exist. The executable link uses the same check as fd.
 
 struct ProcProcess
 {
-    u64 pid{}, parent{}, group{}, session{};
+    u64 pid{}, parent{}, group{}, session{}, tid{};
     char state{'S'}; // R running, S sleeping, T stopped, Z zombie
     bool kernel{};   // no user memory; no command line
     user::Credentials credentials{};
@@ -67,6 +67,9 @@ struct ProcSource
     u64 (*self)(void* context){};
     // First open descriptor at or above start, or -1 at the end.
     Result<i32> (*descriptor)(void*, u64 pid, i32 start, FixedString<96>& target){};
+    Result<PathString> (*executable)(void*, u64 pid){};
+    // First live thread strictly above after, in the named process.
+    bool (*task)(void*, u64 pid, u64 after, ProcProcess& out){};
 };
 
 class ProcFileSystem final
@@ -87,10 +90,12 @@ public:
         pid_status,
         pid_cmdline,
         pid_comm,
+        exe,
+        task,
         fd,
         link
     };
-    static constexpr usize system_file_count = 5, pid_file_count = 6;
+    static constexpr usize system_file_count = 5, pid_file_count = 8;
     // Directory pagination is independent of the node cache. PIDs are not
     // reused, so such a descriptor reads ESRCH, never another process.
     static constexpr usize entry_count = 80;
@@ -198,7 +203,7 @@ private:
 
         [[nodiscard]] bool directory() const
         {
-            return kind_ == Kind::root || kind_ == Kind::pid || kind_ == Kind::fd;
+            return kind_ == Kind::root || kind_ == Kind::pid || kind_ == Kind::task || kind_ == Kind::fd;
         }
 
         ProcFileSystem* owner_{};
@@ -218,7 +223,7 @@ private:
 
     struct Entry
     {
-        u64 pid{};
+        u64 pid{}, tid{};
         u32 references{};
         FixedString<21> name{};
         ProcNode directory{};
@@ -245,6 +250,8 @@ private:
                 ProcNode{*this, Kind::pid_status, index},
                 ProcNode{*this, Kind::pid_cmdline, index},
                 ProcNode{*this, Kind::pid_comm, index},
+                ProcNode{*this, Kind::exe, index},
+                ProcNode{*this, Kind::task, index},
                 ProcNode{*this, Kind::fd, index}
             }
         };
@@ -252,7 +259,8 @@ private:
 
     // The entry of a live process, taking an unused one for a new PID. The
     // gate is held: path walks run without the kernel lock, on any CPU.
-    [[nodiscard]] Entry* entry_of(u64 pid);
+    [[nodiscard]] Entry* entry_of(u64 pid, u64 tid = 0);
+    [[nodiscard]] bool describe(const Entry& entry, ProcProcess& out) const;
     [[nodiscard]] Metadata metadata_of(Kind kind, u64 pid, const ProcProcess* process) const;
 
     Result<FixedString<96>> target(u16 entry, i32 fd) const;

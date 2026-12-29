@@ -130,6 +130,36 @@ struct Model
                 }
                 static_cast<void>(path.assign("/etc/test"));
                 return start ? 42 : 0;
+            },
+            .executable = [](void*, u64 pid) -> Result<PathString>
+            {
+                if (pid != 1)
+                {
+                    return Status::denied("private path");
+                }
+                return PathString{"/bin/init"};
+            },
+            .task =
+                [](void* context, u64 pid, u64 after, fs::ProcProcess& out)
+            {
+                auto& model = *static_cast<Model*>(context);
+                if (pid != 42 || !model.source().process(context, pid, out))
+                {
+                    return false;
+                }
+                for (const u64 tid : {42, 49, 51})
+                {
+                    if (tid > after && (tid == 42 || out.threads > 1))
+                    {
+                        out.tid = tid;
+                        if (tid != 42)
+                        {
+                            CHECK(out.name.assign("worker"));
+                        }
+                        return true;
+                    }
+                }
+                return false;
             }
         };
     }
@@ -218,7 +248,7 @@ void tree()
     {
         CHECK(!at(constant, name));
     }
-    for (const auto name : {"environ", "maps", "mem", "exe", "cwd", "root"})
+    for (const auto name : {"environ", "maps", "mem", "cwd", "root"})
     {
         CHECK(!at(constant, "1", name));
     }
@@ -231,7 +261,28 @@ void tree()
         && listing.value().entries[7].name.view() == "7" && listing.value().entries[8].name.view() == "42"
         && listing.value().entries[8].metadata.uid == 1000
     );
-    CHECK(at(constant, "42")->list().value().count == 6);
+    CHECK(at(constant, "42")->list().value().count == 8);
+    auto* exe = at(constant, "1", "exe");
+    std::array<std::byte, 4> bytes{};
+    CHECK(
+        exe && exe->metadata().size == 9 && exe->metadata().type == fs::NodeType::symlink
+        && exe->read_link(bytes).value() == 4
+    );
+    CHECK(text(exe) == "/bin/init" && std::string_view(reinterpret_cast<char*>(bytes.data()), 4) == "/bin");
+    CHECK(at(constant, "42", "exe")->read_link(bytes).status().code() == StatusCode::denied);
+    auto* tasks = at(constant, "42", "task");
+    CHECK(tasks && tasks->list().value().count == 3 && !tasks->lookup("43"));
+    const auto next = tasks->next_directory_cookie(0, tasks->list().value().entries[0]);
+    CHECK(next == 42 && tasks->list_from(next).value().entries[0].name.view() == "49");
+    auto* worker = tasks->lookup("49");
+    CHECK(worker && worker->directory_path(constant.root()).value().view() == "/42/task/49");
+    CHECK(!worker->lookup("task") && text(worker->lookup("comm")) == "worker\n");
+    CHECK(text(worker->lookup("stat")).starts_with("49 (worker)"));
+    auto* status_file = worker->lookup("status");
+    CHECK(status_file->retain() && has(text(status_file), "Tgid:\t42\nPid:\t49\n"));
+    shell.threads = 1;
+    CHECK(!tasks->lookup("49") && status_file->read(0, 1).status().code() == StatusCode::no_process);
+    CHECK(status_file->release());
     auto* fds = at(constant, "42")->lookup("fd");
     CHECK(fds && fds->list().value().count == 2);
     CHECK(fds->list_from(1).value().entries[0].name.view() == "42");
@@ -533,9 +584,11 @@ void accounting()
     CHECK(scheduler->cpu_stats(0).dispatches == 4);
     CHECK(scheduler->cpu_slot(0).times.read().current.pid == 0);
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
+    CHECK(pa.executable() == "/usr/bin/a-program-with-a-long-name");
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
     const std::string longer(300, 'x');
     pa.set_command("plain", longer);
+    CHECK(pa.executable().empty());
     CHECK(pa.command_name() == "plain" && pa.command_line().size() == 128 && pa.command_line().back() == '\0');
 }
 } // namespace

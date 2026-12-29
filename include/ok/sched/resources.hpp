@@ -525,6 +525,7 @@ public:
     void merge_neighbours();
     Status clone_from(const MemoryMap& source);
     Status replace_with(memory::VmArea area);
+    [[nodiscard]] usize unbacked_bytes(uptr begin = 0, uptr end = ~uptr{0}) const;
     [[nodiscard]] bool contains(uptr address, usize length) const;
     [[nodiscard]] bool allows_user_access(uptr address, usize length, usize permissions) const;
     [[nodiscard]] Status require_user_access(uptr address, usize length, usize permissions) const;

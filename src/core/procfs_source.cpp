@@ -92,14 +92,14 @@ usize list_pids(void* context, u64 after, std::span<u64> out)
 void count_pages(const sched::ProcessResources& resources, fs::ProcProcess& out)
 {
     // A shared frame counts once per mapping, a reservation only in VSZ.
-    out.virtual_pages = resources.native_pages.size();
+    out.virtual_pages = resources.native_pages.size() + resources.memory.unbacked_bytes() / arch::execution::page_size;
     for (const auto& page : resources.native_pages)
     {
         out.resident_pages += !page.deferred;
     }
 }
 
-bool describe(void* context, u64 pid, fs::ProcProcess& out)
+bool describe(void* context, u64 pid, fs::ProcProcess& out, std::optional<u64> after = {})
 {
     auto& scheduler = kernel_of(context).scheduler();
     // mm precedes the table. A pin keeps the record, but reap may hide it.
@@ -135,6 +135,34 @@ bool describe(void* context, u64 pid, fs::ProcProcess& out)
             out.processor = static_cast<u32>(process->last_cpu());
             out.cpu_ns = scheduler.process_cpu_ns(*process);
             out.start_ns = process->start_ns();
+            if (after)
+            {
+                const sched::ThreadControlBlock* next = nullptr;
+                for (const auto& thread : process->thread_records())
+                {
+                    if (thread.slot_state == sched::ThreadSlotState::live && thread.tid > *after
+                        && (!next || thread.tid < next->tid))
+                    {
+                        next = &thread;
+                    }
+                }
+                if (!next)
+                {
+                    return false;
+                }
+                out.tid = next->tid;
+                out.cpu_ns = next->cpu_ns;
+                out.nice = next->nice;
+                out.processor = next->last_cpu;
+                static_cast<void>(out.name.assign(process->thread_name(*next)));
+                if (!out.kernel && out.state != 'T')
+                {
+                    out.state =
+                        next->state == sched::ProcessState::running || next->state == sched::ProcessState::runnable
+                            ? 'R'
+                            : 'S';
+                }
+            }
             if (out.state == 'Z')
             {
                 return true;
@@ -239,6 +267,42 @@ fs::ProcSystem describe_system(void* context)
     return out;
 }
 
+bool private_links(bool self, user::Credentials reader, user::Credentials ids)
+{
+    return self || !reader.euid
+           || (reader.euid == ids.uid && ids.euid == ids.uid && ids.suid == ids.uid && reader.egid == ids.gid
+               && ids.egid == ids.gid && ids.sgid == ids.gid);
+}
+
+Result<PathString> executable_path(void* context, u64 pid)
+{
+    auto& kernel = kernel_of(context);
+    auto& scheduler = kernel.scheduler();
+    const auto reader = kernel.posix().user_credentials();
+    const bool self = scheduler.current_pid() == pid;
+    auto pin = scheduler.pin(pid);
+    if (!pin)
+    {
+        return Status::not_found("process ended");
+    }
+    const sched::AddressSpaceGate::Hold mm{pin->resources().mm};
+    const sched::TaskGuard task{*pin.slot()};
+    if (!private_links(self, reader, pin->credentials()))
+    {
+        return Status::denied("private executable path");
+    }
+    if (pin->departed() || pin->executable().empty())
+    {
+        return Status::not_found("no executable path");
+    }
+    PathString path;
+    if (auto status = path.assign(pin->executable()); !status)
+    {
+        return status;
+    }
+    return path;
+}
+
 Result<i32> descriptor(void* context, u64 pid, i32 start, FixedString<96>& target)
 {
     auto& kernel = kernel_of(context);
@@ -254,10 +318,7 @@ Result<i32> descriptor(void* context, u64 pid, i32 start, FixedString<96>& targe
     const sched::FilesLock::Lock::Guard files(resources.files_lock.lock());
     {
         const sched::TaskGuard task{*pin.slot()};
-        const auto ids = pin->credentials();
-        if (self != pid && reader.euid
-            && (reader.euid != ids.uid || ids.euid != ids.uid || ids.suid != ids.uid || reader.egid != ids.gid
-                || ids.egid != ids.gid || ids.sgid != ids.gid))
+        if (!private_links(self == pid, reader, pin->credentials()))
         {
             return Status::denied("private descriptor table");
         }
@@ -329,10 +390,13 @@ fs::ProcSource kernel_proc_source(Kernel& kernel)
     return {
         .context = &kernel,
         .pids = list_pids,
-        .process = describe,
+        .process = [](void* context, u64 pid, fs::ProcProcess& out) { return describe(context, pid, out); },
         .system = describe_system,
         .self = current,
-        .descriptor = descriptor
+        .descriptor = descriptor,
+        .executable = executable_path,
+        .task = [](void* context, u64 pid, u64 after, fs::ProcProcess& out)
+        { return describe(context, pid, out, after); }
     };
 }
 } // namespace ok

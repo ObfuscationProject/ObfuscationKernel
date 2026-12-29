@@ -1,5 +1,9 @@
 # Bounded Linux bootstrap adapter
 
+This note records the original bootstrap scope. See the
+[program comparison](LINUX_PROGRAMS.md) for the current adapters, runtime
+paths and remaining limitations.
+
 `ok/user/linux_bootstrap.hpp` is the bounded template adapter used for explicitly
 marked static Linux-personality executables. The native runtime selects it per
 image; it does not establish general Linux binary compatibility or complete

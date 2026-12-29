@@ -73,7 +73,11 @@ Hints 0 through 5 have no effect on these providers' read-ahead policy.
 O32 reads the seventh word from the user stack. ARM and the wide PPC
 call place advice before the offset and length pairs.
 
-For madvise, NORMAL, RANDOM, SEQUENTIAL and WILLNEED validate the range
-of resident pages. DONTNEED replaces private anonymous mmap pages with
-zeroed pages in one mapping transaction. Other backing types return
-EOPNOTSUPP for discard. Other advice values return EINVAL.
+For madvise, NORMAL, RANDOM, SEQUENTIAL, WILLNEED, HUGEPAGE, NOHUGEPAGE,
+DONTDUMP, DODUMP, COLD and PAGEOUT validate the mapped range. They are
+hints. There is no huge-page promotion, core dumper or swap writeout.
+DONTNEED and FREE discard private anonymous pages, one contiguous run at
+a time. FREE takes the immediate reclamation option. The next touch reads
+zero. Untouched reservations stay cold. On other backing DONTNEED returns
+EOPNOTSUPP and FREE returns EINVAL. Holes give ENOMEM. Unsupported advice,
+unaligned addresses and wrapping intervals give EINVAL.

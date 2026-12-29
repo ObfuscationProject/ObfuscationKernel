@@ -566,7 +566,7 @@ i64 desktop_epoll_wait(
     {
         return -22;
     }
-    if (!layout.capacity || layout.capacity > 0x7fffffffu / 16)
+    if (!layout.capacity || !layout.record_bytes || layout.capacity > 0x7fffffffu / layout.record_bytes)
     {
         return -22;
     }

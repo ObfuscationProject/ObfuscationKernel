@@ -462,6 +462,10 @@ the connection tuple. An outgoing TCP connection retains port sharing
 after an explicit bind. A port assigned by connect stays exclusive and
 each four-tuple remains unique. There is no BPF selection.
 
+Linux FIONREAD samples the stream receive queue or the first UDP datagram
+without consuming data. A TCP listener returns EINVAL. Connected Unix
+streams use the incoming pipe's byte count.
+
 TCP_QUICKACK, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT
 and SO_LINGER return ENOPROTOOPT. No per-socket probe schedule, user
 timeout, delayed ACK override or close-time wait is offered. SO_KEEPALIVE
