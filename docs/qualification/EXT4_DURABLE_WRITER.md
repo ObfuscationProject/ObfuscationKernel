@@ -219,10 +219,11 @@ Linked regular files retain their prefix through the last
 partial block. Unlinked inodes lose all mappings and their inode allocation.
 An orphan-file slot is cleared and resealed in its victim's final transaction.
 
-Assumption: like Linux ext4, the in-place update of the 1 KiB primary
-superblock (setting/clearing `needs_recovery`) is treated as atomic. Every other
-write after the last FLUSH may be lost or reordered, and the newest one may be
-torn at sector granularity (the hosted matrix models exactly these cases).
+Assumption: a 512-byte sector is written whole. Every write after the last
+FLUSH may be lost or reordered, and the newest one may be torn at sector
+granularity (the hosted matrix models exactly these cases). That includes the
+1 KiB primary superblock, whose [repair](../modules/ext4-storage.md#torn-primary-superblock)
+runs at a writable mount.
 
 ## Evidence lanes
 

@@ -59,6 +59,33 @@ void patch_recovery(std::byte* s, bool on)
     }
 }
 
+// Whether a torn write of the logged superblock explains the one on disk. One
+// sector must be the logged one. The other may only differ in fields that this
+// writer changes: free counts, orphan head and orphan flag, then the checksum.
+bool torn_superblock(const std::byte* disk, const std::byte* logged)
+{
+    constexpr usize sector = 512;
+    bool first = true, second = true;
+    for (usize at = 0; at < 1024; at += 4)
+    {
+        u32 change = le32(disk + at) ^ le32(logged + at);
+        if (!change)
+        {
+            continue;
+        }
+        (at < sector ? first : second) = false;
+        if (at == 100)
+        {
+            change &= ~ro_orphan_present;
+        }
+        if (change && at != 12 && at != 16 && at != 232 && at != superblock_checksum_offset)
+        {
+            return false;
+        }
+    }
+    return first || second;
+}
+
 struct Tag
 {
     u32 target{};
@@ -400,8 +427,9 @@ Status Ext4FileSystem::load_journal()
 
 // Replays every committed transaction from s_start in three passes: find the
 // end of the log, collect revocations, write the surviving blocks home. No
-// home block is written before the whole log has been validated.
-Status Ext4FileSystem::recover_journal()
+// home block is written before the whole log has been validated. `torn` is a
+// primary superblock with a bad checksum: the log must hold its replacement.
+Status Ext4FileSystem::recover_journal(const std::byte* torn)
 {
     Block super{};
     if (auto status = journal_read(0, super); !status)
@@ -569,6 +597,11 @@ Status Ext4FileSystem::recover_journal()
             break;
         }
     }
+    constexpr auto damaged = "ext4 superblock checksum mismatch";
+    if (torn && !committed)
+    {
+        return Status::io_error(damaged);
+    }
     // Pass 2: revocations from committed transactions.
     std::array<RevokeEntry, revoke_capacity> revoked{};
     usize revoke_count = 0;
@@ -668,55 +701,76 @@ Status Ext4FileSystem::recover_journal()
         {
             return status;
         }
-        // Pass 3: replay.
+        // Pass 3: replay. With a torn superblock a dry walk comes first. Any logged
+        // image may explain it: a cut replay leaves a sector of an earlier one.
         Block payload{};
-        const auto replay = walk_committed(
-            [&](const Block& block, u32 current, u32& at)
-            {
-                return parse_tags(
-                    block,
-                    [&](const Tag& tag) -> Status
-                    {
-                        const u32 position = at;
-                        at = next(at);
-                        for (usize slot = 0; slot < revoke_count; ++slot)
+        bool explained = false;
+        const auto visit_blocks = [&](bool proving)
+        {
+            return walk_committed(
+                [&](const Block& block, u32 current, u32& at)
+                {
+                    return parse_tags(
+                        block,
+                        [&](const Tag& tag) -> Status
                         {
-                            if (revoked[slot].block == tag.target
-                                && sequence_after_or_equal(revoked[slot].sequence, current))
+                            const u32 position = at;
+                            at = next(at);
+                            if (proving && tag.target != 1024 / block_size_)
                             {
-                                ++report_.revoked_blocks;
                                 return Status::success();
                             }
-                        }
-                        if (auto read = journal_read(position, payload); !read)
-                        {
-                            return read;
-                        }
-                        if (tag.escape)
-                        {
-                            put_be32(payload.data(), jbd2_magic);
-                        }
-                        if (tag.target == 1024 / block_size_)
-                        {
-                            // A logged superblock must not retire replay mid-pass.
-                            auto* s = payload.data() + 1024 % block_size_;
-                            if (metadata_csum_ && superblock_checksum(s) != le32(s + superblock_checksum_offset))
+                            for (usize slot = 0; slot < revoke_count; ++slot)
                             {
-                                return corrupt_journal("ext4 replay superblock checksum mismatch");
+                                if (revoked[slot].block == tag.target
+                                    && sequence_after_or_equal(revoked[slot].sequence, current))
+                                {
+                                    report_.revoked_blocks += !proving;
+                                    return Status::success();
+                                }
                             }
-                            patch_recovery(s, true);
+                            if (auto read = journal_read(position, payload); !read)
+                            {
+                                return read;
+                            }
+                            if (tag.escape)
+                            {
+                                put_be32(payload.data(), jbd2_magic);
+                            }
+                            if (tag.target == 1024 / block_size_)
+                            {
+                                // A logged superblock must not retire replay mid-pass.
+                                auto* s = payload.data() + 1024 % block_size_;
+                                if (metadata_csum_ && superblock_checksum(s) != le32(s + superblock_checksum_offset))
+                                {
+                                    return corrupt_journal("ext4 replay superblock checksum mismatch");
+                                }
+                                patch_recovery(s, true);
+                                if (proving)
+                                {
+                                    explained |= torn_superblock(torn, s);
+                                    return Status::success();
+                                }
+                            }
+                            ++report_.replayed_blocks;
+                            return io_status(device_->write_blocks(
+                                static_cast<u64>(tag.target) * (block_size_ / 512),
+                                {payload.data(), block_size_}
+                            ));
                         }
-                        ++report_.replayed_blocks;
-                        return io_status(device_->write_blocks(
-                            static_cast<u64>(tag.target) * (block_size_ / 512),
-                            {payload.data(), block_size_}
-                        ));
-                    }
-                );
-            },
-            [&](const Block&, u32) { return Status::success(); }
-        );
-        if (!replay)
+                    );
+                },
+                [&](const Block&, u32) { return Status::success(); }
+            );
+        };
+        if (torn)
+        {
+            if (auto proof = visit_blocks(true); !proof || !explained)
+            {
+                return proof ? Status::io_error(damaged) : proof;
+            }
+        }
+        if (auto replay = visit_blocks(false); !replay)
         {
             return replay;
         }

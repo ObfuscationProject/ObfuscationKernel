@@ -708,7 +708,7 @@ private:
 
     Status admit_durable(const std::byte* super, bool writable);
     Status load_journal();
-    Status recover_journal();
+    Status recover_journal(const std::byte* torn = nullptr);
     Status reclaim_orphans();
     Status journal_commit(SyncTicket* ticket = nullptr, bool quiesce = false);
     enum class Phase : u8
