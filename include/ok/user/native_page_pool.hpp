@@ -18,7 +18,7 @@ namespace ok::user::native
 // touched.
 //
 // Locking: one lock (rank page_pool) covers the quotas, the counters and the
-// reference, pin and flag fields of every descriptor of a native kind; the
+// reference, pin, file and flag fields of every descriptor of a native kind; the
 // frame lock nests inside it. Any CPU may call it with interrupts masked,
 // outside interrupt top halves. Work proportional to a run's size (zeroing)
 // happens after the run is reserved, outside the lock.
@@ -370,6 +370,24 @@ public:
         return Status::success();
     }
 
+    struct FileLocation
+    {
+        u16 slot;
+        usize page;
+    };
+
+    [[nodiscard]] std::optional<FileLocation> file_location(const memory::PhysicalFrame& frame) const
+    {
+        const Guard guard(lock_);
+        const auto* descriptor = state(frame, memory::PageKind::native_user);
+        if (!descriptor || !descriptor->references || !(descriptor->flags & file_flag))
+        {
+            return std::nullopt;
+        }
+        const auto location = descriptor->file_location;
+        return FileLocation{static_cast<u16>(location), static_cast<usize>(location >> 16)};
+    }
+
     Status retain_shared(const memory::PhysicalFrame& frame)
     {
         const Guard guard(lock_);
@@ -548,10 +566,41 @@ private:
 #if defined(OK_ENABLE_TEST_POINTS)
     friend struct NativePagePoolFaultProbe;
 #endif
+    friend class SharedMemoryFiles;
+
     static constexpr u8 quarantined_flag = 1, pending_flag = 2, shared_flag = 4;
-    static constexpr u8 mount_flag = 8, placeholder_flag = 16;
+    static constexpr u8 mount_flag = 8, placeholder_flag = 16, file_flag = 32;
     // Pins and ordinary frame references keep the established 16-bit bound.
     static constexpr u32 max_count = 65535;
+
+    // Anonymous shared frames and revocation placeholders have no file.
+    Status mark_file(const memory::PhysicalFrame& frame, u16 slot, usize page)
+    {
+        const Guard guard(lock_);
+        auto* descriptor = state(frame, memory::PageKind::native_user);
+        if (!descriptor || descriptor->references != 1 || descriptor->flags)
+        {
+            return Status::invalid_argument("file frame requires a new owner");
+        }
+        if (static_cast<u64>(page) > (~u64{0} >> 16))
+        {
+            return Status::overflow("file page exceeds descriptor range");
+        }
+        descriptor->file_location = (static_cast<u64>(page) << 16) | slot;
+        descriptor->flags |= shared_flag | file_flag;
+        return {};
+    }
+
+    // A pin or a refused release can keep a detached frame alive.
+    void detach_file(const memory::PhysicalFrame& frame)
+    {
+        const Guard guard(lock_);
+        if (auto* descriptor = state(frame, memory::PageKind::native_user))
+        {
+            descriptor->flags &= ~file_flag;
+            descriptor->file_location = 0;
+        }
+    }
 
     template <typename T>
     [[nodiscard]] T read(const T& field) const

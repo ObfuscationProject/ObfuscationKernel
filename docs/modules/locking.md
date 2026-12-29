@@ -327,8 +327,14 @@ operation that holds `mm` across one or two words looks for revoked records
 under that hold; it drops `mm`, restores them and retries, a bounded number
 of times.
 No shared file spin lock spans a translation update or wait.
-The file table reserves mount capacity under `shared_files`
-before the allocator stages new frames outside that lock.
+The file table reserves mount capacity and marks the file as sizing under
+`shared_files`. The sizing owner alone can extend the index beyond the
+published page count. It stages index pages, frames and new contents outside
+the lock. Readers and mappings can use the old extent and change alias counts
+in place. For a long overwrite, reads wait while the writer copies into the
+old extent after all fallible checks. The writer publishes the root and size
+together under the lock. If the last owner leaves during staging, the sizing
+owner rolls back and retires the file.
 
 **File writes.** A runtime transfer first claims the description position
 for sequential access and the inode or memfd for writing. A seek or

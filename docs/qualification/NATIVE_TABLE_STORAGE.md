@@ -36,10 +36,11 @@ the execution backends no longer keep 16 static address spaces of 1024 records.
   the frames free at activation, at least 256. User pages never take reserved
   frames; objects never exceed the reserve, as `OK_NATIVE_FRAMES` reports.
 - Shared memory files (SDK profile `bootcpu-volatile-sealed-size-write-eager-pages-v3`):
-  the file table, each file's page index and the retirement ledger are object
-  runs that grow on demand and are released once empty. The 16-bit handle slot
-  bounds the file count; a file is refused only when its pages exceed the user
-  quota or the pool runs out. The `capacity` and `max_pages` profile constants
+  this slice originally used object runs for the file table, each file's page
+  index and the retirement ledger. The file table still grows in runs. The
+  [current index](../modules/memory.md#linux-file-mappings) grows in single
+  pages and keeps rollback records in its unpublished tail. The 16-bit handle
+  slot bounds the file count. The `capacity` and `max_pages` profile constants
   are gone.
 - Software VM model: `LinearAddressSpace`, `PageTable`, `UserAddressSpace` and
   `VirtualMemoryManager` moved from `ok/memory/memory.hpp` to

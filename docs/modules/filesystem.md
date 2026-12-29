@@ -399,7 +399,10 @@ usual RAM paths. All opens share the same contents and size. Truncation,
 positioned I/O and append operate on the backing file. F_GET_SEALS returns
 F_SEAL_SEAL (1), as on Linux tmpfs. Further seals are refused.
 
-An empty file uses no payload frames. Growth allocates a zeroed frame per
+An empty file uses no payload frames or index after retirement completes.
+Growth adds [index pages](memory.md#linux-file-mappings) individually and
+preserves existing mapped frames and alias counts. A failed allocation
+leaves the old size and bytes intact. Growth allocates a zeroed frame per
 additional page and clears newly exposed bytes in the old partial page,
 even if a mapping wrote past EOF. A positioned write beyond EOF leaves a
 zero-filled gap. A zero-length append leaves the description offset unchanged.
