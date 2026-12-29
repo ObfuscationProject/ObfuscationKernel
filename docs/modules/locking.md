@@ -5,6 +5,7 @@ paths that still take the big kernel lock (BKL) and the checks that enforce
 the order. `docs/modules/smp.md` covers the CPU side (bring-up, IPIs,
 interrupts, hotplug). `docs/qualification/SMP_SCALING_WP*.md` records how
 each package of `feat/smp-scaling` moved its state under these locks.
+[Lock order in short](locks.md) is the summary.
 
 [RCU readers](rcu.md) borrow immutable objects on one CPU. No serving
 acquisition, user copy, wait or switch may occur inside a reader. The
@@ -95,6 +96,7 @@ ticket operations for a module without the kernel's startup define.
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists, hash buckets, list cursors and the hard link entry pool of its RAM trees, index construction and locked lookup fallback |
 | 40 | `page_cache` | A | separate | Mapped file reverse links, dirty lists and deferred retirement. A separate lock serializes weak archive page publication. The ext4 storage cache itself stays under `fs_provider` |
+| 40 | `sysv` | A | 1 | System V segments, semaphore sets, queues, messages, their waiters and undo rows. Never nested with a page cache lock. Inside it ticket completion (`task`) and segment pages (`shared_files`, `page_pool`). User copies run outside |
 | 41 | `mqueue` | A | 1 | Queue names, status, page reservations and notification ownership. Copies and wakes run outside. |
 | 41 | `inotify` | A | 1 | Weak watches, staged records and instance queues. Never nested with the window lock. Copies and wakes run outside. |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it a file reference (`module_files`) or the lock deadline sample (`monotonic_clock` on UP) |
