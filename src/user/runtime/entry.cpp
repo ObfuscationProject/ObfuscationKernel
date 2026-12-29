@@ -1323,11 +1323,15 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -22;
             }
+            total += vectors[i].length;
+        }
+        // Every length is checked first: EINVAL wins over EFAULT.
+        for (usize i = 0; i < a[2]; ++i)
+        {
             if (!uaccess::user_bounds(vectors[i].base, vectors[i].length))
             {
                 return -14;
             }
-            total += vectors[i].length;
         }
         if (description->pty_endpoint)
         {
