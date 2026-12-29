@@ -1322,6 +1322,14 @@ i64 dispatch(
     {
         count = 0;
     }
+    else if (is(Operation::inotify_add_watch) || is(Operation::inotify_rm_watch))
+    {
+        count = is(Operation::inotify_add_watch) ? 3 : 2;
+    }
+    else if (is(Operation::inotify_init) || is(Operation::inotify_init1))
+    {
+        count = is(Operation::inotify_init1) ? 1 : 0;
+    }
     else if (is(Operation::ioctl))
     {
         count = 3;
@@ -1641,6 +1649,32 @@ i64 dispatch(
         return -14;
     }
     const auto& a = decoded.value().arguments;
+    if (is(Operation::inotify_add_watch) || is(Operation::inotify_rm_watch))
+    {
+        return native::inotify_watch(
+            kernel,
+            static_cast<i32>(a[0]),
+            static_cast<uptr>(a[1] & Codec::word_mask),
+            static_cast<u32>(a[2]),
+            count == 2
+        );
+    }
+    if (is(Operation::inotify_init) || is(Operation::inotify_init1))
+    {
+        using Flags = lu::OpenCodec<Profile>;
+        const auto flags = count ? static_cast<u32>(a[0]) : 0;
+        if (flags & ~(Flags::cloexec | Flags::nonblock))
+        {
+            return -22;
+        }
+        return native::inotify_init(
+            kernel,
+            process->credentials().uid,
+            Codec::profile.big_endian,
+            flags & Flags::cloexec,
+            flags & Flags::nonblock
+        );
+    }
     if (is(Operation::fchmod) || is(Operation::fchown) || is(Operation::fchown32) || is(Operation::fsync)
         || is(Operation::fdatasync) || is(Operation::ioctl))
     {
@@ -1694,6 +1728,14 @@ i64 dispatch(
                 }
                 open->flags.update(posix::o_NONBLOCK, lu::UnixPathCodec<Profile>::load(bytes) ? posix::o_NONBLOCK : 0);
                 return 0;
+            }
+            if (open->desktop.kind == sched::DesktopKind::inotify)
+            {
+                lu::UnixPathCodec<Profile>::store(
+                    bytes,
+                    native::inotify_bytes(open->desktop.slot, open->desktop.generation)
+                );
+                return uaccess::copy_to_user(space, address, bytes.data(), 4) ? 0 : -14;
             }
             if (open->pipe != sched::invalid_description && open->unix_write_pipe == sched::invalid_description)
             {

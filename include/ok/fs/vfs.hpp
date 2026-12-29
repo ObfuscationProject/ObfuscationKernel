@@ -10,6 +10,7 @@
 #include "ok/fs/module_device.hpp"
 #include "ok/fs/mount_retention.hpp"
 #include "ok/fs/mount_snapshot.hpp"
+#include "ok/fs/notice.hpp"
 #include "ok/fs/persistent_sync_profile.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/sched/wait_registration.hpp"
@@ -718,6 +719,7 @@ struct ResolveContext
     Credentials credentials{};
     bool check_search{false};
     bool for_change{false};
+    notify::Alias* alias{};
 };
 
 struct RenameCheck

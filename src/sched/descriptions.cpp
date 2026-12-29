@@ -12,6 +12,7 @@
 #include "resource_drain.hpp"
 #include "ok/net/service_gate.hpp"
 // clang-format on
+#include "../fs/inotify.hpp"
 #include "../fs/path_metrics.hpp"
 #include "ok/audio/node.hpp"
 
@@ -504,6 +505,7 @@ Status SchedulerState::release_description(u16 id)
     // service gate (WP7a).
     // Locked phase: the reference, the endpoint counts and the slot.
     OpenFileDescription retired{};
+    std::optional<fs::notify::Batch> notices;
     bool last{}, collect{};
     u16 pipe = invalid_description, unix_write_pipe = invalid_description;
     // flock keys this release unlocked; their waiters are woken below.
@@ -548,7 +550,12 @@ Status SchedulerState::release_description(u16 id)
         {
             // Consume the exact external edge before a fallible provider callback.
             // A callback cannot resurrect this old OFD or erase a newly reused slot.
+            if (open->alias && open->alias->published)
+            {
+                fs::notify::closed_file(*open, notices);
+            }
             retired = *open;
+            retired.alias = nullptr;
             last = true;
             // Linux drops a released file from every epoll set and releases
             // its flock locks; its own epoll instance or eventfd goes too.
@@ -565,6 +572,7 @@ Status SchedulerState::release_description(u16 id)
             desktop_objects_.release(retired.desktop);
         }
     }
+    notices.reset();
     for (usize index = 0; index < unlocked; ++index)
     {
         wake_waiters(ThreadWaitReason::device_read, flock_wait_key(unlocked_keys[index]));
@@ -572,6 +580,10 @@ Status SchedulerState::release_description(u16 id)
     Status result = Status::success();
     if (last)
     {
+        if (retired.desktop.kind == DesktopKind::inotify)
+        {
+            fs::notify::release(retired.desktop);
+        }
         if (retired.process_job)
         {
             release_job_control(retired.process_job);
@@ -1051,6 +1063,7 @@ Status SchedulerState::install_reserved_descriptor(
     {
         return Status::denied("scheduler shutdown admission is closed");
     }
+    std::optional<fs::notify::Batch> notices;
     auto* slot = resources.files.entry(reserved.fd);
     if (!reserved || !slot)
     {
@@ -1080,6 +1093,11 @@ Status SchedulerState::install_reserved_descriptor(
         if (!slot->used && slot->reservation == reserved.token
             && (!open_description(description)->process_job || has_job_alias(resources.files, description)))
         {
+            auto* file = open_description(description);
+            if (file->alias && !file->alias->published)
+            {
+                fs::notify::opened_file(*file, notices);
+            }
             resources.files.assign(
                 reserved.fd,
                 FileDescriptor{
@@ -1435,6 +1453,11 @@ Status SchedulerState::finish_file_description(u16 id, const OpenFileDescription
     open->mount_id = file.mount_id;
     open->control = file.control;
     open->path = file.path;
+    if (file.alias)
+    {
+        open->alias = &descriptions_.alias(id);
+        *open->alias = *file.alias;
+    }
     return {};
 }
 

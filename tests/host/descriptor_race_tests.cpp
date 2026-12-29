@@ -1927,7 +1927,8 @@ void description_pages()
     CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
     CHECK(pool.activate(frames, FilePages::Source::linker_reserved, 1));
     scheduler.bind_pipe_pages(pool);
-    for (u16 id = 3; id < 16; ++id)
+    constexpr u16 first = 4, end = 2 * first;
+    for (u16 id = 3; id < end; ++id)
     {
         auto made = scheduler.allocate_description({});
         CHECK(made && made.value() == id);
@@ -1936,26 +1937,26 @@ void description_pages()
     // No frame is left: the kernel's own caller gets a system entry.
     CHECK(scheduler.allocate_description({}).value() == 4032 && pool.object_count() == 1);
     scheduler.discard_description(4032);
-    auto* held = scheduler.open_description(8);
+    auto* held = scheduler.open_description(first);
     auto* lock = scheduler.position_lock(held);
-    CHECK(lock && scheduler.retain_description(8));
-    for (u16 id = 9; id < 16; ++id)
+    CHECK(lock && scheduler.retain_description(first));
+    for (u16 id = first + 1; id < end; ++id)
     {
         scheduler.discard_description(id);
     }
     CHECK(scheduler.position_lock(held) == lock && pool.object_count() == 1);
-    CHECK(scheduler.release_description(8));
-    CHECK(!scheduler.open_description(8) && !pool.object_count());
+    CHECK(scheduler.release_description(first));
+    CHECK(!scheduler.open_description(first) && !pool.object_count());
     auto next = scheduler.allocate_description({});
-    CHECK(next && next.value() == 8 && !scheduler.open_description(8)->references);
-    for (u16 id = 3; id <= 8; ++id)
+    CHECK(next && next.value() == first && !scheduler.open_description(first)->references);
+    for (u16 id = 3; id <= first; ++id)
     {
         scheduler.discard_description(id);
     }
     CHECK(!pool.object_count() && scheduler.open_tables_usage().descriptions.used == 3);
     // An ordinary caller has the last frame: the system entries need none.
     DescriptionStore store;
-    for (u16 id = 3; id < 16; ++id)
+    for (u16 id = 3; id < end; ++id)
     {
         CHECK(store.claim(&pool, false, {}).value() == id);
     }
@@ -1969,11 +1970,11 @@ void description_pages()
     store.retire(4050);
     CHECK(store.claim(&pool, true, {}).value() == 4050);
     // A frame comes back: ordinary entries serve everybody again.
-    for (u16 id = 8; id < 16; ++id)
+    for (u16 id = first; id < end; ++id)
     {
         store.retire(id);
     }
-    CHECK(!pool.object_count() && store.claim(&pool, true, {}).value() == 8);
+    CHECK(!pool.object_count() && store.claim(&pool, true, {}).value() == first);
 }
 
 void description_capacity()

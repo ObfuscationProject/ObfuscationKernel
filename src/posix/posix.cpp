@@ -480,13 +480,19 @@ Result<HeldResolveContext> PosixService::path_context(Fd dirfd, std::string_view
     return HeldResolveContext{context, entry->node};
 }
 
-Result<fs::PathReference> PosixService::resolve_node(Fd dirfd, std::string_view path, fs::FinalComponent policy)
+Result<fs::PathReference> PosixService::resolve_node(
+    Fd dirfd,
+    std::string_view path,
+    fs::FinalComponent policy,
+    fs::notify::Alias* alias
+)
 {
     auto context = path_context(dirfd, path);
     if (!context)
     {
         return context.status();
     }
+    context.value().alias = alias;
     return vfs_->resolve(context.value(), path, policy);
 }
 

@@ -7823,7 +7823,18 @@ private:
                 return fail(status);
             }
         }
+        const notify::MountedChange notice{
+            replace ? notify::MountedChange::Kind::move : notify::MountedChange::Kind::remove,
+            {this, parent.inode_},
+            old_name,
+            false,
+            {this, source.value()},
+            {this, parent.inode_},
+            new_name,
+            {this, removed}
+        };
         {
+            notify::MountedPublication publication(&notice);
             smp::ScopedSpinLock guard(lock_);
             if (report_.epoch != epoch || report_.phase != Ext4MountPhase::updating || pending_orphan_)
             {
@@ -7854,6 +7865,7 @@ private:
                     }
                 }
             }
+            publication.accepted = status.ok();
         }
         if (!status)
         {
@@ -7982,7 +7994,9 @@ private:
         {
             return fail(status);
         }
+        const notify::MountedChange notice{.kind = notify::MountedChange::Kind::retire, .victim = {this, key.inode}};
         {
+            notify::MountedPublication publication(&notice);
             smp::ScopedSpinLock guard(lock_);
             if (report_.epoch != epoch || report_.phase != Ext4MountPhase::updating || pending_orphan_ != victim
                 || victim->lifetime_key_ != key || victim->references_ || victim->borrowed_identity_exposed_)
@@ -8001,6 +8015,7 @@ private:
                 ++report_.epoch;
                 report_.phase = Ext4MountPhase::readable;
             }
+            publication.accepted = status.ok();
         }
         return status ? status : fail(status);
     }
@@ -8283,7 +8298,11 @@ private:
         MutationTerminalVerification Verification = MutationTerminalVerification::wrapper,
         bool CheckedMetadata = false,
         typename Operation>
-    [[nodiscard]] Status node_mutation_operation(MountedNode& node, Operation operation)
+    [[nodiscard]] Status node_mutation_operation(
+        MountedNode& node,
+        Operation operation,
+        const notify::MountedChange* move = nullptr
+    )
     {
         std::optional<Lease> in_flight;
         std::optional<NodeMutationContext> original;
@@ -8382,6 +8401,7 @@ private:
             }
         }
         {
+            notify::MountedPublication publication(move);
             smp::ScopedSpinLock guard(lock_);
             auto integrity = mutation_integrity_locked(&*original);
             if (report_.reading)
@@ -8411,6 +8431,7 @@ private:
                 }
                 else
                 {
+                    publication.accepted = status.ok() && report_.epoch != epoch;
                     report_.phase = Ext4MountPhase::readable;
                 }
             }
@@ -8962,7 +8983,10 @@ private:
         }
         const Ext4InodeLifetimeKey
             lifetime_key{this, identity_.session_serial, inode, checked_inode.value().generation};
+        const notify::MountedChange
+            notice{notify::MountedChange::Kind::create, {this, parent.inode_}, name, directory_created};
         {
+            notify::MountedPublication publication(&notice);
             smp::ScopedSpinLock guard(lock_);
             if (report_.epoch != epoch || report_.phase != Ext4MountPhase::updating || reserved->inode_)
             {
@@ -8991,6 +9015,7 @@ private:
                     }
                 }
             }
+            publication.accepted = status.ok();
         }
         return status ? Result<Node*>{reserved} : Result<Node*>{fail(status)};
     }
@@ -9253,7 +9278,17 @@ private:
         {
             return fail(status);
         }
+        const notify::MountedChange notice{
+            notify::MountedChange::Kind::move,
+            {this, parent.inode_},
+            old_name,
+            current.value().type == NodeType::directory,
+            {this, source.value()},
+            {this, parent.inode_},
+            new_name
+        };
         {
+            notify::MountedPublication publication(&notice);
             smp::ScopedSpinLock guard(lock_);
             if (report_.epoch != epoch || report_.phase != Ext4MountPhase::updating)
             {
@@ -9268,6 +9303,7 @@ private:
                     report_.phase = Ext4MountPhase::readable;
                 }
             }
+            publication.accepted = status.ok();
         }
         return status ? status : fail(status);
     }

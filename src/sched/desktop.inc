@@ -38,6 +38,11 @@ Result<DesktopHandle> SchedulerState::create_desktop_object(DesktopKind kind, u6
 
 void SchedulerState::discard_desktop_object(DesktopHandle handle)
 {
+    if (handle.kind == DesktopKind::inotify)
+    {
+        fs::notify::release(handle);
+        return;
+    }
     const OfdGuard table(ofd_table_);
     desktop_objects_.release(handle);
 }

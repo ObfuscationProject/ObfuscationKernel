@@ -1,4 +1,5 @@
 #include <ok/fs/ext4/mount.hpp>
+#include "../../src/fs/inotify.hpp"
 #include "ext4_owned_support.hpp"
 #include "ext4_realtime_model.hpp"
 
@@ -237,6 +238,12 @@ int main(int argc, char** argv)
     auto* text = held_text.value().node();
     auto* sub = held_sub.value().node();
     auto* existing = held_existing.value().node();
+    namespace n = fs::notify;
+    const auto watch = n::create(nullptr, {}, 0, false).value();
+    auto mark = [&](Node& node, u32 mask)
+    { return n::add(watch, n::identify(node, node.metadata()), vfs.get(), 2, mask, n::detach_sequence).value(); };
+    constexpr u32 names = n::created | n::deleted | n::moved_from | n::moved_to;
+    const auto from = mark(*next_root, names), to = mark(*sub, names);
     const auto stale_writes = restarted.writes;
     RemovalCheck wrong_file{*existing};
     CHECK(next_root->remove_checked("text", false, {}, &wrong_file) && wrong_file.changed);
@@ -261,9 +268,46 @@ int main(int argc, char** argv)
             return made ? made.value()->release() : made.status();
         }
     );
+    auto direct = next_root->lookup_child_retained("direct");
+    CHECK(direct);
+    const auto self = mark(*direct.value(), n::delete_self);
+    CHECK(direct.value()->release());
     excluded(*next_mount, [&] { return next_root->rename("text", *next_root, "renamed"); });
     excluded(*next_mount, [&] { return next_root->rename("renamed", *sub, "moved"); });
     excluded(*next_mount, [&] { return next_root->remove("direct", false); });
+    auto event = [&](i32 wd, u32 mask, std::string_view name = {})
+    {
+        n::Event expected{wd, mask, 0, name};
+        u32 cookie = 0;
+        auto count = n::read(
+            watch,
+            expected.size(),
+            [](u64) { return Status::success(); },
+            [&](const std::byte* data, usize size)
+            {
+                for (usize i = 0; i < 4; ++i)
+                {
+                    cookie |= std::to_integer<u32>(data[8 + i]) << (i * 8);
+                }
+                expected.cookie = cookie;
+                std::array<std::byte, 272> wire;
+                expected.encode(wire, false);
+                return size == expected.size() && !__builtin_memcmp(data, wire.data(), size);
+            }
+        );
+        CHECK(count && count.value() == expected.size());
+        return cookie;
+    };
+    event(from, n::created, "direct");
+    auto cookie = event(from, n::moved_from, "text");
+    CHECK(cookie && cookie == event(from, n::moved_to, "renamed"));
+    cookie = event(from, n::moved_from, "renamed");
+    CHECK(cookie && cookie == event(to, n::moved_to, "moved"));
+    event(from, n::deleted, "direct");
+    event(self, n::delete_self);
+    event(self, n::ignored);
+    CHECK(!n::available(watch));
+    n::release(watch);
     CHECK(!vfs->lookup("/next/direct") && !vfs->lookup("/next/text") && !vfs->lookup("/next/renamed"));
     CHECK(vfs->lookup("/next/sub/moved") == text && vfs->lookup("/next/sub/existing") == existing);
     CHECK(held_text.value().release() && held_sub.value().release() && held_existing.value().release());

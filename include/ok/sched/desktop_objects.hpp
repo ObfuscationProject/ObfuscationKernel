@@ -23,7 +23,8 @@ enum class DesktopKind : u8
     epoll,
     eventfd,
     timerfd,
-    signalfd
+    signalfd,
+    inotify
 };
 
 struct DesktopHandle
@@ -707,6 +708,11 @@ private:
 [[nodiscard]] constexpr u64 epoll_wait_key(DesktopHandle handle)
 {
     return 0x4a00000000000000ULL | (u64{handle.generation} << 16) | handle.slot;
+}
+
+[[nodiscard]] constexpr u64 inotify_wait_key(DesktopHandle handle)
+{
+    return 0x4e00000000000000ULL | (u64{handle.generation} << 16) | handle.slot;
 }
 
 [[nodiscard]] constexpr u64 eventfd_wait_key(DesktopHandle handle)

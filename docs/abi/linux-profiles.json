@@ -479,7 +479,11 @@
         "fallocate": 324,
         "getpriority": 96,
         "setpriority": 97,
-        "sethostname": 74
+        "sethostname": 74,
+        "inotify_init": 291,
+        "inotify_init1": 332,
+        "inotify_add_watch": 292,
+        "inotify_rm_watch": 293
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1054,7 +1058,11 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1312,7 +1320,11 @@
         "fallocate": 285,
         "getpriority": 140,
         "setpriority": 141,
-        "sethostname": 170
+        "sethostname": 170,
+        "inotify_init": 253,
+        "inotify_init1": 294,
+        "inotify_add_watch": 254,
+        "inotify_rm_watch": 255
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1846,7 +1858,11 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2104,7 +2120,11 @@
         "fallocate": 47,
         "getpriority": 141,
         "setpriority": 140,
-        "sethostname": 161
+        "sethostname": 161,
+        "inotify_init": null,
+        "inotify_init1": 26,
+        "inotify_add_watch": 27,
+        "inotify_rm_watch": 28
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2611,7 +2631,10 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2869,7 +2892,11 @@
         "fallocate": 352,
         "getpriority": 96,
         "setpriority": 97,
-        "sethostname": 74
+        "sethostname": 74,
+        "inotify_init": 316,
+        "inotify_init1": 360,
+        "inotify_add_watch": 317,
+        "inotify_rm_watch": 318
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3439,7 +3466,11 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3697,7 +3728,11 @@
         "fallocate": 47,
         "getpriority": 141,
         "setpriority": 140,
-        "sethostname": 161
+        "sethostname": 161,
+        "inotify_init": null,
+        "inotify_init1": 26,
+        "inotify_add_watch": 27,
+        "inotify_rm_watch": 28
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4203,7 +4238,10 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4461,7 +4499,11 @@
         "fallocate": 47,
         "getpriority": 141,
         "setpriority": 140,
-        "sethostname": 161
+        "sethostname": 161,
+        "inotify_init": null,
+        "inotify_init1": 26,
+        "inotify_add_watch": 27,
+        "inotify_rm_watch": 28
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4963,7 +5005,10 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5221,7 +5266,11 @@
         "fallocate": 47,
         "getpriority": 141,
         "setpriority": 140,
-        "sethostname": 161
+        "sethostname": 161,
+        "inotify_init": null,
+        "inotify_init1": 26,
+        "inotify_add_watch": 27,
+        "inotify_rm_watch": 28
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5723,7 +5772,10 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5981,7 +6033,11 @@
         "fallocate": 4320,
         "getpriority": 4096,
         "setpriority": 4097,
-        "sethostname": 4074
+        "sethostname": 4074,
+        "inotify_init": 4284,
+        "inotify_init1": 4329,
+        "inotify_add_watch": 4285,
+        "inotify_rm_watch": 4286
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6538,7 +6594,11 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6796,7 +6856,11 @@
         "fallocate": 5279,
         "getpriority": 5137,
         "setpriority": 5138,
-        "sethostname": 5165
+        "sethostname": 5165,
+        "inotify_init": 5243,
+        "inotify_init1": 5288,
+        "inotify_add_watch": 5244,
+        "inotify_rm_watch": 5245
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7332,7 +7396,11 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7590,7 +7658,11 @@
         "fallocate": 309,
         "getpriority": 96,
         "setpriority": 97,
-        "sethostname": 74
+        "sethostname": 74,
+        "inotify_init": 275,
+        "inotify_init1": 318,
+        "inotify_add_watch": 276,
+        "inotify_rm_watch": 277
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -8146,7 +8218,11 @@
         "fallocate",
         "getpriority",
         "setpriority",
-        "sethostname"
+        "sethostname",
+        "inotify_init",
+        "inotify_init1",
+        "inotify_add_watch",
+        "inotify_rm_watch"
       ],
       "linux_errno_crosschecks": [
         "EPERM",

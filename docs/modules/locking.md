@@ -83,6 +83,7 @@ has them all.
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists and the hard link entry pool of its RAM trees, index construction and locked lookup fallback |
 | 40 | `page_cache` | A | 1 | Mapped file reverse links, dirty lists and deferred retirement. The ext4 storage cache itself stays under `fs_provider` |
+| 41 | `inotify` | A | 1 | Weak watches, staged records and instance queues. Never nested with the window lock. Copies and wakes run outside. |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it a file reference (`module_files`) or the lock deadline sample (`monotonic_clock` on UP) |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
 | 43 | `futex_bucket_second` | A (via `lock_as`) | | The higher-index bucket of WAKE_OP or CMP_REQUEUE |
@@ -552,6 +553,16 @@ the durable report, journal sequence, staged block count and cache state
 under `identity_lock_` before releasing the gate. `durable_report()` takes
 only that leaf lock and returns the last published snapshot. A diagnostic
 can read it during a device wait without entering the gate.
+
+**Inotify.** The RAM topology owner stages changes after dropping RAM
+node locks. The ext4 provider takes `inotify` before the identity leaf at
+gate handoff and releases it before opening the gate. Neither the
+notification service nor the watch index enters a provider. Descriptor
+installation and retirement can stage open and close under `files` and
+`ofd_table`. Batches publish outside these locks. A blocking read takes
+the task and wait locks for registration while holding `inotify`. The
+queue head stays reserved during an unlocked user copy. Publication
+marks the owed device wake before unlocking and settles it after wakeup.
 
 **Seat wake.** The BKL holder publishes leased input device pointers.
 A bottom half on its own line can report newly staged records for one

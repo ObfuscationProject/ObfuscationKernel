@@ -3,6 +3,7 @@
 // and mremap. Their table state is the scheduler's (sched/desktop.inc, under
 // ofd_table); epoll_wait runs the common readiness wait (wait.cpp) over an
 // instance's registrations.
+#include "../../fs/inotify.hpp"
 #include "ok/user/linux_desktop.hpp"
 #include "ok/user/linux_record_lock.hpp"
 #include "private.hpp"
@@ -77,6 +78,9 @@ bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& event
     events = 0;
     switch (description->desktop.kind)
     {
+        case sched::DesktopKind::inotify:
+            events = fs::notify::available(description->desktop) ? OK_POLLIN : 0;
+            break;
         case sched::DesktopKind::eventfd:
             if (auto ready = kernel.scheduler().eventfd_readiness(description_id); !ready)
             {
@@ -241,6 +245,64 @@ i64 desktop_transfer(
 } // namespace
 
 // read and write of a desktop descriptor (both personalities).
+i64 inotify_read(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const DesktopTarget& target,
+    std::span<const PipeVector> vectors,
+    usize length,
+    bool& complete
+)
+{
+    usize index = 0, offset = 0;
+    const bool blocking = !(target.description->flags & posix::o_NONBLOCK);
+    auto result = fs::notify::read(
+        target.description->desktop,
+        length,
+        [&](u64 key)
+        {
+            if (!blocking)
+            {
+                return Status::success();
+            }
+            auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::device_read, key);
+            if (ticket)
+            {
+                complete = false;
+            }
+            return ticket.status();
+        },
+        [&](const std::byte* data, usize count)
+        {
+            while (count)
+            {
+                if (index == vectors.size())
+                {
+                    return false;
+                }
+                const auto& vector = vectors[index];
+                const auto part = count < vector.length - offset ? count : vector.length - offset;
+                if (part
+                    && (vector.base + offset < vector.base
+                        || !uaccess::copy_to_user(process.resources().native_space, vector.base + offset, data, part)))
+                {
+                    return false;
+                }
+                data += part;
+                count -= part;
+                offset += part;
+                if (offset == vector.length)
+                {
+                    ++index;
+                    offset = 0;
+                }
+            }
+            return true;
+        }
+    );
+    return result ? static_cast<i64>(result.value()) : error(result.status());
+}
+
 bool desktop_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -254,6 +316,12 @@ bool desktop_io(
     if (!target.description || !target.description->desktop)
     {
         return false;
+    }
+    if (target.description->desktop.kind == sched::DesktopKind::inotify)
+    {
+        const PipeVector vector{a[1], a[2]};
+        result = writing ? -9 : inotify_read(kernel, process, target, {&vector, 1}, a[2], complete);
+        return true;
     }
     auto& space = process.resources().native_space;
     std::array<std::byte, 128 * 8> buffer{};
@@ -300,6 +368,10 @@ i64 desktop_vector_io(
             return -14;
         }
         total += vector.length;
+    }
+    if (target.description->desktop.kind == sched::DesktopKind::inotify)
+    {
+        return writing ? -9 : inotify_read(kernel, process, target, vectors, total, complete);
     }
     const usize length = total < buffer.size() ? total : buffer.size();
     if (writing)
@@ -511,6 +583,104 @@ i64 desktop_epoll_wait(
     layout.epoll = epoll.id;
     timing.epoll = layout;
     return begin_poll(kernel, pid, timing, complete);
+}
+
+i64 inotify_init(Kernel& kernel, u32 uid, bool big, bool close_on_exec, bool nonblocking)
+{
+    auto& scheduler = kernel.scheduler();
+    const fs::notify::Waker waker{
+        &scheduler,
+        [](void* owner, u64 key)
+        { static_cast<sched::SchedulerState*>(owner)->wake_waiters(sched::ThreadWaitReason::device_read, key); },
+        &scheduler.owed_wakes()
+    };
+    auto handle = fs::notify::create(scheduler.file_pages(), waker, uid, big);
+    if (!handle)
+    {
+        return error(handle.status());
+    }
+    auto fd = kernel.posix().install_desktop(handle.value(), close_on_exec, nonblocking);
+    return fd ? static_cast<i64>(fd.value()) : error(fd.status());
+}
+
+i64 inotify_watch(Kernel& kernel, i32 fd, uptr address, u32 mask, bool remove)
+{
+    namespace n = fs::notify;
+    auto pin = kernel.posix().pin(fd);
+    if (!pin)
+    {
+        return -9;
+    }
+    if (pin->desktop.kind != sched::DesktopKind::inotify)
+    {
+        return -22;
+    }
+    if (remove)
+    {
+        n::Batch batch;
+        auto status = batch.remove(pin->desktop, static_cast<i32>(address));
+        return status ? 0 : error(status);
+    }
+    if (!n::valid(mask))
+    {
+        return -22;
+    }
+    auto* process = kernel.scheduler().find(kernel.posix().getpid());
+    if (!process)
+    {
+        return -3;
+    }
+    PathString path;
+    if (auto status = uaccess::copy_pathname(process->resources().native_space, address, path); !status)
+    {
+        return error(status);
+    }
+    const auto policy = mask & n::dont_follow ? fs::FinalComponent::no_follow : fs::FinalComponent::follow;
+    for (;;)
+    {
+        u64 sequence;
+        {
+            const n::Lock::Guard hold(n::lock);
+            sequence = n::detach_sequence;
+        }
+        auto held = kernel.posix().resolve_node(posix::at_FDCWD, path.view(), policy);
+        if (!held)
+        {
+            return error(held.status());
+        }
+        auto* node = held.value().node();
+        auto info = node->query_metadata();
+        if (!info)
+        {
+            return error(info.status());
+        }
+        if ((mask & n::onlydir) && info.value().type != fs::NodeType::directory)
+        {
+            return -20;
+        }
+        if (auto status = fs::require_access(info.value(), kernel.posix().credentials(), fs::access_read); !status)
+        {
+            return error(status);
+        }
+        auto added = n::add(
+            pin->desktop,
+            n::identify(*node, info.value()),
+            &kernel.vfs(),
+            held.value().handle().mount_id,
+            mask,
+            sequence
+        );
+        if (added.status().code() == StatusCode::busy)
+        {
+            continue;
+        }
+        return added ? added.value() : error(added.status());
+    }
+}
+
+usize inotify_bytes(u16 slot, u32 generation)
+{
+    return fs::notify::available({sched::DesktopKind::inotify, slot, generation});
 }
 
 i64 desktop_eventfd(

@@ -441,5 +441,7 @@ Standalone VFS users keep the 48 buffers for writable regular files.
 
 ## Directory watches
 
-There is no inotify service. See [directory notifications](inotify.md)
-for the missing events, descriptor behaviour and proposed VFS changes.
+Linux [inotify](inotify.md) watches inodes and directory entries. The
+VFS carries the resolved parent and basename into an open description.
+Providers stage successful namespace changes in commit order and publish
+outside their locks. A watch holds no node or mount reference.

@@ -1,5 +1,6 @@
 #include "ok/fs/vfs.hpp"
 
+#include "inotify.hpp"
 #include "lookup_caller.hpp"
 #include "mapped_file.hpp"
 #include "ok/core/lowest_bit.hpp"
@@ -14,6 +15,36 @@
 
 namespace ok::fs
 {
+notify::Finish notify::order_mounted(const MountedChange& change)
+{
+    using Kind = MountedChange::Kind;
+    if ((change.kind == Kind::create || change.kind == Kind::retire) && !watches.load(std::memory_order_acquire))
+    {
+        return nullptr;
+    }
+    lock.lock();
+    return [](const MountedChange* entry)
+    {
+        Change pending;
+        if (entry && entry->kind == Kind::retire)
+        {
+            pending.batch.emit(entry->victim, delete_self);
+        }
+        else if (entry)
+        {
+            pending.kind = entry->kind == Kind::move ? moved_from : entry->kind == Kind::create ? created : deleted;
+            pending.parent = entry->parent;
+            pending.name = entry->name;
+            pending.directory = entry->directory;
+            pending.source = entry->source;
+            pending.destination = entry->destination;
+            pending.replacement = entry->replacement;
+            pending.victim = entry->victim;
+            pending.commit_locked();
+        }
+        lock.unlock();
+    };
+}
 
 namespace
 {
@@ -290,8 +321,12 @@ Status retry_name(Operation attempt)
 class TopologyGuard final
 {
 public:
-    explicit TopologyGuard(smp::RankedSpinLock<smp::LockRank::ram_topology>* lock) noexcept
+    explicit TopologyGuard(
+        smp::RankedSpinLock<smp::LockRank::ram_topology>* lock,
+        notify::Change* change = nullptr
+    ) noexcept
         : lock_(lock)
+        , change_(change)
     {
         if (lock_)
         {
@@ -301,6 +336,11 @@ public:
 
     ~TopologyGuard()
     {
+        // The node locks have gone. A later rename still cannot pass us.
+        if (change_)
+        {
+            change_->commit();
+        }
         if (lock_)
         {
             lock_->unlock();
@@ -312,6 +352,7 @@ public:
 
 private:
     smp::RankedSpinLock<smp::LockRank::ram_topology>* lock_;
+    notify::Change* change_;
 };
 } // namespace
 
@@ -406,6 +447,7 @@ Status RamNode::retain_locked()
 
 Status RamNode::release()
 {
+    std::optional<notify::Key> dead;
     user::native::SharedFileHandle handle{};
     const auto* owner = owner_;
     void* page{};
@@ -416,11 +458,21 @@ Status RamNode::release()
             return Status::invalid_argument("RAM node reference count is zero");
         }
         --references_;
+        if (!references_ && !metadata_.link_count && notify::watches.load(std::memory_order_acquire))
+        {
+            dead = notify::identify(*this, metadata_);
+        }
         if (owner && !references_ && !metadata_.link_count && !borrowed_identity_exposed_)
         {
             ram_reuse_hint.store(pool_index_, std::memory_order_relaxed);
         }
         handle = take_backing_locked(page);
+    }
+    if (dead)
+    {
+        notify::Batch batch;
+        const notify::Lock::Guard hold(notify::lock);
+        batch.emit(*dead, notify::delete_self);
     }
     if (page)
     {
@@ -496,12 +548,13 @@ Status RamNode::expose_borrowed_identity()
 Status RamNode::attach_child(RamNode& child, std::string_view name, const ResolveContext& context)
 {
     RamDirectoryIndex::Retirement retired;
+    notify::Change change;
     const NameCommit commit;
     if (!commit.status)
     {
         return commit.status;
     }
-    const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
+    const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr, &change);
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::directory)
     {
@@ -540,6 +593,10 @@ Status RamNode::attach_child(RamNode& child, std::string_view name, const Resolv
         ++metadata_.link_count;
         child.parent_ = this;
     }
+    change.kind = notify::created;
+    change.parent = notify::identify(*this, metadata_);
+    change.name = name;
+    change.directory = child.metadata_.type == NodeType::directory;
     return Status::success();
 }
 
@@ -547,12 +604,13 @@ Result<bool> RamNode::detach_child(std::string_view name, const Node& expected, 
 {
     UnlinkedFile removed{owner_ ? &owner_->storage_ : nullptr};
     RamDirectoryIndex::Retirement retired;
+    notify::Change change;
     const NameCommit commit;
     if (!commit.status)
     {
         return commit.status;
     }
-    const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
+    const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr, &change);
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::directory)
     {
@@ -588,6 +646,12 @@ Result<bool> RamNode::detach_child(std::string_view name, const Node& expected, 
         unlink_child(*entry);
         changed_locked(true);
         child.changed_locked(false);
+        change.kind = notify::deleted;
+        change.parent = notify::identify(*this, metadata_);
+        change.name = name;
+        change.directory = child.metadata_.type == NodeType::directory;
+        change.victim = notify::identify(child, child.metadata_);
+        change.dead = !child.metadata_.link_count && !child.references_;
         removed.handle = child.take_backing_locked(removed.page);
         return true;
     }
@@ -615,12 +679,13 @@ Status RamNode::link_checked(std::string_view name, Node& target, const ResolveC
         return status;
     }
     RamDirectoryIndex::Retirement retired;
+    notify::Change change;
     const NameCommit commit;
     if (!commit.status)
     {
         return commit.status;
     }
-    const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
+    const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr, &change);
     smp::ScopedSpinLock guard(lock_);
     smp::ScopedSpinLock inode_guard(inode.lock_);
     if (metadata_.type != NodeType::directory)
@@ -653,6 +718,10 @@ Status RamNode::link_checked(std::string_view name, Node& target, const ResolveC
     ++inode.metadata_.link_count;
     changed_locked(true);
     inode.changed_locked(false);
+    change.kind = notify::created;
+    change.parent = notify::identify(*this, metadata_);
+    change.name = name;
+    change.source = notify::identify(inode, inode.metadata_);
     return Status::success();
 }
 
@@ -681,6 +750,7 @@ Result<bool> RamNode::move_child(
     UnlinkedFile removed{&owner_->storage_};
     RamDirectoryIndex::Retirement retired;
     RamDirectoryIndex::Retirement replaced;
+    notify::Change change;
     const NameCommit commit;
     if (!commit.status)
     {
@@ -690,7 +760,7 @@ Result<bool> RamNode::move_child(
     // lookup and entry change of this filesystem. An index is withdrawn
     // before the entries change, and both directory locks stay held through
     // invalidation and the whole move.
-    const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
+    const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr, &change);
     RamNode* first = reinterpret_cast<uptr>(this) < reinterpret_cast<uptr>(&new_parent) ? this : &new_parent;
     RamNode* second = first == this ? &new_parent : this;
     first->lock_.lock();
@@ -817,6 +887,18 @@ Result<bool> RamNode::move_child(
     }
     source->changed_locked(false);
     changed_locked(true);
+    change.kind = notify::moved_from;
+    change.parent = notify::identify(*this, metadata_);
+    change.name = old_name;
+    change.directory = directory;
+    change.source = notify::identify(*source, source->metadata_);
+    change.destination = notify::identify(new_parent, new_parent.metadata_);
+    change.replacement = new_name;
+    if (target)
+    {
+        change.victim = notify::identify(*target, target->metadata_);
+        change.dead = !target->metadata_.link_count && !target->references_;
+    }
     return true;
 }
 
@@ -2436,6 +2518,15 @@ Status VirtualFileSystem::retire_ram_tree(RamNode& root)
             return status;
         }
     }
+    // Admission is exclusive. Retiring the tree must not look like individual unlinks.
+    for (usize i = 0; i < mounts_.size(); ++i)
+    {
+        if (mounts_[i].root == &root)
+        {
+            notify::Batch{}.detach(this, i + 1);
+            break;
+        }
+    }
     // A refused release of contents does not stop the removal.
     Status result{};
     for (directory = &root; directory != &root || directory->first_child_;)
@@ -2780,6 +2871,10 @@ Status VirtualFileSystem::detach(VfsMountHandle mount)
             }
         }
     }
+    if (!ram)
+    {
+        notify::Batch{}.detach(this, mount.id_);
+    }
     // Removal is permanent even when cleanup fails. Both holds are consumed.
     auto result = preserve_operation(contents, ram ? ram_root->release() : root->release());
     const auto released = preserve_operation(result, covered->release());
@@ -3100,6 +3195,11 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                 {
                     mode |= 02000u;
                 }
+            }
+            if (context.alias)
+            {
+                context.alias->parent = notify::identify(*parent, parent_metadata.value());
+                static_cast<void>(context.alias->name.assign(resolved.leaf.view()));
             }
             auto* ram_parent = ram_node(parent);
             if (ram_parent)
@@ -4341,6 +4441,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             }
             type = metadata.value().type;
             size = metadata.value().size;
+            if (final && context.alias)
+            {
+                context.alias->self = notify::identify(*node, metadata.value());
+            }
         }
         if (type == NodeType::symlink && policy == FinalComponent::no_symlinks)
         {
@@ -4413,6 +4517,17 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             cursor = 0;
             continue;
         }
+        if (final && context.alias)
+        {
+            if (ram)
+            {
+                const auto* child = static_cast<RamNode*>(node);
+                context.alias->self = notify::identify(*child, child->metadata_);
+            }
+            context.alias->directory = type == NodeType::directory;
+            context.alias->parent = notify::identify(*current.node, parent_metadata.value());
+            static_cast<void>(context.alias->name.assign(segment));
+        }
         if (auto status = transfer_retained(current_hold, std::move(found_hold)); !status)
         {
             return status;
@@ -4435,6 +4550,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                     return status;
                 }
                 current = mounted;
+                if (final && context.alias)
+                {
+                    *context.alias = {};
+                }
                 break;
             }
         }

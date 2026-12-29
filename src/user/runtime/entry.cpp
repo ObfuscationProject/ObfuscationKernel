@@ -2733,7 +2733,7 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
 #endif
 }
 
-// A UNIX socket or file lock wait uses the same restart origin as a module.
+// UNIX socket, file lock and inotify waits share the module restart origin.
 // With a restart origin a signal ends it with EINTR or restarts it
 // under SA_RESTART as it does a module's file call. Without an origin the wait
 // stays uninterruptible; a kill ends it.
@@ -2751,13 +2751,14 @@ void bind_descriptor_wait(
     const bool packet_wait =
         !pipe_continuation(thread).object.pool && !file.caller.tid
         && (wait.reason == sched::ThreadWaitReason::pipe_write || wait.reason == sched::ThreadWaitReason::pipe_read);
-    const bool lock_wait =
-        wait.reason == sched::ThreadWaitReason::device_read && ((wait.key >> 56) == 0x46 || (wait.key >> 56) == 0x49);
+    const auto tag = wait.key >> 56;
+    const bool descriptor_wait = wait.reason == sched::ThreadWaitReason::device_read
+                                 && (tag == 0x46 || tag == 0x49 || tag == (sched::inotify_wait_key({}) >> 56));
     if (process.resources().personality != Personality::linux
         || (!wait.active && wait.completion != sched::WaitCompletion::ready)
         || wait.wait_class == sched::WaitClass::deferred
         || (device_only && !stream_wait && !packet_wait && wait.reason != sched::ThreadWaitReason::device_read)
-        || (!lock_wait && !stream_wait && !packet_wait
+        || (!descriptor_wait && !stream_wait && !packet_wait
             && linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)
                    == lu::UnixPathCall::none))
     {

@@ -318,7 +318,132 @@ int main()
     CHECK(process->fd_table().entry(static_cast<i32>(epfd))->close_on_exec);
     const auto epoll_id = process->fd_table().entry(static_cast<i32>(epfd))->description;
     CHECK(kernel.scheduler().open_description(epoll_id)->desktop.kind == sched::DesktopKind::epoll);
+    {
+        namespace notify = fs::notify;
+        CHECK(linux_call(294, 1) == -22);
+        const auto fd = linux_call(294, D::cloexec | D::nonblock);
+        CHECK(fd >= 3 && process->fd_table().entry(fd)->close_on_exec);
+        CHECK(linux_call(0, fd, ua(128), 48) == -11 && done);
+        const auto alias = kernel.posix().duplicate(fd).value();
+        const auto child = kernel.posix().fork(pid);
+        CHECK(child);
+        const auto id = process->fd_table().entry(alias)->description;
+        CHECK(kernel.scheduler().find(child.value())->fd_table().entry(fd)->description == id);
+        CHECK(kernel.posix().close(fd));
+        CHECK(kernel.posix().exit(child.value(), 0) && kernel.posix().wait(pid, child.value()).value() == 0);
+        const auto handle = kernel.scheduler().open_description(id)->desktop;
+        std::memcpy(mock::memory.data() + 512, "/", 2);
+        const auto wd = linux_call(254, alias, ua(512), notify::created | notify::deleted);
+        CHECK(wd > 0);
+        put_event(0, D::epollin | D::epollet, 23);
+        CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, alias, ua(0)) == 0);
+        CHECK(linux_call(D::epoll_wait, epfd, ua(256), 1, 0) == 0);
+        CHECK(kernel.posix().mkdir("/doc"));
+        CHECK(linux_call(16, alias, 0x541b, ua(96)) == 0 && get<u32>(96) == 32);
+        CHECK(linux_call(D::epoll_wait, epfd, ua(256), 1, 0) == 1 && get<u64>(260) == 23);
+        CHECK(linux_call(D::epoll_wait, epfd, ua(256), 1, 0) == 0);
+        put<i32>(64, alias);
+        put<u32>(68, 1);
+        CHECK(linux_call(7, ua(64), 1, 0) == 1 && get<u16>(70) == 1);
+        put<u64>(72, u64{1} << alias);
+        put<u64>(88, 0);
+        put<u64>(96, 0);
+        CHECK(linux_call(23, alias + 1, ua(72), 0, 0, ua(88)) == 1 && get<u64>(72) == (u64{1} << alias));
+        CHECK(linux_call(0, alias, ua(128), 31) == -22);
+        mock::fault_output = ua(128);
+        CHECK(linux_call(0, alias, ua(128), 32) == -14);
+        mock::fault_output = 0;
+        CHECK(linux_call(0, alias, ua(128), 32) == 32 && get<i32>(128) == wd);
+        CHECK(get<u32>(132) == (notify::created | notify::isdir));
+        CHECK(linux_call(D::epoll_wait, epfd, ua(256), 1, -1) == 0 && !done);
+        CHECK(kernel.posix().rmdir("/doc") && process->state() != sched::ProcessState::blocked);
+        process->leader().state = sched::ProcessState::running;
+        bool complete = true;
+        const auto resumed = native::resume_owned_wait(kernel, *process, process->leader(), complete);
+        CHECK(resumed && *resumed == 1 && complete);
+        CHECK(get<u32>(256) == D::epollin && get<u64>(260) == 23);
+        put<u64>(320, ua(128));
+        put<u64>(328, 12);
+        put<u64>(336, ua(192));
+        put<u64>(344, 20);
+        CHECK(linux_call(19, alias, ua(320), 2) == 32 && get<i32>(128) == wd);
+        CHECK(get<u32>(132) == (notify::deleted | notify::isdir) && get<u32>(192) == 16);
+        CHECK(!std::memcmp(mock::memory.data() + 196, "doc", 4));
+        CHECK(kernel.posix().close(alias));
+        CHECK(!notify::lookup(handle));
+        const auto blocking = linux_call(253);
+        CHECK(blocking >= 3 && linux_call(254, blocking, ua(512), notify::created) > 0);
+        CHECK(linux_call(0, blocking, ua(128), 32) == -11 && !done);
+        CHECK(process->state() == sched::ProcessState::blocked);
+        CHECK(kernel.posix().mkdir("/wake"));
+        CHECK(process->state() != sched::ProcessState::blocked);
+        process->leader().state = sched::ProcessState::running;
+        CHECK(linux_call(0, blocking, ua(128), 32) == 32 && done);
+        CHECK(kernel.posix().close(blocking) && kernel.posix().rmdir("/wake"));
+        std::puts("PASS hosted Linux inotify OFD, fork, dup, poll, select, epoll, FIONREAD and blocking read");
+    }
 
+    {
+        namespace n = fs::notify;
+        const i32 fd = linux_call(294, D::nonblock);
+        CHECK(fd >= 3);
+        auto add = [&](const char* path, u32 mask)
+        {
+            std::memcpy(mock::memory.data() + 512, path, std::strlen(path) + 1);
+            return linux_call(254, fd, ua(512), mask);
+        };
+        auto& files = kernel.posix();
+        CHECK(kernel.vfs().mount_shm(native::shared_files.storage()));
+        CHECK(files.mkdir("/mark"));
+        const auto owner = files.user_credentials();
+        CHECK(files.chmod("/mark", 0700) && files.set_identity(2123, 2123));
+        CHECK(add("/mark", n::access) == -13);
+        CHECK(files.set_credentials(owner));
+        CHECK(files.symlinkat("/mark", posix::at_FDCWD, "/ref"));
+        CHECK(add("/missing", n::events) == -2 && add("/mark", n::onlydir) == -22);
+        CHECK(add("/ref", n::events | n::onlydir | n::dont_follow) == -20);
+        const auto wd = add("/mark", n::delete_self | n::onlydir);
+        CHECK(wd > 0 && add("/ref", n::delete_self) == wd);
+        CHECK(add("/mark", n::access | n::mask_create) == -17);
+        const auto link = add("/ref", n::dont_follow | n::delete_self);
+        CHECK(link > 0 && link != wd);
+        CHECK(files.unlink("/ref"));
+        CHECK(
+            linux_call(0, fd, ua(128), 64) == 32 && get<i32>(128) == link && get<u32>(132) == n::delete_self
+            && get<u32>(148) == n::ignored
+        );
+        CHECK(linux_call(255, fd, wd) == 0 && linux_call(255, fd, wd) == -22);
+        CHECK(linux_call(0, fd, ua(128), 64) == 16 && get<u32>(132) == n::ignored);
+        auto file = files.open("/mark/data", posix::o_CREAT | posix::o_RDWR);
+        CHECK(file);
+        const auto data = add("/mark/data", n::access);
+        CHECK(data > 0 && kernel.vfs().shm_file(files.pin(file.value())->node));
+        std::byte value{};
+        CHECK(files.write(file.value(), {&value, 1}).value() == 1);
+        CHECK(files.pread(file.value(), {&value, 1}, 0).value() == 1);
+        CHECK(linux_call(0, fd, ua(128), 64) == 16 && get<i32>(128) == data && get<u32>(132) == n::access);
+        CHECK(add("/mark/data", n::modify) == data);
+        const auto id = process->fd_table().entry(file.value())->description;
+        for (bool accepted : {false, true})
+        {
+            native::file_io::Request request{};
+            request.description = id;
+            CHECK(kernel.scheduler().retain_description(id));
+            request.sync.mount = &accepted;
+            request.sync.mutation = true;
+            request.sync.advance = [](void* state, u64, fs::SyncTicket* sync)
+            {
+                CHECK(sync->draining);
+                return *static_cast<bool*>(state) ? Status::success() : Status::io_error();
+            };
+            native::file_io::release(kernel.scheduler(), request);
+            CHECK(linux_call(0, fd, ua(128), 64) == (accepted ? 16 : -11));
+            CHECK(!accepted || get<u32>(132) == n::modify);
+        }
+        CHECK(files.close(file.value()) && files.unlink("/mark/data"));
+        CHECK(files.rmdir("/mark") && files.close(fd));
+        std::puts("PASS hosted inotify path lookup, no-follow, reuse and teardown");
+    }
     // epoll_ctl over a pipe.
     auto pipes = kernel.posix().pipe(posix::o_NONBLOCK);
     CHECK(pipes);
@@ -1698,6 +1823,30 @@ int main()
     {
         auto& scheduler = kernel.scheduler();
         scheduler.bind_pipe_pages(native::page_pool);
+        {
+            const auto before = native::page_pool.object_count();
+            {
+                PagePressure pressure{2};
+                CHECK(linux_call(294, D::nonblock) == -12);
+            }
+            CHECK(native::page_pool.object_count() == before);
+            const auto fd = linux_call(294, D::nonblock);
+            CHECK(fd >= 3);
+            std::memcpy(mock::memory.data() + 512, "/", 2);
+            {
+                PagePressure pressure{0};
+                CHECK(linux_call(254, fd, ua(512), fs::notify::created) == -28);
+            }
+            auto wd = linux_call(254, fd, ua(512), fs::notify::created);
+            CHECK(wd > 0);
+            {
+                PagePressure pressure{0};
+                CHECK(kernel.posix().mkdir("/pressure"));
+                CHECK(linux_call(0, fd, ua(1024), 64) == 32 && get<i32>(1024) == wd);
+            }
+            CHECK(kernel.posix().rmdir("/pressure") && kernel.posix().close(fd));
+            CHECK(native::page_pool.object_count() == before);
+        }
         const auto instance = linux_call(D::epoll_create1, 0);
         CHECK(instance >= 3);
         const auto set = process->fd_table().entry(instance)->description;

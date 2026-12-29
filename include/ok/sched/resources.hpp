@@ -3,6 +3,7 @@
 #include "ok/core/fixed.hpp"
 #include "ok/core/lowest_bit.hpp"
 #include "ok/fs/control_node.hpp"
+#include "ok/fs/notice.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/memory/memory.hpp"
 #include "ok/net/tcp_stream_handle.hpp"
@@ -217,6 +218,7 @@ struct OpenFileDescription
     ModuleFileHandle module_file{}; // A module's file (module-files.md): its last release drops the file's reference.
     fs::Node* node{nullptr};
     usize mount_id{0};
+    fs::notify::Alias* alias{};
     FixedString<96> path{}; // For /proc/PID/fd only; empty when it was longer.
 
     [[nodiscard]] bool process_local() const
