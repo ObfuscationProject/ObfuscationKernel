@@ -664,7 +664,7 @@ void resized(fs::Node& node, usize size)
     file->size = size;
 }
 
-// The provider reports each completed cache-page chunk, even on a short write.
+// The provider reports each completed chunk, which may span pages, even on a short write.
 void written(fs::Node& node, usize offset, std::span<const std::byte> data)
 {
     auto* file = find(node);
@@ -682,10 +682,17 @@ void written(fs::Node& node, usize offset, std::span<const std::byte> data)
     {
         resized(node, offset + data.size());
     }
-    const auto within = offset % hw::page_size;
-    if (auto* page = lookup(*file, offset - within); page)
+    // The frames of one file lie anywhere in memory: never copy past one.
+    while (!data.empty())
     {
-        bulk::write_shared(bytes(*page) + within, data.data(), data.size());
+        const usize within = offset % hw::page_size;
+        const usize length = data.size() < hw::page_size - within ? data.size() : hw::page_size - within;
+        if (auto* page = lookup(*file, offset - within); page)
+        {
+            bulk::write_shared(bytes(*page) + within, data.data(), length);
+        }
+        offset += length;
+        data = data.subspan(length);
     }
 }
 

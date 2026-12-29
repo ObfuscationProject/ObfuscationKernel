@@ -67,7 +67,7 @@ def main():
                 raise SystemExit('FAIL refused freeze lost the recovery flag')
             print(f'PASS bounded mapped retries on a nearly full volume ({block_size})', flush=True)
             if block_size == 4096:
-                for mode in ('ahead', 'nodes', 'sockets', 'load', 'partial'):
+                for mode in ('ahead', 'wide', 'nodes', 'sockets', 'load', 'partial'):
                     image = work / f'{mode}.img'
                     mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
                     subprocess.run([binary, image, mode], check=True)

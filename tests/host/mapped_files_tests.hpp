@@ -307,6 +307,49 @@ int main(int argc, char** argv)
         std::puts("PASS sequential shared mapping fills read ahead on a single-request disk");
         return 0;
     }
+    if (mode == "wide")
+    {
+        // One accepted overwrite covers several pages, whose frames are neighbours of other files' frames.
+        auto* file = root->create_child_retained("stream", {}).value();
+        auto* other = root->create_child_retained("other", {}).value();
+        std::array<std::byte, 3 * size> data{};
+        data.fill(std::byte{17});
+        CHECK(file && file->write(0, data) && file->sync());
+        data.fill(std::byte{34});
+        CHECK(other && other->write(0, std::span{data}.first(size)) && other->sync());
+        Fixture fixture;
+        auto& r = fixture.resources;
+        const auto map = [&](fs::Node* node, usize offset)
+        {
+            const auto at = native::native_mmap(r, 0, size, 1, posix::map_SHARED, 3, offset, node, 0, {}, false);
+            CHECK(at);
+            return reinterpret_cast<std::byte*>(mock::page(r.native_space, at.value())->physical_address);
+        };
+        const auto *second = map(file, size), *first = map(file, 0), *victim = map(other, 0);
+        std::array<std::byte, 2 * size> in{};
+        in.fill(std::byte{119});
+        for (const usize length : {size, 2 * size - 100})
+        {
+            // The pages must be in the cache for the short path.
+            std::array<std::byte, size> warm{};
+            CHECK(file->read_chunk(0, warm) && file->read_chunk(size, warm));
+            in.fill(std::byte(length % 251));
+            usize at = 100;
+            const auto written = file->write_some(at, std::span{in}.first(length), false);
+            CHECK(written && written.value() == length);
+            CHECK(first[99] == std::byte{17} && first[100] == in[0] && first[size - 1] == in[0]);
+            CHECK(second[0] == in[0] && second[length + 99 - size] == in[0]);
+            CHECK(length + 100 == 2 * size || second[length + 100 - size] == std::byte{17});
+            CHECK(std::all_of(victim, victim + size, [](std::byte b) { return b == std::byte{34}; }));
+            CHECK(file->read(size, 1).value().data[0] == in[0]);
+        }
+        native::release_address_space(r);
+        native::drain_mapped_files();
+        CHECK(file->release() && other->release() && vfs.detach(mount.value()) && volume.freeze_clean());
+        CHECK(!smp::lock_violation_count(smp::current_cpu()) && !std::fclose(device.image));
+        std::puts("PASS an overwrite of several mapped pages stays inside their frames");
+        return 0;
+    }
     if (mode == "nodes")
     {
         const fs::ResolveContext ordinary{.credentials = {1000, 1000}, .check_search = true};
