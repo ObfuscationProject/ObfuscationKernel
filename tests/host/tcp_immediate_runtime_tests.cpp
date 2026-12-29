@@ -2011,6 +2011,22 @@ void blocking_streams(Kernel& kernel)
     }
     expect(stats.bkl_families[net_family].load() == held_before + 1);
     const std::array<std::byte, 4> bytes{std::byte{11}, std::byte{12}, std::byte{13}, std::byte{14}};
+    {
+        CHECK(kernel.scheduler().activate_thread(group.pid, group.pid));
+        CHECK(kernel.posix().activate(group.pid));
+        const auto file = kernel.posix().open("/tcp-source", posix::o_CREAT | posix::o_RDWR, 0600);
+        CHECK(file && kernel.posix().unlink("/tcp-source"));
+        const auto fd = static_cast<uptr>(file.value());
+        const u64 parts[]{payload_pointer, 2, payload_pointer + 2, 2};
+        std::memcpy(mock::memory.data() + 512, parts, sizeof(parts));
+        std::memcpy(mock::memory.data() + 128, bytes.data(), bytes.size());
+        expect(invoke(kernel, group, 328, {fd, hw::user_begin + 512, 2, 0, 0, 2}) == 4);
+        expect(invoke(kernel, group, 40, {child, fd, 0, 4}) == 4);
+        CHECK(kernel.poll_network());
+        expect(invoke(kernel, group, 0, {client, payload_pointer + 8, 4}) == 4);
+        expect(!std::memcmp(mock::memory.data() + 136, bytes.data(), 4));
+        expect(invoke(kernel, group, 3, {fd}) == 0);
+    }
     auto deliver = [&](usize start, usize size)
     {
         CHECK(service.write(peer, std::span{bytes}.subspan(start, size)).value() == size);
@@ -2187,6 +2203,32 @@ void blocking_streams(Kernel& kernel)
     invoke(kernel, group, 1, {child, input, 1}, true);
     mock::now += 5000001;
     resume(-11);
+
+    // The peer window and the sender ring are both full.
+    {
+        CHECK(kernel.scheduler().activate_thread(group.pid, group.pid));
+        CHECK(kernel.posix().activate(group.pid));
+        const auto file = kernel.posix().open("/tcp-blocked", posix::o_CREAT | posix::o_RDWR, 0600);
+        CHECK(file && kernel.posix().unlink("/tcp-blocked"));
+        const auto fd = static_cast<uptr>(file.value());
+        CHECK(kernel.posix().pwrite(file.value(), bytes, 0).value() == bytes.size());
+        invoke(kernel, group, 326, {fd, 0, child, 0, bytes.size(), 0}, true);
+        expect(native::file_request_count() == 1);
+        std::array<std::byte, block> drained{};
+        for (usize left = partial; left;)
+        {
+            auto got = service.read(peer, std::span{drained}.first(std::min(left, block)));
+            CHECK(got && got.value());
+            left -= got.value();
+            CHECK(kernel.poll_network());
+        }
+        resume(bytes.size());
+        expect(!native::file_request_count());
+        CHECK(kernel.poll_network());
+        expect(invoke(kernel, group, 0, {client, payload_pointer, bytes.size()}) == 4);
+        expect(!std::memcmp(mock::memory.data() + 128, bytes.data(), bytes.size()));
+        expect(invoke(kernel, group, 3, {fd}) == 0);
+    }
 
     const auto dup = static_cast<uptr>(invoke(kernel, group, 32, {child}));
     {

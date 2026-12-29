@@ -6,6 +6,7 @@
 #include "ok/sched/scheduler.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/time/public_clock.hpp"
+#include "ok/user/native_pipe_vectors.hpp"
 #include "ok/user/uaccess.hpp"
 
 #include <array>
@@ -94,7 +95,17 @@ struct Unbounded
 // A caller splitting a transfer owns the description and writer between
 // invocations. Only a fully copied chunk advances the saved cursor.
 template <Access A, class Copy, class Slice = Unbounded>
-i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_block, Copy&& copy, Slice&& slice = {})
+i64 staged_rw(
+    A& access,
+    bool writing,
+    i32 fd,
+    usize requested,
+    bool& would_block,
+    Copy&& copy,
+    Slice&& slice = {},
+    std::optional<u64> offset = {},
+    u64 limit = ~u64{0}
+)
 {
     auto& total = slice.progress.done;
     const auto first = total;
@@ -113,7 +124,7 @@ i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_bloc
     {
         return stopped(failure(Status::invalid_argument("file descriptor does not support this transfer")));
     }
-    const sched::DescriptionPositionGuard position(position_lock);
+    const sched::DescriptionPositionGuard position(offset ? nullptr : position_lock);
     if (writing && !slice.progress.append_known)
     {
         slice.progress.append_known = true;
@@ -131,8 +142,27 @@ i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_bloc
         {
             break;
         }
-        const auto moved = writing ? access.posix().write_held(*entry, chunk, slice.progress.append)
-                                   : access.posix().read_held(*entry, chunk);
+        const auto moved = [&]() -> Result<usize>
+        {
+            if (!offset)
+            {
+                return writing ? access.posix().write_held(*entry, chunk, slice.progress.append)
+                               : access.posix().read_held(*entry, chunk);
+            }
+            if (*offset > limit || total > limit - *offset || chunk.size() > limit - *offset - total)
+            {
+                return Status::overflow("vector file position");
+            }
+            const usize at = static_cast<usize>(*offset + total);
+            return writing ? access.posix().template pwrite_held<posix::PositionedWritePolicy::linux_append>(
+                                 *entry,
+                                 chunk,
+                                 at,
+                                 limit,
+                                 slice.progress.append
+                             )
+                           : access.posix().pread(*entry, chunk, at);
+        }();
         if (!moved)
         {
             if (total)
@@ -147,7 +177,7 @@ i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_bloc
         {
             return total ? static_cast<i64>(total) : -14;
         }
-        if (!writing)
+        if (!writing && !offset)
         {
             entry->offset += count;
         }
@@ -189,7 +219,16 @@ i64 regular_rw(A& access, bool writing, i32 fd, uptr address, usize requested, b
 // readv(2) and writev(2) of a file: the caller's ranges as one request. The
 // caller has checked every range and that their sum fits a signed word.
 template <Access A, class Vector, class Slice = Unbounded>
-i64 vectored_rw(A& access, bool writing, i32 fd, std::span<const Vector> vectors, bool& would_block, Slice&& slice = {})
+i64 vectored_rw(
+    A& access,
+    bool writing,
+    i32 fd,
+    std::span<const Vector> vectors,
+    bool& would_block,
+    Slice&& slice = {},
+    std::optional<u64> offset = {},
+    u64 limit = ~u64{0}
+)
 {
     const auto& space = access.space();
     usize requested = 0;
@@ -228,8 +267,94 @@ i64 vectored_rw(A& access, bool writing, i32 fd, std::span<const Vector> vectors
             }
             return true;
         },
-        slice
+        slice,
+        offset,
+        limit
     );
+}
+
+inline constexpr u32 rwf_hipri = 1, rwf_dsync = 2, rwf_sync = 4, rwf_append = 16, rwf_noappend = 32;
+
+struct VectorRequest
+{
+    native::PipeVectors vectors{};
+    usize size{};
+    std::optional<u64> position{};
+    u64 limit{};
+    u32 flags{};
+    bool writing{};
+
+    void configure(Progress& progress) const
+    {
+        if (writing && (flags & (rwf_append | rwf_noappend)))
+        {
+            progress.append_known = true;
+            progress.append = (flags & rwf_append) != 0;
+        }
+    }
+};
+
+template <lu::Profile Profile>
+Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::array<u64, 6>& a, bool writing, bool v2)
+{
+    using Codec = lu::Codec<Profile>;
+    constexpr usize width = Codec::profile.word_bytes;
+    VectorRequest request{.limit = Codec::word_mask >> 1, .flags = v2 ? static_cast<u32>(a[5]) : 0, .writing = writing};
+    // These are two explicit words, low first even on big-endian ILP32.
+    const u64 position = width == 8 ? a[3] : (a[3] & 0xffffffffu) | (a[4] << 32);
+    if (!v2 || position != ~u64{0})
+    {
+        if (static_cast<i64>(position) < 0)
+        {
+            return Status::invalid_argument("negative vector offset");
+        }
+        if (position > request.limit)
+        {
+            return Status::overflow("vector offset exceeds profile");
+        }
+        request.position = position;
+    }
+    if (a[2] > native::PipeVectors::capacity || ((request.flags & rwf_append) && (request.flags & rwf_noappend)))
+    {
+        return Status::invalid_argument("invalid vector count or append mode");
+    }
+    if (request.flags & ~(rwf_hipri | rwf_sync | rwf_dsync | rwf_append | rwf_noappend))
+    {
+        return Status::unsupported("unsupported RWF flags");
+    }
+    request.vectors.count = static_cast<usize>(a[2]);
+    std::array<u8, native::PipeVectors::capacity * width * 2> bytes{};
+    const usize length = request.vectors.count * width * 2;
+    if (length
+        && (a[1] > Codec::word_mask - length + 1
+            || !uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[1]), length)))
+    {
+        return Status::fault("vector array");
+    }
+    const auto word = [&](usize index)
+    {
+        u64 value{};
+        for (usize i = 0; i < width; ++i)
+        {
+            value |= u64{bytes[index * width + i]} << (8 * (Codec::profile.big_endian ? width - 1 - i : i));
+        }
+        return value;
+    };
+    for (usize i = 0; i < request.vectors.count; ++i)
+    {
+        const u64 base = word(2 * i), size = word(2 * i + 1);
+        if (size > request.limit - request.size)
+        {
+            return Status::invalid_argument("vector size overflow");
+        }
+        if (size && (base > Codec::word_mask - size + 1 || !uaccess::user_range(space, base, size, !writing)))
+        {
+            return Status::fault("vector range");
+        }
+        request.vectors.entries[i] = {static_cast<uptr>(base), static_cast<usize>(size)};
+        request.size += size;
+    }
+    return request;
 }
 
 // pread(2) and pwrite(2) of a file at `offset`, staged as read and write are
@@ -368,11 +493,15 @@ struct FileCopy
     u64 source_offset{}, target_offset{};
     uptr source_address{}, target_address{}; // Where the caller's offsets go back.
     u8 width{};
-    bool big_endian{}, range{}, source_placed{}, target_placed{}, started{};
+    bool big_endian{}, range{}, source_placed{}, target_placed{}, started{}, stream{};
 };
 
 [[nodiscard]] inline bool copies(const sched::OpenFileDescription* entry)
 {
+    if (entry && entry->used && entry->native_shared_file)
+    {
+        return true;
+    }
     if (!entry || !entry->used || !entry->node || entry->module_file || entry->pipe != sched::invalid_description
         || entry->console || entry->input_console)
     {
@@ -412,9 +541,17 @@ i64 copy_files(
             }
         };
         base(source, false, copy.source_placed, copy.source_offset);
-        base(target, true, copy.target_placed, copy.target_offset);
-        if (copy.range && source.node == target.node)
+        if (!copy.stream)
         {
+            base(target, true, copy.target_placed, copy.target_offset);
+        }
+        if (copy.range
+            && (source.node ? source.node == target.node : source.native_shared_file == target.native_shared_file))
+        {
+            if (!source.node)
+            {
+                return -22;
+            }
             const auto metadata = source.node->query_metadata();
             if (!metadata)
             {
@@ -446,6 +583,20 @@ i64 copy_files(
             return got ? static_cast<i64>(total) : stopped(failure(got.status()));
         }
         const std::span<const std::byte> bytes{buffer.data(), got.value()};
+        if (copy.stream)
+        {
+            const auto moved = posix.copy_to_stream(target, bytes);
+            if (!moved)
+            {
+                return stopped(failure(moved.status()));
+            }
+            total += moved.value();
+            if (moved.value() < bytes.size() || (total < size && slice.stop()))
+            {
+                break;
+            }
+            continue;
+        }
         const sched::DescriptionPositionGuard position(
             copy.target_placed ? nullptr : posix.file_position_lock(&target, true)
         );
@@ -506,8 +657,7 @@ inline i64 store_offsets(const hw::AddressSpace& space, const FileCopy& copy, i6
 }
 
 // sendfile(out, in, offset, count) and copy_file_range(in, offset, out, offset,
-// count, flags) between regular files. A pipe, a socket or a device at either
-// end returns EINVAL, and the caller copies with read and write.
+// count, flags) share the same source and offset rules.
 template <lu::Profile Profile, class Transfer>
 i64 linux_copy_file(
     posix::PosixService& posix,
@@ -531,7 +681,13 @@ i64 linux_copy_file(
     }
     constexpr u64 limit = Codec::word_mask >> 1;
     const u64 count = a[range ? 4 : 3] & Codec::word_mask;
-    if (count > limit || !copies(source.get()) || !copies(target.get()))
+    const bool stream =
+        !target->unix_datagram && (target->pipe != sched::invalid_description || target->native_tcp_handle);
+    if (stream && range && a[3])
+    {
+        return -29;
+    }
+    if (count > limit || !copies(source.get()) || (!stream && !copies(target.get())))
     {
         return -22;
     }
@@ -544,7 +700,8 @@ i64 linux_copy_file(
         .target_address = static_cast<uptr>(range ? a[3] & Codec::word_mask : 0),
         .width = static_cast<u8>(range || wide ? 8 : Codec::profile.word_bytes),
         .big_endian = Codec::profile.big_endian,
-        .range = range
+        .range = range,
+        .stream = stream
     };
     const auto load = [&](uptr address, bool& placed, u64& offset) -> i64
     {

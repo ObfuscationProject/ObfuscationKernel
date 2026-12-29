@@ -1,8 +1,7 @@
-# Bounded pathname UNIX streams
+# UNIX socket names, streams and datagrams
 
-Private Kernel SDK ABI 62 adds immediate AF_UNIX pathname stream operations to
-the native ABI and direct Linux syscall bridge. Linux UAPI remains 0.7.0. The
-exported profile is `bootcpu-ram-pathname-stream-owned-queue-direct-v1`.
+Private Kernel SDK ABI 62 introduced AF_UNIX pathname streams for the
+native ABI and direct Linux syscall bridge. The stream profile is `bootcpu-ram-pathname-stream-owned-queue-direct-v1`.
 
 The kernel retains all ten architecture profiles: i386, x86_64, aarch64, arm32,
 rv64, rv32, loongarch64, mips, mips64 and ppc. Linux address, option and credential
@@ -12,7 +11,7 @@ currently supplies musl userland for x86_64, aarch64, rv64 and loongarch64.
 
 ## Namespace and permissions
 
-A socket pathname is an ordinary VFS socket node in a RAM filesystem. Bind uses
+A socket pathname is a VFS socket node on RAM or durable ext4. Bind uses
 the caller's effective identity, resolver search permissions, parent write and
 search permissions, umask, and inherited setgid group. Connect checks resolver
 search permissions and write permission on the socket node. Unsupported provider
@@ -36,7 +35,32 @@ attaches an owned RAM filesystem at `/run`, creates `/run/user`, and creates
 validated architecture- and mode-specific exported SDK; its build does not
 compile kernel source.
 
-## Connections and ownership
+## Linux datagrams
+
+The direct Linux socket calls and `socketpair` accept `SOCK_DGRAM` on all
+ten profiles. MIPS uses type 1 and the other profiles use type 2. A
+datagram socket can bind a pathname or an abstract name. A connected
+sender keeps the destination endpoint and its generation. `sendto` and
+`sendmsg` may override the destination for a single message. Connecting
+to `AF_UNSPEC` clears it. A connected receiver accepts only its peer.
+
+Each receiver owns one ring with 4096 payload bytes and eight message
+records, including empty messages. Each record holds the sender's name,
+credentials and up to eight passed descriptors. A larger payload fails
+with `EMSGSIZE`. A full queue makes the sender wait on the receiver's
+write channel or returns `EAGAIN` for `O_NONBLOCK` or `MSG_DONTWAIT`.
+A closed receiver wakes senders. A stale connected destination fails with
+`ECONNREFUSED` and is cleared. A later unaddressed send returns `ENOTCONN`.
+A new binding cannot inherit the old connection.
+
+One receive takes one record. A short buffer discards the tail unless
+`MSG_PEEK` is set. `recvmsg` reports `MSG_TRUNC` for a short payload and
+`MSG_CTRUNC` for lost control data. With input `MSG_TRUNC` both receive
+calls return the full payload length. Names are copied up to capacity and
+their full length is reported, zero for an unnamed sender. The descriptor
+reservations and queue preview commit together after user copies succeed.
+
+## Stream connections and ownership
 
 There are 512 endpoint owners. A listener queues as many children as `listen`
 asked for, at least one and at most 16 (`sched::max_unix_backlog`). The
@@ -73,8 +97,8 @@ An unnamed client with SO_PASSCRED gets such a name on connect.
 
 Listen, connect and socketpair snapshot the kernel PID and effective UID
 and GID. SO_PEERCRED returns three target-endian 32-bit fields, or
-`(0, -1, -1)` without a peer. SO_TYPE and SO_ERROR report stream type and
-zero pending error. SO_DOMAIN returns AF_UNIX and SO_PROTOCOL returns zero.
+`(0, -1, -1)` without a peer. SO_TYPE reports the profile's stream or datagram
+type. SO_ERROR reports zero pending error. SO_DOMAIN returns AF_UNIX and SO_PROTOCOL returns zero.
 SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
 requests per open description. The transport still has a 4096-byte ring per
 direction. A blocking sendmsg or recvmsg waits like
@@ -128,7 +152,7 @@ Pathname calls that park for redispatch bind the original channel and ticket
 together, even when readiness wins before binding. The wait has no timeout.
 `SO_SNDTIMEO` and `SO_RCVTIMEO` are unsupported on these sockets.
 
-Datagrams, seqpacket, persistent socket creation and explicit user-supplied
+Seqpacket and explicit user-supplied
 SCM_CREDENTIALS are unsupported. Legacy socketcall selector 15 accepts
 getsockopt on Unix sockets. Legacy pathname operations remain unsupported.
 

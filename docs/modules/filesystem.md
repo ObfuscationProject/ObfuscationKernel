@@ -280,6 +280,11 @@ For checked callers, ext4 also verifies parent write and search permission
 at commit for creation, hard links and removal where supported. Removal
 checks sticky ownership against the current victim.
 
+[Named FIFOs](../abi/linux-pipes.md) use the retained RAM or ext4 inode as
+the identity of a live pipe. The directory reports `DT_FIFO`. An ext4 FIFO
+has mode `S_IFIFO`, directory entry type 5 and no data blocks or extent
+header. Orphan cleanup releases it without resizing a data fork.
+
 AF_UNIX pathname sockets bind in the RAM namespace and, with the durable
 ext4 writer, on ext4: `bind` creates a socket inode (mode `S_IFSOCK`, directory
 entry type 6, no blocks, no extent tree and no flags, as Linux and e2fsck

@@ -66,6 +66,7 @@ enum class NodeType : u8
     device,
     symlink,
     socket,
+    fifo,
 };
 
 enum class FileSystemMode : u8
@@ -104,6 +105,8 @@ inline constexpr u32 access_read = 4u;
             return mode_character_device;
         case NodeType::symlink:
             return mode_symlink;
+        case NodeType::fifo:
+            return mode_fifo;
         case NodeType::socket:
             return mode_socket;
     }

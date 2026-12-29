@@ -34,6 +34,8 @@ struct DirectoryCodec final
                 return 8;
             case fs::NodeType::device:
                 return 2;
+            case fs::NodeType::fifo:
+                return 1;
             case fs::NodeType::socket:
                 return 12;
             case fs::NodeType::symlink:

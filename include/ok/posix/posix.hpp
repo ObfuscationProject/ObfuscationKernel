@@ -375,11 +375,12 @@ public:
         u64 max_regular_size,
         Truncation* pending = nullptr
     );
+    Result<usize> copy_to_stream(const sched::OpenFileDescription& target, std::span<const std::byte> data);
     Result<Fd> finish_truncate(Truncation& pending, usize size);
     Result<Fd> publish_truncate(Truncation& pending);
     Result<std::array<Fd, 2>> pipe(u32 flags = 0);
-    Result<std::array<Fd, 2>> unix_socketpair(u32 flags = 0);
-    Result<Fd> unix_socket(u32 flags = 0);
+    Result<std::array<Fd, 2>> unix_socketpair(u32 flags = 0, bool datagram = false);
+    Result<Fd> unix_socket(u32 flags = 0, bool datagram = false);
     // The syscall owner captures and retains this canonical description before
     // copying any pathname or output capacity from userspace.
     Status bind_unix_description(u16 description, std::string_view path);
@@ -392,7 +393,10 @@ public:
         Fd fd,
         std::span<const std::byte> payload,
         std::span<const Fd> descriptors,
-        bool nonblocking = false
+        bool nonblocking = false,
+        std::string_view destination = {},
+        u64* wait_key = nullptr,
+        const sched::OpenFileDescription* expected = nullptr
     );
     Result<sched::UnixReceive> prepare_unix_receive(
         Fd fd,
@@ -401,7 +405,8 @@ public:
         bool peek = false,
         bool close_on_exec = false,
         bool nonblocking = false,
-        usize credential_capacity = ~usize{0}
+        usize credential_capacity = ~usize{0},
+        const sched::OpenFileDescription* expected = nullptr
     );
     Result<Fd> memfd_create(std::string_view name, u32 flags);
     // The caller owns the endpoint until this successfully publishes its OFD.
@@ -463,6 +468,7 @@ public:
     Result<usize> writev(Fd fd, std::span<const IoVector> vectors);
     Result<usize> seek(Fd fd, i64 offset, SeekWhence whence);
     Status mkdir(std::string_view path, u32 mode = 0755);
+    Status mkfifoat(Fd dirfd, std::string_view path, u32 mode);
     Status mkdirat(Fd dirfd, std::string_view path, u32 mode = 0755);
     Status symlinkat(std::string_view target, Fd dirfd, std::string_view path);
     Result<usize> readlinkat(Fd dirfd, std::string_view path, std::span<std::byte> out);

@@ -93,11 +93,38 @@ struct UnixPathCodec final
         return arguments;
     }
 
+    static constexpr u32 datagram = SocketPairCodec<Selected>::datagram;
+
+    template <class Copy>
+    static Result<sched::UnixName> destination(u64 address, u64 size, Copy&& copy)
+    {
+        if (!address || !size)
+        {
+            return sched::UnixName{};
+        }
+        if (size > address_capacity || size < 3)
+        {
+            return Status::invalid_argument("invalid UNIX destination size");
+        }
+        if (!range(address, size))
+        {
+            return Status::fault("invalid UNIX destination");
+        }
+        std::array<u8, address_capacity> bytes{};
+        auto name = std::span<u8>{bytes}.first(static_cast<usize>(size));
+        if (auto status = copy(address, name); !status)
+        {
+            return status;
+        }
+        return decode_address(name);
+    }
+
     static Result<u32> decode_type(u64 type)
     {
-        if (type > 0xffffffffu || (type & 0xf) != stream || (type & ~(u64{0xf} | nonblock | cloexec)))
+        if (type > 0xffffffffu || ((type & 0xf) != stream && (Native || (type & 0xf) != datagram))
+            || (type & ~(u64{0xf} | nonblock | cloexec)))
         {
-            return Status::unsupported("bounded UNIX pathname sockets require stream type");
+            return Status::unsupported("unsupported UNIX socket type");
         }
         return ((type & nonblock) ? posix::o_NONBLOCK : 0u) | ((type & cloexec) ? posix::o_CLOEXEC : 0u);
     }

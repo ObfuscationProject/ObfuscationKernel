@@ -518,7 +518,7 @@ i64 dispatch(
         }
         return result;
     };
-    const auto unix_message = [&](bool receive, u64 fd, u64 header, u64 flags)
+    const auto unix_message = [&](bool receive, u64 fd, u64 header, u64 flags, u64* wait_key = nullptr)
     {
         return native::unix_message<Profile>(
             kernel.posix(),
@@ -540,7 +540,8 @@ i64 dispatch(
                     return Status::bad_descriptor("the receiving socket was closed");
                 }
                 return kernel.scheduler().unix_name(slot->description, true);
-            }
+            },
+            wait_key
         );
     };
     const auto unix_operation = native::linux_unix_path_call<Profile>(frame, kernel.scheduler(), *process);
@@ -567,7 +568,7 @@ i64 dispatch(
                 m[0],
                 (m[2] & lu::UnixMessageCodec<Profile>::dontwait) != 0,
                 complete,
-                [&](u64&) { return unix_message(receive, m[0], m[1], m[2]); }
+                [&](u64& key) { return unix_message(receive, m[0], m[1], m[2], &key); }
             );
             return receive ? result : send_result(result, m[2]);
         }
@@ -594,7 +595,8 @@ i64 dispatch(
             }
             const auto& t = all.value().arguments;
             dontwait = (t[3] & lu::UnixMessageCodec<Profile>::dontwait) != 0;
-            if (!(t[3] & Codec::word_mask) && !(t[4] & Codec::word_mask))
+            const auto pin = kernel.posix().pin(static_cast<i32>(t[0]));
+            if (pin && !pin->unix_datagram && !(t[3] & Codec::word_mask) && !(t[4] & Codec::word_mask))
             {
                 hw::Syscall call{
                     static_cast<uptr>(
@@ -1190,6 +1192,18 @@ i64 dispatch(
     {
         count = 2;
     }
+    else if (is(Operation::mknod) || is(Operation::mknodat))
+    {
+        count = is(Operation::mknod) ? 3 : 4;
+    }
+    else if (is(Operation::preadv) || is(Operation::pwritev))
+    {
+        count = 5;
+    }
+    else if (is(Operation::preadv2) || is(Operation::pwritev2))
+    {
+        count = 6;
+    }
     else if (is(Operation::sendfile) || is(Operation::sendfile64))
     {
         count = 4;
@@ -1697,16 +1711,17 @@ i64 dispatch(
         {
             return -97; // AF_UNIX only.
         }
-        auto flags = Sockets::decode_type(static_cast<u32>(arguments[1]));
+        using Unix = lu::SocketPairCodec<Profile>;
+        auto flags = Unix::decode_type(static_cast<u32>(arguments[1]));
         if (!flags || arguments[1] > 0xffffffffu)
         {
             return -22;
         }
         if (arguments[2] != 0)
         {
-            return -93; // Protocol zero selects the stream default.
+            return -93; // Protocol zero selects the default.
         }
-        auto fds = kernel.posix().unix_socketpair(flags.value());
+        auto fds = kernel.posix().unix_socketpair(flags.value(), (arguments[1] & 15) == Unix::datagram);
         if (!fds)
         {
             return -syscall::ErrnoMapper::errno_for(fds.status());
@@ -1996,6 +2011,69 @@ i64 dispatch(
             );
         }
         return linux_file_io::linux_copy_file<Profile>(kernel.posix(), space, a, range, wide);
+    }
+    if (is(Operation::preadv) || is(Operation::pwritev) || is(Operation::preadv2) || is(Operation::pwritev2))
+    {
+        const bool writing = is(Operation::pwritev) || is(Operation::pwritev2);
+        const auto fd = static_cast<i32>(a[0]);
+        const auto pinned = kernel.posix().pin(fd);
+        if (!pinned || !(writing ? pinned->writable : pinned->readable))
+        {
+            return -9;
+        }
+        const auto decoded_vectors = linux_file_io::vector_request<Profile>(
+            space,
+            a,
+            writing,
+            is(Operation::preadv2) || is(Operation::pwritev2)
+        );
+        if (!decoded_vectors)
+        {
+            return decoded_vectors.status().code() == StatusCode::unsupported
+                       ? -95
+                       : linux_file_io::failure(decoded_vectors.status());
+        }
+        const auto& vector = decoded_vectors.value();
+        if (pinned->pipe != sched::invalid_description || (!pinned->node && !pinned->native_shared_file))
+        {
+            if (vector.position)
+            {
+                return -29;
+            }
+            const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pinned);
+            return shared(writing ? syscall::Number::writev : syscall::Number::readv);
+        }
+        if (!vector.size)
+        {
+            return 0;
+        }
+        if constexpr (!std::is_void_v<FileCalls>)
+        {
+            return FileCalls::vectors(kernel, *process, pinned, fd, vector, complete);
+        }
+        linux_file_io::ProcessAccess access{kernel.posix(), process->resources(), fd, pinned.get()};
+        linux_file_io::Unbounded slice{};
+        vector.configure(slice.progress);
+        bool blocked{};
+        const auto result = linux_file_io::vectored_rw(
+            access,
+            writing,
+            fd,
+            std::span<const native::PipeVector>{vector.vectors.entries.data(), vector.vectors.count},
+            blocked,
+            slice,
+            vector.position,
+            vector.limit
+        );
+        if (result > 0 && writing && pinned->node
+            && (vector.flags & (linux_file_io::rwf_dsync | linux_file_io::rwf_sync)))
+        {
+            if (auto status = pinned->node->sync(); !status)
+            {
+                return linux_file_io::failure(status);
+            }
+        }
+        return result;
     }
     if (is(Operation::pread64) || is(Operation::pwrite64) || is(Operation::lseek) || is(Operation::_llseek))
     {
@@ -2958,6 +3036,26 @@ i64 dispatch(
         request.child_signal = static_cast<u8>(user::job::linux_numbering<Profile>.child);
         return native::begin_child_wait(kernel, pid, request, complete);
     }
+    if (is(Operation::mknod) || is(Operation::mknodat))
+    {
+        const bool at = is(Operation::mknodat);
+        const u16 mode = static_cast<u16>(a[at ? 2 : 1]);
+        if ((mode & fs::mode_type_mask) != fs::mode_fifo)
+        {
+            return -38;
+        }
+        FixedString<256> path;
+        if (auto status = copy_pathname(space, static_cast<uptr>(a[at ? 1 : 0]), path); !status)
+        {
+            return -syscall::ErrnoMapper::errno_for(status);
+        }
+        const auto status = kernel.posix().mkfifoat(
+            at ? static_cast<i32>(a[0]) : posix::at_FDCWD,
+            path.view(),
+            mode & fs::mode_permission_mask
+        );
+        return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
+    }
     if (is(Operation::openat) || is(Operation::open) || is(Operation::creat))
     {
         using Open = lu::OpenCodec<Profile>;
@@ -2980,7 +3078,7 @@ i64 dispatch(
         // the automatic controlling-terminal acquisition of a /dev/pts open.
         if constexpr (!std::is_void_v<FileCalls>)
         {
-            if (request.value().native_flags & posix::o_TRUNC)
+            if ((request.value().native_flags & posix::o_TRUNC) || !(request.value().native_flags & posix::o_NONBLOCK))
             {
                 return FileCalls::open(
                     kernel,
@@ -3370,7 +3468,15 @@ Status complete(hw::UserFrame& frame, i64 result)
     {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_netunreach);
     }
-    if (error == 92)
+    if (error == 90)
+    {
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_msgsize);
+    }
+    else if (error == 91 && (Profile == lu::Profile::mips || Profile == lu::Profile::mips64))
+    {
+        error = 98;
+    }
+    else if (error == 92)
     {
         error = lu::tcp_errno_enoprotoopt[static_cast<usize>(Profile)];
     }

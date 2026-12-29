@@ -33,6 +33,14 @@ i64 unix_pathname(
     using C = abi::linux_user::UnixPathCodec<Selected, Native>;
     auto failure = [&](Status status) -> i64
     {
+        if (status.code() == StatusCode::not_initialized && operation == Call::sendto)
+        {
+            return -107;
+        }
+        if (status.code() == StatusCode::unsupported && (operation == Call::connect || operation == Call::sendto))
+        {
+            return -91;
+        }
         if (status.code() == StatusCode::unsupported)
         {
             return -95;
@@ -62,7 +70,7 @@ i64 unix_pathname(
         {
             return failure(flags.status());
         }
-        auto result = posix.unix_socket(flags.value());
+        auto result = posix.unix_socket(flags.value(), (arguments[1] & 15) == C::datagram);
         return result ? static_cast<i64>(result.value()) : failure(result.status());
     }
     UnixOriginalDescription original{scheduler};
@@ -82,6 +90,7 @@ i64 unix_pathname(
         return -9;
     }
     const auto id = original.description();
+    const bool datagram = scheduler.open_description(id)->unix_datagram;
     if (operation == Call::shutdown)
     {
         auto result = scheduler.shutdown_unix(id, static_cast<u32>(arguments[1]));
@@ -145,7 +154,7 @@ i64 unix_pathname(
     }
     if (operation == Call::bind || operation == Call::connect)
     {
-        if (arguments[2] < (operation == Call::bind ? 2u : 3u) || arguments[2] > C::address_capacity)
+        if (arguments[2] < (operation == Call::bind || datagram ? 2u : 3u) || arguments[2] > C::address_capacity)
         {
             return -22;
         }
@@ -163,7 +172,13 @@ i64 unix_pathname(
         {
             return -9;
         }
-        if (size == 2 && C::load(std::span<const u8>{bytes}.first(2)) == 1)
+        if (datagram && operation == Call::connect && C::load(std::span<const u8>{bytes}.first(2)) == 0)
+        {
+            const auto result =
+                scheduler.connect_unix_socket(id, nullptr, {process.pid(), posix.euid(), posix.egid()}, {});
+            return result ? 0 : failure(result);
+        }
+        if (operation == Call::bind && size == 2 && C::load(std::span<const u8>{bytes}.first(2)) == 1)
         {
             const auto status = scheduler.bind_unix_abstract(id, {});
             return status ? 0 : failure(status);
@@ -251,24 +266,33 @@ i64 unix_pathname(
         using M = abi::linux_user::UnixMessageCodec<Selected, Native>;
         const bool receive = operation == Call::recvfrom;
         const u64 flags = arguments[3];
-        const u64 allowed = receive ? M::dontwait | M::peek | 0x100u /* MSG_WAITALL */
+        const u64 allowed = receive ? (datagram ? 0x20u : 0u) | M::dontwait | M::peek | 0x100u /* MSG_WAITALL */
                                     : M::dontwait | M::nosignal | 0x8000u /* MSG_MORE */;
         if (flags & ~allowed)
         {
             return -95;
         }
-        if (!receive && arguments[4] && arguments[5])
+        if (!receive && !datagram && arguments[4] && arguments[5])
         {
             return -106; // EISCONN: a stream takes no address.
         }
+        if (datagram && !receive && arguments[2] > sched::pipe_capacity)
+        {
+            return -90;
+        }
         std::array<std::byte, sched::pipe_capacity> payload{};
         const usize length = static_cast<usize>(arguments[2] < payload.size() ? arguments[2] : payload.size());
-        if (length && !C::range(arguments[1], length))
+        if (length && !(datagram && receive) && !C::range(arguments[1], length))
         {
             return -14;
         }
         if (!receive)
         {
+            const auto destination = C::destination(arguments[4], arguments[5], copy_in);
+            if (!destination)
+            {
+                return failure(destination.status());
+            }
             if (length)
             {
                 if (auto copied = copy_in(arguments[1], std::span<u8>{reinterpret_cast<u8*>(payload.data()), length});
@@ -285,9 +309,16 @@ i64 unix_pathname(
                 static_cast<i32>(arguments[0]),
                 {payload.data(), length},
                 {},
-                (flags & M::dontwait) != 0
+                (flags & M::dontwait) != 0,
+                destination.value().view(),
+                wait_key,
+                scheduler.open_description(id)
             );
             return sent ? static_cast<i64>(sent.value()) : failure(sent.status());
+        }
+        if (datagram && arguments[4] && !arguments[5])
+        {
+            return -14;
         }
         u32 capacity{};
         if (arguments[4] && arguments[5])
@@ -302,14 +333,14 @@ i64 unix_pathname(
                 return failure(copied);
             }
             capacity = static_cast<u32>(C::load(bytes));
-            const usize stored = capacity < 2 ? capacity : 2;
+            const usize stored = datagram ? 0 : (capacity < 2 ? capacity : 2);
             if (!writable(arguments[5], 4)
                 || (stored && (!C::range(arguments[4], stored) || !writable(arguments[4], stored))))
             {
                 return -14;
             }
         }
-        if (length && !writable(arguments[1], length))
+        if (!datagram && length && !writable(arguments[1], length))
         {
             return -14;
         }
@@ -323,7 +354,9 @@ i64 unix_pathname(
             0,
             (flags & M::peek) != 0,
             false,
-            (flags & M::dontwait) != 0
+            (flags & M::dontwait) != 0,
+            ~usize{0},
+            scheduler.open_description(id)
         );
         if (!prepared)
         {
@@ -332,6 +365,13 @@ i64 unix_pathname(
         auto& operation_state = prepared.value();
         if (operation_state.bytes())
         {
+            // A short packet only touches its own bytes.
+            if (datagram
+                && (!C::range(arguments[1], operation_state.bytes())
+                    || !writable(arguments[1], operation_state.bytes())))
+            {
+                return -14;
+            }
             if (auto output = copy_out(
                     arguments[1],
                     std::span<const u8>{reinterpret_cast<const u8*>(payload.data()), operation_state.bytes()}
@@ -341,7 +381,26 @@ i64 unix_pathname(
                 return failure(output);
             }
         }
-        if (arguments[4] && arguments[5])
+        if (datagram && arguments[4])
+        {
+            if (capacity > 0x7fffffffU)
+            {
+                return -22;
+            }
+            std::array<u8, C::address_capacity + 1> name{};
+            const auto sender = operation_state.sender().view();
+            const usize full = sender.empty() ? 0 : C::encode_address(name, sender);
+            const usize count = capacity < full ? capacity : full;
+            std::array<u8, 4> size{};
+            C::store(size, full);
+            if ((count
+                 && (!C::range(arguments[4], count) || !copy_out(arguments[4], std::span<const u8>{name}.first(count))))
+                || !copy_out(arguments[5], std::span<const u8>{size}))
+            {
+                return -14;
+            }
+        }
+        else if (arguments[4] && arguments[5])
         {
             if (auto error = publish_address(id, true, arguments[4], arguments[5], capacity))
             {
@@ -349,7 +408,8 @@ i64 unix_pathname(
             }
         }
         const auto received = operation_state.commit();
-        return received ? static_cast<i64>(received.value()) : failure(received.status());
+        return received ? static_cast<i64>((flags & 0x20u) ? operation_state.message_size() : received.value())
+                        : failure(received.status());
     }
     if (operation == Call::getsockopt || operation == Call::setsockopt)
     {
@@ -456,7 +516,7 @@ i64 unix_pathname(
                 : receive                ? values.receive_buffer
                 : pass                   ? values.pass_credentials
                 : reuse                  ? values.reuse_address
-                : option == C::so_type   ? C::stream
+                : option == C::so_type   ? (datagram ? C::datagram : C::stream)
                 : option == C::so_domain ? OK_AF_UNIX
                                          : 0
             );

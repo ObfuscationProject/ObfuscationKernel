@@ -289,6 +289,8 @@ void mutate(Fixture& f)
     CHECK(temporary && bind(s, temporary.value(), "gone-socket"));
     CHECK(s.unlink("gone-socket"));
     CHECK(s.close(temporary.value()));
+    CHECK(s.mkfifoat(posix::at_FDCWD, "fifo", 0600));
+    CHECK(s.mkfifoat(posix::at_FDCWD, "fifo", 0600).code() == StatusCode::already_exists);
     CHECK(f.fs.sync());
 }
 
@@ -305,6 +307,7 @@ void verify(Fixture& f)
         long_name(230, 'l'),
         "many",
         "wayland-0",
+        "fifo",
         long_name(108, 's'),
         long_name(255, 's')
     };
@@ -326,6 +329,18 @@ void verify(Fixture& f)
         CHECK(stat && stat.value().type == fs::NodeType::socket);
         CHECK(name != "wayland-0" || stat.value().mode == (fs::mode_socket | 0600));
     }
+    const auto fifo = s.stat("fifo");
+    CHECK(
+        fifo && fifo.value().type == fs::NodeType::fifo && fifo.value().mode == (fs::mode_fifo | 0600)
+        && !fifo.value().blocks
+    );
+    const auto both = s.open("fifo", posix::o_RDWR);
+    CHECK(both && s.unlink("fifo"));
+    CHECK(s.fstat(both.value()).value().link_count == 0);
+    const std::array sent{std::byte{42}};
+    std::array<std::byte, 1> received{};
+    CHECK(s.write(both.value(), sent).value() == 1 && s.read(both.value(), received).value() == 1 && sent == received);
+    CHECK(s.close(both.value()));
     // A new listener on a path whose socket inode remains: unlink, then bind.
     CHECK(s.unlink("wayland-0"));
     auto listener = s.unix_socket(0);

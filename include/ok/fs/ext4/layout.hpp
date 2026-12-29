@@ -833,9 +833,9 @@ private:
     Ext4Node* node_locked(u32 ino, std::string_view name);
     Metadata metadata(const Inode& inode) const;
     Status writable(const Inode& inode, bool recovering = false) const;
-    // A socket inode the durable writer accepts: no flags, size, blocks or
+    // A special inode the durable writer accepts: no flags, size, blocks or
     // block map (what Linux and e2fsck expect of a special inode).
-    [[nodiscard]] static bool socket_inode(const Inode& inode);
+    [[nodiscard]] static bool blockless_inode(const Inode& inode);
     driver::BlockDevice* device_{nullptr};
     u64 write_sequence_{0};
     bool mounted_{false};
@@ -974,9 +974,9 @@ requires requires(DataRange range, u32 start, u32 count) {
     const auto unsupported = [] { return Status::unsupported("ext4 allocated block layout unavailable"); };
     constexpr u32 extents = 0x80000;
     const u32 type = r16(0) & mode_type_mask, size = r32(4), sectors = r32(28), flags = r32(32);
-    if (type == mode_socket)
+    if (type == mode_socket || type == mode_fifo)
     {
-        return u64{0}; // It names an address and owns no block.
+        return u64{0}; // Special inodes own no blocks.
     }
     if (type != mode_regular && type != mode_directory && type != mode_symlink)
     {

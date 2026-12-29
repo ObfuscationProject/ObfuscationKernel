@@ -1,4 +1,6 @@
 #include "ok/fs/module_file_table.hpp"
+#include "ok/net/native_tcp_stream.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/user/native_shared_files.hpp"
 
@@ -334,7 +336,7 @@ Result<Fd> PosixService::openat_limited(
         return Status::is_directory("directory cannot be opened for write/create/truncate");
     }
     u32 required_access = access_for_open(flags);
-    if ((flags & o_TRUNC) != 0)
+    if ((flags & o_TRUNC) != 0 && metadata.type != fs::NodeType::fifo)
     {
         required_access |= fs::access_write;
     }
@@ -425,7 +427,7 @@ Result<Fd> PosixService::openat_limited(
         reserved->module_file = module_file;
     }
     // Character devices of modules ignore O_TRUNC, as Linux's do.
-    const bool truncating = !created && !module_file && (flags & o_TRUNC) != 0;
+    const bool truncating = metadata.type != fs::NodeType::fifo && !created && !module_file && (flags & o_TRUNC) != 0;
     if (truncating)
     {
         if (metadata.type != fs::NodeType::regular && metadata.type != fs::NodeType::device)
@@ -463,6 +465,21 @@ Result<Fd> PosixService::openat_limited(
         return status;
     }
     const auto number = fd.fd();
+    if (metadata.type == fs::NodeType::fifo)
+    {
+        if (auto status = scheduler_->attach_fifo(description.value(), flags & o_NONBLOCK, euid(), egid()); !status)
+        {
+            return status;
+        }
+        if (!(flags & o_NONBLOCK) && reserved->fifo_peer_generation)
+        {
+            if (deferred)
+            {
+                *deferred = {fd.take(), pending.take(), nullptr, flags, max_regular_size};
+            }
+            return Status::would_block("FIFO open awaits peer");
+        }
+    }
     if (truncating && deferred)
     {
         *deferred = {fd.take(), pending.take(), nullptr, flags, max_regular_size};
@@ -488,7 +505,7 @@ Result<std::array<Fd, 2>> PosixService::pipe(u32 flags)
     return scheduler_->create_pipe(resources(), (flags & o_CLOEXEC) != 0, flags & o_NONBLOCK, euid(), egid());
 }
 
-Result<std::array<Fd, 2>> PosixService::unix_socketpair(u32 flags)
+Result<std::array<Fd, 2>> PosixService::unix_socketpair(u32 flags, bool datagram)
 {
     if (scheduler_ == nullptr)
     {
@@ -498,11 +515,16 @@ Result<std::array<Fd, 2>> PosixService::unix_socketpair(u32 flags)
     {
         return Status::invalid_argument("unsupported AF_UNIX socket flags");
     }
-    return scheduler_
-        ->create_unix_socketpair(resources(), (flags & o_CLOEXEC) != 0, flags & o_NONBLOCK, {getpid(), euid(), egid()});
+    return scheduler_->create_unix_socketpair(
+        resources(),
+        (flags & o_CLOEXEC) != 0,
+        flags & o_NONBLOCK,
+        {getpid(), euid(), egid()},
+        datagram
+    );
 }
 
-Result<Fd> PosixService::unix_socket(u32 flags)
+Result<Fd> PosixService::unix_socket(u32 flags, bool datagram)
 {
     if (!initialized_ || !scheduler_)
     {
@@ -512,7 +534,7 @@ Result<Fd> PosixService::unix_socket(u32 flags)
     {
         return Status::invalid_argument("unsupported UNIX socket flags");
     }
-    return scheduler_->create_unix_socket(resources(), (flags & o_CLOEXEC) != 0, flags & o_NONBLOCK);
+    return scheduler_->create_unix_socket(resources(), (flags & o_CLOEXEC) != 0, flags & o_NONBLOCK, datagram);
 }
 
 Status PosixService::bind_unix_description(u16 description, std::string_view path)
@@ -626,14 +648,46 @@ Result<usize> PosixService::send_unix_rights(
     Fd fd,
     std::span<const std::byte> payload,
     std::span<const Fd> descriptors,
-    bool nonblocking
+    bool nonblocking,
+    std::string_view destination,
+    u64* wait_key,
+    const sched::OpenFileDescription* expected
 )
 {
     if (!scheduler_)
     {
         return Status::not_initialized("POSIX scheduler is unavailable");
     }
-    return scheduler_->send_unix_rights(resources(), fd, payload, descriptors, nonblocking, {getpid(), uid(), gid()});
+    const auto send = [&](const fs::SocketPathReference* node)
+    {
+        return scheduler_->send_unix_rights(
+            resources(),
+            fd,
+            payload,
+            descriptors,
+            nonblocking,
+            {getpid(), uid(), gid()},
+            node,
+            destination,
+            wait_key,
+            expected
+        );
+    };
+    if (destination.empty() || !destination.front())
+    {
+        return send(nullptr);
+    }
+    auto context = path_context(at_FDCWD, destination);
+    if (!context)
+    {
+        return context.status();
+    }
+    auto node = vfs_->resolve_socket(context.value(), destination);
+    if (!node)
+    {
+        return node.status();
+    }
+    return send(&node.value());
 }
 
 Result<sched::UnixReceive> PosixService::prepare_unix_receive(
@@ -643,7 +697,8 @@ Result<sched::UnixReceive> PosixService::prepare_unix_receive(
     bool peek,
     bool close_on_exec,
     bool nonblocking,
-    usize credential_capacity
+    usize credential_capacity,
+    const sched::OpenFileDescription* expected
 )
 {
     if (!scheduler_)
@@ -658,7 +713,8 @@ Result<sched::UnixReceive> PosixService::prepare_unix_receive(
         peek,
         close_on_exec,
         nonblocking,
-        credential_capacity
+        credential_capacity,
+        expected
     );
 }
 
@@ -962,7 +1018,7 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
             {
                 ready.events |= requested & ReadyEvents::readable;
             }
-            if (!state.writers)
+            if (!state.writers && (!entry->node || entry->fifo_peer_generation != state.writer_generation))
             {
                 ready.events |= ReadyEvents::hangup;
             }
@@ -1117,6 +1173,15 @@ Result<usize> PosixService::read(Fd fd, std::span<std::byte> out)
     {
         return scheduler_->read_pty_description(pinned.id(), out);
     }
+    if (entry->unix_datagram)
+    {
+        auto received = prepare_unix_receive(fd, out, 0, false, false, true, ~usize{0}, entry);
+        if (!received)
+        {
+            return received.status();
+        }
+        return received.value().commit();
+    }
     if (entry->pipe != sched::invalid_description)
     {
         return scheduler_->read_pipe(entry->pipe, out, (entry->flags & o_NONBLOCK) != 0);
@@ -1244,6 +1309,27 @@ Result<usize> PosixService::read_node(const FileDescriptor& entry, std::span<std
     return count;
 }
 
+Result<usize> PosixService::copy_to_stream(const sched::OpenFileDescription& target, std::span<const std::byte> data)
+{
+    if (target.native_tcp_handle)
+    {
+        const net::ServiceScope scope(net::ServiceScope::Access::update);
+        auto* service = scheduler_->native_tcp_service();
+        if (!service)
+        {
+            return Status::bad_descriptor("no TCP service");
+        }
+        return service->write(target.native_tcp_handle, data);
+    }
+    const bool socket = target.unix_write_pipe != sched::invalid_description;
+    return scheduler_->write_pipe_fragment(
+        socket ? target.unix_write_pipe : target.pipe,
+        data,
+        false,
+        socket ? sched::UnixPeerCredentials{getpid(), uid(), gid()} : sched::UnixPeerCredentials{}
+    );
+}
+
 Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
 {
     // Pinned across the provider call: a sibling's close cannot retire it (spec 3.6).
@@ -1256,6 +1342,10 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
     if (entry->pty_endpoint)
     {
         return scheduler_->write_pty_description(pinned.id(), in);
+    }
+    if (entry->unix_datagram)
+    {
+        return send_unix_rights(fd, in, {}, true, {}, nullptr, entry);
     }
     if (entry->pipe != sched::invalid_description)
     {
@@ -1318,7 +1408,7 @@ Status PosixService::fsync(Fd fd)
     {
         return Status::unsupported("volatile shared file synchronization is not admitted");
     }
-    if (!entry->node)
+    if (!entry->node || entry->pipe != sched::invalid_description)
     {
         return Status::invalid_argument("file descriptor does not support synchronization");
     }
@@ -1356,7 +1446,7 @@ Status PosixService::ftruncate(Fd fd, usize size)
         return service ? service->initialize_size(entry->native_shared_file, size)
                        : Status::not_initialized("shared file owner is unavailable");
     }
-    if (!entry->node)
+    if (!entry->node || entry->pipe != sched::invalid_description)
     {
         return Status::invalid_argument("file descriptor cannot be truncated");
     }
@@ -1679,7 +1769,8 @@ Result<usize> PosixService::readv(Fd fd, std::span<const IoVector> vectors)
     const auto pinned = pin(fd);
     const FileBinding binding(*this, fd, &pinned);
     const auto* stream = pinned.get();
-    if (stream && stream->used && stream->readable && stream->unix_write_pipe != sched::invalid_description)
+    if (stream && stream->used && stream->readable
+        && (stream->unix_datagram || stream->unix_write_pipe != sched::invalid_description))
     {
         // One stream consumption preserves the first ancillary-record boundary
         // even when it falls exactly at an iovec boundary.
@@ -2213,7 +2304,7 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
             .provider = FileStatusProvider::anonymous_socket
         };
     }
-    if (entry->pipe != sched::invalid_description)
+    if (!entry->node && entry->pipe != sched::invalid_description)
     {
         const auto info = scheduler_->pipe_readiness(entry->pipe);
         if (!info)

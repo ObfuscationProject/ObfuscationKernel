@@ -60,6 +60,16 @@ static void exercise_once(std::span<const u8> code, usize number_slot, uptr numb
         expected.fp_state[280] |= 0x10;
     }
     using O = abi::linux_user::Operation;
+    for (auto op : {O::sendfile, O::sendfile64, O::copy_file_range, O::open, O::openat, O::creat})
+    {
+        if (auto syscall = A::Codec::syscall_number(op))
+        {
+            auto call = original, restarted = expected;
+            call.registers[number_slot] = restarted.registers[number_slot] = *syscall;
+            const auto plan = A::prepare(call, trap, code, begin, end);
+            CHECK(plan && plan.value().family == A::Family::module_call && equal(plan.value().frame, restarted));
+        }
+    }
     for (auto op : {O::fork, O::vfork, O::clone})
     {
         if (auto syscall = A::Codec::syscall_number(op))

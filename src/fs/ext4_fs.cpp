@@ -52,7 +52,11 @@ constexpr usize fast_symlink_capacity = 60;
 
 u8 directory_type(NodeType type)
 {
-    return type == NodeType::directory ? 2 : type == NodeType::symlink ? 7 : type == NodeType::socket ? 6 : 1;
+    return type == NodeType::directory ? 2
+           : type == NodeType::symlink ? 7
+           : type == NodeType::socket  ? 6
+           : type == NodeType::fifo    ? 5
+                                       : 1;
 }
 
 u16 aligned_entry(usize length)
@@ -2244,10 +2248,11 @@ Result<FileBuffer> Ext4FileSystem::read_symlink(const Inode& node, usize offset,
     return result;
 }
 
-bool Ext4FileSystem::socket_inode(const Inode& node)
+bool Ext4FileSystem::blockless_inode(const Inode& node)
 {
     const auto* p = node.data();
-    if ((r16(p) & mode_type_mask) != mode_socket || r32(p + 4) || r32(p + 28) || r32(p + 32) || r32(p + 108))
+    const auto type = r16(p) & mode_type_mask;
+    if ((type != mode_socket && type != mode_fifo) || r32(p + 4) || r32(p + 28) || r32(p + 32) || r32(p + 108))
     {
         return false;
     }
@@ -2275,9 +2280,10 @@ Status Ext4FileSystem::writable(const Inode& node, bool recovering) const
     {
         return symlink_block(node).status();
     }
-    if ((r16(node.data()) & mode_type_mask) == mode_socket)
+    if (const auto type = r16(node.data()) & mode_type_mask; type == mode_socket || type == mode_fifo)
     {
-        return socket_inode(node) ? Status::success() : Status::unsupported("ext4 socket inode owns blocks or flags");
+        return blockless_inode(node) ? Status::success()
+                                     : Status::unsupported("ext4 special inode owns blocks or flags");
     }
     if (durable())
     {
@@ -3355,7 +3361,7 @@ Status Ext4FileSystem::destroy(u32 ino)
             }
         }
     }
-    else if ((r16(data.value().data()) & mode_type_mask) != mode_socket)
+    else if (const auto type = r16(data.value().data()) & mode_type_mask; type != mode_socket && type != mode_fifo)
     {
         if (auto status = resize(*victim, data.value(), 0); !status.ok())
         {
@@ -3468,6 +3474,7 @@ Metadata Ext4FileSystem::metadata(const Inode& node) const
     return Metadata{
         .type = (mode & mode_type_mask) == mode_directory ? NodeType::directory
                 : (mode & mode_type_mask) == mode_symlink ? NodeType::symlink
+                : (mode & mode_type_mask) == mode_fifo    ? NodeType::fifo
                 : (mode & mode_type_mask) == mode_socket  ? NodeType::socket
                                                           : NodeType::regular,
         .size = file_size(p),
@@ -4225,15 +4232,14 @@ Result<Node*> Ext4Node::create_active(
     {
         return status;
     }
-    // Socket inodes (AF_UNIX pathname bindings) are created by the durable
-    // writer only: a blockless special inode with no extent tree.
-    const bool socket = type == NodeType::socket;
-    if ((type != NodeType::regular && type != NodeType::directory && !socket)
+    // These inodes have no extent tree.
+    const bool special = type == NodeType::socket || type == NodeType::fifo;
+    if ((type != NodeType::regular && type != NodeType::directory && !special)
         || (attributes.mode & ~mode_permission_mask))
     {
         return Status::invalid_argument("unsupported ext4 node");
     }
-    if (socket && !fs_->durable())
+    if (type == NodeType::socket && !fs_->durable())
     {
         return Status::unsupported("ext4 socket inodes need the durable writer");
     }
@@ -4361,7 +4367,7 @@ Result<Node*> Ext4Node::create_active(
     w16(data.data() + 120, static_cast<u16>(attributes.uid >> 16));
     w16(data.data() + 122, static_cast<u16>(attributes.gid >> 16));
     w16(data.data() + 26, directory ? 2 : 1);
-    if (!socket)
+    if (!special)
     {
         w32(data.data() + 32, extents_flag);
         w16(data.data() + 40, extent_magic);
@@ -5773,7 +5779,7 @@ ModeChangeResult Ext4Node::change_mode_active(u32 mode, user::Credentials caller
                                                                : ModeChangeResult::failure(data.status());
     }
     const auto type = r16(data.value().data()) & mode_type_mask;
-    if (type != mode_regular && type != mode_directory && type != mode_socket)
+    if (type != mode_regular && type != mode_directory && type != mode_socket && type != mode_fifo)
     {
         return ModeChangeResult::unavailable();
     }

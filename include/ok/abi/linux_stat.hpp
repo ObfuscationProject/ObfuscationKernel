@@ -200,6 +200,7 @@ private:
         const bool type_matches = (status.type == fs::NodeType::regular && mode_type == 0100000u)
                                   || (status.type == fs::NodeType::directory && mode_type == 0040000u)
                                   || (status.type == fs::NodeType::symlink && mode_type == 0120000u)
+                                  || (status.type == fs::NodeType::fifo && mode_type == fs::mode_fifo)
                                   || (status.type == fs::NodeType::socket && mode_type == fs::mode_socket)
                                   || (status.type == fs::NodeType::device && mode_type == fs::mode_character_device);
         if (!type_matches)

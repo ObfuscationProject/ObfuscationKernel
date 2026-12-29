@@ -464,7 +464,11 @@
         "sendfile": 187,
         "sendfile64": 239,
         "copy_file_range": 377,
-        "prctl": 172
+        "prctl": 172,
+        "preadv": 333,
+        "pwritev": 334,
+        "preadv2": 378,
+        "pwritev2": 379
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1025,7 +1029,11 @@
         "sendfile",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1268,7 +1276,11 @@
         "sendfile": 40,
         "sendfile64": null,
         "copy_file_range": 326,
-        "prctl": 157
+        "prctl": 157,
+        "preadv": 295,
+        "pwritev": 296,
+        "preadv2": 327,
+        "pwritev2": 328
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1789,7 +1801,11 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2032,7 +2048,11 @@
         "sendfile": 71,
         "sendfile64": null,
         "copy_file_range": 285,
-        "prctl": 167
+        "prctl": 167,
+        "preadv": 69,
+        "pwritev": 70,
+        "preadv2": 286,
+        "pwritev2": 287
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2526,7 +2546,11 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2769,7 +2793,11 @@
         "sendfile": 187,
         "sendfile64": 239,
         "copy_file_range": 391,
-        "prctl": 172
+        "prctl": 172,
+        "preadv": 361,
+        "pwritev": 362,
+        "preadv2": 392,
+        "pwritev2": 393
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3325,7 +3353,11 @@
         "sendfile",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3568,7 +3600,11 @@
         "sendfile": 71,
         "sendfile64": null,
         "copy_file_range": 285,
-        "prctl": 167
+        "prctl": 167,
+        "preadv": 69,
+        "pwritev": 70,
+        "preadv2": 286,
+        "pwritev2": 287
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4061,7 +4097,11 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4304,7 +4344,11 @@
         "sendfile": null,
         "sendfile64": 71,
         "copy_file_range": 285,
-        "prctl": 167
+        "prctl": 167,
+        "preadv": 69,
+        "pwritev": 70,
+        "preadv2": 286,
+        "pwritev2": 287
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4793,7 +4837,11 @@
         "setgroups",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5036,7 +5084,11 @@
         "sendfile": 71,
         "sendfile64": null,
         "copy_file_range": 285,
-        "prctl": 167
+        "prctl": 167,
+        "preadv": 69,
+        "pwritev": 70,
+        "preadv2": 286,
+        "pwritev2": 287
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5525,7 +5577,11 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5768,7 +5824,11 @@
         "sendfile": 4207,
         "sendfile64": 4237,
         "copy_file_range": 4360,
-        "prctl": 4192
+        "prctl": 4192,
+        "preadv": 4330,
+        "pwritev": 4331,
+        "preadv2": 4361,
+        "pwritev2": 4362
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6312,7 +6372,11 @@
         "sendfile",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6555,7 +6619,11 @@
         "sendfile": 5039,
         "sendfile64": null,
         "copy_file_range": 5320,
-        "prctl": 5153
+        "prctl": 5153,
+        "preadv": 5289,
+        "pwritev": 5290,
+        "preadv2": 5321,
+        "pwritev2": 5322
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7078,7 +7146,11 @@
         "setgroups",
         "sendfile",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7321,7 +7393,11 @@
         "sendfile": 186,
         "sendfile64": 226,
         "copy_file_range": 379,
-        "prctl": 171
+        "prctl": 171,
+        "preadv": 320,
+        "pwritev": 321,
+        "preadv2": 380,
+        "pwritev2": 381
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7863,7 +7939,11 @@
         "sendfile",
         "sendfile64",
         "copy_file_range",
-        "prctl"
+        "prctl",
+        "preadv",
+        "pwritev",
+        "preadv2",
+        "pwritev2"
       ],
       "linux_errno_crosschecks": [
         "EPERM",

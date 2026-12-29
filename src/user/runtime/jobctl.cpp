@@ -1756,6 +1756,7 @@ struct ModuleCallAccess
     static void retire(Kernel& kernel, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
         syscall_origins.retire_binding(&thread, selection.binding);
+        interrupt_file_wait(kernel, thread, selection.binding.ticket);
         cancel_lock_waits(kernel, thread.owner, thread.tid);
     }
 };
