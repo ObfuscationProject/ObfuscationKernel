@@ -17,14 +17,14 @@ class MountInfoExportTests(unittest.TestCase):
             marker = profile.read_text()
             validate = fixtures.export_sdk.validate_native_mount_info_profile
             validate(headers)
-            cases = [(uapi, good.replace('MINOR 23', 'MINOR 10')),
-                     (uapi, good.replace('#define OK_UAPI_VERSION_MINOR 23',
+            cases = [(uapi, good.replace('MINOR 24', 'MINOR 10')),
+                     (uapi, good.replace('#define OK_UAPI_VERSION_MINOR 24',
                          '#define OK_UAPI_VERSION_MINOR 10 /* wrong compiled version */\n'
-                         '/*\n#define OK_UAPI_VERSION_MINOR 23\n*/')),
-                     (uapi, good.replace('MINOR 23', 'MINOR 16')),
-                     (uapi, good.replace('MINOR 23', 'MINOR 21')),
-                     (uapi, good.replace('MINOR 23', 'MINOR 22')),
-                     (uapi, good.replace('MINOR 23', 'MINOR 24')),
+                         '/*\n#define OK_UAPI_VERSION_MINOR 24\n*/')),
+                     (uapi, good.replace('MINOR 24', 'MINOR 16')),
+                     (uapi, good.replace('MINOR 24', 'MINOR 21')),
+                     (uapi, good.replace('MINOR 24', 'MINOR 22')),
+                     (uapi, good.replace('MINOR 24', 'MINOR 25')),
                      (uapi, good.replace('uint32_t generation;', 'uintptr_t generation;')),
                      (uapi, good.replace('char path[OK_MOUNT_INFO_PATH_CAPACITY];', 'char *path;')),
                      (uapi, good.replace('uint32_t state;', 'uint32_t state; uint32_t extra;')),

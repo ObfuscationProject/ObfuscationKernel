@@ -1,6 +1,6 @@
 # Userland Development
 
-This document describes the native C UAPI 0.23.0 for freestanding programs
+This document describes the native C UAPI 0.24.0 for freestanding programs
 and ABI tests. Linux personalities have separate syscall tables.
 
 ## Public UAPI

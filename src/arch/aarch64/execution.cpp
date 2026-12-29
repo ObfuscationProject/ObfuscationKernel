@@ -1062,6 +1062,8 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     cpu.resume_sp = 0;
     cpu.stack_top = old_stack_top;
     asm volatile("msr daif, %0" : : "r"(saved_mask) : "memory");
+    // BTYPE, SSBS or DIT of newer processors are not kept, nor shown in a signal frame.
+    frame.flags &= 0xf0000000;
     return cpu.last_trap;
 }
 

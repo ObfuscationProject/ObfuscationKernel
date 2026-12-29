@@ -20,8 +20,8 @@ inline constexpr usize max_module_relocations = 64;
 inline constexpr usize max_module_parameters = 16;
 inline constexpr usize max_module_text = 128;
 inline constexpr std::string_view kernel_module_process_prefix{"mod:"};
-// Alpha 2 window, storage, SMP and playback interfaces; native userland uses UAPI 0.23.0.
-inline constexpr u32 kernel_module_abi_version = 106;
+// Alpha 2 window, storage, SMP and playback interfaces; native userland uses UAPI 0.24.0.
+inline constexpr u32 kernel_module_abi_version = 107;
 
 struct ModuleId
 {
