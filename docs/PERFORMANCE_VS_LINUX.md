@@ -2,7 +2,7 @@
 
 ## Summary and order of work
 
-**Estimated.** Start with the cost paid even by an empty system call. On this branch, one successful trip through user mode reads **16 KiB of stack canaries under a shared lock**, even if the same thread runs again. Next investigate work that grows with the size of a process or holds up unrelated CPUs. For a large build, synchronous storage could move to first place. For a saturated server, socket serialization could do the same. These are hypotheses for the release build, with no guest ratios yet.
+**Estimated.** Start with the cost paid even by an empty system call. On this branch, one successful trip through user mode reads **16 KiB of stack canaries under a shared lock**, even if the same thread runs again. Next investigate work that grows with the size of a process or holds up unrelated CPUs. For a large build, synchronous storage could move to first place. For a saturated server, socket serialization could do the same. These were hypotheses for the release build; the measurements below support the first.
 
 **Estimated.** Each row ranks likely effect across the four workloads. Size means engineering scope. The plan references indicate where the work fits, including successors to completed slices in [PLAN](PLAN.md), without implying the fixes are scheduled. The numbered sections below give the code evidence.
 
@@ -18,6 +18,67 @@
 | 8 | Cold boot and low-memory parallel work. Firmware/loader and clock waits, per-frame metadata, per-owner backing and allocator serialization (§11). | **Small, low** to time boot stages and record high-water marks. **Large, high** to add per-CPU reserves and reclaim while keeping charges exact. | WT1.1, WT1.2, WT2.1 |
 
 **Read convention.** **R** means read in this checkout or the specified OS checkout, including direct arithmetic on layout and loop bounds. **M** means measured, with the environment stated. **E** means estimated, inferred, proposed or unknown. **E Linux** is the documented Linux 6.12 design plus general knowledge, without a Linux source audit. Links identify the public references. Man pages describe interfaces across versions. No Linux code was imported. A label applies to the paragraph, list or table it introduces unless a cell supplies another. Source locations refer to this integration snapshot. Paths start at the repository root, `U/` expands to `src/user/runtime/`, `A/` to `src/arch/`, `I/` to `include/ok/` and `OS/` to the read-only sibling `../os-batch/`. Costs count logical bytes or visits, not cache misses or cycles. P is mapped pages, K changed pages, V areas, T threads in one process, Rq runnable threads on one CPU, C online CPUs, F open files, N registered interests or sockets as specified.
+
+## Measured on 2026-12-29
+
+Release x86_64 kernel of commit 968292c4 against Debian's 6.12.117, one CPU, QEMU
+with `-icount`, medians in virtual nanoseconds per operation. While the CPU is busy
+these are about the guest instructions, not the time a real machine needs. The Linux
+`yield` median came from an unsteady run and `sleep_100us` includes the sleep itself.
+
+| Case | ObfuscationKernel | Linux 6.12 | Ratio |
+| --- | ---: | ---: | ---: |
+| `getpid` | 30,924 | 342 | 90.5 |
+| `getpid_pair` | 39,502 | 430 | 91.8 |
+| `gettid` | 31,179 | 347 | 89.9 |
+| `clock` | 33,903 | 92 | 369.8 |
+| `clock_sys` | 33,907 | 466 | 72.8 |
+| `yield` | 40,377 | 1,376,017 | 0.03 |
+| `sleep_100us` | 9,989,581 | 173,974 | 57.4 |
+| `futex_mismatch` | 35,438 | 1,065 | 33.3 |
+| `futex_wake_empty` | 30,795 | 546 | 56.4 |
+| `futex_roundtrip` | 82,234 | 9,450 | 8.7 |
+| `thread_join` | 1,073,574 | 93,701 | 11.5 |
+| `fork_wait` | 1,165,670 | 217,078 | 5.4 |
+| `fork_dirty16` | 1,830,731 | 434,013 | 4.2 |
+| `fork_exec_wait` | 2,114,371 | 449,743 | 4.7 |
+| `signal_self` | 105,733 | 4,395 | 24.1 |
+| `sigmask` | 80,202 | 832 | 96.3 |
+| `map_unmap1` | 96,730 | 9,955 | 9.7 |
+| `map_unmap16` | 154,511 | 11,046 | 14.0 |
+| `map_touch16` | 154,627 | 183,466 | 0.8 |
+| `protect16` | 154,310 | 13,446 | 11.5 |
+| `malloc64` | 2,769 | 1,946 | 1.4 |
+| `copy64k` | 10,308 | 8,228 | 1.2 |
+| `open_close` | 78,767 | 9,302 | 8.5 |
+| `stat` | 38,442 | 7,326 | 5.2 |
+| `stat_missing` | 35,217 | 8,108 | 4.3 |
+| `create_unlink` | 134,215 | 25,954 | 5.2 |
+| `pread4k` | 102,214 | 5,379 | 19.0 |
+| `pwrite4k` | 78,064 | 5,743 | 13.6 |
+| `pwrite_fsync` | 113,556 | 6,116 | 18.6 |
+| `file_map_touch` | 105,495 | 13,236 | 8.0 |
+| `pipe1` | 75,343 | 2,283 | 33.0 |
+| `pipe4k` | 239,203 | 10,423 | 22.9 |
+| `unix1` | 75,380 | 4,901 | 15.4 |
+| `unix4k` | 230,978 | 18,084 | 12.8 |
+| `poll1` | 38,800 | 797 | 48.7 |
+| `poll16` | 70,375 | 2,329 | 30.2 |
+| `epoll1` | 51,855 | 865 | 60.0 |
+| `epoll16` | 73,924 | 867 | 85.2 |
+| `udp64` | 472,975 | 10,641 | 44.5 |
+| `tcp64` | 396,728 | 19,182 | 20.7 |
+
+A trace of two empty calls (`getpid`) gives about 31,000 instructions for each:
+
+| Part of one call | Instructions |
+| --- | ---: |
+| Both full checks of the entry stack's canaries | 14,800 |
+| A complete scheduler step: capture, slot, pick, service polls, dispatch | 13,000 |
+| Comparing register images in `BackendCapture::claim` | 3,100 |
+
+This confirms rank 1 below and puts the timer (rank 6) higher: a sleep of
+100 microseconds waits for the 10 ms tick on the PC profiles.
 
 ## 1. Entry and exit on all ten profiles
 
