@@ -3,6 +3,7 @@
 #include "ok/core/fixed.hpp"
 #include "ok/driver/driver.hpp"
 #include "ok/driver/font.hpp"
+#include "ok/memory/diagnostic_buffers.hpp"
 
 #include <array>
 #include <string_view>
@@ -131,9 +132,12 @@ struct WindowEvent
     Rect bounds{};
 };
 
-class GuiCompositor final
+class GuiCompositor final : private memory::DiagnosticBuffers<max_gui_surface_pixels * sizeof(u32), max_gui_surfaces>
 {
 public:
+    using DiagnosticBuffers::bind_storage;
+    ~GuiCompositor();
+
     [[nodiscard]] std::string_view service_id() const
     {
         return gui_service_id;
@@ -249,7 +253,7 @@ private:
         WindowState window_state{WindowState::normal};
         SurfaceChrome chrome{SurfaceChrome::decorated};
         TaskbarApp app{TaskbarApp::none};
-        std::array<u32, max_gui_surface_pixels> pixels{};
+        std::span<u32> pixels{};
     };
 
     [[nodiscard]] Status ensure_running() const;
@@ -264,7 +268,7 @@ private:
     [[nodiscard]] TaskbarApp active_app() const;
     void focus_top_surface();
     void record_window_event(WindowEventKind kind, SurfaceId id);
-    void reset_surfaces();
+    Status reset_surfaces();
 
     driver::FramebufferDisplayDriver* display_{nullptr};
     StaticVector<Surface, max_gui_surfaces> surfaces_{};

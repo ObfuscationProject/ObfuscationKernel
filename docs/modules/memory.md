@@ -178,6 +178,11 @@ the linked image, the boot stack and page tables, page zero and the platform
 device windows are reserved explicitly; RAM outside the profile's managed window
 is recorded as excluded. See [discovered boot memory map](../qualification/BOOT_MEMORY_MAP.md).
 
+The discovery workspaces and the first decoded firmware copy live on
+the boot CPU's 1 MiB stack until discovery returns. Only the qualified
+copy, normalized map and report state persist. The [footprint tables](../qualification/MEMORY_FOOTPRINT.md)
+separate fixed image storage from later page charges.
+
 A freestanding `Kernel::boot` without a product-grade map fails with
 `not_found`. The synthetic 64 MiB map starting at 1 MiB exists only in hosted
 model builds, whose frame addresses are never dereferenced.

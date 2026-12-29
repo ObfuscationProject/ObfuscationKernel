@@ -1,6 +1,8 @@
 #include "ok/gui/module.hpp"
 #include "ok/gui/paint.hpp"
 
+#include <new>
+
 namespace ok::gui
 {
 namespace
@@ -285,16 +287,24 @@ enum class WindowControl : u8
 }
 } // namespace
 
+GuiCompositor::~GuiCompositor()
+{
+    static_cast<void>(reset_surfaces());
+}
+
 Status GuiCompositor::start(driver::FramebufferDisplayDriver& display)
 {
     if (state_ == GuiState::running)
     {
         return Status::busy("GUI compositor is already running");
     }
+    if (auto status = reset_surfaces(); !status)
+    {
+        return status;
+    }
     display_ = &display;
     state_ = GuiState::running;
     crash_reason_.clear();
-    reset_surfaces();
     pointer_x_ = static_cast<i32>(display.mode().width / 2);
     pointer_y_ = static_cast<i32>(display.mode().height / 2);
     left_button_down_ = false;
@@ -305,7 +315,10 @@ Status GuiCompositor::start(driver::FramebufferDisplayDriver& display)
 
 Status GuiCompositor::stop()
 {
-    reset_surfaces();
+    if (auto status = reset_surfaces(); !status)
+    {
+        return status;
+    }
     state_ = GuiState::stopped;
     last_present_checksum_ = 0;
     return Status::success();
@@ -349,9 +362,16 @@ Status GuiCompositor::validate_bounds(Rect bounds) const
     return Status::success();
 }
 
-void GuiCompositor::reset_surfaces()
+Status GuiCompositor::reset_surfaces()
 {
-    surfaces_.clear();
+    while (!surfaces_.empty())
+    {
+        if (auto status = release_buffer(surfaces_[surfaces_.size() - 1].pixels.data()); !status)
+        {
+            return status;
+        }
+        static_cast<void>(surfaces_.pop_back());
+    }
     shell_mode_ = GuiShellMode::kernel_shell;
     next_surface_id_ = 1;
     active_surface_id_ = 0;
@@ -359,6 +379,7 @@ void GuiCompositor::reset_surfaces()
     dragging_surface_id_ = 0;
     resizing_surface_id_ = 0;
     pending_window_event_ = {};
+    return {};
 }
 
 Rect GuiCompositor::work_area_bounds() const
@@ -495,29 +516,29 @@ Result<SurfaceId> GuiCompositor::create_surface(Rect bounds, std::string_view ti
         return Status::overflow("GUI surface table is full");
     }
 
-    auto surface = surfaces_.push_back_slot();
-    if (!surface)
-    {
-        return surface.status();
-    }
-
-    auto& slot = *surface.value();
+    Surface slot{};
     slot.id = next_surface_id_;
     slot.bounds = bounds;
     slot.restore_bounds = bounds;
     slot.z_index = next_z_index_;
-    slot.visible = true;
-    slot.window_state = WindowState::normal;
-    slot.chrome = SurfaceChrome::decorated;
-    slot.app = TaskbarApp::none;
-    if (auto status = slot.title.assign(title); !status.ok())
+    if (auto status = slot.title.assign(title); !status)
     {
-        static_cast<void>(surfaces_.erase_at(surfaces_.size() - 1));
         return status;
     }
+    auto storage = allocate_buffer();
+    if (!storage)
+    {
+        return storage.status();
+    }
+    slot.pixels = {::new (storage.value()) u32[max_gui_surface_pixels], max_gui_surface_pixels};
     for (auto& pixel : slot.pixels)
     {
         pixel = default_surface_color;
+    }
+    if (auto status = surfaces_.push_back(slot); !status)
+    {
+        static_cast<void>(release_buffer(slot.pixels.data()));
+        return status;
     }
 
     const auto id = slot.id;
@@ -537,6 +558,10 @@ Status GuiCompositor::destroy_surface(SurfaceId id)
     if (!index)
     {
         return index.status();
+    }
+    if (auto status = release_buffer(surfaces_[index.value()].pixels.data()); !status)
+    {
+        return status;
     }
     if (dragging_surface_id_ == id)
     {
@@ -1605,7 +1630,7 @@ ModuleManifest GuiModule::manifest() const
         .resources = ModuleResourceBudget{
             .max_threads = sched::max_threads_per_process,
             .max_services = exports.size(),
-            .max_memory_pages = max_gui_surfaces,
+            .max_memory_pages = max_gui_surfaces * ((max_gui_surface_pixels * sizeof(u32) + 4095) / 4096),
             .max_handles = max_gui_surfaces
         },
     };

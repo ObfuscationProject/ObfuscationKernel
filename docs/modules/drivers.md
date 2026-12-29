@@ -10,9 +10,9 @@ Built-in drivers:
 - `NullBlockDriver`: accepts writes and returns zero-filled reads.
 - `RamBlockDriver`: exposes a writable fixed-size RAM disk through the generic
   `BlockDevice` sector API for SimpleFS and future block-stack tests.
-- `VirtioBlockDriver`: binds an emulated virtio block PCI device and exposes it
-  through the same `BlockDevice` sector API. QEMU tests attach a temporary
-  virtio-blk disk image so filesystem tests run against the virtual-disk path.
+- `VirtioBlockDriver` binds a diagnostic PCI identity and exposes an
+  in-memory disk through the same sector API. The distribution supplies
+  the actual VirtIO transport.
 - `FramebufferDisplayDriver`: exposes a simple 32-bit RGBA framebuffer with
   clear, pixel, rectangle, GUI-frame present, GUI-pixel fallback, text-line, and
   checksum operations. Kernel boot writes
@@ -44,6 +44,22 @@ Driver I/O mode is represented by `IoMode` with polling, interrupt, and DMA
 variants. The current x86 boot image uses polling for the early keyboard path;
 the mode field is already part of `KernelConfig` so interrupt-backed drivers can
 be enabled without changing the generic kernel entry.
+
+## Diagnostic disk storage
+
+The RAM and VirtIO models keep 512 and 8,192 sectors of 512 bytes. Each
+has an inline 4 KiB page for the SimpleFS header and directory. Other
+pages read as zero until written. The driver owns up to 63 or 1,023
+additional pages, respectively, from the boot memory manager's slab.
+Stop and restart preserve contents. Clear and destruction return the pages.
+
+The caller serializes transfers, as it does for the device counters.
+A write reserves all missing pages first. Failure returns the new pages,
+leaves existing data and successful transfer counters intact and reports
+the error. Under its provider gate, SimpleFS also calls
+`BlockDevice::prepare_write(first_block, bytes)` before overwriting any
+sector of a replacement extent. The default implementation needs no
+reservation. This does not make device I/O failures transactional.
 
 ## Native PCI attachment
 

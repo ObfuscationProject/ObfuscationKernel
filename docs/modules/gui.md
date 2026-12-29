@@ -1,8 +1,13 @@
 # GUI
 
 The GUI layer lives above the framebuffer driver and below user-facing shells or
-future window managers. It is intentionally small and fixed-capacity so it can
-run in the freestanding kernel profile without heap allocation.
+future window managers. The compositor keeps its output frame and twelve metadata slots inline.
+Each live diagnostic surface owns one contiguous 480 × 270 pixel buffer.
+The kernel binds the slab allocator before starting the module. Each buffer
+costs 127 pages including rounding, up to 1,524 pages for the compositor.
+Creation funds and initializes the buffer before publishing the surface.
+Destruction, stop and crash restart return storage. Resizing needs no
+allocation. The caller serializes these operations under the kernel lock.
 
 ## Module
 
@@ -53,6 +58,8 @@ before the success marker; standalone kernel tests contain no desktop policy.
 
 During boot, `GuiCompositor::play_startup_animation()` presents a short
 multi-frame startup animation before the shell claims the desktop.
+It returns the temporary surface at the end. If the buffer cannot be
+funded, the caller skips the animation and continues boot.
 
 `GuiDesktopService` is the service boundary intended for future user-facing
 desktop components. It binds to the compositor, exposes the active scanout and
@@ -67,7 +74,9 @@ The compositor API is intentionally small and synchronous. The base compositor
 types live in `include/ok/gui/compositor.hpp`; `include/ok/gui/gui.hpp` remains
 as a compatibility aggregate for callers that still want all GUI declarations.
 
-- `create_surface(bounds, title)` allocates one of the fixed backing stores.
+- `create_surface(bounds, title)` returns `no_memory` on storage failure
+  without consuming an ID or changing focus. The thirteenth surface still
+  returns `overflow`.
 - `set_title`, `move_surface`, `resize_surface`, `set_visible`, and
   `raise_surface` update surface metadata.
 - `minimize_surface`, `maximize_surface`, `restore_surface`, and
