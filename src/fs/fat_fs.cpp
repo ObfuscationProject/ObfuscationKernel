@@ -494,7 +494,7 @@ Status FatFileSystem::set_label(std::string_view label)
             {
                 label_slot_ = 0xffffffff;
             }
-            for (u32 s : {u32{0}, static_cast<u32>(backup_boot_)})
+            for (const u32 s : {u32{0}, static_cast<u32>(backup_boot_)})
             {
                 if (s == 0xffff)
                 {
