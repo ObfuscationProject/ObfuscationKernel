@@ -468,10 +468,18 @@ Result<Fd> PosixService::openat_limited(
     if (path.front() != '/')
     {
         const auto start = context.value().start;
-        if (start.node)
+        if (start.node && dirfd != at_FDCWD)
         {
-            const auto base = vfs_->directory_path(*start.node, start.mount_id);
-            known = base && entry.path.assign(base.value().view());
+            const auto directory = pin(dirfd);
+            known = directory && directory->node == start.node && !directory->path.empty();
+            if (known)
+            {
+                entry.path = directory->path;
+            }
+        }
+        else if (start.node)
+        {
+            known = working_path(start, entry.path);
         }
         if (known && (entry.path.empty() || entry.path.view().back() != '/'))
         {
