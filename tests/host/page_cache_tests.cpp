@@ -133,7 +133,9 @@ void pressure()
     CHECK(pool.activate(frames, NativePagePool::Source::qualified_firmware, 0, frames.total_frames(), true));
     const auto free = frames.free_frames();
     CHECK(!pool.reserve_user(free + 1) && !pool.charged());
+    CHECK(cache.lookup(2) && pages.used() == 3);
     frames.set_cache_busy(busy, false);
+    CHECK(!cache.lookup(2) && pages.used() == 2 && frames.free_frames() == free + 1);
     CHECK(pool.reserve_user(free + 1));
     CHECK(!cache.lookup(2) && cache.lookup(0) && cache.lookup(1) && pages.used() == 2);
     CHECK(!cache.obtain(3, AllocationContext::atomic) && !frames.allocate());

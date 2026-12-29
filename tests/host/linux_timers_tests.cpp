@@ -285,11 +285,33 @@ void idle_timers(Kernel& kernel)
             scheduler.account_user_mode(sched::SchedulerState::UserEntry::begin);
             expect(native::private_timer_review_pending());
             expect(native::private_timer_cpu_deadline(kernel) == 1005 * ms);
-            mock::now = 1005 * ms;
+            // ITIMER_PROF crosses its threshold in the syscall, after the trap.
+            mock::now = (which == 2 ? 1001 : 1005) * ms;
             scheduler.account_user_mode(sched::SchedulerState::UserEntry::trapped);
+            mock::now = 1005 * ms;
+            CHECK(scheduler
+                      .register_current_wait(sched::ThreadWaitReason::device_read, 1, sched::WaitClass::interruptible));
             scheduler.put_prev(0);
-            native::private_timer_accounted(slot, g.pid);
-            native::private_timer_service_due(kernel, mock::now, {});
+            CHECK(scheduler.block_process(g.pid));
+            static_cast<void>(scheduler.enter_idle(0));
+            smp::return_work[0].begin();
+            expect(native::idle());
+            sched::idle_window.begin();
+            {
+                const smp::ScopedHostedCpu remote{1};
+                native::private_timer_accounted(slot, g.pid);
+            }
+            expect(!sched::idle_window.valid());
+            sched::idle_window.end();
+            smp::return_work[0].begin();
+            expect(!native::idle());
+            // Stop before a pick can deliver the queued signal.
+            {
+                native::StepLock lock;
+                expect(native::housekeeping(kernel, lock, 0, mock::now));
+            }
+            scheduler.leave_idle(0);
+            CHECK(scheduler.set_runnable(g.pid));
             expect(!native::private_timer_review_pending());
         }
         expect(pending(kernel, g, signal) && take(kernel, g).signal == signal);

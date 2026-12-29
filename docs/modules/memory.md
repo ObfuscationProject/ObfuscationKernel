@@ -64,7 +64,11 @@ free count includes promised frames until commit.
 
 On physical pressure the allocator drops the frame lock, reclaims clean
 unpinned pages from idle file caches and retries once if it freed pages.
-This path never enters the filesystem or starts write-back. It covers
+For a busy cache it records a request. The provider returns eligible
+pages at its next handoff, including a checkpoint suspension. A generation
+counter lets the VM detect this pressure even if the handoff completes
+during rollback. Neither allocation nor eviction enters the filesystem or
+starts write-back. This covers
 slab and large objects, file data and metadata caches, process and thread
 storage, entry stacks and registries, retirement storage, secondary CPU
 stacks, module images, staging and module pages. Through the native pool
@@ -215,9 +219,13 @@ anonymous reservation is backed once before sharing. Resident private
 pages shared by copy-on-write need no second charge at fork. Reserving a
 full duplicate would reject large processes that exec without writing
 most of their address space. A write reuses an exclusive anonymous frame
-or charges a new copy then. If a copy cannot be funded, the old mapping
-and the other process's data remain intact. A user fault follows the
-faulting process's SIGSEGV path. A kernel copy reports a fault or the
+or charges a new copy then. If an mmap or user fault runs out of memory
+while reclaim is deferred, it drops its VM locks and staged ownership,
+allows up to 10 ms for a handoff and tries once more against the current
+mappings. The wait also has an iteration bound. Nested heap edits that
+already hold mm cannot wait here. If a copy still cannot be funded, the
+old mapping and the other process's data remain intact. A user fault
+follows the faulting process's SIGSEGV path. A kernel copy reports a fault or the
 prefix transferred. The [hosted pressure checks](../qualification/astra-memfix.md)
 describe the limits of the 64 MiB model.
 

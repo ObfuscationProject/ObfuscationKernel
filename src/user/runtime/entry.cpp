@@ -2474,8 +2474,7 @@ void service_job_signals(Kernel& kernel)
 // Housekeeping (spec 4.10): pending process work and the global
 // wait tables, run by one CPU at a time (the try-only housekeeping token)
 // under the kernel lock, which their tables still need. CPU 0 runs them on
-// every pass and waits for the lock (serving its lines); another CPU only
-// for a due deadline or timer review when the lock and token are free.
+// every pass. A secondary waits only for timer work with no wake deadline.
 bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
 {
     auto& scheduler = kernel.scheduler();
@@ -2485,15 +2484,15 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         const SignalHold signals;
         scheduler.expire_wait_deadlines(now);
     }
-    bool due = cpu == 0 || scheduler.earliest_deadline() <= now || scheduler.job_work_pending();
+    bool wait = cpu == 0;
 #if defined(OK_STEP_SIGNALS)
-    due = due || private_timer_review_pending();
+    wait = wait || private_timer_review_pending();
 #endif
-    if (!due)
+    if (!wait && scheduler.earliest_deadline() > now && !scheduler.job_work_pending())
     {
         return true;
     }
-    const HousekeepingTurn turn{lock, cpu == 0};
+    const HousekeepingTurn turn{lock, wait};
     if (!turn)
     {
         return true;
@@ -4488,6 +4487,12 @@ bool runtime_detail::repeat_immediate(
 bool idle()
 {
     const auto cpu = smp::current_cpu();
+#if defined(OK_STEP_SIGNALS)
+    if (private_timer_review_pending())
+    {
+        return false;
+    }
+#endif
     // A held display lease does not count: the halt limit paces its service.
     if (!runtime_kernel || smp::return_work[cpu].pending() || runtime_kernel->scheduler().job_work_pending())
     {

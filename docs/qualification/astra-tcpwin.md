@@ -9,7 +9,9 @@ below describe those models only.
 ### Throughput
 
 `delayed_path` in `tests/host/tcp_window_tests.cpp` connects two native
-stream endpoints through independent FIFO queues. Each direction serializes
+stream endpoints through independent FIFO queues. The model assigns
+distinct UIDs to the two hosts so each can grow a full window.
+Each direction serializes
 one IP byte every 80 ns and adds 25 ms propagation. The sender keeps filling
 the available ring and the receiver drains and checks each byte. The
 sequence crosses zero. The transport clock advances in milliseconds.
@@ -46,13 +48,13 @@ or other kernel users.
 
 Default rings use 1,280 pages with 54 more for control blocks. The previous
 single allocation took nine pages per connection, or 1,440 pages for a
-full table. The native service object on hosted x86-64 occupies 85,464
+full table. The native service object on hosted x86-64 occupies 99,032
 bytes including the owner accounts and slot records.
 
 The 4 MiB UID and 6 MiB table base accounts cover default pairs and
-pinned sizes. Automatic excess shares a 2 MiB allowance. The model
-fills all 160 slots with two receive rings already at 1 MiB, including
-128 connections for their UID. See [TCP buffer accounting](../modules/network.md#tcp-buffers-and-wire-options)
+pinned sizes. Automatic excess shares a 2 MiB allowance with a 1 MiB
+cap per UID. The model fills all 160 slots with two receive rings at
+1 MiB for distinct UIDs, including 128 connections for the first UID. See [TCP buffer accounting](../modules/network.md#tcp-buffers-and-wire-options)
 for the commitment and replacement limits. The slab may refuse a
 contiguous request much earlier.
 
@@ -61,7 +63,9 @@ data, then check the bytes, remaining capacity and release. Under memory
 pressure an empty grown ring yields first. A UID at its limit then gives
 up its oldest eligible FIN-WAIT-2 orphan. The model checks that a failed
 restore leaves the far edge of the previous offer unacknowledged and a
-retransmission completes the original stream. TIME-WAIT still answers
+retransmission completes the original stream. Additional cases cover
+allocation-free data and FIN, partial restoration with a retained hole,
+reuse of idle growth charges and competition between UIDs. TIME-WAIT still answers
 duplicate FINs after returning the rings. An open reader can drain the
 bytes preceding FIN.
 

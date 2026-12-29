@@ -131,6 +131,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
         {
             bind_checkpoint(*ticket);
             ticket->retry = true;
+            set_cache_busy(false);
             gate_.leave();
             return Status::would_block("ext4 checkpoint owns the batch");
         }
@@ -305,8 +306,8 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool
         published_report_.write_back = cache_memory_ != nullptr;
         published_report_.staged_blocks = static_cast<u32>(transaction_count_);
         published_report_.cached_pages = static_cast<u32>(cache_account_.used());
-        // A suspended checkpoint still owns the batch between gate holds.
-        set_cache_busy(checkpoint_.phase != Phase::idle);
+        // Suspended writes borrow the batch or checkpoint scratch, never a clean page.
+        set_cache_busy(false);
         gate_.leave();
     };
     if (checkpoint_.phase != Phase::idle)

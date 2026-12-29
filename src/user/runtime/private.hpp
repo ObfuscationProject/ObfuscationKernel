@@ -616,6 +616,14 @@ sched::QuiesceResult quiesce_group(
     sched::ExitRequest request = {},
     std::optional<sched::ExitRequest>* owed = nullptr
 );
+// A memory-constrained spawn can give up and thaw a slow sibling.
+sched::SchedulerState::ClaimOutcome freeze_vfork(
+    sched::SchedulerState& scheduler,
+    sched::ProcessId pid,
+    sched::ThreadId caller,
+    bool wait
+);
+void wait_cache_reclaim();
 // A kill or fatal decision that never waits: pending_exit, probes, queue
 // entries for parked threads and kicks for running ones (spec 4.8).
 void request_group_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest request);

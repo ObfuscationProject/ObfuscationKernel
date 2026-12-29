@@ -106,8 +106,11 @@ periodic `commit_due` also release the entire cache when free frames fall
 to the atomic reserve plus 1/32 of managed frames. These paths run under
 the provider gate. Between operations the frame allocator can also evict
 clean, unpinned data and metadata under the reclaim lock. An operation
-excludes that eviction until its checkpoint finishes, including time
-between gate holds. The next operation publishes the updated cache count.
+excludes eviction while it borrows cache pages. Pressure during this
+interval requests eviction at handoff. A suspended checkpoint retains
+its batch and scratch buffers, so clean pages are reclaimable between
+gate holds. Submitted pages stay dirty until write-back completes.
+The next operation publishes the updated cache count.
 
 Recovery treats a torn trailing descriptor as the end of the log. A device
 read error in any pass, including payload verification or the final read of

@@ -679,6 +679,17 @@ public:
         return frames_ ? frames_->total_frames() : 0;
     }
 
+    // Do not miss a provider that finishes while an unsuccessful edit rolls back.
+    [[nodiscard]] u32 cache_pressure() const
+    {
+        return frames_ ? frames_->pressure_.load(std::memory_order_acquire) : 0;
+    }
+
+    [[nodiscard]] bool reclaim_pending() const
+    {
+        return frames_ && frames_->deferred_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] usize free_count() const
     {
         return frames_ ? frames_->free_frames() : 0;

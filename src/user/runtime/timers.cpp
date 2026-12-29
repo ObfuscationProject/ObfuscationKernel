@@ -3,6 +3,7 @@
 // the consuming CPU rearms an interval timer at dequeue.
 #include "ok/abi/linux_timer.hpp"
 #include "ok/sched/idle_window.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/time/interval_timer.hpp"
 #include "private.hpp"
 
@@ -387,7 +388,18 @@ void request_timer_review(usize index, bool requested)
 {
     timer_reviews.set(index, requested);
     const auto reviews = timer_reviews.indices();
-    review_pending.store(reviews != reviews.end(), std::memory_order_release);
+    const bool pending = reviews != reviews.end();
+    const bool wake = pending && !review_pending.load(std::memory_order_relaxed);
+    review_pending.store(pending, std::memory_order_release);
+    if (wake && smp::current_cpu() != 0)
+    {
+        // CPU timers have no wall deadline to interrupt CPU 0's wait.
+        smp::return_work[0].post_before_wake();
+        if (sched::idle_window.interrupt())
+        {
+            smp::send_ipi(0, smp::ipi_kick);
+        }
+    }
 }
 
 u64 timers_next(ProcessTimers& timers, usize index, std::optional<u64> serviced)

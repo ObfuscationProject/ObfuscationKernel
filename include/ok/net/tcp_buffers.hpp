@@ -68,7 +68,7 @@ struct BufferOwner
 {
     u32 uid{};
     memory::ChargeAccount bytes{4 * buffer_limit};
-    memory::ChargeAccount growth{2 * buffer_limit};
+    memory::ChargeAccount growth{buffer_limit};
 };
 
 using Ring = std::span<std::byte>;
@@ -88,18 +88,23 @@ public:
         return bytes > total_.limit() - total_.used();
     }
 
-    bool release_credit(BufferOwner& owner, usize bytes)
+    usize growth_room(const BufferOwner& owner) const
     {
-        return uncharge(owner, {0, bytes});
+        const auto room = [](const auto& base, const auto& extra)
+        {
+            const usize free = base.limit() - base.used();
+            const usize limit = free < extra.limit() ? free : extra.limit();
+            return limit > extra.used() ? limit - extra.used() : 0;
+        };
+        const auto local = room(owner.bytes, owner.growth), global = room(total_, growth_);
+        return local < global ? local : global;
     }
 
     Result<Ring> acquire(Storage& storage, BufferOwner& owner, usize size, Charge next, Charge old = {0, 0})
     {
         const auto base = excess(next.base, old.base);
         const auto growth = excess(next.growth, old.growth);
-        if (growth
-            && (owner.bytes.used() + owner.growth.used() + growth > owner.bytes.limit()
-                || total_.used() + growth_.used() + growth > total_.limit()))
+        if (growth && growth > growth_room(owner))
         {
             return Status::no_memory("TCP automatic growth budget exhausted");
         }

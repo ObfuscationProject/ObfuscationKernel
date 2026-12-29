@@ -323,11 +323,11 @@ void minimum_mss()
 
 struct CountedStorage : HostedTcpStorage::Allocator
 {
-    usize calls{}, live{}, fail{};
+    usize calls{}, live{}, fail{}, largest{buffer_limit};
 
     Result<void*> allocate(usize size, memory::ChargeAccount& account)
     {
-        if (++calls == fail)
+        if (++calls == fail || size > largest)
         {
             return Status::no_memory();
         }
@@ -636,9 +636,9 @@ void buffer_pressure()
     CHECK(!storage.live);
 }
 
-Handle download(Table& table, u16 port, usize capacity)
+Handle download(Table& table, u16 port, usize capacity, u32 uid = 7)
 {
-    auto opened = table.connect({left.address, port}, right, iss, table.now(), 7);
+    auto opened = table.connect({left.address, port}, right, iss, table.now(), uid);
     CHECK(opened && transmit(table).fields.flags == tcp_syn);
     constexpr std::array scale{std::byte{3}, std::byte{3}, std::byte{4}};
     const auto block = pattern(1024);
@@ -737,6 +737,104 @@ void idle_buffers()
     CHECK(table.tick(table.now() + Table::retirement_ms) && !storage.live);
 }
 
+void restore_buffers()
+{
+    CountedStorage storage;
+    Table table{{101}};
+    CHECK(table.attach_storage(storage));
+    const auto h = download(table, left.port, buffer_limit);
+    const auto state = [&] { return table.state(h).value().transport; };
+    const u32 seq = state().receive_next;
+    CHECK(table.tick(Table::buffer_idle_ms));
+    const auto calls = storage.calls;
+    storage.largest = 0;
+    const auto data = pattern(1);
+    CHECK(!deliver(table, peer({0, 0, seq, iss + 1, tcp_ack, 60000}, data)).dropped);
+    CHECK(transmit(table).fields.acknowledgment == seq + 1 && state().receive_buffered == 1);
+    CHECK(!deliver(table, peer({0, 0, seq + 1, iss + 1, tcp_ack | tcp_fin, 60000})).dropped);
+    CHECK(transmit(table).fields.acknowledgment == seq + 2 && state().state == State::close_wait);
+    CHECK(storage.calls == calls);
+}
+
+void partial_restore()
+{
+    CountedStorage storage;
+    Table table{{102}};
+    CHECK(table.attach_storage(storage));
+    const auto h = download(table, left.port, buffer_limit);
+    const auto state = [&] { return table.state(h).value().transport; };
+    const u32 seq = state().receive_next;
+    CHECK(table.tick(Table::buffer_idle_ms));
+    const auto data = pattern(65536);
+    const auto push = [&](u32 at, usize count)
+    { return deliver(table, peer({0, 0, seq + at, iss + 1, tcp_ack, 60000}, Bytes{data}.subspan(at, count))); };
+    storage.largest = 15 * buffer_page;
+    const auto calls = storage.calls;
+    CHECK(!push(0, 1000).dropped && !push(32000, 1000).dropped);
+    CHECK(storage.calls - calls <= 11);
+    CHECK(state().receive_capacity == storage.largest && state().out_of_order == 1000);
+    CHECK(push(65535, 1).dropped && state().out_of_order == 1000);
+    CHECK(transmit(table).fields.acknowledgment == seq + 1000);
+    storage.largest = buffer_limit;
+    CHECK(!push(65535, 1).dropped);
+    for (u32 at = 1000; at < 65535; at += 1000)
+    {
+        if (at != 32000)
+        {
+            CHECK(!push(at, std::min(1000u, 65535 - at)).dropped);
+        }
+    }
+    std::vector<std::byte> output(data.size());
+    CHECK(table.read(h, output).value() == data.size() && output == data);
+}
+
+void growth_owners()
+{
+    CountedStorage storage;
+    Table table{{103}};
+    CHECK(table.attach_storage(storage));
+    const auto first = download(table, left.port, buffer_limit);
+    const auto second = download(table, left.port + 1, buffer_limit, 8);
+    CHECK(table.tick(Table::buffer_idle_ms));
+    CHECK(table.state(first).value().transport.receive_capacity == Table::receive_bytes);
+    CHECK(table.state(second).value().transport.receive_capacity == Table::receive_bytes);
+    const auto third = download(table, left.port + 2, buffer_limit, 9);
+    const auto active = download(table, left.port + 3, buffer_limit);
+    const auto state = [&] { return table.state(first).value().transport; };
+    const auto data = pattern(1);
+    const u32 seq = state().receive_next;
+    // A busy receiver of the same UID leaves just 16 KiB of growth.
+    Packet p;
+    const auto other = table.state(active).value().transport.receive_next;
+    p.length = build_tcp(
+                   p.bytes,
+                   right.address.ipv4(),
+                   left.address.ipv4(),
+                   1,
+                   64,
+                   {right.port, left.port + 3, other, iss + 1, tcp_ack, 60000},
+                   {},
+                   data
+    )
+                   .value();
+    CHECK(!deliver(table, p).dropped);
+    CHECK(transmit(table).fields.acknowledgment == other + 1);
+    const auto far = peer({0, 0, seq + 32768, iss + 1, tcp_ack, 60000}, data);
+    CHECK(deliver(table, far).dropped && !state().out_of_order);
+    CHECK(transmit(table).fields.acknowledgment == seq);
+    CHECK(table.state(third).value().transport.receive_capacity == Table::receive_bytes);
+    CHECK(!deliver(table, peer({0, 0, seq + 32767, iss + 1, tcp_ack, 60000}, data)).dropped);
+    CHECK(state().out_of_order == 1 && state().receive_capacity == 32768);
+    CHECK(!table.set_buffer(first, false, 32768));
+    std::array<std::byte, 1> byte{};
+    CHECK(table.read(active, byte).value() == 1);
+    CHECK(!deliver(table, far).dropped && state().out_of_order == 2);
+    CHECK(
+        state().receive_capacity == buffer_limit
+        && table.state(active).value().transport.receive_capacity == Table::receive_bytes
+    );
+}
+
 void time_wait_reader()
 {
     CountedStorage storage;
@@ -760,11 +858,11 @@ void growth_reserve()
     Table table{{98}};
     CHECK(table.attach_storage(storage));
     const auto first = download(table, left.port, buffer_limit);
-    const auto second = download(table, left.port + 1, buffer_limit);
+    const auto second = download(table, left.port + 1, buffer_limit, 8);
     for (usize i = 2; i < Table::connection_slots; ++i)
     {
         const Endpoint local{left.address, static_cast<u16>(left.port + i)};
-        const auto uid = i < Table::user_connections ? 7 : 8;
+        const auto uid = i <= Table::user_connections ? 7 : 8;
         CHECK(table.connect(local, right, iss, 0, uid));
     }
     CHECK(table.pools().connections == Table::connection_slots);
@@ -2091,8 +2189,9 @@ void delayed_path()
     using ok::net::NativeTcpStreamService;
     NativeTcpStreamService service{TableIdentity{83}};
     HostedTcpStorage storage{service};
-    auto listener = service.open();
-    auto client = service.open();
+    // The two model hosts have independent growth budgets.
+    auto listener = service.open(ok::net::Family::ipv4, 7);
+    auto client = service.open(ok::net::Family::ipv4, 8);
     CHECK(listener && client);
     CHECK(service.bind(listener.value(), right));
     CHECK(service.listen(listener.value(), 1));
@@ -2194,6 +2293,9 @@ int main()
 {
     minimum_mss();
     half_open();
+    restore_buffers();
+    partial_restore();
+    growth_owners();
     idle_buffers();
     local_restore();
     time_wait_reader();
