@@ -52,14 +52,20 @@ public:
         return id_;
     }
 
-    Status publish(sched::ProcessResources& resources, sched::SchedulerState::DescriptorSlot& slot, bool close_on_exec)
+    Status publish(
+        sched::ProcessResources& resources,
+        sched::SchedulerState::DescriptorSlot& slot,
+        bool close_on_exec,
+        const sched::SchedulerState::FileOpen* opening
+    )
     {
         auto status = owner_->install_reserved_descriptor(
             resources,
             slot,
             id_,
             close_on_exec,
-            sched::SchedulerState::DescriptorReference::transfer
+            sched::SchedulerState::DescriptorReference::transfer,
+            opening
         );
         if (status)
         {
@@ -90,6 +96,11 @@ public:
         owner_.cancel_descriptor_slot(resources_, slot_);
     }
 
+    [[nodiscard]] Result<u16> reserve_open(bool window_service)
+    {
+        return owner_.reserve_open(resources_, slot_, window_service);
+    }
+
     [[nodiscard]] Status reserve(Fd minimum = 0)
     {
         auto reserved = owner_.reserve_descriptor_slot(resources_, minimum);
@@ -111,9 +122,13 @@ public:
         return slot_.fd;
     }
 
-    [[nodiscard]] Status publish(PendingDescription& pending, bool close_on_exec)
+    [[nodiscard]] Status publish(
+        PendingDescription& pending,
+        bool close_on_exec,
+        const sched::SchedulerState::FileOpen* opening = nullptr
+    )
     {
-        return pending.publish(resources_, slot_, close_on_exec);
+        return pending.publish(resources_, slot_, close_on_exec, opening);
     }
 
     [[nodiscard]] Status publish(u16 description, bool close_on_exec)
@@ -205,13 +220,9 @@ Result<Fd> PosixService::openat_limited(
         return context.status();
     }
     ReservedSlot fd(*scheduler_, resources());
-    if (auto status = fd.reserve(); !status)
-    {
-        return status;
-    }
     const bool service_open = path == "/dev/windows" && !(flags & o_CREAT) && window::reserved_open
                               && window::reserved_open(static_cast<u32>(getpid()), euid());
-    auto description = scheduler_->reserve_file_description(service_open);
+    auto description = fd.reserve_open(service_open);
     if (!description)
     {
         return description.status();
@@ -557,11 +568,20 @@ Result<Fd> PosixService::openat_limited(
     {
         entry.path.clear();
     }
+    // Only a FIFO or deferred truncation needs the finished file before publication.
+    const auto number = fd.fd();
+    if ((metadata.type != fs::NodeType::fifo || path_only) && !(truncating && deferred))
+    {
+        if (auto status = fd.publish(pending, flags & o_CLOEXEC, &entry); !status)
+        {
+            return status;
+        }
+        return number;
+    }
     if (auto status = scheduler_->finish_file_description(description.value(), entry); !status)
     {
         return status;
     }
-    const auto number = fd.fd();
     if (metadata.type == fs::NodeType::fifo && !path_only)
     {
         if (auto status = scheduler_->attach_fifo(description.value(), flags & o_NONBLOCK, euid(), egid()); !status)

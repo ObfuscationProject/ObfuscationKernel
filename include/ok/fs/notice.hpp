@@ -21,7 +21,10 @@ struct Alias
 
     void reset()
     {
-        *this = {.slot = slot};
+        self = parent = {};
+        name.clear();
+        changes = 0;
+        directory = unlinked = opened = truncated = false;
     }
 };
 

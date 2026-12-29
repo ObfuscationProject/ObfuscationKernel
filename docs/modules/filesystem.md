@@ -143,18 +143,21 @@ encoder refuses times of unknown origin.
 
 The built-in RAM tree and owned RAM mounts, including `/dev/shm`, support
 an optional positive directory index. DeviceFileSystem has its own implementation.
-Namespace admission, parent retention, mount crossing, permissions and
-child references are unchanged. Direct borrowed `RamNode::lookup()`, dot
-components, symlinks, misses and failed validation use the locked path.
+Namespace admission protects the built-in RAM root. A walk can borrow
+it until the first step, retaining it if the walk returns the root itself.
+Direct borrowed `RamNode::lookup()`, dot components, symlinks, misses and failed validation use the locked path.
 The borrowed `VirtualFileSystem::lookup()` walks retained components that
 can use the index before exposing the final identity.
 
 A retained lookup in the local RAM pool returns the child type under the
-child lock on both paths. Ordinary walks query full metadata once per
-parent for search permission and once on the final file for stat or open.
-POSIX stat holds one namespace admission through resolution, final metadata
-and release. Each access decision takes both effective IDs from one snapshot.
-Ordinary RAM stat and open use 2, 4 and 7 queries at depths 1, 3 and 6.
+child lock on both paths. With the default locked lookup, ordinary stat
+and open check search permission inside the directory lookup and query
+full metadata once on the final file. The final parent also supplies the
+inotify rename count before looking up the name. The indexed path checks
+parent metadata separately before the optimistic lookup. It uses 2, 4
+and 7 full queries at depths 1, 3 and 6. POSIX stat holds one namespace
+admission through resolution, final metadata and release. Each access
+decision takes both effective IDs from one snapshot.
 Symlinks still need a size check. Other providers keep their checked child metadata query.
 
 The first build takes eight successful non-symlink component lookups without

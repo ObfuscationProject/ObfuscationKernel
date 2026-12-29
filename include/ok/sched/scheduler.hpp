@@ -1531,6 +1531,19 @@ public:
     };
 
     [[nodiscard]] Result<EventfdReadiness> eventfd_readiness(u16 description) const;
+
+    // A descriptor keeps its eventfd slot live across the acquire.
+    [[nodiscard]] EventfdReadiness borrowed_eventfd_readiness(DesktopHandle handle) const
+    {
+        const auto* counter = desktop_objects_.eventfd(handle);
+        if (!counter)
+        {
+            return {};
+        }
+        const auto mask = std::atomic_ref<u32>{counter->readiness}.load(std::memory_order_acquire);
+        return {bool(mask & 1), bool(mask & 2)};
+    }
+
     // flock(2) of the file `key` by `owner`: 1 LOCK_SH, 2 LOCK_EX, 8 LOCK_UN.
     // would_block on a conflict; with `park` the caller waits for its key.
     Status record_lock(
@@ -1784,6 +1797,7 @@ public:
     };
 
     Result<DescriptorSlot> reserve_descriptor_slot(ProcessResources& resources, i32 minimum = 0);
+    Result<u16> reserve_open(ProcessResources& resources, DescriptorSlot& reserved, bool window_service);
     enum class DescriptorReference : u8
     {
         retain,
@@ -1796,7 +1810,8 @@ public:
         DescriptorSlot& slot,
         u16 description,
         bool close_on_exec = false,
-        DescriptorReference reference = DescriptorReference::retain
+        DescriptorReference reference = DescriptorReference::retain,
+        const FileOpen* opening = nullptr
     );
     // Gives an unpublished reserved slot back; nothing else changes.
     void cancel_descriptor_slot(ProcessResources& resources, DescriptorSlot& slot);

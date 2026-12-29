@@ -75,6 +75,11 @@ class ImmediatePoll
         auto& scheduler = kernel.scheduler();
         if (file.desktop.kind == Kind::eventfd)
         {
+            if constexpr (std::same_as<std::remove_cvref_t<decltype(file)>, sched::OpenFileDescription>)
+            {
+                const auto state = scheduler.borrowed_eventfd_readiness(file.desktop);
+                return (state.readable ? OK_POLLIN : 0) | (state.writable ? OK_POLLOUT : 0);
+            }
             const auto state = scheduler.eventfd_readiness(id);
             if (state)
             {
@@ -153,7 +158,59 @@ class ImmediatePoll
         return static_cast<u16>(state.value().events);
     }
 
+    // Admission excludes siblings and pending operations. The slot owns the pin.
+    const sched::FileDescriptor* slot(i32 fd) const
+    {
+        const auto* entry = resources.files.entry(fd);
+        return entry && entry->used && entry->open ? entry : nullptr;
+    }
+
+    std::optional<u16> poll_events(ok_pollfd item, bool linux)
+    {
+        if (item.fd < 0)
+        {
+            return 0;
+        }
+        u16 result = OK_POLLNVAL;
+        if (const auto* file = slot(item.fd))
+        {
+            const auto state = probe(file->description, *file->open, linux);
+            if (!state)
+            {
+                return {};
+            }
+            result = reported_events(
+                *state,
+                item.events,
+                linux ? Poll::read_normal : 0,
+                linux ? Poll::write_normal : 0,
+                false
+            );
+        }
+        return linux && swap ? std::byteswap(result) : result;
+    }
+
     ResultCount poll(uptr address, usize count, bool linux)
+    {
+        if (linux && count == 1 && resources.limits.descriptors() > 0)
+        {
+            std::array<u8, Poll::record_size> input;
+            if (!hw::copy_from_user(space, input.data(), address, input.size()))
+            {
+                return {};
+            }
+            auto result = poll_events(Poll::decode(input), true);
+            if (!result || (!*result && !immediate)
+                || !hw::copy_to_user(space, address + offsetof(ok_pollfd, revents), &*result, sizeof(u16)))
+            {
+                return {};
+            }
+            return *result != 0;
+        }
+        return poll_array(address, count, linux);
+    }
+
+    [[gnu::noinline]] ResultCount poll_array(uptr address, usize count, bool linux)
     {
         if (count > sched::max_process_fds || (linux && count > static_cast<usize>(resources.limits.descriptors())))
         {
@@ -185,32 +242,13 @@ class ImmediatePoll
                 {
                     __builtin_memcpy(&item, input.data() + i * stride, sizeof(item));
                 }
-                u16 result{};
-                if (item.fd >= 0)
+                auto result = poll_events(item, linux);
+                if (!result)
                 {
-                    auto pin = kernel.scheduler().pin_descriptor(resources, item.fd, false);
-                    if (pin)
-                    {
-                        const auto state = probe(pin.id(), *pin.get(), linux);
-                        if (!state)
-                        {
-                            return {};
-                        }
-                        result = reported_events(
-                            *state,
-                            item.events,
-                            linux ? Poll::read_normal : 0,
-                            linux ? Poll::write_normal : 0,
-                            false
-                        );
-                    }
-                    else
-                    {
-                        result = OK_POLLNVAL;
-                    }
+                    return {};
                 }
-                ready += result != 0;
-                results[offset + i] = linux && swap ? std::byteswap(result) : result;
+                ready += *result != 0;
+                results[offset + i] = *result;
             }
             offset += n;
         }
@@ -245,6 +283,12 @@ class ImmediatePoll
             }
             args = Select::old_arguments(input);
         }
+        // Once a result replaces an interest mask we cannot restart on a later
+        // fault. Use the recovering copy path for multiple output sets.
+        if ((args[1] && (args[2] || args[3])) || (args[2] && args[3]))
+        {
+            return {};
+        }
         const auto count = static_cast<u32>(args[0]);
         if (count > sched::max_process_fds
             || !interval(args[4], Select::word_bytes == 8 || op == O::pselect6_time64, !precise))
@@ -273,12 +317,12 @@ class ImmediatePoll
             {
                 continue;
             }
-            auto pin = kernel.scheduler().pin_descriptor(resources, fd, false);
-            if (!pin)
+            const auto* file = slot(fd);
+            if (!file)
             {
                 return {};
             }
-            auto state = probe(pin.id(), *pin.get(), true);
+            auto state = probe(file->description, *file->open, true);
             if (!state || (*state & OK_POLLNVAL))
             {
                 return {};
@@ -326,23 +370,23 @@ class ImmediatePoll
         {
             return {};
         }
-        auto pin = scheduler.pin_descriptor(resources, static_cast<i32>(a[0]), false);
-        if (!pin || pin->desktop.kind != sched::DesktopKind::epoll)
+        const auto* file = slot(static_cast<i32>(a[0]));
+        if (!file || file->open->desktop.kind != sched::DesktopKind::epoll)
         {
             return {};
         }
         sched::EpollSnapshot snapshot;
         sched::EpollCursor cursor{.delivery = true};
         sched::SchedulerState::ImmediateEpoll fast;
-        auto listed = scheduler.epoll_registrations(pin.id(), snapshot, &cursor, &fast);
+        auto listed = scheduler.epoll_registrations(file->description, snapshot, &cursor, &fast);
         if (!listed && listed.status().code() == StatusCode::would_block)
         {
-            if (!sample_epoll_timers(scheduler, pin.id(), pin->desktop.generation))
+            if (!sample_epoll_timers(scheduler, file->description, file->open->desktop.generation))
             {
                 return {};
             }
             fast.timers = true;
-            listed = scheduler.epoll_registrations(pin.id(), snapshot, &cursor, &fast);
+            listed = scheduler.epoll_registrations(file->description, snapshot, &cursor, &fast);
         }
         if (!listed)
         {
@@ -376,7 +420,7 @@ class ImmediatePoll
             auto result = reported_events(*state, entry.events, 0x40, 0x100, true);
             if (!result)
             {
-                scheduler.epoll_finish(pin.id(), ticket, entry.edge, false, false, 0);
+                scheduler.epoll_finish(file->description, ticket, entry.edge, false, false, 0);
                 continue;
             }
             if (scheduler.epoll_current(ticket))
@@ -408,7 +452,7 @@ class ImmediatePoll
             }
             ++written;
             scheduler.epoll_finish(
-                pin.id(),
+                file->description,
                 snapshot.ticket(i),
                 snapshot[i].edge,
                 true,

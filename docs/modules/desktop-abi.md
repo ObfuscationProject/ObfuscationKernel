@@ -81,7 +81,7 @@ signalfd re-check every 10 ms (as poll's other channel-less sources do).
 ## Edge-triggered and nested epoll
 
 Pipes, FIFOs, eventfds, UNIX sockets, UDP sockets, TCP streams with an
-endpoint, terminal endpoints, display and input nodes, native windows,
+endpoint, PTY endpoints, native windows,
 inotify and timerfds announce changes to interested instances. ADD and
 MOD sample the provider or queue an initial probe. A subsequent producer
 wake advances the registration's serial and queues it once, even if several
@@ -94,18 +94,29 @@ report cannot change a replacement.
 
 The separate `scan_list` contains nested instances, process-local sources,
 streams without a channel, signalfds and other providers that still need
-a probe. A generic module can share a queue across several opens while
+a probe. Console input, display and input nodes are probed with the
+current caller's console epoch and seat permissions. A quiet probe in
+one process cannot suppress a report for another sharing the instance.
+A generic module can share a queue across several opens while
 waking only the writing file. Its registrations stay on the scan list.
 For these sources `EPOLLET` compares the latest channel wake serial sampled before readiness
 with the last report. Buckets are hashed, so collisions can report early.
 An uncovered source such as a signalfd reports while ready. MOD clears
 the stamp.
 
-Each instance orders armed timers by deadline in two lists, one for
-monotonic time and one for absolute wall time. A pass samples each head
-and advances through due timers. A setting wakes the instance to recheck
-its deadline. Only an expiration advances the timer edge. All aliases
-leave the old list before their shared deadline changes.
+Each instance tracks one deadline per timer, shared by all enabled
+aliases. Two fixed tournament trees select the earliest monotonic and
+absolute wall deadlines. Changing a deadline updates six ancestors per
+affected clock in each of at most 16 sets. A setting wakes the sets to
+recheck their deadlines. Only expiration advances the timer serial.
+
+Expiration appends the chain of quiet aliases to the ready list in one
+step. It reserves a range of turns. Visiting or removing a numbered
+registration gives its successor the next turn if needed. Each alias
+keeps its own data, edge and one-shot state. Enabled child counts let
+the kernel propagate a revision to each ancestor once without walking
+registrations. Neither rearming a timer nor accounting an expiration
+requires a pass over its aliases.
 
 An epoll descriptor polled, or watched by another instance, evaluates its
 own registrations one level deeper (Linux `ep_eventpoll_poll`) and is
@@ -141,7 +152,10 @@ edge that moved only the generation for an expiry, not for a lost wake.
 On a fresh trap a sole caller can complete an unmasked poll, ppoll,
 select, pselect, epoll_wait or epoll_pwait inside the current user turn.
 The backend checks the lease and return budget, uses resident user copies
-and borrows stable slots. A ready result or a zero timeout requires no
+and borrows stable slots. Select and pselect with multiple output masks
+enter the ordinary dispatcher before any copyout. That path retains the
+original interests through copy recovery and returns EFAULT on failure.
+A ready result or a zero timeout on the immediate path requires no
 wait owner, second capture or scheduler selection. A call needing a signal
 mask, fault recovery, a serving provider or a sleep goes through the
 ordinary dispatcher. A result already copied and committed survives
@@ -180,7 +194,10 @@ requested capacity or finish the pass.
 ### Publication and wake ordering
 
 Eventfd updates, registration changes and queue insertion share
-`ofd_table`. Pipe registration publishes interest with release ordering
+`ofd_table`. Creation, read and write publish the counter's two readiness
+bits together with release ordering. An immediate poll holding the file
+samples this word with acquire ordering, including on 32-bit CPUs.
+Pipe registration publishes interest with release ordering
 before sampling under the pipe lock. A producer changes the pipe under
 that lock, drops it and checks interest with acquire ordering. If the
 producer locked first, the registering sample observes the change. If the

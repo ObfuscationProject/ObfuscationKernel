@@ -413,11 +413,16 @@ private:
     // Under files, or for a private snapshot. The slot and all maps change together.
     void assign(i32 fd, FileDescriptor value)
     {
+        assign(fd, *mutable_entry(fd), value);
+    }
+
+    void assign(i32 fd, FileDescriptor& slot, FileDescriptor value)
+    {
         const auto word = fd / 32;
         const auto bit = 1u << (fd % 32);
         count_ -= !!(used_[word] & bit);
         count_ += value.used;
-        *mutable_entry(fd) = value;
+        slot = value;
         set(used_[word], bit, value.used);
         set(reserved_[word], bit, value.reservation != 0);
         // Process-local watches close even after dup or F_SETFD clears the flag.
@@ -746,8 +751,9 @@ private:
 
 // One process's `files` lock (class A, rank files): the descriptor table
 // (slots, reservations), cwd_node/cwd_mount_id and file_mode_mask. Held
-// for memory work only: a slot is read or written under it, and a provider
-// call, a description release or a user copy happens after it is dropped. A
+// for memory work only. A sole caller can borrow a stable slot during an
+// immediate poll. Provider calls, description releases and user copies
+// happen after the lock is dropped. A
 // spin lock on every profile, like the task locks (task_table.hpp), because
 // process records sit in the exported layout. Copying a ProcessResources
 // (fork, the record's initialization) gives the copy a fresh, free lock.

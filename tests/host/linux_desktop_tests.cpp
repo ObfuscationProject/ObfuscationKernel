@@ -477,6 +477,27 @@ int main()
         && lu::DesktopCodec<lu::Profile::rv64>::epoll_pwait == 22
     );
 
+    // A fault on the second set must never restart with the first result as input.
+    {
+        const auto counter = linux_call(D::eventfd2, 0, D::nonblock);
+        CHECK(counter >= 3 && counter < 64);
+        const auto interest = u64{1} << counter;
+        put(128, interest);
+        put(144, interest);
+        hw::UserFrame frame{};
+        frame.registers[14] = 23;
+        frame.registers[9] = counter + 1;
+        frame.registers[10] = ua(128);
+        frame.registers[11] = ua(144);
+        mock::fault_output = ua(144);
+        native::ImmediatePoll probe(kernel, process->resources());
+        CHECK(!probe.run(frame) && get<u64>(128) == interest);
+        CHECK(linux_call(23, counter + 1, ua(128), ua(144)) == -14 && done);
+        CHECK(!get<u64>(128) && get<u64>(144) == interest);
+        mock::fault_output = 0;
+        CHECK(kernel.posix().close(counter));
+    }
+
     // x86_64 msync validates alignment, flags and mapping holes.
     CHECK(linux_call(26, ua(0), 0, 4) == 0);
     CHECK(linux_call(26, ua(1), 1, 4) == -22);
