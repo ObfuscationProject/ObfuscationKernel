@@ -115,7 +115,7 @@ i64 unix_message(
         }
         payload_length += static_cast<usize>(vector.value().length < room ? vector.value().length : room);
     }
-    std::array<std::byte, sched::pipe_capacity> payload{};
+    std::array<std::byte, sched::pipe_capacity> payload;
     constexpr usize credential_length = C::cmsg_header_bytes + 12;
     constexpr usize credential_space = (credential_length + C::word_bytes - 1) & ~(C::word_bytes - 1);
     std::array<u8, C::max_control_bytes + credential_space> control{};

@@ -1,5 +1,7 @@
 #include "ok/fs/storage.hpp"
 
+#include "ok/arch/bytes.hpp"
+
 #include <cstddef>
 
 namespace ok::fs
@@ -64,10 +66,7 @@ Status BlockCache::read_block(u64 block, std::span<std::byte> out)
         {
             ++stats_.hits;
             stats_.bytes_read += out.size();
-            for (usize i = 0; i < out.size(); ++i)
-            {
-                out[i] = entry.data[i];
-            }
+            bulk::copy(out.data(), entry.data.data(), out.size());
             return Status::success();
         }
     }
@@ -84,10 +83,7 @@ Status BlockCache::read_block(u64 block, std::span<std::byte> out)
     stats_.bytes_read += out.size();
     victim.valid = true;
     victim.block = block;
-    for (usize i = 0; i < out.size(); ++i)
-    {
-        out[i] = victim.data[i];
-    }
+    bulk::copy(out.data(), victim.data.data(), out.size());
     return Status::success();
 }
 
@@ -129,10 +125,7 @@ Status BlockCache::write_block(u64 block, std::span<const std::byte> in)
     {
         if (entry.valid && entry.block == block)
         {
-            for (usize i = 0; i < in.size(); ++i)
-            {
-                entry.data[i] = in[i];
-            }
+            bulk::copy(entry.data.data(), in.data(), in.size());
             return Status::success();
         }
     }

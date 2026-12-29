@@ -1,4 +1,5 @@
 #include "ok/arch/arch.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/arch/terminal_power.hpp"
@@ -435,95 +436,27 @@ extern "C" [[noreturn]] void kernel_main()
     halt_forever();
 }
 
-namespace
-{
-// Word accesses may alias any object. Volatile stores keep these loops out of libc.
-using Word [[gnu::may_alias]] = ok::uptr;
-constexpr ok::usize width = sizeof(Word);
-
-ok::usize misalignment(const volatile void* p)
-{
-    return reinterpret_cast<ok::uptr>(p) % width;
-}
-
-template <bool backward>
-void copy_bytes(volatile ok::u8* out, const ok::u8* in, ok::usize count)
-{
-    ok::usize done = 0;
-    const auto byte = [&]()
-    {
-        const auto at = backward ? count - 1 : done;
-        out[at] = in[at];
-        ++done;
-        --count;
-    };
-    if (misalignment(out) == misalignment(in))
-    {
-        while (count && misalignment(out + (backward ? count : done)))
-        {
-            byte();
-        }
-        while (count >= width)
-        {
-            const auto at = backward ? count - width : done;
-            *reinterpret_cast<volatile Word*>(out + at) = *reinterpret_cast<const Word*>(in + at);
-            done += width;
-            count -= width;
-        }
-    }
-    while (count)
-    {
-        byte();
-    }
-}
-} // namespace
-
 extern "C" void* memcpy(void* destination, const void* source, ok::usize count)
 {
-    copy_bytes<false>(static_cast<ok::u8*>(destination), static_cast<const ok::u8*>(source), count);
+    ok::bulk::copy(destination, source, count);
     return destination;
 }
 
 extern "C" void* memmove(void* destination, const void* source, ok::usize count)
 {
-    auto* out = static_cast<ok::u8*>(destination);
-    const auto* in = static_cast<const ok::u8*>(source);
-    if (reinterpret_cast<ok::uptr>(out) > reinterpret_cast<ok::uptr>(in))
-    {
-        copy_bytes<true>(out, in, count);
-    }
-    else
-    {
-        copy_bytes<false>(out, in, count);
-    }
+    ok::bulk::move(destination, source, count);
     return destination;
 }
 
 extern "C" void* memset(void* destination, int value, ok::usize count)
 {
-    auto* out = static_cast<volatile ok::u8*>(destination);
-    const auto byte = static_cast<ok::u8>(value);
-    const Word word = (~Word{0} / 255) * byte;
-    while (count && misalignment(out))
-    {
-        *out++ = byte;
-        --count;
-    }
-    while (count >= width)
-    {
-        *reinterpret_cast<volatile Word*>(out) = word;
-        out += width;
-        count -= width;
-    }
-    while (count--)
-    {
-        *out++ = byte;
-    }
+    ok::bulk::fill(destination, static_cast<ok::u8>(value), count);
     return destination;
 }
 
 extern "C" int memcmp(const void* lhs, const void* rhs, ok::usize count)
 {
+    using namespace ok::bulk::detail;
     auto* left = static_cast<const volatile ok::u8*>(lhs);
     auto* right = static_cast<const volatile ok::u8*>(rhs);
     while (count)

@@ -1,4 +1,5 @@
 #pragma once
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/memory/memory.hpp"
 #include "ok/smp/lock.hpp"
@@ -371,10 +372,7 @@ public:
             return reserved;
         }
         auto* bytes = reinterpret_cast<std::byte*>(reserved.value());
-        for (usize offset = 0; offset < pages * page_size; ++offset)
-        {
-            bytes[offset] = std::byte{};
-        }
+        bulk::fill(bytes, 0, pages * page_size);
         return reserved;
     }
 

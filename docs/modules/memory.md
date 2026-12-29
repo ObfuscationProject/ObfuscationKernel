@@ -65,6 +65,11 @@ The map must contain only RAM the supervisor can already access.
 
 ## Kernel objects
 
+An `ObjectPool` clears each new backing page before installing its metadata
+and clears each used slot after destruction. A free slot is therefore
+already clear when placement construction starts. The pool lock protects
+both transitions.
+
 `SlabAllocator` (`ok/memory/slab.hpp`) is the general kernel object allocator.
 Objects up to 1024 bytes use the power-of-two classes 16..1024 in slab pages
 (252 slots of 16 bytes down to 3 of 1024); larger objects take physically
@@ -148,6 +153,18 @@ the frame lock, trim empty wait pages and retry once. Live allocations
 stay put. Fragmentation can still prevent a sufficiently long run.
 
 ## Locks and user-access windows
+
+All ten execution backends check the user interval and resolve each
+page before passing its in-page run to `ok/arch/bytes.hpp`. A failed
+lookup still stops the transfer at that page. The caller owns the
+window, fault handling and accounting for completed chunks.
+
+The freestanding memory entry points, page allocator and COW path use
+the same RAM operations. On x86 forward copies and fills use repeated
+native words and a byte tail. Backward moves keep DF clear. Other
+profiles align the destination and use naturally aligned words, assembling
+a misaligned source from bytes without reading outside the interval.
+These operations use integer registers and are unsuitable for device MMIO.
 
 Every allocator has its own lock at its global rank (`ok/smp/lock.hpp`), so
 the memory layer is safe for callers that do not hold the big kernel lock

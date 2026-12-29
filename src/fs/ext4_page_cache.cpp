@@ -19,6 +19,7 @@
 
 #include "ext4/credits.hpp"
 #include "mapped_file.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/fs/ext4/layout.hpp"
 
 #include <new>
@@ -145,10 +146,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
             {
                 return failed_fill(status);
             }
-            for (usize i = 0; i < block_size_; ++i)
-            {
-                bytes_of(frame.value())[k * block_size_ + i] = block[i];
-            }
+            bulk::copy(bytes_of(frame.value()) + k * block_size_, block.data(), block_size_);
         }
     }
     if (auto status = node.cache_.mark_uptodate(index); !status)
@@ -174,10 +172,7 @@ Status Ext4FileSystem::cache_read(Ext4Node& node, u32 ino, const Inode& inode, u
         {
             length = out.size() - done;
         }
-        for (usize i = 0; i < length; ++i)
-        {
-            out[done + i] = bytes_of(frame.value())[within + i];
-        }
+        bulk::copy(out.data() + done, bytes_of(frame.value()) + within, length);
         done += length;
     }
     return Status::success();
@@ -241,10 +236,7 @@ Status Ext4FileSystem::cache_write(
             }
         }
         const bool was_dirty = is_dirty(node.cache_, index);
-        for (usize i = 0; i < length; ++i)
-        {
-            bytes_of(frame.value())[within + i] = in[done + i];
-        }
+        bulk::copy(bytes_of(frame.value()) + within, in.data() + done, length);
         if (auto status = node.cache_.mark_dirty(index); !status)
         {
             return status;
@@ -383,10 +375,7 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
                     return WritebackStep::skipped;
                 }
             }
-            for (usize i = 0; i < block_size_; ++i)
-            {
-                block[i] = bytes_of(frame.value())[k * block_size_ + i];
-            }
+            bulk::copy(block.data(), bytes_of(frame.value()) + k * block_size_, block_size_);
             if (auto status = check_data_write(physical.value()); !status)
             {
                 return status;
@@ -493,10 +482,7 @@ Status Ext4FileSystem::cache_zero_tail(Ext4Node& node, u32 ino, const Inode& ino
     }
     // Everything past EOF in this page reads as zeros from now on; the page
     // and the disk agree past EOF, so its dirty state is unchanged.
-    for (usize i = size % page_bytes; i < page_bytes; ++i)
-    {
-        bytes_of(frame.value())[i] = std::byte{0};
-    }
+    bulk::fill(bytes_of(frame.value()) + size % page_bytes, 0, page_bytes - size % page_bytes);
     return Status::success();
 }
 

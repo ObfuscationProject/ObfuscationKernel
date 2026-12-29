@@ -1,5 +1,6 @@
 #include "ok/fs/page_cache.hpp"
 
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/smp/lock.hpp"
 #include "split_sync.hpp"
@@ -261,10 +262,7 @@ Result<memory::PhysicalFrame> FilePageCache::obtain(u64 index, memory::Allocatio
     descriptor->kind = static_cast<u8>(memory::PageKind::page_cache);
     descriptor->references = static_cast<u32>(index); // Low bits, for diagnostics only.
     auto* bytes = reinterpret_cast<std::byte*>(frame.value().address);
-    for (usize i = 0; i < frames.page_size(); ++i)
-    {
-        bytes[i] = std::byte{};
-    }
+    bulk::fill(bytes, 0, frames.page_size());
     const usize at = position(index);
     for (usize i = count_; i > at; --i)
     {

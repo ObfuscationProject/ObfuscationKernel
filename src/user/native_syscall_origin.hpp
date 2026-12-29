@@ -216,12 +216,11 @@ public:
 
         [[nodiscard]] Result<Space> address_space() const
         {
-            const auto* record = live() ? owner_->resolve_linux_udp_immediate(*this) : nullptr;
-            if (!record)
+            if (!live())
             {
                 return Status::denied("Linux immediate image is no longer current");
             }
-            return record->identity.space;
+            return identity_.space;
         }
 
         void reset()

@@ -900,7 +900,7 @@ private:
             }
             net::IpAddress destination{};
             u16 port{};
-            if (ipv6(backend, endpoint))
+            if (binding.value().address.v6())
             {
                 const auto selected = ipv6_destination<Target>(backend, request, endpoint);
                 if (selected.error)
@@ -957,7 +957,8 @@ private:
                 return error<Target>(Error::e_io);
             }
             const usize count = static_cast<usize>(request.count);
-            const std::span<std::byte> bytes{payload_.data(), count};
+            net::NativeUdpService::Transfer transfer{backend.service(), payload_};
+            const auto bytes = transfer.send_buffer().first(count);
             const auto gathered = request.message ? each_vector<Target>(
                                                         access,
                                                         request.vectors,
@@ -1012,8 +1013,7 @@ private:
                     return error<Target>(Error::e_addrnotavail);
                 }
             }
-            const auto built =
-                backend.service().build_datagram(endpoint, destination, port, {payload_.data(), count}, frame_, source);
+            const auto built = transfer.send(endpoint, destination, port, count, frame_, source);
             if (!built)
             {
                 return built.status().code() == StatusCode::denied ? error<Target>(Error::e_acces)

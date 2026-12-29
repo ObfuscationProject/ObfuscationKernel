@@ -1018,6 +1018,44 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
 
 namespace
 {
+u16 requested_events(u16 mask, const auto& poll)
+{
+    u16 events{};
+    if (mask & (OK_POLLIN | poll.read_normal))
+    {
+        events |= OK_POLLIN;
+    }
+    if (mask & (OK_POLLOUT | poll.write_normal))
+    {
+        events |= OK_POLLOUT;
+    }
+    return events;
+}
+
+u16 reported_events(u16 events, u16 requested, const auto& poll, bool epoll)
+{
+    // POLLNVAL alone must not end an epoll scan before a later batch.
+    u16 result = events & (OK_POLLERR | OK_POLLHUP | (epoll ? 0 : OK_POLLNVAL));
+    if (events & OK_POLLIN)
+    {
+        result |= requested & (OK_POLLIN | poll.read_normal);
+    }
+    if (events & OK_POLLOUT)
+    {
+        result |= requested & (OK_POLLOUT | poll.write_normal);
+    }
+    return result;
+}
+
+bool write_revents(const hw::AddressSpace& space, uptr record, u16 value, bool big_endian)
+{
+    const std::array<u8, 2> bytes{
+        static_cast<u8>(value >> (big_endian ? 8 : 0)),
+        static_cast<u8>(value >> (big_endian ? 0 : 8))
+    };
+    return uaccess::copy_to_user(space, record + offsetof(ok_pollfd, revents), bytes.data(), bytes.size()).ok();
+}
+
 Result<usize> poll_batch(Kernel& kernel, PollWait& wait)
 {
     if (wait.tcp_endpoint.generation && wait.transfer.request.operation != lu::TcpCall::connect)
@@ -1120,15 +1158,7 @@ Result<usize> poll_batch(Kernel& kernel, PollWait& wait)
         else
         {
             const auto requested = static_cast<u16>(entry.events);
-            u16 canonical{};
-            if (requested & (OK_POLLIN | wait.read_normal))
-            {
-                canonical |= OK_POLLIN;
-            }
-            if (requested & (OK_POLLOUT | wait.write_normal))
-            {
-                canonical |= OK_POLLOUT;
-            }
+            const auto canonical = requested_events(requested, wait);
             bool timer = false;
             u16 desktop_events{};
             const auto desktop = desktop_readiness(kernel, wait, i, desktop_events, timer);
@@ -1282,17 +1312,7 @@ Result<usize> poll_batch(Kernel& kernel, PollWait& wait)
                     device_ready(interrupt::EventSource::network);
                 }
             }
-            // POLLNVAL alone must not end an epoll scan before a later batch.
-            u16 result = events & (OK_POLLERR | OK_POLLHUP | (wait.epoll ? 0 : OK_POLLNVAL));
-            if (events & OK_POLLIN)
-            {
-                result |= requested & (OK_POLLIN | wait.read_normal);
-            }
-            if (events & OK_POLLOUT)
-            {
-                result |= requested & (OK_POLLOUT | wait.write_normal);
-            }
-            entry.revents = static_cast<i16>(result);
+            entry.revents = static_cast<i16>(reported_events(events, requested, wait, wait.epoll));
         }
         if (wait.select_sets)
         {
@@ -1528,16 +1548,7 @@ bool poll_output(const hw::AddressSpace& space, const PollWait& wait)
     for (usize i = 0; i < wait.count; ++i)
     {
         const auto value = static_cast<u16>(wait.fds[i].revents);
-        const std::array<u8, 2> bytes{
-            static_cast<u8>(value >> (wait.big_endian ? 8 : 0)),
-            static_cast<u8>(value >> (wait.big_endian ? 0 : 8))
-        };
-        if (!uaccess::copy_to_user(
-                space,
-                wait.output + i * sizeof(ok_pollfd) + offsetof(ok_pollfd, revents),
-                bytes.data(),
-                bytes.size()
-            ))
+        if (!write_revents(space, wait.output + i * sizeof(ok_pollfd), value, wait.big_endian))
         {
             return false;
         }
@@ -2182,35 +2193,61 @@ static i64 begin_readiness_wait(
     {
         return finish(-22);
     }
-    for (const auto& candidate : poll_waits)
+    if (thread_wait_entry(poll_waits, *current))
     {
-        if (candidate.pid == pid && candidate.tid == current->tid)
-        {
-            return finish(-22);
-        }
+        return finish(-22);
     }
-    // Process-local, console and display checks need the kernel lock. An epoll
-    // set can acquire any of them after this scan. Retry before pinning.
-    if (!original && smp::in_kernel_free())
+    // Retain the same installation from the first socket probe through arm.
+    // A ready socket needs no wait owner, channel links or cancellation.
+    const bool single = !sets && !connect.generation && !transfer && !original && request.size() == 1;
+    std::optional<sched::PinnedDescription> pinned;
+    bool probed = false;
+    const bool free = !original && smp::in_kernel_free();
+    if (free && request.epoll.epoll != sched::invalid_description && smp::request_locked_retry())
     {
-        if (request.epoll.epoll != sched::invalid_description && smp::request_locked_retry())
-        {
-            return 0;
-        }
+        return 0;
+    }
+    if (free || single)
+    {
         for (usize i = 0; i < request.size(); ++i)
         {
             const auto& descriptor = request.at(i);
-            if (auto pin = kernel.scheduler().pin_descriptor(process->resources(), descriptor.fd, true); pin)
+            auto pin = kernel.scheduler().pin_descriptor(process->resources(), descriptor.fd, true);
+            const auto* open = pin.get();
+            if (free && open
+                && (open->pid_target || open->process_local() || open->console || open->input_console
+                    || open->desktop.kind == sched::DesktopKind::epoll
+                    || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
+                && smp::request_locked_retry())
             {
-                if (const auto* open = pin.get();
-                    open
-                    && (open->pid_target || open->process_local() || open->console || open->input_console
-                        || open->desktop.kind == sched::DesktopKind::epoll
-                        || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
-                    && smp::request_locked_retry())
+                return 0;
+            }
+            if (!single)
+            {
+                continue;
+            }
+            pinned.emplace(std::move(pin));
+            if (open && open->native_udp_handle)
+            {
+                const auto requested = static_cast<u16>(descriptor.events);
+                const auto mask = static_cast<posix::ReadyEvents>(requested_events(requested, request));
+                const auto ready =
+                    retained_description_readiness<posix::ReadinessPolicy::native>(kernel, pid, pinned->id(), mask);
+                if (!ready)
                 {
-                    return 0;
+                    return finish(error(ready.status()));
                 }
+                const auto events = reported_events(static_cast<u16>(ready.value().events), requested, request, false);
+                if (events || request.immediate)
+                {
+                    if ((!request.linux_events && !uaccess::user_range(space, request.output, sizeof(ok_pollfd), true))
+                        || !write_revents(space, request.output, events, request.big_endian))
+                    {
+                        return finish(-14);
+                    }
+                    return finish(events ? 1 : 0);
+                }
+                probed = true;
             }
         }
     }
@@ -2297,13 +2334,14 @@ static i64 begin_readiness_wait(
     for (usize i = 0; i < request.size(); ++i)
     {
         wait->fds[i] = request.at(i);
-        auto pin = kernel.scheduler().pin_descriptor(
-            process->resources(),
-            wait->fds[i].fd,
-            true,
-            {},
-            connect.generation ? &wait->installation : nullptr
-        );
+        auto pin = pinned ? std::move(*pinned)
+                          : kernel.scheduler().pin_descriptor(
+                                process->resources(),
+                                wait->fds[i].fd,
+                                true,
+                                {},
+                                connect.generation ? &wait->installation : nullptr
+                            );
         // A close and reinstall may have preserved both the fd and the stream.
         if (original && (!pin || !original->matches(pid, wait->fds[i].fd)))
         {
@@ -2313,7 +2351,11 @@ static i64 begin_readiness_wait(
         ++wait->count;
     }
     // A data or accept attempt already tested the stream under the same gate.
-    auto ready = transfer ? Result<usize>{usize{0}} : poll_ready(kernel, *wait);
+    if (probed)
+    {
+        wait->fds[0].revents = 0;
+    }
+    auto ready = transfer || probed ? Result<usize>{usize{0}} : poll_ready(kernel, *wait);
     if (!ready)
     {
         return done(error(ready.status()));

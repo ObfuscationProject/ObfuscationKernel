@@ -2,6 +2,7 @@
 
 #include "lookup_caller.hpp"
 #include "mapped_file.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/core/lowest_bit.hpp"
 #include "ok/fs/archive_directory_profile.hpp"
 #include "ok/fs/mode_policy.hpp"
@@ -919,10 +920,7 @@ Status RamNode::store_link(std::string_view target)
         {
             return Status::no_space("RAM symlink page unavailable");
         }
-        for (usize i = 0; i < target.size(); ++i)
-        {
-            page[i] = static_cast<std::byte>(target[i]);
-        }
+        bulk::copy(page, target.data(), target.size());
         smp::ScopedSpinLock guard(lock_);
         readonly_ = true;
         readonly_data_ = {page, target.size()};
@@ -941,10 +939,7 @@ Status RamNode::store_link(std::string_view target)
         chunk.next = nullptr;
         tail = &chunk.next;
         const auto count = target.size() < chunk.bytes.size() ? target.size() : chunk.bytes.size();
-        for (usize i = 0; i < count; ++i)
-        {
-            chunk.bytes[i] = static_cast<std::byte>(target[i]);
-        }
+        bulk::copy(chunk.bytes.data(), target.data(), count);
         metadata_.size += count;
         target.remove_prefix(count);
         if (target.empty())
@@ -965,10 +960,10 @@ usize RamNode::copy_link_locked(usize offset, std::span<std::byte> out) const
             offset -= chunk->bytes.size();
             continue;
         }
-        for (usize i = offset; i < chunk->bytes.size() && copied < out.size(); ++i)
-        {
-            out[copied++] = chunk->bytes[i];
-        }
+        const auto room = chunk->bytes.size() - offset;
+        const auto count = room < out.size() - copied ? room : out.size() - copied;
+        bulk::copy(out.data() + copied, chunk->bytes.data() + offset, count);
+        copied += count;
         offset = 0;
     }
     return copied;
@@ -991,31 +986,33 @@ Result<usize> RamNode::read_link(std::span<std::byte> out) const
     {
         return Status::not_found("retired symlink");
     }
-    for (usize i = 0; i < count; ++i)
-    {
-        out[i] = source[i];
-    }
+    bulk::copy(out.data(), source.data(), count);
     return count;
 }
 
 Result<FileBuffer> RamNode::read(usize offset, usize count) const
 {
+    Result<FileBuffer> result(std::in_place);
+    auto bytes =
+        read_chunk(offset, std::span{result.value().data}.first(count < max_file_data ? count : max_file_data));
+    if (!bytes)
+    {
+        return bytes.status();
+    }
+    result.value().size = bytes.value();
+    return result;
+}
+
+Result<usize> RamNode::read_chunk(usize offset, std::span<std::byte> out) const
+{
+    if (out.size() > max_file_data)
+    {
+        out = out.first(max_file_data);
+    }
     if (const auto handle = backing())
     {
-        FileBuffer out{};
         const auto& storage = owner_->storage_;
-        auto read = storage.read(
-            *storage.owner,
-            handle,
-            offset,
-            std::span{out.data}.first(count < max_file_data ? count : max_file_data)
-        );
-        if (!read)
-        {
-            return read.status();
-        }
-        out.size = read.value();
-        return out;
+        return storage.read(*storage.owner, handle, offset, out);
     }
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::regular && metadata_.type != NodeType::device
@@ -1025,30 +1022,21 @@ Result<FileBuffer> RamNode::read(usize offset, usize count) const
     }
     if (offset >= metadata_.size)
     {
-        return FileBuffer{};
+        return usize{0};
     }
+    const usize available = metadata_.size - offset;
+    const usize length = out.size() < available ? out.size() : available;
     if (link_)
     {
-        Result<FileBuffer> result(std::in_place);
-        const auto available = metadata_.size - offset;
-        result.value().size =
-            copy_link_locked(offset, std::span{result.value().data}.first(count < available ? count : available));
-        return result;
+        return copy_link_locked(offset, out.first(length));
     }
-    if (data_ == nullptr && !readonly_)
+    if (!data_ && !readonly_)
     {
         return Status::invalid_argument("node has no file storage");
     }
-    const usize available = metadata_.size - offset;
-    const usize requested = count < available ? count : available;
-    const usize length = requested < max_file_data ? requested : max_file_data;
-    FileBuffer out{};
-    out.size = length;
-    for (usize i = 0; i < length; ++i)
-    {
-        out.data[i] = readonly_ ? readonly_data_[offset + i] : data_->data[offset + i];
-    }
-    return out;
+    const auto* bytes = readonly_ ? readonly_data_.data() : data_->data.data();
+    bulk::copy(out.data(), bytes + offset, length);
+    return length;
 }
 
 Status RamNode::read_image(usize offset, ImageBuffers buffers) const
@@ -1069,10 +1057,8 @@ Status RamNode::read_image(usize offset, ImageBuffers buffers) const
         {
             return Status::invalid_argument("truncated executable");
         }
-        for (auto& byte : buffer)
-        {
-            byte = bytes[offset++];
-        }
+        bulk::copy(buffer.data(), bytes + offset, buffer.size());
+        offset += buffer.size();
     }
     return {};
 }
@@ -1140,14 +1126,11 @@ Status RamNode::write_locked(usize offset, std::span<const std::byte> data)
     {
         return Status::success();
     }
-    for (usize i = metadata_.size; i < offset; ++i)
+    if (metadata_.size < offset)
     {
-        data_->data[i] = std::byte{0};
+        bulk::fill(data_->data.data() + metadata_.size, 0, offset - metadata_.size);
     }
-    for (usize i = 0; i < data.size(); ++i)
-    {
-        data_->data[offset + i] = data[i];
-    }
+    bulk::move(data_->data.data() + offset, data.data(), data.size());
     if (offset + data.size() > metadata_.size)
     {
         metadata_.size = offset + data.size();
@@ -1176,10 +1159,7 @@ Status RamNode::allocate_to(usize end, bool keep)
     // The whole buffer is already reserved.
     if (!keep && end > metadata_.size)
     {
-        for (usize i = metadata_.size; i < end; ++i)
-        {
-            data_->data[i] = std::byte{};
-        }
+        bulk::fill(data_->data.data() + metadata_.size, 0, end - metadata_.size);
         data_->size = metadata_.size = end;
         metadata_.blocks = blocks_for_size(end);
         changed_locked(true);
@@ -1215,9 +1195,9 @@ Status RamNode::truncate(usize size)
     {
         return Status::overflow("RAM file capacity exceeded");
     }
-    for (usize i = metadata_.size; i < size; ++i)
+    if (metadata_.size < size)
     {
-        data_->data[i] = std::byte{0};
+        bulk::fill(data_->data.data() + metadata_.size, 0, size - metadata_.size);
     }
     data_->size = metadata_.size = size;
     metadata_.blocks = blocks_for_size(size);

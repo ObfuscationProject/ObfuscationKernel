@@ -375,7 +375,7 @@ Result<usize> attempt_pty_io(
         }
         return read;
     }
-    std::array<std::byte, sched::private_pty::RawPtyTable<>::queue_capacity> buffer{};
+    std::array<std::byte, sched::private_pty::RawPtyTable<>::queue_capacity> buffer;
     auto readiness = kernel.scheduler().pty_description_readiness(wait.description);
     if (!readiness)
     {

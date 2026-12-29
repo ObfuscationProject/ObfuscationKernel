@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ok/net/ip.hpp>
+#include "ok/arch/bytes.hpp"
 
 #include <optional>
 
@@ -231,10 +232,7 @@ public:
         slot->address = address;
         slot->length = packet.size();
         slot->order = ++order_;
-        for (usize i = 0; i < packet.size(); ++i)
-        {
-            slot->bytes[i] = packet[i];
-        }
+        bulk::copy(slot->bytes.data(), packet.data(), packet.size());
         return Status::success();
     }
 

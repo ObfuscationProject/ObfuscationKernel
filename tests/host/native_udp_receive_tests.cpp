@@ -511,6 +511,27 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         expect(ready && ready.value() == OK_POLLIN && !timer);
         CHECK(observer.observe_shared_link(0, 0, 0, returns));
     }
+    // A zero-timeout miss and a blocking poll already satisfied at entry
+    // both complete without allocating or cancelling a wait object.
+    const auto allocations = native::poll_objects.accounting().allocations;
+    CHECK(kernel.scheduler().activate_thread(g.pid, g.pid));
+    for (bool readable : {false, true})
+    {
+        if (readable)
+        {
+            packet(kernel, g.port, payload);
+        }
+        const ok_pollfd watched{g.fd, OK_POLLIN, 0};
+        const native::PollRequest request{.output = fds, .descriptors = {&watched, 1}, .immediate = !readable};
+        bool complete = true;
+        expect(native::begin_poll(kernel, g.pid, request, complete) == readable && complete);
+        ok_pollfd observed{};
+        std::memcpy(&observed, mock::memory.data() + 896, sizeof(observed));
+        expect(observed.revents == static_cast<i16>(readable ? OK_POLLIN : 0));
+        expect(native::poll_objects.accounting().allocations == allocations);
+    }
+    CHECK(kernel.native_udp().consume(g.endpoint));
+    CHECK(native::notify_udp_receives(kernel));
     auto* wait = arm_poll(OK_POLLIN);
     CHECK(observer.observe_shared_link(8, 0, 0, ++returns));
     CHECK(native::notify_udp_receives(kernel));

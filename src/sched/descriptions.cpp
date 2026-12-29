@@ -1895,10 +1895,7 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         }
         u16 record = invalid_description;
         count = unix_read_count(pipe, out.size(), record);
-        for (usize i = 0; i < count; ++i)
-        {
-            out[i] = buffer.byte(i);
-        }
+        buffer.transfer(0, out.first(count));
         detached = consume_unix_bytes_locked(pipe, count, record);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
@@ -1973,10 +1970,7 @@ Result<usize> SchedulerState::write_pipe_fragment(
         {
             return Status::would_block("UNIX sender table full");
         }
-        for (usize i = 0; i < count; ++i)
-        {
-            buffer.byte(buffer.size + i) = in[i];
-        }
+        buffer.transfer(buffer.size, in.first(count));
         buffer.size += count;
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
     }
