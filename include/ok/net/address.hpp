@@ -66,7 +66,23 @@ struct IpAddress
 
     [[nodiscard]] constexpr bool loopback() const
     {
-        return v4() && bytes[0] == 127;
+        return v4() ? wire::loopback(ipv4()) : wire::loopback(ipv6());
+    }
+
+    // Only a destination names this host. A wildcard bind stays a wildcard.
+    [[nodiscard]] constexpr IpAddress destination() const
+    {
+        if (!unspecified())
+        {
+            return *this;
+        }
+        if (v4())
+        {
+            return {127, 0, 0, 1};
+        }
+        wire::Ipv6 one{};
+        one[15] = 1;
+        return one;
     }
 
     [[nodiscard]] constexpr bool unspecified() const
@@ -115,7 +131,7 @@ struct IpAddress
             return bytes[0] && bytes[0] < 224;
         }
         const auto a = ipv6();
-        return !wire::unspecified(a) && !wire::multicast(a) && !wire::loopback(a) && !wire::ipv4_mapped(a);
+        return !wire::unspecified(a) && !wire::multicast(a) && !wire::ipv4_mapped(a);
     }
 
     [[nodiscard]] constexpr bool operator==(const IpAddress&) const = default;

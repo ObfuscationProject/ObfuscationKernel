@@ -924,7 +924,7 @@ struct PollWait
 
     void registration(usize i, const sched::EpollEntry& entry)
     {
-        fds[i] = {entry.fd, static_cast<i16>(entry.events & 0x3c7u), 0};
+        fds[i] = {entry.fd, static_cast<i16>(entry.events & 0x23c7u), 0};
         descriptions[i] = entry.description;
         reports[i] = {entry.data, entry.edge, 0, entry.events};
     }
@@ -1883,6 +1883,7 @@ inline u16 reported_events(u16 events, u16 requested, u16 read_normal, u16 write
 {
     // POLLNVAL alone must not end a scan before a later batch.
     u16 result = events & (OK_POLLERR | OK_POLLHUP | (epoll ? 0 : OK_POLLNVAL));
+    result |= events & requested & static_cast<u16>(posix::ReadyEvents::read_hangup);
     if (events & OK_POLLIN)
     {
         result |= requested & (OK_POLLIN | read_normal);
@@ -3012,6 +3013,17 @@ public:
                 }
                 if (captured.value().original != TcpDescriptionKind::retained_tcp)
                 {
+                    if (access.linux_personality() && original.udp_socket())
+                    {
+                        const auto flags = static_cast<u32>(captured.value().arguments[3]);
+                        const bool invalid = access.operation() == Call::accept4
+                                             && (flags & ~(Constants::sock_cloexec | Constants::sock_nonblock));
+                        return publish(
+                            kernel,
+                            access,
+                            {0, *Constants::errno_number(invalid ? lu::UdpErrno::e_inval : lu::UdpErrno::e_opnotsupp)}
+                        );
+                    }
                     const bool bad_fd = captured.value().original == TcpDescriptionKind::bad_fd;
                     const auto number =
                         access.linux_personality()
@@ -3050,6 +3062,36 @@ public:
                 }
                 if (selected.value() != TcpDescriptionKind::retained_tcp)
                 {
+                    if (access.linux_personality() && original.udp_socket()
+                        && (access.operation() == Call::shutdown || access.operation() == Call::listen))
+                    {
+                        auto request = decode(saved_frame, access);
+                        if (!request)
+                        {
+                            return publish(kernel, access, {0, mapped_error(access, request.status())});
+                        }
+                        if (access.operation() == Call::listen)
+                        {
+                            return publish(kernel, access, {0, *Constants::errno_number(lu::UdpErrno::e_opnotsupp)});
+                        }
+                        const auto connected = kernel.native_udp().shutdown(
+                            original.udp_socket(),
+                            static_cast<u32>(request.value().arguments[1])
+                        );
+                        if (!connected)
+                        {
+                            return publish(kernel, access, {0, mapped_error(access, connected.status())});
+                        }
+                        if (auto status = notify_udp_receives(kernel); !status)
+                        {
+                            return status;
+                        }
+                        return publish(
+                            kernel,
+                            access,
+                            {0, connected.value() ? 0u : Constants::not_connected_errno_number()}
+                        );
+                    }
                     if (selected.value() == TcpDescriptionKind::not_socket
                         && (access.operation() == Call::getsockopt || access.operation() == Call::setsockopt))
                     {
@@ -3381,7 +3423,7 @@ private:
     {
         if (peer.loopback())
         {
-            return net::IpAddress{127, 0, 0, 1};
+            return peer.v6() ? peer : net::IpAddress{127, 0, 0, 1};
         }
         if (peer.v4())
         {
@@ -3698,6 +3740,7 @@ private:
         error,
         reuse_address,
         reuse_port,
+        oob_inline,
         packet_info,
         v6_only,
         keep_alive,
@@ -3764,6 +3807,10 @@ private:
             }
             if (request.linux)
             {
+                if (protocol == OK_IPPROTO_TCP && option == lu::UdpConstants<Selected>::so_oobinline)
+                {
+                    return {OptionLevel::known, SocketOption::oob_inline};
+                }
                 if (protocol == OK_IPPROTO_UDP && option == lu::tcp_so_broadcast[profile])
                 {
                     return {OptionLevel::known, SocketOption::broadcast};
@@ -4548,6 +4595,14 @@ private:
                 io.send ? tcp_error(request, lu::tcp_errno_epipe, 32) : tcp_error(request, lu::tcp_errno_enotconn, 107)
             };
         }
+        if (io.urgent)
+        {
+            // Never turn an urgent send into ordinary stream bytes.
+            return lu::Return{
+                0,
+                io.send ? error(request, lu::UdpErrno::e_opnotsupp, 95) : error(request, lu::UdpErrno::e_inval, 22)
+            };
+        }
         const auto endpoint = *stream.value();
         auto pump = [&]() -> Status
         {
@@ -4900,8 +4955,8 @@ private:
             {
                 return translated(access, status);
             }
-            if (request.linux && domain == 10
-                && (!kernel.network_interface().configured() || !kernel.network_interface().config().ipv6))
+            if (request.linux && domain == 10 && kernel.network_interface().configured()
+                && !kernel.network_interface().config().ipv6)
             {
                 return lu::Return{0, error(request, lu::UdpErrno::e_afnosupport, 97)};
             }
@@ -5090,6 +5145,10 @@ private:
                 if (!peer)
                 {
                     return peer.status();
+                }
+                if (request.linux)
+                {
+                    peer.value().address = peer.value().address.destination();
                 }
                 if (!kernel.native_udp().reachable(peer.value().address) || peer.value().address.multicast()
                     || (state.value().options.bound_device
@@ -5326,6 +5385,8 @@ private:
                                 return u32{current.options.reuse_address};
                             case SocketOption::keep_alive:
                                 return u32{current.options.keep_alive};
+                            case SocketOption::oob_inline:
+                                return u32{current.options.oob_inline};
                             case SocketOption::no_delay:
                                 return u32{current.options.no_delay};
                             case SocketOption::cork:
@@ -5462,6 +5523,9 @@ private:
                         break;
                     case SocketOption::keep_alive:
                         options.keep_alive = value != 0;
+                        break;
+                    case SocketOption::oob_inline:
+                        options.oob_inline = value != 0;
                         break;
                     case SocketOption::no_delay:
                         options.no_delay = value != 0;

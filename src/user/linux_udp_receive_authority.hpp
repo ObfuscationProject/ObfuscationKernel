@@ -127,6 +127,8 @@ template <abi::linux_user::Profile Selected>
             return linux_udp_receive_errno<Selected>(E::e_overflow);
         case StatusCode::bad_descriptor:
             return linux_udp_receive_errno<Selected>(E::e_badf);
+        case StatusCode::broken_pipe:
+            return -static_cast<i64>(abi::linux_user::tcp_errno_epipe[static_cast<usize>(Selected)]);
         case StatusCode::connection_refused:
             return -static_cast<i64>(abi::linux_user::tcp_errno_econnrefused[static_cast<usize>(Selected)]);
         default:
@@ -465,6 +467,11 @@ private:
         if (!exact_original(original, access.capture_.owner_, original.description_, selected.value().endpoint))
         {
             return Status::denied("Linux UDP receive admission original reference changed");
+        }
+        const auto ready = kernel.native_udp().readiness(selected.value().endpoint);
+        if (ready && ready.value().read_shutdown)
+        {
+            return immediate(0);
         }
         Preparation prepared;
         prepared.admission.emplace(Admission(

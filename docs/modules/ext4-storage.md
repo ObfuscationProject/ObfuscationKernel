@@ -529,6 +529,16 @@ the same range of the mapped frame before releasing the gate, including
 append and a prefix completed before an error. Cache eviction and refill therefore cannot
 expose an older disk copy. Unmapped offsets always use the storage cache.
 
+On the durable writer, `fallocate` flushes earlier writes, evicts the
+file cache and stages a single transaction. Allocation and ZERO_RANGE
+can keep the size. A reservation beyond EOF is unwritten until a descriptor
+write initializes the entire affected block. Punching frees complete blocks
+and edits the two partial edges in the journal. Existing data changes,
+extent blocks, bitmaps, counters and the inode commit together. Newly
+allocated initialized blocks follow the ordered data path. A refusal
+before commit discards the staged range. The writer refuses live mapped
+pages and changes larger than the transaction or journal can hold.
+
 For writable MAP_SHARED, ext4 checks the inode and the page-rounded
 range up to EOF at mmap time. The durable writer accepts plain extent
 inodes and supported inline data. It rejects extra extent inode flags

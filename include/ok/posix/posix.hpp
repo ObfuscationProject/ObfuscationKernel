@@ -144,6 +144,7 @@ enum class ReadyEvents : u16
     error = 0x08,
     hangup = 0x10,
     invalid = 0x20,
+    read_hangup = 0x2000,
 };
 
 [[nodiscard]] constexpr ReadyEvents operator|(ReadyEvents left, ReadyEvents right)

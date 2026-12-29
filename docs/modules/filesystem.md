@@ -624,7 +624,12 @@ from the write and zeroes all remaining bytes before publication. It also
 clears the newly exposed gap in the old partial page,
 even if a mapping wrote past EOF. A positioned write beyond EOF leaves a
 zero-filled gap. A zero-length append leaves the description offset unchanged.
-The allocated count in stat uses 512-byte units. Statfs
+A hole punch on a memfd or a page-backed RAM file releases each whole
+page with no aliases or pins. Partial pages and pages still in use are
+zeroed in place. Reading a hole returns zeros without allocating a frame.
+A write, reservation or mapping restores zeroed backing as needed. The
+logical page count still bounds mappings. The allocated count in stat
+uses 512-byte units and excludes holes. Statfs
 reports one budget for all RAM filesystems, half the managed native frames in
 4096-byte blocks, with the RAM node limits. Unlink or rename over the last
 name preserves the data and its charge through the last open reference and

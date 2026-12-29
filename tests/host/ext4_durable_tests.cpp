@@ -1863,6 +1863,106 @@ bool commit_record(const RecordingDevice::Operation& op)
     return op.data.size() >= 8 && !std::memcmp(op.data.data(), "\xc0\x3b\x39\x98\0\0\0\2", 8);
 }
 
+void ranges(const char* path)
+{
+    RecordingDevice disk(load(path), true);
+    static fs::Ext4FileSystem filesystem;
+    CHECK_OK(filesystem.mount(disk, options(true)));
+    auto& root = *filesystem.root();
+    const usize b = root.metadata().block_size;
+    auto pending = make(root, "pending");
+    CHECK_OK(pending->write(0, bytes("fresh")));
+    CHECK_OK(pending->allocate_range(1, b, 0));
+    CHECK(read_all(*pending.node) == "fresh" + std::string(b - 5, 0));
+    auto file = make(root, "ranges");
+    CHECK_OK(file->allocate_range(1, 3, 0));
+    CHECK(read_all(*file.node) == std::string(3, 0));
+    CHECK_OK(file->write(0, bytes("abc")));
+    CHECK_OK(file->allocate_range(2 * b + 9, 4 * b, 1));
+    CHECK_OK(file->allocate_range(2 * b + 9, 4 * b, 1));
+    CHECK(read_all(*file.node) == "abc" && file->metadata().blocks == 3 * b / 512);
+    CHECK_OK(file->truncate(4 * b));
+    CHECK(read_all(*file.node) == "abc" + std::string(4 * b - 3, 0));
+    CHECK_OK(file->write(3 * b + 7, bytes("x")));
+    CHECK_OK(filesystem.sync());
+    CHECK(read_all(*file.node) == "abc" + std::string(3 * b + 4, 0) + "x" + std::string(b - 8, 0));
+    auto expected = pattern(5 * b, 7);
+    write_all(*file.node, 0, expected);
+    CHECK_OK(file->allocate_range(0, 5 * b, 0));
+    CHECK(read_all(*file.node) == expected);
+    CHECK_OK(file->allocate_range(9, 3 * b + 7, 3));
+    expected.replace(9, 3 * b - 2, 3 * b - 2, 0);
+    CHECK(read_all(*file.node) == expected && file->metadata().blocks == 3 * b / 512);
+    CHECK_OK(file->allocate_range(7, 2 * b, 17));
+    expected.replace(7, 2 * b - 7, 2 * b - 7, 0);
+    CHECK(read_all(*file.node) == expected && file->metadata().blocks == 4 * b / 512);
+    CHECK_OK(file->allocate_range(4 * b + 5, 6 * b, 16));
+    expected.resize(6 * b, 0);
+    expected.replace(4 * b + 5, 2 * b - 5, 2 * b - 5, 0);
+    CHECK(read_all(*file.node) == expected);
+    CHECK(file->allocate_range(0, b, 8).code() == StatusCode::unsupported);
+    CHECK(file->allocate_range(b, b, 0).code() == StatusCode::invalid_argument);
+    CHECK(read_all(*file.node) == expected);
+
+    auto tree = make(root, "range-tree");
+    for (usize i = 0; i < 12; i += 2)
+    {
+        CHECK_OK(tree->allocate_range(i * b, (i + 1) * b, 0));
+    }
+    CHECK_OK(tree->allocate_range(0, 3 * b, 3));
+    CHECK_OK(tree->allocate_range(0, 11 * b, 3));
+    CHECK(!tree->metadata().blocks && read_all(*tree.node) == std::string(11 * b, 0));
+
+    auto full = make(root, "range-full");
+    const auto before = pattern(100 * b, 16);
+    write_all(*full.node, 0, before);
+    CHECK_OK(filesystem.sync());
+    auto space = [&]
+    {
+        auto stats = root.filesystem_statistics();
+        CHECK(stats);
+        return stats.value().free_blocks;
+    };
+    const auto free = space();
+    CHECK(!full->allocate_range(0, 101 * b, 16));
+    CHECK(read_all(*full.node) == before && space() == free);
+    CHECK(full->allocate_range(0, disk.image().size(), 1).code() == StatusCode::no_space);
+    CHECK(space() == free && read_all(*full.node) == before);
+    CHECK_OK(full->allocate_range(102 * b, 103 * b, 1));
+    CHECK(full->metadata().size == before.size() && space() < free);
+
+    // Replay exactly through the commit barrier, before any home write.
+    CHECK_OK(filesystem.sync());
+    RecordingDevice cut(disk.image());
+    const auto start = disk.log().size();
+    CHECK_OK(file->allocate_range(2, 4 * b + 1, 3));
+    expected.replace(2, 4 * b - 1, 4 * b - 1, 0);
+    bool committed{};
+    for (usize i = start; i < disk.log().size(); ++i)
+    {
+        const auto& op = disk.log()[i];
+        if (op.flush)
+        {
+            if (committed)
+            {
+                break;
+            }
+            continue;
+        }
+        CHECK_OK(cut.write_blocks(op.sector, op.data));
+        committed = commit_record(op);
+    }
+    CHECK(committed);
+    static fs::Ext4FileSystem recovered;
+    CHECK_OK(recovered.mount(cut, options(true)));
+    CHECK(recovered.durable_report().replayed_transactions);
+    auto result = find(*recovered.root(), "ranges");
+    CHECK(result && read_all(*result.node) == expected && read_all(*file.node) == expected);
+    CHECK_OK(recovered.sync());
+    save(path, cut.image());
+    std::printf("PASS ext4 allocation, keep size, punch, zero, refusal and commit replay block=%zu\n", b);
+}
+
 int crash_matrix(const char* image_path, const char* outdir, std::string_view workload)
 {
     const bool mixed = workload == "mixed";
@@ -2264,6 +2364,11 @@ int main(int argc, char** argv)
     testing::ext4_clock::reset();
     CHECK(argc >= 3);
     const std::string mode = argv[2];
+    if (mode == "ranges")
+    {
+        ranges(argv[1]);
+        return 0;
+    }
     if (mode == "recovery-reads")
     {
         recovery_reads(load(argv[1]));

@@ -89,7 +89,7 @@ struct RecordLockCodec
         };
         const auto type = static_cast<u16>(field(0, 2));
         const auto whence = field(2, 2);
-        if ((ofd && field(pid, 4)) || type > 2 || (query && type == 2) || whence > 2)
+        if ((ofd && field(pid, 4)) || type > 2 || (query && !ofd && type == 2) || whence > 2)
         {
             return -22;
         }
@@ -158,6 +158,11 @@ struct RecordLockCodec
         {
             request.pid = ~u64{};
             request.owner = pin.get();
+        }
+        // An unlocked OFD probe must never enter the unlock path.
+        if (query && type == 2)
+        {
+            return write(std::span<const u8>{data}.first(size)) ? 0 : -14;
         }
         if (wait)
         {

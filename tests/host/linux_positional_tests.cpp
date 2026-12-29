@@ -397,6 +397,23 @@ void positional(Kernel& kernel, sched::ProcessId parent, usize number_slot, std:
     CHECK(kernel.posix().pread(fd, content, 0).value() == 64 && content[0] == initial[0] && content[63] == std::byte{});
     args[1] = 2;
     CHECK(range_call(lu::Operation::fallocate, args) == -95);
+    args[1] = 3;
+    args[wide || !lu::Codec<P>::profile.big_endian ? 2 : 3] = 2;
+    args[wide ? 3 : lu::Codec<P>::profile.big_endian ? 5 : 4] = fs::max_file_data + 10;
+    CHECK(range_call(lu::Operation::fallocate, args) == 0);
+    CHECK(kernel.posix().pread(fd, content, 0).value() == 64 && position() == 2);
+    CHECK(!std::memcmp(content.data(), "ab", 2));
+    for (usize i = 2; i < content.size(); ++i)
+    {
+        CHECK(content[i] == std::byte{});
+    }
+    CHECK(kernel.posix().pwrite(fd, initial, 0).value() == initial.size());
+    args[1] = 19;
+    CHECK(range_call(lu::Operation::fallocate, args) == -22);
+    args[1] = 8;
+    CHECK(range_call(lu::Operation::fallocate, args) == -95);
+    args[1] = 16;
+    CHECK(range_call(lu::Operation::fallocate, args) == -28);
     CHECK(kernel.posix().ftruncate(fd, 6));
     auto read = [&](u64 file, u64 address, u64 size, u64 offset)
     { return raw(lu::Operation::pread64, file, address, size, offset); };

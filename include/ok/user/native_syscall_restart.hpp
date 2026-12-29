@@ -95,7 +95,7 @@ struct RestartAdapter
             || number == abi::linux_user::DesktopCodec<Selected>::flock
             || ((Codec::syscall_number(abi::linux_user::Operation::fcntl) == number
                  || Codec::syscall_number(abi::linux_user::Operation::fcntl64) == number)
-                && (command == 7 || command == 14 || command == 35)))
+                && (command == 7 || command == 14 || command == 35 || command == 38)))
         {
             return Family::module_call;
         }

@@ -630,8 +630,27 @@ void stream_messages(Kernel& kernel, Group group, i32 fd, Peer& peer)
         std::memcpy(&value, mock::memory.data() + 1000, sizeof(value));
         return value;
     };
+    const auto mark = [&]
+    {
+        if (group.linux)
+        {
+            capacity(-1);
+            expect(invoke(kernel, group, 16, {at, 0x8905, name_length_pointer}) == 0 && length() == 0);
+        }
+    };
+    mark();
+    expect(invoke(kernel, group, 44, {at, payload_pointer, 1, 1}) == -95);
+    if (group.linux)
+    {
+        expect(invoke(kernel, group, 16, {at, 0x8905, 0}) == -14);
+        std::fill_n(mock::memory.begin() + 2048, 64, std::byte{});
+        expect(invoke(kernel, group, 299, {at, hw::user_begin + 2048, 1, 1, 0}) == -22);
+        expect(invoke(kernel, group, 307, {at, hw::user_begin + 2048, 1, 1}) == -95);
+        expect(invoke(kernel, group, 45, {at, payload_pointer, 1, 1}) == -22);
+    }
     deliver();
-    expect(invoke(kernel, group, 45, {at, payload_pointer, 8, 0x1, 0, 0}) == -95);
+    mark();
+    expect(invoke(kernel, group, 45, {at, payload_pointer, 8, 0x1, 0, 0}) == (group.linux ? -22 : -95));
     capacity(16);
     expect(invoke(kernel, group, 45, {at, payload_pointer, 8, OK_MSG_PEEK, address_pointer, name_length_pointer}) == 3);
     expect(length() == 0);
@@ -1109,6 +1128,10 @@ void socket_options(Kernel& kernel, bool linux, u16 port)
     }
     else
     {
+        expect(read(OK_SOL_SOCKET, 10) == 0);
+        expect(set_option(kernel, group, f, OK_SOL_SOCKET, 10, 1, 3) == -22);
+        expect(set_option(kernel, group, f, OK_SOL_SOCKET, 10, 1) == 0 && read(OK_SOL_SOCKET, 10) == 1);
+        expect(set_option(kernel, group, f, OK_SOL_SOCKET, 10, 0) == 0 && read(OK_SOL_SOCKET, 10) == 0);
         expect(read(6, 4) == 7200 && read(6, 5) == 75 && read(6, 6) == 9);
         expect(set_option(kernel, group, f, 6, 6, 128) == -22 && set_option(kernel, group, f, 6, 4, 0) == -22);
         for (u32 option : {3u, 4u, 5u, 6u, 12u, 18u})
@@ -1936,6 +1959,167 @@ void server_capacity(Kernel& kernel)
         !table.pools().connections && slab.accounting().pages == 1 && !slab.accounting().classes.back().live_objects
     );
     CHECK(kernel.shutdown_preflight_producers());
+}
+
+void udp_shutdown(Kernel& kernel)
+{
+    const auto group = create(kernel, true);
+    auto call = [&](u32 number, std::array<uptr, 6> args) { return invoke(kernel, group, number, args); };
+    constexpr u32 rdhup = 0x2000, interest = rdhup | OK_POLLIN | OK_POLLOUT;
+    const auto open = [&] { return static_cast<uptr>(call(41, {2, 2})); };
+    auto fd = open();
+    expect(call(50, {fd, 4}) == -95 && call(43, {fd}) == -95);
+    expect(call(288, {fd, 0, 0, OK_SOCK_NONBLOCK}) == -95 && call(288, {fd, 0, 0, 1}) == -22);
+    expect(call(48, {fd, 3}) == -22 && poll_now(kernel, group, fd, interest) == OK_POLLOUT);
+    expect(call(48, {fd, 2}) == -107);
+    expect(poll_now(kernel, group, fd, interest) == (interest | OK_POLLHUP));
+    address({}, 15670);
+    expect(call(44, {fd, payload_pointer, 1, 0, address_pointer, 16}) == -32);
+    expect(call(3, {fd}) == 0);
+    for (uptr how : {0, 1, 2})
+    {
+        fd = open();
+        address({127, 0, 0, 1}, 15671);
+        expect(call(49, {fd, address_pointer, 16}) == 0);
+        expect(call(42, {fd, address_pointer, 16}) == 0);
+        const auto ep = static_cast<uptr>(call(291, {}));
+        const u32 event[3]{interest | 0x80000000u, 23, 0};
+        std::memcpy(mock::memory.data() + 128, event, 12);
+        expect(call(233, {ep, 1, fd, payload_pointer}) == 0);
+        auto edge = [&](u32 events)
+        {
+            expect(call(232, {ep, payload_pointer, 1, 0}) == 1);
+            u32 actual{};
+            std::memcpy(&actual, mock::memory.data() + 128, 4);
+            expect(actual == events);
+            expect(call(232, {ep, payload_pointer, 1, 0}) == 0);
+        };
+        edge(OK_POLLOUT);
+        if (how == 2)
+        {
+            expect(call(44, {fd, payload_pointer, 1}) == 1);
+        }
+        expect(call(48, {fd, how}) == 0);
+        const u32 events = how == 1 ? OK_POLLOUT : how == 0 ? interest : interest | OK_POLLHUP;
+        expect(poll_now(kernel, group, fd, interest) == events);
+        edge(events);
+        if (how == 2)
+        {
+            expect(call(45, {fd, payload_pointer, 1}) == 1);
+        }
+        expect(call(45, {fd, payload_pointer, 1, 64}) == -11);
+        if (how != 1)
+        {
+            expect(call(45, {fd, payload_pointer, 1}) == 0);
+            constexpr auto batch = hw::user_begin + 2048;
+            std::fill_n(mock::memory.begin() + 2048, 64, std::byte{});
+            expect(call(299, {fd, batch, 1, 64}) == -11);
+            expect(call(299, {fd, batch, 1, 0}) == 1);
+            if (how == 2)
+            {
+                expect(call(307, {fd, batch, 1, 0}) == -32);
+            }
+        }
+        expect(call(44, {fd, payload_pointer, 1}) == (how ? -32 : 1));
+        if (!how)
+        {
+            expect(call(45, {fd, payload_pointer, 1}) == 1);
+        }
+        address({}, 15672);
+        expect(call(42, {fd, address_pointer, 16}) == 0);
+        if (how)
+        {
+            expect(call(44, {fd, payload_pointer, 1}) == -32);
+        }
+        expect(call(3, {ep}) == 0 && call(3, {fd}) == 0);
+    }
+    fd = open();
+    address({}, 15672);
+    expect(call(42, {fd, address_pointer, 16}) == 0);
+    expect(call(44, {fd, payload_pointer, 1}) == 1 && call(48, {fd, 1}) == 0);
+    expect(call(44, {fd, payload_pointer, 1}) == -111 && call(44, {fd, payload_pointer, 1}) == -32);
+    expect(call(3, {fd}) == 0);
+    fd = open();
+    invoke(kernel, group, 45, {fd, payload_pointer, 1}, true);
+    const auto owner =
+        native::linux_udp_receive_objects.resolve(native::linux_udp_receive_object(group.pid, group.pid));
+    CHECK(owner);
+    const auto result = kernel.native_udp().shutdown(owner.value()->endpoint, 0);
+    CHECK(result && !result.value() && native::notify_udp_receives(kernel));
+    auto* thread = kernel.scheduler().find_thread(group.pid, group.pid);
+    expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
+    mock::entry_trap = {hw::TrapKind::timer};
+    static_cast<void>(native::step(kernel));
+    expect(!thread->syscall_pending && thread->native_frame.registers[14] == 0);
+    retire(kernel, group);
+}
+
+void unspecified_peers(Kernel& kernel)
+{
+    auto group = create(kernel, true);
+    for (uptr family : {2, 10})
+    {
+        const uptr length = family == 2 ? 16 : 28;
+        auto any = [&](u16 port)
+        {
+            if (family == 2)
+            {
+                address({}, port);
+            }
+            else
+            {
+                address6(10, {}, port);
+            }
+        };
+        for (uptr type : {1, 2})
+        {
+            const bool udp = type == 2;
+            auto open = [&]
+            {
+                const auto fd = invoke(kernel, group, 41, {family, type, 0});
+                expect(fd >= 3);
+                return static_cast<uptr>(fd);
+            };
+            const auto server = open(), client = open();
+            const u16 port = 15000 + family + type;
+            any(port);
+            expect(invoke(kernel, group, 49, {server, address_pointer, length}) == 0);
+            if (udp)
+            {
+                any(0);
+                expect(invoke(kernel, group, 44, {client, payload_pointer, 1, 0, address_pointer, length}) == -22);
+                expect(invoke(kernel, group, 42, {client, address_pointer, length}) == 0);
+                expect(name_call(kernel, group, 52, client, length).result == -107);
+                any(port);
+                expect(invoke(kernel, group, 44, {client, payload_pointer, 1, 0, address_pointer, length}) == 1);
+                expect(invoke(kernel, group, 45, {server, payload_pointer, 1, 64}) == 1);
+            }
+            else
+            {
+                expect(invoke(kernel, group, 50, {server, 4}) == 0);
+            }
+            any(port);
+            expect(invoke(kernel, group, 42, {client, address_pointer, length}) == 0);
+            const auto receiver = udp ? server : static_cast<uptr>(invoke(kernel, group, 43, {server}));
+            expect(receiver >= 3 && receiver < 64);
+            for (u32 call : {51, 52})
+            {
+                auto name = name_call(kernel, group, call, client, length);
+                expect(name.result == 0 && name.length == length && name.record[0] == family);
+                expect(family == 2 ? name.record[4] == 127 && name.record[7] == 1 : name.record[23] == 1);
+            }
+            any(port);
+            expect(invoke(kernel, group, 44, {client, payload_pointer, 1, 0, address_pointer, length}) == 1);
+            expect(invoke(kernel, group, 45, {receiver, payload_pointer, 1, 64}) == 1);
+            if (!udp)
+            {
+                expect(invoke(kernel, group, 3, {receiver}) == 0);
+            }
+            expect(invoke(kernel, group, 3, {client}) == 0);
+            expect(invoke(kernel, group, 3, {server}) == 0);
+        }
+    }
+    retire(kernel, group);
 }
 
 void local_sockets(Kernel& kernel, bool separate)
@@ -2837,6 +3021,8 @@ int main()
     extension.offline = true;
     small_memory();
     server_capacity(kernel);
+    unspecified_peers(kernel);
+    udp_shutdown(kernel);
     local_sockets(kernel, false);
     local_sockets(kernel, true);
     expect(!kernel.native_udp().configured() && !extension.submissions);

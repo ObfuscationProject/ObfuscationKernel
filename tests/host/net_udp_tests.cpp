@@ -80,6 +80,50 @@ void colliding_ports()
     CHECK(arrive(7016).queued_handle == second && arrive(7001).queued_handle == replacement);
 }
 
+void shared_binds()
+{
+    Fixture f;
+    auto& udp = f.udp;
+    auto open = [&](u32 uid, bool address, bool port)
+    {
+        auto s = udp.open(Family::ipv4, uid);
+        CHECK(s && udp.set_options(s.value(), {.reuse_address = address, .reuse_port = port}));
+        return s.value();
+    };
+    auto arrive = [&](u32 expected)
+    {
+        CHECK(udp.deliver(udp4(router4, self4, 9000)).value().queued_handle == expected);
+        CHECK(udp.consume(expected));
+    };
+    const auto a = open(1, true, false), b = open(2, true, false), other = open(1, false, false);
+    CHECK(udp.bind(a, {}, 9000));
+    CHECK(udp.bind(other, self4, 9000).code() == StatusCode::already_exists);
+    CHECK(udp.bind(b, self4, 9000));
+    arrive(b);
+    CHECK(udp.close(a));
+    const auto wildcard = open(1, true, false);
+    CHECK(udp.bind(wildcard, {}, 9000));
+    arrive(b);
+    CHECK(udp.close(wildcard));
+    const auto latest = open(1, true, false);
+    CHECK(udp.bind(latest, self4, 9000));
+    arrive(latest);
+    CHECK(udp.connect(b, router4, 4000));
+    arrive(b);
+    CHECK(udp.connect(b, router4, 4001));
+    arrive(latest);
+    CHECK(udp.close(latest) && udp.close(b));
+    CHECK(udp.bind(other, {}, 9000));
+    const auto first = open(3, true, true), second = open(3, false, true), foreign = open(4, true, true);
+    CHECK(!udp.bind(first, self4, 9000) && udp.close(other));
+    CHECK(udp.bind(first, self4, 9000));
+    CHECK(udp.bind(foreign, {}, 9000).code() == StatusCode::already_exists);
+    CHECK(udp.bind(second, self4, 9000));
+    CHECK(!udp.set_options(first, {}));
+    CHECK(udp.close(first));
+    arrive(second);
+}
+
 void reuse_port()
 {
     Fixture f;
@@ -365,6 +409,7 @@ void icmp_refusal()
 int main()
 {
     colliding_ports();
+    shared_binds();
     reuse_port();
     bursts();
     ipv6_sockets();

@@ -222,7 +222,9 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
         }
         else
         {
-            CHECK(returned.value().error == static_cast<u32>(-result));
+            const auto expected =
+                result == -75 ? *lu::Codec<P>::errno_number(lu::Error::e_overflow) : static_cast<u32>(-result);
+            CHECK(returned.value().error == expected);
         }
         returned_frame = frame;
         return result;
@@ -318,6 +320,66 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     CHECK(duplicate && kernel.posix().close(duplicate.value()));
     conflict = {key, 123, &other, 0, 20, 1};
     CHECK(kernel.scheduler().record_lock(conflict, true, false) && conflict.type == 2);
+    // The OFD commands always carry 64-bit offsets, including on O32.
+    {
+        constexpr usize owner = start + 16;
+        auto record = [&](u16 type, i64 offset = 0, i64 length = 0)
+        {
+            flock.fill(0);
+            lockfield(0, 2, type);
+            lockfield(start, 8, offset);
+            lockfield(start + 8, 8, length);
+        };
+        auto field = [&](usize at, usize n)
+        { return lu::UnixPathCodec<P>::load({reinterpret_cast<const u8*>(mock::memory.data()) + 256 + at, n}); };
+        auto& service = kernel.posix();
+        auto file = service.open("/ofd-model", posix::o_CREAT | posix::o_RDWR, 0600);
+        CHECK(file);
+        auto alias = service.duplicate(file.value());
+        auto reopen = service.open("/ofd-model", posix::o_RDWR);
+        CHECK(alias && reopen);
+        const auto a = static_cast<uptr>(file.value()), b = static_cast<uptr>(alias.value());
+        const auto c = static_cast<uptr>(reopen.value());
+        record(2);
+        CHECK(call(fcntl, {a, 36, data}) == 0 && field(0, 2) == 2);
+        record(1);
+        lockfield(owner, 4, 1);
+        for (uptr command : {36, 37, 38})
+        {
+            CHECK(call(fcntl, {a, command, data}) == -22);
+        }
+        record(1, -1);
+        CHECK(call(fcntl, {a, 37, data}) == -22);
+        record(1, __INT64_MAX__, 2);
+        CHECK(call(fcntl, {a, 37, data}) == -75);
+        constexpr i64 base = i64{1} << 34;
+        record(1, base + 20, -20);
+        CHECK(call(fcntl, {a, 37, data}) == 0);
+        CHECK(call(fcntl, {c, 37, data}) == -11 && call(fcntl, {b, set, data}) == -11);
+        CHECK(call(fcntl, {b, 36, data}) == 0 && field(0, 2) == 2);
+        record(2, base + 5, 5);
+        CHECK(call(fcntl, {b, 37, data}) == 0);
+        record(0, base + 5, 5);
+        CHECK(call(fcntl, {c, set, data}) == 0);
+        record(1, base + 5, 1);
+        CHECK(call(fcntl, {a, 36, data}) == 0 && field(owner, 4) == pid && field(0, 2) == 0);
+        record(1, base + 10, 1);
+        CHECK(call(fcntl, {a, query, data}) == 0 && field(owner, 4) == 0xffffffffu);
+        CHECK(field(start, 8) == base + 10 && field(start + 8, 8) == 10);
+        close(file.value());
+        record(1, base + 5, 5);
+        CHECK(call(fcntl, {b, 36, data}) == 0 && field(0, 2) == 2);
+        record(0, base);
+        CHECK(call(fcntl, {c, 36, data}) == 0 && field(0, 2) == 1 && field(owner, 4) == 0xffffffffu);
+        CHECK(field(start, 8) == base && field(start + 8, 8) == 5);
+        record(0, base);
+        CHECK(call(fcntl, {b, 38, data}) == 0 && call(fcntl, {c, 37, data}) == 0);
+        record(1, base);
+        CHECK(call(fcntl, {c, 37, data}) == -11);
+        close(alias.value());
+        CHECK(call(fcntl, {c, 37, data}) == 0);
+        close(reopen.value());
+    }
     CHECK(call(fcntl, {4, 1032}) == 65536);
     CHECK(call(fcntl, {3, 1031, 4097}) == 8192);
     CHECK(call(fcntl, {4, 1031, 65537}) == -1);

@@ -1885,6 +1885,16 @@ i64 dispatch(
             };
             return native(call, complete);
         }
+        if (request_number == lu::UdpConstants<Profile>::siocatmark && (!pin || pin->native_tcp_handle))
+        {
+            if (!pin)
+            {
+                return -9;
+            }
+            // The transport rejects URG segments, so there is no receive mark.
+            const std::array<u8, 4> mark{};
+            return uaccess::copy_to_user(space, static_cast<uptr>(a[2] & Codec::word_mask), mark.data(), 4) ? 0 : -14;
+        }
         if (request_number == Pipe::fionbio || request_number == Pipe::fionread)
         {
             if (!pin)

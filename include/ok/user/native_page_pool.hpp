@@ -932,6 +932,19 @@ private:
         return {};
     }
 
+    // Test exclusive ownership and retire under the same lock as pinning.
+    bool discard_file_page(const memory::PhysicalFrame& frame)
+    {
+        const Guard guard(lock_);
+        auto* descriptor = state(frame, memory::PageKind::native_user);
+        if (!descriptor || !(descriptor->flags & file_flag) || descriptor->references != 1 || descriptor->pins)
+        {
+            return false;
+        }
+        const memory::FrameAllocator::Guard frames(frames_->lock_);
+        return release_reference_locked(frame).ok();
+    }
+
     // A pin or a refused release can keep a detached frame alive.
     void detach_file(const memory::PhysicalFrame& frame)
     {

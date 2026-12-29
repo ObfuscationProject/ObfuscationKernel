@@ -415,7 +415,8 @@ Status Ext4FileSystem::cache_write(
         bool save = !transfer || deferred || maintained() || position + length > le32(inode.data() + 4);
         for (u32 logical = first; !deferred && logical <= last; ++logical)
         {
-            auto mapped = map(inode, logical, ino);
+            u32 reservation{};
+            auto mapped = map(inode, logical, ino, false, nullptr, &reservation);
             if (!mapped)
             {
                 return mapped.status();
@@ -425,6 +426,14 @@ Status Ext4FileSystem::cache_write(
                 continue;
             }
             save = true;
+            if (reservation)
+            {
+                if (auto status = extent_punch(ino, inode, logical, logical + 1, reservation); !status)
+                {
+                    return status;
+                }
+                continue;
+            }
             auto allocation = allocate(false);
             if (!allocation)
             {

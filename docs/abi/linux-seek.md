@@ -73,11 +73,14 @@ Linux fallocate mode zero reserves space in fixed RAM files and grows
 page-backed shared files through the existing zeroed-page reservation.
 Neither changes the file position or shrinks existing contents. KEEP_SIZE
 works within already committed capacity. PUNCH_HOLE with KEEP_SIZE zeroes
-the range within EOF on RAM and shared files. Fixed and mapped pages remain
+the range within EOF on RAM and shared files. Complete unaliased,
+unpinned pages of shared files are released. Fixed buffers remain
 allocated. ZERO_RANGE with optional KEEP_SIZE works on fixed RAM files.
-Other modes and providers without
-a reservation operation return EOPNOTSUPP. In particular, sparse ext4
-truncate does not reserve disk blocks.
+On journalled ext4, mode zero, KEEP_SIZE and both ZERO_RANGE forms
+reserve disk blocks. PUNCH_HOLE with KEEP_SIZE frees whole blocks and
+zeroes partial edges. A range change must fit one transaction. Live mapped
+ext4 pages, unsupported modes and providers without a reservation operation
+return EOPNOTSUPP. Sparse truncate does not reserve disk blocks.
 
 The fadvise calls behind posix_fadvise validate descriptor, range and hint.
 Hints 0 through 5 have no effect on these providers' read-ahead policy.

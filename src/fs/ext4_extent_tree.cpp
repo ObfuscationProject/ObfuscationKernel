@@ -30,7 +30,7 @@ u32 entry_length(const std::byte* entry)
     return raw > 32768 ? raw - 32768u : raw;
 }
 
-bool extend_previous(std::byte* leaf, u32 logical, u32 physical, usize& position)
+bool extend_previous(std::byte* leaf, u32 logical, u32 physical, usize& position, bool unwritten)
 {
     position = 0;
     while (position < le16(leaf + 2) && le32(leaf + 12 + position * 12) <= logical)
@@ -42,13 +42,14 @@ bool extend_previous(std::byte* leaf, u32 logical, u32 physical, usize& position
         return false;
     }
     auto* previous = leaf + position * 12;
-    const u16 length = le16(previous + 4);
-    if (!length || length >= 32768 || le16(previous + 6) || logical - le32(previous) != length
-        || static_cast<u64>(le32(previous + 8)) + length != physical)
+    const u16 raw = le16(previous + 4);
+    const u32 length = entry_length(previous);
+    if (!length || (raw > 32768) != unwritten || length >= (unwritten ? 32767u : 32768u) || le16(previous + 6)
+        || logical - le32(previous) != length || static_cast<u64>(le32(previous + 8)) + length != physical)
     {
         return false;
     }
-    put_le16(previous + 4, static_cast<u16>(length + 1));
+    put_le16(previous + 4, static_cast<u16>(raw + 1));
     return true;
 }
 
@@ -98,7 +99,7 @@ void Ext4FileSystem::seal_extent_block(u32 ino, const Inode& owner, Block& block
     }
 }
 
-Status Ext4FileSystem::extent_insert(u32 ino, Inode& node, u32 logical, u32 physical)
+Status Ext4FileSystem::extent_insert(u32 ino, Inode& node, u32 logical, u32 physical, bool unwritten)
 {
     auto* root = node.data() + 40;
     const auto depth = le16(root + 6);
@@ -108,15 +109,22 @@ Status Ext4FileSystem::extent_insert(u32 ino, Inode& node, u32 logical, u32 phys
     }
     // A contiguous inline append needs no tree path.
     usize position{};
-    if (!depth && extend_previous(root, logical, physical, position))
+    if (!depth && extend_previous(root, logical, physical, position, unwritten))
     {
         put_le32(node.data() + 28, le32(node.data() + 28) + block_size_ / 512);
         return Status::success();
     }
-    return extent_insert_tree(ino, node, logical, physical, position);
+    return extent_insert_tree(ino, node, logical, physical, position, unwritten);
 }
 
-Status Ext4FileSystem::extent_insert_tree(u32 ino, Inode& node, u32 logical, u32 physical, usize position)
+Status Ext4FileSystem::extent_insert_tree(
+    u32 ino,
+    Inode& node,
+    u32 logical,
+    u32 physical,
+    usize position,
+    bool unwritten
+)
 {
     auto* root = node.data() + 40;
     const u16 block_max = static_cast<u16>((block_size_ - 12) / 12);
@@ -195,7 +203,7 @@ Status Ext4FileSystem::extent_insert_tree(u32 ino, Inode& node, u32 logical, u32
     // Leaf: merge with a neighbour or find the insertion position.
     std::byte* leaf = header(depth);
     const u16 entries = le16(leaf + 2);
-    if (depth && extend_previous(leaf, logical, physical, position))
+    if (depth && extend_previous(leaf, logical, physical, position, unwritten))
     {
         put_le32(node.data() + 28, le32(node.data() + 28) + sectors);
         return write_level(depth);
@@ -213,7 +221,8 @@ Status Ext4FileSystem::extent_insert_tree(u32 ino, Inode& node, u32 logical, u32
     if (position < entries)
     {
         auto* following = leaf + 12 + position * 12;
-        if (le16(following + 4) < 32768 && logical + 1 == le32(following) && physical + 1 == le32(following + 8))
+        if ((le16(following + 4) > 32768) == unwritten && entry_length(following) < (unwritten ? 32767u : 32768u)
+            && logical + 1 == le32(following) && physical + 1 == le32(following + 8))
         {
             put_le32(following, logical);
             put_le32(following + 8, physical);
@@ -228,7 +237,7 @@ Status Ext4FileSystem::extent_insert_tree(u32 ino, Inode& node, u32 logical, u32
     }
     std::array<std::byte, 12> entry{};
     put_le32(entry.data(), logical);
-    put_le16(entry.data() + 4, 1);
+    put_le16(entry.data() + 4, unwritten ? 32769 : 1);
     put_le32(entry.data() + 8, physical);
     put_le32(node.data() + 28, le32(node.data() + 28) + sectors);
     usize level = depth;
@@ -343,6 +352,230 @@ Status Ext4FileSystem::extent_insert_tree(u32 ino, Inode& node, u32 logical, u32
         position = chosen[level - 1] + 1;
         --level;
     }
+}
+
+// Remove whole blocks in [first, end). Unlike truncate this must not checkpoint
+// mid-walk. A full leaf can split once, after the old path has been saved.
+Status Ext4FileSystem::extent_punch(u32 ino, Inode& node, u32 first, u32 end, u32 initialize)
+{
+    auto* root = node.data() + 40;
+    const u32 sectors = block_size_ / 512;
+    u32 spill{}, physical{}, count{};
+    bool spill_unwritten{}, reinsert{};
+    // A first write cuts a single block from its reservation. Keep the
+    // allocation and order its zeros before publishing the initialized extent.
+    if (initialize)
+    {
+        if (auto status = write_data_block(initialize, Block{}); !status)
+        {
+            return status;
+        }
+    }
+    auto release = [&](u32 block, u32 length) -> Status
+    {
+        const auto charged = le32(node.data() + 28);
+        if (charged < length * sectors)
+        {
+            return io_status(corrupt_tree());
+        }
+        for (u32 n = 0; n < length; ++n)
+        {
+            if (auto status = free_number(block + n, false); !status)
+            {
+                return status;
+            }
+        }
+        put_le32(node.data() + 28, charged - length * sectors);
+        return {};
+    };
+    auto visit = [&](auto&& self, std::byte* h, u16 depth, bool& changed) -> Status
+    {
+        u64 previous{};
+        for (usize i = 0; i < le16(h + 2); ++i)
+        {
+            const auto* e = h + 12 + i * 12;
+            const u32 key = le32(e);
+            const u32 length = depth ? 1 : entry_length(e);
+            if (!length || key < previous || (!depth && (le16(e + 6) || !data_range(le32(e + 8), length))))
+            {
+                return io_status(corrupt_tree());
+            }
+            previous = u64{key} + length;
+        }
+        for (usize i = le16(h + 2); i-- > 0;)
+        {
+            auto* e = h + 12 + i * 12;
+            const u32 key = le32(e);
+            if (key >= end)
+            {
+                continue;
+            }
+            if (depth)
+            {
+                const u32 child = le32(e + 4);
+                if (le16(e + 8) || !data_block(child))
+                {
+                    return io_status(corrupt_tree());
+                }
+                Block buffer{};
+                if (auto status = read_block(child, buffer); !status)
+                {
+                    return status;
+                }
+                auto* c = buffer.data();
+                if (le16(c) != extent_magic || le16(c + 4) != (block_size_ - 12) / 12 || !le16(c + 2)
+                    || le16(c + 2) > le16(c + 4) || le16(c + 6) != depth - 1 || le32(c + 12) != key
+                    || (metadata_csum_
+                        && extent_block_checksum(inode_seed_of(ino, node), c) != le32(c + extent_tail_offset(c))))
+                {
+                    return io_status(corrupt_tree());
+                }
+                bool edited{};
+                if (auto status = self(self, c, depth - 1, edited); !status)
+                {
+                    return status;
+                }
+                if (edited && !le16(c + 2))
+                {
+                    if (auto status = release(child, 1); !status)
+                    {
+                        return status;
+                    }
+                    remove_at(h, i);
+                    changed = true;
+                }
+                else if (edited && !initialize && h == root && le16(h + 2) == 1 && le16(c + 2) <= 4)
+                {
+                    // Move the last short child back into the inode.
+                    if (auto status = release(child, 1); !status)
+                    {
+                        return status;
+                    }
+                    for (usize j = 0; j < 60; ++j)
+                    {
+                        root[j] = c[j];
+                    }
+                    put_le16(root + 4, 4);
+                    changed = true;
+                    break;
+                }
+                else if (edited)
+                {
+                    put_le32(e, le32(c + 12));
+                    changed = true;
+                    seal_extent_block(ino, node, buffer);
+                    if (auto status = write_block(child, buffer); !status)
+                    {
+                        return status;
+                    }
+                }
+                if (key <= first)
+                {
+                    break;
+                }
+                continue;
+            }
+            const u32 length = entry_length(e), block = le32(e + 8);
+            const u32 left = key < first ? first - key : 0;
+            if (left >= length)
+            {
+                break;
+            }
+            const u32 stop = end - key < length ? end - key : length;
+            const u32 right = length - stop;
+            const u16 flag = le16(e + 4) > 32768 ? 32768 : 0;
+            if (initialize)
+            {
+                if (!flag || block + left != initialize || stop != left + 1)
+                {
+                    return io_status(corrupt_tree());
+                }
+                if (!left && !right)
+                {
+                    put_le16(e + 4, 1);
+                    changed = true;
+                    continue;
+                }
+                reinsert = true;
+            }
+            else if (auto status = release(block + left, stop - left); !status)
+            {
+                return status;
+            }
+            changed = true;
+            if (!left && !right)
+            {
+                remove_at(h, i);
+                continue;
+            }
+            if (left)
+            {
+                put_le16(e + 4, flag + left);
+            }
+            if (right)
+            {
+                std::array<std::byte, 12> tail{};
+                put_le32(tail.data(), key + stop);
+                put_le16(tail.data() + 4, flag + right);
+                put_le32(tail.data() + 8, block + stop);
+                if (!left)
+                {
+                    for (usize j = 0; j < tail.size(); ++j)
+                    {
+                        e[j] = tail[j];
+                    }
+                }
+                else if (le16(h + 2) < le16(h + 4))
+                {
+                    insert_at(h, i + 1, tail.data());
+                }
+                else
+                {
+                    spill_unwritten = flag != 0;
+                    spill = key + stop;
+                    physical = block + stop;
+                    count = right;
+                }
+            }
+        }
+        return {};
+    };
+    bool changed{};
+    if (auto status = visit(visit, root, le16(root + 6), changed); !status)
+    {
+        return status;
+    }
+    if (!le16(root + 2))
+    {
+        put_le16(root + 6, 0);
+    }
+    if (count)
+    {
+        const auto charged = le32(node.data() + 28);
+        if (charged < count * sectors)
+        {
+            return io_status(corrupt_tree());
+        }
+        put_le32(node.data() + 28, charged - count * sectors);
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (auto status = extent_insert(ino, node, spill + i, physical + i, spill_unwritten); !status)
+            {
+                return status;
+            }
+        }
+    }
+    if (reinsert)
+    {
+        const auto charged = le32(node.data() + 28);
+        if (charged < sectors)
+        {
+            return io_status(corrupt_tree());
+        }
+        put_le32(node.data() + 28, charged - sectors);
+        return extent_insert(ino, node, first, initialize);
+    }
+    return initialize && !changed ? io_status(corrupt_tree()) : Status::success();
 }
 
 // Frees every mapping at or after logical block `keep` and every tree block

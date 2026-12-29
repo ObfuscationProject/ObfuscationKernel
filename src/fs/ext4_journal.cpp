@@ -998,26 +998,26 @@ Status Ext4FileSystem::reserve_blocks(u32 count)
     return data_flush();
 }
 
+bool Ext4FileSystem::journal_fits(usize count) const
+{
+    // Leave room for the previous log until the new commit is durable.
+    const bool v3 = journal_.csum_v3 || journal_.upgrade;
+    const usize tag = v3 ? 16 : (journal_.wide ? 12 : 8);
+    const usize per = (block_size_ - 12 - (v3 ? 4 : 0) - 16) / tag;
+    return count <= transaction_capacity && 2 * (count + (count + per - 1) / per + 1) <= journal_.last - journal_.first;
+}
+
 Status Ext4FileSystem::journal_reserve(usize blocks, u32 allocations)
 {
     if (!durable())
     {
         return {};
     }
-    // Leave room for the previous log until the new commit is durable.
-    const auto fits = [&](usize count)
-    {
-        const bool v3 = journal_.csum_v3 || journal_.upgrade;
-        const usize tag = v3 ? 16 : (journal_.wide ? 12 : 8);
-        const usize per = (block_size_ - 12 - (v3 ? 4 : 0) - 16) / tag;
-        return count <= transaction_capacity
-               && 2 * (count + (count + per - 1) / per + 1) <= journal_.last - journal_.first;
-    };
-    if (!fits(blocks))
+    if (!journal_fits(blocks))
     {
         return Status::overflow("ext4 operation exceeds journal capacity");
     }
-    if (fits(transaction_count_ + blocks + (delayed_.count ? 3 : 0))
+    if (journal_fits(transaction_count_ + blocks + (delayed_.count ? 3 : 0))
         && (!undo_active_ || undo_base_ <= undo_capacity || undo_count_ + blocks <= undo_capacity))
     {
         return allocations ? reserve_blocks(allocations) : Status{};

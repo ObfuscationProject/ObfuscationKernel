@@ -771,6 +771,12 @@ public:
         return false;
     }
 
+    // End is exclusive. Providers commit the entire range or refuse it.
+    virtual Status allocate_range(usize, usize, u32)
+    {
+        return Status::unsupported("provider cannot reserve storage");
+    }
+
     constexpr Node() = default;
 
 private:
