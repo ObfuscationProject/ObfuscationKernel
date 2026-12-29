@@ -782,6 +782,21 @@ using PrivateSignalFrame = RiscvSignalFrame<private_signal_profile>;
 using PrivateSignalDelivery = X86SignalDelivery;
 using PrivateSignalFrame = X86SignalFrame;
 #endif
+#if !defined(OK_PRIVATE_MIPS_O32_SIGNAL) && !defined(OK_PRIVATE_MIPS64_N64_SIGNAL) && !defined(OK_PRIVATE_PPC32_SIGNAL)
+
+// The MXCSR bits this processor has, as FXSAVE stored them in the captured
+// frame: DAZ is one a program may use. The other profiles ignore the value.
+u32 private_mxcsr_mask([[maybe_unused]] const hw::UserFrame& captured)
+{
+#if defined(__x86_64__)
+    u32 mask{};
+    __builtin_memcpy(&mask, captured.fp_state.data() + 28, sizeof(mask));
+    return mask ? mask : 0xffbf;
+#else
+    return 0xffbf;
+#endif
+}
+#endif
 #if !defined(__i386__) && !defined(__arm__) && !defined(__loongarch64) && !defined(OK_PRIVATE_MIPS_O32_SIGNAL)         \
     && !defined(OK_PRIVATE_MIPS64_N64_SIGNAL) && !defined(OK_PRIVATE_PPC32_SIGNAL)
 
@@ -799,7 +814,16 @@ bool private_signal_decode(const hw::UserFrame& current, Read&& read, PrivateSig
     static_cast<void>(raw_stack);
     return PrivateSignalFrame::decode(current.sp, current, hw::user_begin, hw::user_end, read, out);
 #else
-    return PrivateSignalFrame::decode(current.sp, current, hw::user_begin, hw::user_end, 0xffbf, read, out, raw_stack);
+    return PrivateSignalFrame::decode(
+        current.sp,
+        current,
+        hw::user_begin,
+        hw::user_end,
+        private_mxcsr_mask(current),
+        read,
+        out,
+        raw_stack
+    );
 #endif
 }
 #endif
@@ -1377,7 +1401,7 @@ void signal_delivery_exit(Kernel& kernel, sched::ProcessId pid, u8 signal, bool 
         finish(kernel, pid, 0, signal);
     }
 }
-#if defined(OK_PRIVATE_MIPS64_N64_SIGNAL) || defined(OK_PRIVATE_MIPS_O32_SIGNAL)
+#if defined(OK_PRIVATE_MIPS64_N64_SIGNAL) || defined(OK_PRIVATE_MIPS_O32_SIGNAL) || defined(OK_PRIVATE_PPC32_SIGNAL)
 bool private_signal_unusable_frame(Kernel& kernel, sched::ProcessControlBlock& process, bool defer_exit)
 {
     emit("OK_NATIVE_SIGNAL_FRAME_REFUSED pid=");
@@ -1460,9 +1484,7 @@ bool private_signal_deliver(
                 {
                     return !signal_waits.saved(thread);
                 }
-                runtime_failure = Status::fault("private PPC handler origin unverified");
-                started = false;
-                return false;
+                return private_signal_unusable_frame(kernel, process, defer_exit);
             }
         }
         const auto cpu_context = readiness->context(identity, thread.native_frame, capability);
@@ -1516,7 +1538,7 @@ bool private_signal_deliver(
         }
         const auto cpu_context = readiness->context(identity, capability);
 #else
-        constexpr u32 cpu_context = 0xffbf;
+        const u32 cpu_context = private_mxcsr_mask(thread.native_frame);
 #endif
         const auto result = PrivateSignalDelivery::deliver(
             dequeue,

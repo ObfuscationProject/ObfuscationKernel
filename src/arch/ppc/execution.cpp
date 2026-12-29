@@ -687,6 +687,10 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_spr<277>(sprgs[5]);
     write_spr<278>(sprgs[6]);
     executing = false;
+    // A program can write SPEFSCR's reserved bits, but they mean nothing and
+    // no frame carries them.
+    frame.fp_state[265] &= 0x3f;
+    frame.fp_state[267] &= 0x7f;
     trap.kind = trap.vector == 8    ? TrapKind::syscall
                 : trap.vector == 10 ? TrapKind::timer
                 : trap.vector == 4  ? TrapKind::interrupt

@@ -32,11 +32,12 @@ struct I386SignalWire
 };
 
 // Native i386 FXSAVE only: legacy x87 state is authoritative, XMM0-XMM7.
-// The MXCSR mask is trusted policy, never the mask supplied by a user frame.
+// The MXCSR mask is the one FXSAVE stored in the captured state (0 on old
+// processors means the default), never the mask supplied by a user frame.
 struct I386SignalFp : I386SignalWire
 {
     static constexpr usize prefix_bytes = 112, fx_bytes = 512, bytes = 624;
-    static constexpr u32 mxcsr_mask = 0xffbf, xstate_magic = 0x46505853;
+    static constexpr u32 default_mxcsr_mask = 0xffbf, xstate_magic = 0x46505853;
     using Private = std::array<u8, fx_bytes>;
     using Image = std::array<std::byte, bytes>;
 
@@ -45,7 +46,7 @@ struct I386SignalFp : I386SignalWire
         Private state{};
         put(state, 0, 0x037f, 2);
         put(state, 24, 0x1f80, 4);
-        put(state, 28, mxcsr_mask, 4);
+        put(state, 28, default_mxcsr_mask, 4);
         return state;
     }
 
@@ -85,11 +86,17 @@ struct I386SignalFp : I386SignalWire
         return out;
     }
 
+    static constexpr u32 mxcsr_mask(const Private& captured)
+    {
+        const u32 mask = static_cast<u32>(get(captured, 28, 4));
+        return mask ? mask : default_mxcsr_mask;
+    }
+
     static bool encode(const Private& fx, Image& out)
     {
         const u32 cw = static_cast<u32>(get(fx, 0, 2)), fop = static_cast<u32>(get(fx, 6, 2));
         const u32 mxcsr = static_cast<u32>(get(fx, 24, 4));
-        if ((cw & ~0x1f7fU) || (fop & ~0x7ffU) || (mxcsr & ~mxcsr_mask))
+        if ((cw & ~0x1f7fU) || (fop & ~0x7ffU) || (mxcsr & ~mxcsr_mask(fx)))
         {
             return false;
         }
@@ -113,7 +120,7 @@ struct I386SignalFp : I386SignalWire
         put(candidate, 128, get(fx, 16, 4), 4);
         put(candidate, 132, get(fx, 20, 2), 2);
         put(candidate, 136, mxcsr, 4);
-        put(candidate, 140, mxcsr_mask, 4);
+        put(candidate, 140, mxcsr_mask(fx), 4);
         for (usize reg = 0; reg < 8; ++reg)
         {
             for (usize byte = 0; byte < 10; ++byte)
@@ -136,12 +143,13 @@ struct I386SignalFp : I386SignalWire
         return true;
     }
 
+    // `out` holds the captured state of the calling thread and names the mask.
     static bool decode(const Image& image, Private& out)
     {
         const u32 cw = static_cast<u32>(get(image, 0, 2));
         const u32 fop = static_cast<u32>(get(image, 16, 4) >> 16);
-        const u32 mxcsr = static_cast<u32>(get(image, 136, 4));
-        if (get(image, 110, 2) || (cw & ~0x1f7fU) || (fop & ~0x7ffU) || (mxcsr & ~mxcsr_mask))
+        const u32 mxcsr = static_cast<u32>(get(image, 136, 4)), permitted = mxcsr_mask(out);
+        if (get(image, 110, 2) || (cw & ~0x1f7fU) || (fop & ~0x7ffU) || (mxcsr & ~permitted))
         {
             return false;
         }
@@ -174,7 +182,7 @@ struct I386SignalFp : I386SignalWire
         put(candidate, 16, get(image, 20, 4), 4);
         put(candidate, 20, get(image, 24, 2), 2);
         put(candidate, 24, mxcsr, 4);
-        put(candidate, 28, mxcsr_mask, 4);
+        put(candidate, 28, permitted, 4);
         for (usize reg = 0; reg < 8; ++reg)
         {
             for (usize byte = 0; byte < 10; ++byte)
@@ -482,8 +490,8 @@ struct I386SignalFrame : I386SignalWire
         const u64 pc = get(bytes, context_offset + 56, 4), sp = get(bytes, context_offset + 28, 4);
         const u64 ss = get(bytes, context_offset + 72, 2), cs = get(bytes, context_offset + 60, 2);
         const u32 flags = static_cast<u32>(get(bytes, context_offset + 64, 4));
-        if (cs != user_cs || !stack_selector(ss) || !range(pc, 1, begin, end) || (flags & ~(flags_mask | 0x202U))
-            || !tls_base(current.fs_base, begin, end) || !tls_base(current.gs_base, begin, end))
+        if (cs != user_cs || !stack_selector(ss) || !range(pc, 1, begin, end) || !tls_base(current.fs_base, begin, end)
+            || !tls_base(current.gs_base, begin, end))
         {
             return false;
         }
@@ -515,6 +523,7 @@ struct I386SignalFrame : I386SignalWire
         candidate.frame.registers[12] = static_cast<uptr>(ss);
         candidate.frame.pc = static_cast<uptr>(pc);
         candidate.frame.sp = static_cast<uptr>(sp);
+        // As in Linux, bits a program may not restore (NT among them) are ignored.
         candidate.frame.flags =
             (((current.flags & ~uptr{restored_flags_mask}) | (flags & restored_flags_mask)) & flags_mask) | 0x202;
         const u64 fp_address = get(bytes, context_offset + 76, 4);
