@@ -271,7 +271,9 @@ struct RouteReply
             }
             L::store16(bytes, start + 18, local ? 772 : 1);
             L::store(bytes, start + 20, 4, local ? 2 : nic.index);
-            L::store(bytes, start + 24, 4, local ? 0x49 : (nic.up() ? 0x1043 : 0x1002));
+            // IFF_LOWER_UP (0x10000) does not fit SIOCGIFFLAGS; only this dump has it.
+            const u32 state = nic.running() ? 0x11043 : nic.up() ? 0x1003 : 0x1002;
+            L::store(bytes, start + 24, 4, local ? 0x10049 : state);
             attribute(3, local ? std::span<const u8>{loop} : std::span<const u8>{ethernet});
             attribute(1, local ? net::wire::Mac{} : nic.config().mac);
             if (!local)

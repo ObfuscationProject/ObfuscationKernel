@@ -337,6 +337,9 @@ Layers:
   woken by that recovery receives poll credit even on an IRQ-driven link.
   The driver must allow `network_poll_transmit` without an IRQ and report
   current credit after reaping at most the requested budget.
+  `NativeUdpTransmitState::carrier` reports the cable in the same result; it
+  defaults to true for a device that cannot tell. A driver posts the network
+  event when it changes.
 - Shutdown (`Kernel::shutdown_preflight_producers`): a configured link, an
   activated observer, the network clock and idle UDP sockets, open or closed,
   do not refuse a halt. COMMIT stops new link polls under the service gate; native
@@ -653,7 +656,8 @@ Dumps snapshot the interface during send. Receives return one datagram
 at a time with whole aligned records through NLMSG_DONE. Link records
 supply names, indices, types, flags and link addresses. Address records
 include prefix, scope, address and IPv4 labels and broadcasts where
-applicable. Ethernet is eth0 at 1 when configured. IPv4 loopback is lo at
+applicable. Ethernet is eth0 at 1 when configured. IFF_RUNNING and
+IFF_LOWER_UP follow its carrier. IPv4 loopback is lo at
 2. SIOCGIFINDEX and SIOCGIFNAME on the Unix datagram socket used by
 musl also recognize these links.
 

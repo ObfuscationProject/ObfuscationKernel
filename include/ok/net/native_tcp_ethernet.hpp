@@ -153,6 +153,7 @@ public:
                 ++credit_returns_;
             }
             credit_ = reaped.value().credit;
+            nic->set_carrier(reaped.value().carrier, now);
         }
         usize remaining = budget;
         std::array<bool, NativeTcpStreamService::Table::connection_slots> skipped{};

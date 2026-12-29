@@ -120,7 +120,8 @@ struct InterfaceStats
 // loses its last address, and the new address gets its connected route; a
 // gateway is added again by the caller. Taking the interface down filters
 // receive and refuses egress. IPv6 entries and IPv4 netlink routes survive.
-// Bringing it up restores the connected IPv4 route.
+// Bringing it up restores the connected IPv4 route. A lost carrier
+// changes neither.
 class EthernetInterface final
 {
 public:
@@ -132,6 +133,8 @@ public:
     static constexpr usize max_ipv6_addresses = 13;
     static constexpr u64 dad_retransmit_ms = 1000, router_solicitation_interval_ms = 4000;
     static constexpr u8 router_solicitations = 3, default_hop_limit = 64;
+    // Longer than all router solicitations together.
+    static constexpr u64 carrier_confirm_ms = 15000;
     static constexpr u64 icmp_token_ms = 100;
     static constexpr u8 icmp_burst = 10;
     using Arp = NeighbourCache<wire::Ipv4, 16, 4, 1500>;
@@ -150,6 +153,17 @@ public:
     [[nodiscard]] bool up() const
     {
         return configured_ && up_;
+    }
+
+    // The device's link (Linux IFF_LOWER_UP); running also needs up().
+    [[nodiscard]] bool carrier() const
+    {
+        return carrier_;
+    }
+
+    [[nodiscard]] bool running() const
+    {
+        return up() && carrier_;
     }
 
     [[nodiscard]] std::optional<wire::Ipv4> ipv4_address() const
@@ -772,6 +786,43 @@ public:
             return Status::success();
         }
         return connect_ipv4();
+    }
+
+    // Loss keeps addresses and routes, as on Linux. A returning link may lead to
+    // another network: neighbours are resolved again, and what a router once
+    // advertised expires soon unless a router here repeats it.
+    void set_carrier(bool carrier, u64 now)
+    {
+        if (carrier == carrier_)
+        {
+            return;
+        }
+        carrier_ = carrier;
+        if (!carrier || !configured_)
+        {
+            return;
+        }
+        advance(now);
+        arp_.forget();
+        nd_.forget();
+        const u64 until = deadline(now_, carrier_confirm_ms);
+        for (auto& a : std::span{addresses_}.first(address_end_))
+        {
+            // Open connections keep a deprecated address; new ones avoid it.
+            // An address the user gave does not depend on a router.
+            if (a.used && !a.manual && a.preferred_until != ~u64{0})
+            {
+                a.preferred_until = std::min(a.preferred_until, until);
+            }
+        }
+        routes6_.expire_by(RouteOrigin::router_advertisement, until);
+        for (auto& s : servers_)
+        {
+            s.expires = std::min(s.expires, until);
+        }
+        router_seen_ = false;
+        solicitations_ = 0;
+        solicit_deadline_ = now_;
     }
 
     // The limited broadcast or the directed broadcast of the IPv4 subnet.
@@ -2629,7 +2680,7 @@ private:
     i32 use_tempaddr_{}, accept_ra_{1};
     TemporaryIid iid_provider_{};
     void* iid_context_{};
-    bool configured_{}, up_{}, router_seen_{}, dad_needs_rx_{};
+    bool configured_{}, up_{}, carrier_{true}, router_seen_{}, dad_needs_rx_{};
     u16 mtu6_{}, identification_{};
     u64 valid4_{~u64{0}}, preferred4_{~u64{0}};
     u64 now_{}, solicit_deadline_{~u64{0}}, icmp_refilled_{};

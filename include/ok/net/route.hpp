@@ -193,6 +193,17 @@ public:
         return removed;
     }
 
+    void expire_by(RouteOrigin origin, u64 until)
+    {
+        for (auto& slot : slots_)
+        {
+            if (slot.used && slot.route.origin == origin && slot.route.expires > until)
+            {
+                slot.route.expires = until;
+            }
+        }
+    }
+
     usize expire(u64 now)
     {
         return !count_ ? 0 : remove_if([now](const Route<Address>& r) { return now >= r.expires; });

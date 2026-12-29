@@ -270,6 +270,15 @@ void target_completion_models()
 void send_effects(Kernel& kernel, Group group)
 {
     const auto fd = static_cast<uptr>(group.fd);
+    // Multicast needs no route: it leaves on the one link, to the group's own address.
+    const auto before = extension.submissions;
+    address(52001, {224, 0, 0, 1});
+    expect(invoke(kernel, group, lu::UdpCall::sendto, {fd, payload_address, 3, 0, input_address, 16}) == 3);
+    constexpr std::array<u8, 6> group_mac{1, 0, 0x5e, 0, 0, 1};
+    expect(
+        extension.submissions == before + 1
+        && std::memcmp(extension.transmitted.data(), group_mac.data(), group_mac.size()) == 0
+    );
     const auto submits = extension.submissions;
     const auto copies = mock::copies;
     expect(invoke(kernel, group, lu::UdpCall::sendto, {fd, payload_address, 3}) == error(E::e_destaddrreq));
@@ -285,13 +294,6 @@ void send_effects(Kernel& kernel, Group group)
         == error(E::e_inval)
     );
     expect(extension.submissions == submits && mock::copies == copies + 1);
-    // Any routable peer is admitted; multicast has no route in this profile.
-    address(52001, {224, 0, 0, 1});
-    expect(
-        invoke(kernel, group, lu::UdpCall::sendto, {fd, payload_address, 3, 0, input_address, 16})
-        == error(E::e_netunreach)
-    );
-    expect(extension.submissions == submits && mock::copies == copies + 2);
     address(52001, network_fixture.peer_ip);
     expect(
         invoke(
@@ -302,12 +304,12 @@ void send_effects(Kernel& kernel, Group group)
         )
         == error(E::e_msgsize)
     );
-    expect(extension.submissions == submits && mock::copies == copies + 3);
+    expect(extension.submissions == submits && mock::copies == copies + 2);
     mock::forbidden = payload_address;
     expect(
         invoke(kernel, group, lu::UdpCall::sendto, {fd, payload_address, 3, 0, input_address, 16}) == error(E::e_fault)
     );
-    expect(extension.submissions == submits && mock::copies == copies + 5);
+    expect(extension.submissions == submits && mock::copies == copies + 4);
     mock::forbidden = 0;
     std::copy(bytes.begin(), bytes.end(), mock::memory.begin() + 128);
     expect(invoke(kernel, group, lu::UdpCall::sendto, {fd, payload_address, 3, 0, input_address, 16}) == 3);

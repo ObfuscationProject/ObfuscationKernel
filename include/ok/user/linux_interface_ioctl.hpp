@@ -377,7 +377,11 @@ i64 linux_interface_ioctl(
             u16 flags = lu::iff_broadcast | lu::iff_multicast;
             if (nic.up())
             {
-                flags |= lu::iff_up | lu::iff_running;
+                flags |= lu::iff_up;
+            }
+            if (nic.running())
+            {
+                flags |= lu::iff_running;
             }
             for (auto& byte : field)
             {

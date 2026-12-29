@@ -10,6 +10,8 @@ namespace ok::net
 struct NativeUdpTransmitState
 {
     usize completed{}, credit{};
+    // A driver that cannot tell counts as connected.
+    bool carrier{true};
 };
 
 template <class Transport>
