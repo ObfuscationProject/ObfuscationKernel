@@ -494,6 +494,8 @@ defines the short-name repertoire.
 `scripts/test_media.py` builds sparse byte images and replays ordered device
 writes in a hosted model. Installed formatters add interoperability checks.
 This model cannot verify controller flush behavior or guest execution.
+A FAT, exFAT or ISO 9660 volume waits while another volume owns the slots of
+a [shared queue](drivers.md#shared-slots).
 
 ## Device-backed ext4
 

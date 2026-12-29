@@ -1414,15 +1414,16 @@ void Ext4FileSystem::bind_checkpoint(SyncTicket& ticket)
     { return static_cast<Ext4FileSystem*>(mount)->poll_submission(serial, request); };
 }
 
-bool Ext4FileSystem::Submission::poll(Ext4FileSystem& mount)
+bool Ext4FileSystem::Submission::poll(Ext4FileSystem& mount, bool helping)
 {
     if (!retired)
     {
         if (mount.queue_)
         {
             auto& batch = mount.checkpoint_.batch;
-            retired = batch.poll(*mount.queue_);
+            retired = batch.poll(*mount.queue_, helping);
             status = batch.status();
+            mount.holder_.wait(batch.starved());
             return retired;
         }
         auto result = mount.submission_->poll();
@@ -1454,6 +1455,27 @@ bool Ext4FileSystem::poll_submission(u64 serial, u64 request)
     return ready;
 }
 
+// Another volume waits for slots which finished requests here still occupy.
+// The owner of the checkpoint finds the results at its next poll.
+void Ext4FileSystem::poll_for_peer()
+{
+    {
+        // As in poll_submission: no release may meet a gate that only idles.
+        smp::ScopedSpinLock guard(identity_lock_);
+        if (!gate_.try_enter_peer())
+        {
+            return;
+        }
+        if (!checkpoint_.request.submitted)
+        {
+            gate_.leave();
+            return;
+        }
+    }
+    static_cast<void>(checkpoint_.request.poll(*this, true));
+    gate_.leave();
+}
+
 // The transport borrows frozen transaction blocks and dirty cache frames.
 Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
 {
@@ -1483,6 +1505,11 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                 {
                     bind_checkpoint(*ticket);
                     return Status::would_block("ext4 device request in flight");
+                }
+                if (queue_)
+                {
+                    static_cast<void>(state.batch.drain(*queue_));
+                    continue;
                 }
                 smp::serve_while_spinning();
                 continue;
@@ -1655,12 +1682,13 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             }
             else if (data || log || state.phase == Phase::home)
             {
-                status = async ? async->submit_writes({state.writes.data(), state.count})
-                               : device_->write_blocks(state.writes[0].first_block, state.writes[0].bytes);
+                status = async
+                             ? block::wait_out([&] { return async->submit_writes({state.writes.data(), state.count}); })
+                             : device_->write_blocks(state.writes[0].first_block, state.writes[0].bytes);
             }
             else
             {
-                status = async ? async->submit_flush() : device_->flush();
+                status = async ? block::wait_out([&] { return async->submit_flush(); }) : device_->flush();
             }
             if (!status)
             {

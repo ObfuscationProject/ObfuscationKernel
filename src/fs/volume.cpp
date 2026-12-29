@@ -13,6 +13,7 @@ Result<VolumeType> probe_volume(driver::BlockDevice& device)
     {
         return Status::invalid_argument();
     }
+    const block::PatientDevice disk(&device);
     FatVolume fat;
     auto st = fat.mount(device);
     if (st)
@@ -40,7 +41,7 @@ Result<VolumeType> probe_volume(driver::BlockDevice& device)
     const auto block = std::span{data}.first(g.block_size);
     if (g.block_count > 1024 / g.block_size)
     {
-        if (auto s = device.read_blocks(1024 / g.block_size, block); !s)
+        if (auto s = disk.read_blocks(1024 / g.block_size, block); !s)
         {
             return s;
         }
@@ -58,7 +59,7 @@ Result<VolumeType> probe_volume(driver::BlockDevice& device)
         {
             break;
         }
-        if (auto s = device.read_blocks(at / g.block_size, block); !s)
+        if (auto s = disk.read_blocks(at / g.block_size, block); !s)
         {
             return s;
         }

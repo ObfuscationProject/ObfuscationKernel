@@ -293,6 +293,29 @@ from `ok/driver/block_queue.hpp` as follows.
    tags. A reset must account for every outstanding chain and exclude late
    completions from the old ring.
 
+### Shared slots
+
+Two mounted volumes can share a queue or a request gate: namespaces of one
+NVMe controller, partitions of one disk, ports behind one AHCI gate or USB
+disks behind one xHCI controller. `submit` and the synchronous methods may
+answer `busy` or `would_block` in that case, also to a volume with no request
+of its own. The answer promises that the reason goes away without the caller.
+A removed, failed or stopped device must return another error, since the
+filesystems repeat a refused request until it is taken.
+
+A completed request keeps its slot until it is polled. A parked ext4
+checkpoint might have to wait for its owner to run, which on one CPU cannot
+happen while another volume waits. The waiter therefore polls the parked
+submissions of the other mounts (`ok/block/contention.hpp`). It only tries
+their gates, so two waiting volumes cannot block each other. A volume with no
+request in flight owns no slot and takes no lock that reclaim needs.
+
+Captured ext4 calls park while they wait. FAT, ISO 9660 and synchronous ext4
+steps poll under their provider gate and serve interrupts, as they do for
+their own requests. While anyone waits, a volume makes a short pause before
+its next batch, so that a barrier can find the queue empty. Without a waiter
+this costs one load per batch.
+
 Stop new clients, let the filesystem drain and flush, then retire remaining
 tags before releasing the ring or device. Keep the queue alive for the
 device registration and mount lifetime.
