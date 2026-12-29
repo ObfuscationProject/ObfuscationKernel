@@ -448,7 +448,7 @@ void costs(bool direct)
     CHECK(services.clock == fast_clocks + 8);
     CHECK(services.scalar - scalar == (direct ? 7u : 0u));
     CHECK(t.queue_sequence == queued + (direct ? 1 : 8) && t.queued_cpu == 0);
-    CHECK(t.fair_lag_ns == (direct ? 8 : 1) * static_cast<i64>(quantum));
+    CHECK(!t.fair_lag_ns); // Nobody waited, so the thread owes nothing.
     u64 result[2]{};
     std::memcpy(result, mock::memory.data() + info_address - hw::user_begin, sizeof(result));
     CHECK(result[0] * 1'000'000'000 + result[1] == mock::now);
