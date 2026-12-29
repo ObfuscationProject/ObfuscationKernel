@@ -211,6 +211,12 @@ change `SchedulerState`, its derived scheduler and the embedding kernel.
 The borrowed specialization is internal to joint capture. The hardware
 frame, user records and module ABI number are unchanged.
 
+The [epoll close fix](../modules/desktop-abi.md#epoll_wait) uses
+non-owning delivery tickets. The instance generation distinguishes a
+reused nested set, even when its first registration gets the same slot
+and order. This changes `EpollTicket`, `EpollSnapshot` and `EpollCursor`
+and introduces `PollSource`. Only the outer instance needs a wait pin.
+
 For [epoll](../modules/desktop-abi.md#publication-and-wake-ordering),
 the lock-debug model drives eight traps per row. Each of 16, 64 and 1024
 distinct registration keys on a shared pipe gave the same totals. The
@@ -220,8 +226,8 @@ step housekeeping and measure work, not guest cycles or instructions.
 | Eight calls | Picks | Kernel lock acquisitions | OFD table acquisitions | Captures | Target visits | Page pool acquisitions |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | poll, one idle pipe | 1 | 4 | 12 | 1 | 8 | 0 |
-| epoll, all idle | 1 | 12 | 32 | 8 | 0 | 0 |
-| epoll, one ready | 1 | 12 | 64 | 8 | 8 | 0 |
+| epoll, all idle | 1 | 12 | 24 | 8 | 0 | 0 |
+| epoll, one ready | 1 | 12 | 48 | 8 | 8 | 0 |
 
 The flat profiles attribute large infrequent copies to
 `runtime_detail::copy_bytes`. The rounded costs times the trap counts

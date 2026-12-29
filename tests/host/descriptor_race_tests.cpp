@@ -2415,6 +2415,7 @@ void announced_description_races()
             barrier.arrive_and_wait();
             EpollSnapshot first{};
             CHECK(list(first) == 1 && first[0].data == i);
+            CHECK(scheduler.poll_source(reader, first.ticket(0)));
             barrier.arrive_and_wait();
             if (i % 3 == 0)
             {
@@ -2428,6 +2429,7 @@ void announced_description_races()
                 }
                 CHECK(scheduler.epoll_control(ep.value(), i % 3 == 1 ? 1 : 3, reader, fd, once, i + 1));
                 // A delayed commit may not disable a modified or reused slot.
+                CHECK(!scheduler.poll_source(reader, first.ticket(0)));
                 finish(first);
             }
             barrier.arrive_and_wait();
@@ -2447,6 +2449,61 @@ void announced_description_races()
         sibling.join();
         EpollSnapshot empty{};
         CHECK(list(empty) == 0);
+    }
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
+void close_across_delivery()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    auto& scheduler = f.scheduler;
+    auto& files = f.resources(pid);
+    const auto install = [&](DesktopKind kind, i32 fd)
+    {
+        auto object = scheduler.create_desktop_object(kind, 1);
+        CHECK(object);
+        auto id = scheduler.allocate_description({.desktop = object.value()});
+        CHECK(id && scheduler.install_descriptor(files, fd, id.value()));
+        return id.value();
+    };
+    const auto set = install(DesktopKind::epoll, 3);
+    const auto target = install(DesktopKind::eventfd, 4);
+    CHECK(scheduler.epoll_control(set, 1, target, 4, 0x40000001, 1));
+    {
+        const FreePaths free_paths;
+        EpollSnapshot old{};
+        EpollCursor cursor{.delivery = true};
+        CHECK(scheduler.epoll_registrations(set, old, &cursor).value() == 1);
+        const auto ticket = old.ticket(0);
+        CHECK(scheduler.poll_source(target, ticket));
+        Barrier start{2};
+        std::thread sibling(
+            [&]
+            {
+                const smp::ScopedHostedCpu second{1};
+                start.arrive_and_wait();
+                CHECK(scheduler.close_descriptor(files, 4));
+                CHECK(!scheduler.epoll_current(ticket));
+                CHECK(install(DesktopKind::eventfd, 4) == target);
+                // A nested instance can also retire. Its first watch reuses order and index.
+                CHECK(scheduler.close_descriptor(files, 3));
+                CHECK(install(DesktopKind::epoll, 3) == set);
+                CHECK(scheduler.epoll_control(set, 1, target, 4, 0x40000001, 2));
+            }
+        );
+        start.arrive_and_wait();
+        static_cast<void>(scheduler.poll_source(target, ticket));
+        sibling.join();
+        CHECK(!scheduler.poll_source(target, ticket));
+        scheduler.epoll_finish(set, ticket, old[0].edge, true, false, 0);
+        EpollSnapshot replacement{};
+        EpollCursor fresh{.delivery = true};
+        CHECK(scheduler.epoll_registrations(set, replacement, &fresh).value() == 1);
+        CHECK(replacement[0].data == 2 && replacement.ticket(0).generation != ticket.generation);
+        CHECK(replacement.ticket(0).index == ticket.index && replacement.ticket(0).order == ticket.order);
     }
     CHECK(scheduler.drain_all_resources());
     expect_clean_checks();
@@ -2547,6 +2604,7 @@ int main()
     rights_collection_cost();
     retained_provider_counts();
     announced_description_races();
+    close_across_delivery();
     watched_description_reuse();
     descriptor_reservation_versus_pty();
     shared_udp_description();

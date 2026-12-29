@@ -797,7 +797,7 @@ struct NestedResults
 {
     struct Entry
     {
-        u16 description{};
+        u32 generation{};
         u16 events{};
         bool timer{};
     };
@@ -805,11 +805,11 @@ struct NestedResults
     std::array<Entry, sched::max_epoll_objects> entries{};
     usize count{};
 
-    [[nodiscard]] const Entry* find(u16 description) const
+    [[nodiscard]] const Entry* find(u32 generation) const
     {
         for (usize i = 0; i < count; ++i)
         {
-            if (entries[i].description == description)
+            if (entries[i].generation == generation)
             {
                 return &entries[i];
             }
@@ -818,7 +818,7 @@ struct NestedResults
     }
 };
 
-// Poll retains descriptions and copied requests. The owner rechecks every user
+// Poll retains descriptions, epoll only the instance. The owner rechecks every user
 // range on completion, including payloads that could not yet be queued.
 struct PollWait
 {
@@ -859,6 +859,7 @@ struct PollWait
         u64 data{}, edge{}, stamp_now{};
         u32 events{};
         bool timer{}; // The last readiness pass found an expiry in this entry.
+        bool timerfd{};
         sched::EpollTicket ticket{};
     };
 
@@ -1808,10 +1809,11 @@ void display_poll_timeout(Kernel& kernel, u64 now);
 // Poll readiness of a display, input or seat description for `pid`; false when
 // the description is none of them.
 bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, u16 requested, u16& events);
+bool display_poll_events(sched::ProcessId pid, fs::DisplayNode node, u16 requested, u16& events);
 // desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
 // (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
 // instances, whose readiness wait.cpp evaluates from their registrations.
-bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopKind kind, u16& events);
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopHandle handle, u16& events);
 bool desktop_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -1887,9 +1889,9 @@ bool module_file_mmap(
     i64& result
 );
 // The device_read channel a poll of a module file watches; 0 for another description.
-[[nodiscard]] u64 module_file_wait_key(const sched::OpenFileDescription& description);
+[[nodiscard]] u64 module_file_wait_key(sched::ModuleFileHandle handle);
 // The module's ready mask for a description; false when it names no module file.
-bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, u16& events);
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, sched::ModuleFileHandle handle, u16& events);
 // Native terminal ioctls (struct ok_termios); Linux uses TtyIoctlCodec in linux_bootstrap.hpp.
 i64 tty_terminal_control(
     Kernel& kernel,

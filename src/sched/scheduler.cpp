@@ -2980,8 +2980,13 @@ Result<JobStatus> SchedulerState::job_status(ProcessId pid, i32 fd)
 
 JobStatus SchedulerState::job_status(const OpenFileDescription& pinned) const
 {
+    return job_status(pinned.process_job);
+}
+
+JobStatus SchedulerState::job_status(JobId job) const
+{
     const TableHold table{task_table_};
-    return process_jobs_.status(pinned.process_job);
+    return process_jobs_.status(job);
 }
 
 void SchedulerState::close_job_control(JobId id)

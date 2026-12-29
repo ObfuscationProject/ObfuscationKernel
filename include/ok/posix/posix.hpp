@@ -431,6 +431,11 @@ public:
     [[nodiscard]] Result<DescriptorReadiness> ready_description(u16 id, ReadyEvents requested) const;
     template <ReadinessPolicy Policy>
     [[nodiscard]] Result<DescriptorReadiness> poll_description(u16 id, ReadyEvents requested) const;
+    [[nodiscard]] Result<DescriptorReadiness> epoll_readiness(
+        u16 id,
+        const sched::PollSource& source,
+        ReadyEvents requested
+    ) const;
     Status fallocate(Fd fd, u32 mode, i64 offset, i64 length);
     Status close(Fd fd);
     Status close_range(Fd first, Fd last);

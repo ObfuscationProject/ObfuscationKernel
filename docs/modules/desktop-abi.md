@@ -126,10 +126,24 @@ edge that moved only the generation for an expiry, not for a lost wake.
 
 ## epoll_wait
 
-`epoll_wait` pins its instance. It takes references on at most eight
-candidates at a time under `ofd_table`. Nested evaluations hold their own
-pins. A quiet owner drops target pins before sleeping. Final close unlinks
-all reverse watches, including the pipe links, under the same lock.
+`epoll_wait` pins its instance. Registrations, delivery batches, nested
+probes and channel walks take no references on watched descriptions.
+Duplicates, inherited descriptors and other genuine file owners still
+keep a watch alive. Last release unlinks every reverse watch, including
+pipe links, under `ofd_table` before recycling the slot. Pipe EOF and socket
+teardown can therefore proceed while the waiter sleeps or copies a report.
+The separate pinned inspection snapshot remains available to kernel callers.
+
+Under `ofd_table` a probe checks the instance generation, insertion order
+and MOD version and copies only provider identities and poll fields. It
+keeps no description or registration pointer after unlocking. Providers
+sample under their own locks. Timer expiry, which changes state, also
+checks the timer handle under the table lock after sampling the clock.
+The waiter checks tickets after probing and again for later records after
+user copies. A close before admission discards that result. A close during
+copy can let the admitted record finish. The commit checks the same ticket
+under the lock, so it cannot disable or rotate a replacement. Nested
+results and channel walks distinguish instance generations across reuse.
 
 The two lists share one turn counter per open instance across threads,
 `dup` and `fork`. The wait merges their heads in turn order up to the
@@ -186,7 +200,11 @@ uses the temporary mask of `epoll_pwait` where supported.
 Edge checks take the latest wake serial as they walk the channels.
 Nested readiness uses eight inline entries per level on the kernel stack,
 bounded by `max_epoll_depth`. Immediate waits use no snapshot or report
-pages, even for a full 1024-event return. They continue in batches until
+pages, even for a full 1024-event return. Before releasing the table lock
+each batch saves its last turn and the next index in each list. Deleting
+the last entry leaves both successors intact. If a successor was deleted
+or reused, the walk resumes at the first later turn within the original
+cutoff. A stale candidate costs no output slot. The wait continues until
 the output fills or the pass ends. A quiet wait checks every candidate
 before sleeping and retains the earliest timer deadline.
 
@@ -231,7 +249,8 @@ dispatches. The page pool has no blocking allocation or reclaim service.
 - Model: `scripts/test_linux_desktop.py` (`tests/host/linux_desktop_tests.cpp`:
   the actual Linux bootstrap and runtime with a hosted copy backend -- epoll
   flags, errors, layout, rotation across parked owners and aliases, edits,
-  copy faults, page pressure, oneshot, park and resume, purge on close;
+  copy faults, DEL at a batch boundary with no spare pages, oneshot,
+  park and resume, pipe and UNIX peer EOF, close and reuse during delivery,
   edge-triggered reports per wake, parking on a reported edge, oneshot with
   edges, exclusive, nesting, poll of an epoll descriptor and ELOOP; eventfd
   readv and writev; timerfd clocks, flags, relative and absolute settings,
@@ -283,6 +302,11 @@ The ready lists change `EpollRegistration`, `EpollObject::Page`,
 `SchedulerState` adds pipe watch heads and uses `epoll_finish` with an
 `EpollTicket` in place of prefix rotation. Each page still holds 32
 registrations. The UAPI and module ABI number are unchanged in this worktree.
+
+The close fix adds the instance slot and generation to `EpollTicket`,
+changes the embedded tickets in `EpollSnapshot` and adds the generation
+to `EpollCursor`. `PollSource` is a new value type. The scheduler and POSIX
+service gain operations without additional stored state.
 
 ## Advisory file locks
 

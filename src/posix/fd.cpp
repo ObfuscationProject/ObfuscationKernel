@@ -961,23 +961,21 @@ Result<DescriptorReadiness> PosixService::ready_description(u16 id, ReadyEvents 
     return poll_description<ReadinessPolicy::native>(id, requested);
 }
 
-template <ReadinessPolicy Policy>
-Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents requested) const
+namespace
 {
-    if (!scheduler_)
-    {
-        return Status::not_initialized("POSIX service not initialized");
-    }
-    const auto* entry = scheduler_->referenced_description(id);
-    if (!entry)
-    {
-        return DescriptorReadiness{.events = ReadyEvents::invalid};
-    }
+template <ReadinessPolicy Policy, typename Source>
+Result<DescriptorReadiness> provider_readiness(
+    sched::SchedulerState& scheduler,
+    u16 id,
+    const Source* entry,
+    ReadyEvents requested
+)
+{
     DescriptorReadiness ready{};
     if (entry->pty_endpoint)
     {
         // Both personalities share the terminal mapping (docs/modules/tty.md section 10).
-        auto state = scheduler_->pty_description_readiness(id);
+        auto state = scheduler.pty_readiness(entry->pty_endpoint);
         if (!state)
         {
             return state.status();
@@ -1002,7 +1000,7 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
     }
     if (entry->native_shared_file)
     {
-        auto* service = scheduler_->shared_memory_files();
+        auto* service = scheduler.shared_memory_files();
         if (!service || !service->valid(entry->native_shared_file))
         {
             return Status::bad_descriptor("shared file readiness lost its owner");
@@ -1012,7 +1010,7 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
     }
     if (entry->unix_endpoint || entry->unix_write_pipe != sched::invalid_description)
     {
-        auto state = scheduler_->unix_socket_readiness(id, Policy == ReadinessPolicy::linux);
+        auto state = scheduler.unix_socket_readiness(id, Policy == ReadinessPolicy::linux);
         if (!state)
         {
             return state.status();
@@ -1037,7 +1035,7 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
     }
     if (entry->pipe != sched::invalid_description)
     {
-        auto incoming = scheduler_->pipe_readiness(entry->pipe);
+        auto incoming = scheduler.pipe_readiness(entry->pipe);
         if (!incoming)
         {
             return incoming.status();
@@ -1079,23 +1077,53 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
         ready.events = requested & ReadyEvents::writable;
         return ready;
     }
-    if (entry->node)
+    // epoll_ctl rejects regular files and directories. Only a pin protects a node lookup.
+    if constexpr (std::same_as<Source, sched::OpenFileDescription>)
     {
-        auto metadata = entry->node->query_metadata();
-        if (!metadata)
+        if (entry->node)
         {
-            return metadata.status();
-        }
-        const auto type = metadata.value().type;
-        if (type == fs::NodeType::regular || type == fs::NodeType::directory)
-        {
-            // Regular filesystem I/O completes synchronously, including EOF
-            // and access-mode errors; poll readiness does not grant access.
-            ready.events = requested & (ReadyEvents::readable | ReadyEvents::writable);
-            return ready;
+            auto metadata = entry->node->query_metadata();
+            if (!metadata)
+            {
+                return metadata.status();
+            }
+            const auto type = metadata.value().type;
+            if (type == fs::NodeType::regular || type == fs::NodeType::directory)
+            {
+                // Regular filesystem I/O completes synchronously, including EOF
+                // and access-mode errors; poll readiness does not grant access.
+                ready.events = requested & (ReadyEvents::readable | ReadyEvents::writable);
+                return ready;
+            }
         }
     }
     return Status::unsupported("descriptor has no readiness provider");
+}
+
+} // namespace
+
+template <ReadinessPolicy Policy>
+Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents requested) const
+{
+    if (!scheduler_)
+    {
+        return Status::not_initialized("POSIX service not initialized");
+    }
+    const auto* entry = scheduler_->referenced_description(id);
+    if (!entry)
+    {
+        return DescriptorReadiness{.events = ReadyEvents::invalid};
+    }
+    return provider_readiness<Policy>(*scheduler_, id, entry, requested);
+}
+
+Result<DescriptorReadiness> PosixService::epoll_readiness(
+    u16 id,
+    const sched::PollSource& source,
+    ReadyEvents requested
+) const
+{
+    return provider_readiness<ReadinessPolicy::linux>(*scheduler_, id, &source, requested);
 }
 
 template Result<DescriptorReadiness> PosixService::poll_description<ReadinessPolicy::native>(u16, ReadyEvents) const;

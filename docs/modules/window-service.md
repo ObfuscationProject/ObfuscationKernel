@@ -28,9 +28,10 @@ driver's node. Mapping admission reserves slots for compositor picture views.
 
 An open is a connection. A mapping holds a reference on the file, as on Linux,
 so the connection lasts through the last descriptor and the last mapping.
-A waiting poll or epoll holds the original description across close and
-descriptor reuse. It links the file's generation and slot to the caller's
-thread ticket, including when a native poll also watches child exits.
+A waiting poll holds the original description across close and descriptor
+reuse. An epoll watch disappears on the description's last release. Both
+link the file's generation and slot to the caller's thread ticket, including
+when a native poll also watches child exits.
 The window lock protects mutable state. The service takes file references
 under it and sends wakes after dropping it, outside RCU read sections.
 If a fault is still running when a sibling unmaps the buffer, the mapping

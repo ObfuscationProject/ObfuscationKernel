@@ -2400,6 +2400,32 @@ void blocking_streams(Kernel& kernel)
     expect(invoke(kernel, group, 3, {dup}) == 0);
     expect(invoke(kernel, group, 3, {client}) == 0);
     {
+        // Both ends are watched. Last close must send FIN before the waiter resumes.
+        const auto writer = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
+        address({127, 0, 0, 1}, 7203);
+        expect(invoke(kernel, group, 42, {writer, address_pointer, 16}) == 0);
+        const auto reader = static_cast<uptr>(invoke(kernel, group, 43, {listener}));
+        const auto set = static_cast<uptr>(invoke(kernel, group, 291, {0}));
+        for (auto fd : {writer, reader})
+        {
+            const u32 event[3]{OK_POLLIN, static_cast<u32>(fd), 0};
+            std::memcpy(mock::memory.data() + 128, event, sizeof(event));
+            expect(invoke(kernel, group, 233, {set, 1, fd, payload_pointer}) == 0);
+        }
+        const auto handle = stream(kernel, group, writer);
+        invoke(kernel, group, 232, {set, payload_pointer, 2, ~uptr{0}}, true);
+        CHECK(poll_wait(group.pid) && tcp_poll_links(kernel, group, writer));
+        CHECK(kernel.scheduler().close_descriptor(process->resources(), writer));
+        CHECK(!service.valid(handle));
+        resume(1);
+        u32 event[3]{};
+        std::memcpy(event, mock::memory.data() + 128, sizeof(event));
+        expect((event[0] & OK_POLLIN) && event[1] == reader);
+        expect(invoke(kernel, group, 0, {reader, payload_pointer, 1}) == 0);
+        expect(invoke(kernel, group, 3, {reader}) == 0);
+        expect(invoke(kernel, group, 3, {set}) == 0);
+    }
+    {
         const auto writer = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
         address({127, 0, 0, 1}, 7203);
         expect(invoke(kernel, group, 42, {writer, address_pointer, 16}) == 0);

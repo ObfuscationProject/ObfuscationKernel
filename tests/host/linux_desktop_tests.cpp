@@ -34,6 +34,7 @@ alignas(16) std::array<std::byte, 16384> memory{};
 uptr fault_output{};
 u64 now = 3000000042;
 void (*clock_read)(){}; // Runs once, at the next read of the clock.
+void (*copy_record)(){};
 u64 advance{};
 } // namespace mock
 
@@ -171,6 +172,10 @@ Status copy_to_user(const AddressSpace& space, uptr address, const void* in, usi
     }
     if (size)
     {
+        if (auto* call = std::exchange(mock::copy_record, nullptr))
+        {
+            call();
+        }
         std::memcpy(mock::memory.data() + address - user_begin, in, size);
     }
     return Status::success();
@@ -265,6 +270,143 @@ void put_event(usize offset, u32 events, u64 data)
     put(offset, events);
     put(offset + 4, data);
 }
+
+void last_close(Kernel& kernel, sched::ProcessControlBlock& process, bool socket, bool park)
+{
+    const auto endpoints =
+        socket ? kernel.posix().unix_socketpair(posix::o_NONBLOCK) : kernel.posix().pipe(posix::o_NONBLOCK);
+    CHECK(endpoints);
+    const auto peer = endpoints.value()[0], watched = endpoints.value()[1];
+    const auto alias = kernel.posix().duplicate(watched);
+    const auto set = linux_call(D::epoll_create1, 0);
+    CHECK(alias && set >= 3);
+    const auto target = process.fd_table().entry(watched)->description;
+    const auto instance = process.fd_table().entry(set)->description;
+    put_event(0, socket ? D::epollin : 0, 1);
+    CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, watched, ua(0)) == 0);
+    if (park)
+    {
+        CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, -1) == 0 && !done);
+        CHECK(process.state() == sched::ProcessState::blocked);
+    }
+    auto& scheduler = kernel.scheduler();
+    std::array<sched::EpollEntry, 1> entries{};
+    CHECK(kernel.posix().close(watched));
+    CHECK(scheduler.epoll_registrations(instance, entries).value() == 1);
+    CHECK(scheduler.open_description(target)->references == 1);
+    CHECK(kernel.posix().close(alias.value()));
+    native::prune_poll_waits(kernel);
+    CHECK(!scheduler.open_description(target));
+    CHECK(scheduler.epoll_registrations(instance, entries).value() == 0);
+    // Run the peer before allowing the waiter to resume or cancel.
+    const auto state = process.state();
+    process.leader().state = sched::ProcessState::running;
+    CHECK(linux_call(0, peer, ua(256), 8) == 0);
+    process.leader().state = state;
+    if (park)
+    {
+        CHECK(native::poll_object(pid, pid).pool);
+        native::cancel_poll(kernel, pid);
+        process.leader().state = sched::ProcessState::running;
+    }
+    CHECK(kernel.posix().close(peer) && kernel.posix().close(set));
+}
+
+void close_during_report(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    static i32 peer, writer, alias, set;
+    static u16 target;
+    const auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);
+    CHECK(pipe);
+    peer = pipe.value()[0];
+    writer = pipe.value()[1];
+    const auto copy = kernel.posix().duplicate(writer);
+    CHECK(copy);
+    alias = copy.value();
+    target = process.fd_table().entry(writer)->description;
+    set = linux_call(D::epoll_create1, 0);
+    for (auto fd : {writer, alias})
+    {
+        put_event(0, D::epollout | D::epolloneshot, fd);
+        CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, fd, ua(0)) == 0);
+    }
+    mock::copy_record = []
+    {
+        CHECK(kernel_ptr->posix().close(writer) && kernel_ptr->posix().close(alias));
+        CHECK(!kernel_ptr->scheduler().open_description(target));
+        std::byte byte{};
+        CHECK(kernel_ptr->posix().read(peer, {&byte, 1}).value() == 0);
+        CHECK(linux_call(D::eventfd2, 1, D::nonblock) == writer);
+        CHECK(kernel_ptr->scheduler().find(pid)->fd_table().entry(writer)->description == target);
+        put_event(0, D::epollin | D::epolloneshot, 91);
+        CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, writer, ua(0)) == 0);
+    };
+    // The record in flight can finish. Its commit must leave the new one-shot armed.
+    CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 1 && !mock::copy_record);
+    CHECK(get<u64>(1028) == static_cast<u64>(writer));
+    CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 1 && get<u64>(1028) == 91);
+    CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 0);
+    CHECK(kernel.posix().close(peer) && kernel.posix().close(writer) && kernel.posix().close(set));
+}
+
+void delete_between_batches(Kernel& kernel, bool reuse, bool ready_last = false)
+{
+    static i32 set, last, next;
+    set = linux_call(D::epoll_create1, 0);
+    std::array<i32, 8> quiet{};
+    for (auto& fd : quiet)
+    {
+        if (ready_last && &fd == &quiet.back())
+        {
+            break;
+        }
+        // Idle eventfds stay off the ready list. Timers really fill the first batch.
+        fd = linux_call(D::timerfd_create, 1, D::nonblock);
+        put_event(0, D::epollin, 1);
+        CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, fd, ua(0)) == 0);
+    }
+    const auto spent = linux_call(D::eventfd2, 1, D::nonblock);
+    put_event(0, D::epollin | D::epolloneshot, 7);
+    CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, spent, ua(0)) == 0);
+    CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == 1 && get<u64>(1028) == 7);
+    if (ready_last)
+    {
+        quiet.back() = linux_call(D::eventfd2, 1, D::nonblock);
+        CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, quiet.back(), ua(0)) == 0);
+    }
+    last = quiet.back();
+    next = reuse ? linux_call(D::eventfd2, 1, D::nonblock) : -1;
+    const auto ready = linux_call(D::eventfd2, 1, D::nonblock);
+    if (reuse)
+    {
+        CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, next, ua(0)) == 0);
+    }
+    put_event(0, D::epollin, 8);
+    CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, ready, ua(0)) == 0);
+    {
+        PagePressure pressure{0};
+        mock::clock_read = []
+        {
+            CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_del, last, 0) == 0);
+            if (next >= 0)
+            {
+                CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_del, next, 0) == 0);
+                put_event(0, D::epollin, 9);
+                CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, last, ua(0)) == 0);
+                CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, next, ua(0)) == 0);
+            }
+        };
+        CHECK(linux_call(D::epoll_wait, set, ua(1024), ready_last ? 1 : 4, 0) == 1 && !mock::clock_read);
+        CHECK(get<u64>(1028) == 8);
+        CHECK(linux_call(D::epoll_wait, set, ua(1024), 4, 0) == (reuse ? 2 : 1));
+    }
+    for (auto fd : quiet)
+    {
+        CHECK(kernel.posix().close(fd));
+    }
+    CHECK(!reuse || kernel.posix().close(next));
+    CHECK(kernel.posix().close(spent) && kernel.posix().close(ready) && kernel.posix().close(set));
+}
 } // namespace
 
 int main()
@@ -292,6 +434,13 @@ int main()
     process->resources().personality = sched::UserPersonality::linux;
     CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
+    for (bool park : {false, true})
+    {
+        last_close(kernel, *process, false, park);
+        last_close(kernel, *process, true, park);
+    }
+    close_during_report(kernel, *process);
+    std::puts("PASS hosted epoll last close, pipe and AF_UNIX EOF, descriptor and watch reuse across copy");
     static_assert(D::event_bytes == 12 && D::data_offset == 4);
     static_assert(
         lu::DesktopCodec<lu::Profile::aarch64>::event_bytes == 16
@@ -1358,7 +1507,7 @@ int main()
         CHECK(kernel.posix().close(static_cast<i32>(ep)));
         CHECK(kernel.posix().close(edge_read) && kernel.posix().close(edge_write));
     }
-    // Close a pinned scan target during nested readiness and link collection.
+    // Close and reuse a scan target during nested readiness and link collection.
     for (const bool linking : {false, true})
     {
         static struct
@@ -1366,7 +1515,7 @@ int main()
             Kernel* kernel;
             i32 fd;
             u16 id;
-            bool held;
+            bool retired;
         } race;
 
         const auto timer = linux_call(D::timerfd_create, 1, D::nonblock);
@@ -1382,12 +1531,17 @@ int main()
         {
             auto& scheduler = race.kernel->scheduler();
             CHECK(race.kernel->posix().close(race.fd));
-            const auto* open = scheduler.open_description(race.id);
-            race.held = open && open->references == 1;
+            race.retired = !scheduler.open_description(race.id);
+            // The owner is already blocked during linking. Install as its sibling.
+            const auto counter = scheduler.create_desktop_object(sched::DesktopKind::eventfd, 1);
+            CHECK(counter);
+            const auto replacement = scheduler.allocate_description({.desktop = counter.value()});
+            CHECK(replacement && replacement.value() == race.id);
+            CHECK(scheduler.install_descriptor(scheduler.find(pid)->resources(), race.fd, replacement.value()));
         };
         CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, linking ? -1 : 0) == 0);
-        CHECK(!mock::clock_read && !native::during_nested_links && race.held);
-        CHECK(!kernel.scheduler().open_description(race.id));
+        CHECK(!mock::clock_read && !native::during_nested_links && race.retired);
+        CHECK(kernel.posix().close(quiet));
         if (linking)
         {
             // Closing the target changed the revision during the link scan.
@@ -1404,7 +1558,7 @@ int main()
             CHECK(kernel.posix().close(static_cast<i32>(fd)));
         }
     }
-    std::puts("PASS hosted Linux epoll: a target closed during a nested scan is held to its end");
+    std::puts("PASS hosted Linux epoll retires a target during nested readiness and link collection");
 
     std::puts(
         "PASS hosted Linux epoll: EPOLLET edges, park on an edge, ONESHOT with ET, EXCLUSIVE, nesting, poll of an "
@@ -1680,6 +1834,11 @@ int main()
     std::puts(
         "PASS hosted Linux AF_UNIX blocking: flagged recvfrom parks on the stream, wakes on a write, DONTWAIT does not"
     );
+
+    delete_between_batches(kernel, false);
+    delete_between_batches(kernel, true);
+    delete_between_batches(kernel, false, true);
+    std::puts("PASS hosted epoll reaches ready entries across DEL and reuse with no spare pages");
 
     // Even a failed snapshot or partial report reserve can reach a later batch.
     {

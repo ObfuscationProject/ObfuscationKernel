@@ -168,9 +168,11 @@ competing collector. Native parents receive no SIGCHLD. See
 
 Threads share the process's descriptor table. Separate opens and duplicates
 observe the same level. Each ready poll entry counts once. The first poll
-or epoll probe holds descriptor references in local storage. A ready result
+probe holds descriptor references in local storage. An
+[epoll wait](desktop-abi.md#epoll_wait) holds only its instance and checks
+each registration against its ticket. A ready result
 or immediate timeout publishes no wait, consumes no ticket generation and
-needs no poll object. Wide and nested probes may need scratch pages.
+needs no poll object. Wide poll requests may need scratch pages.
 A blocking call moves the probe into an owned object before linking and
 rechecking. Select masks and TCP transfer storage are initialized only for
 calls that use them. Closing one descriptor leaves
