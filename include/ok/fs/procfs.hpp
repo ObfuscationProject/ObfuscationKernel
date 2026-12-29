@@ -6,6 +6,7 @@
 #include "ok/smp/gate.hpp"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -265,6 +266,7 @@ struct ProcSource
     std::string_view (*hostname)(void*){};
     std::string_view (*interrupt)(void*, u16, std::span<u64>){};
     u64 page_size{4096};
+    Result<i32> (*ipv6_conf)(void*, std::string_view, std::optional<i32>){};
 };
 
 class ProcFileSystem final
@@ -289,6 +291,13 @@ public:
         kernel,
         vm,
         random,
+        sys_net,
+        ipv6,
+        conf,
+        eth0,
+        disable_ipv6,
+        use_tempaddr,
+        accept_ra,
         overcommit,
         uuid,
         boot_id,
@@ -443,7 +452,7 @@ private:
         {
             return kind_ == Kind::root || kind_ == Kind::pid || kind_ == Kind::task || kind_ == Kind::fd
                    || kind_ == Kind::fdinfo || kind_ == Kind::net || kind_ == Kind::sys
-                   || (kind_ >= Kind::kernel && kind_ <= Kind::random) || kind_ == Kind::pressure;
+                   || (kind_ >= Kind::kernel && kind_ <= Kind::eth0) || kind_ == Kind::pressure;
         }
 
         ProcFileSystem* owner_{};

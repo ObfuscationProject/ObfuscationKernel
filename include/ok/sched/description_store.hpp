@@ -112,6 +112,23 @@ class DescriptionStore final : private NonCopyable
     }
 
 public:
+    struct RouteMonitor
+    {
+        // Images are serialized by the network service. Final close can
+        // release a subscription independently under the description lock.
+        std::atomic<u32> listeners{};
+
+        struct Image
+        {
+            RouteDump::Buffer bytes{};
+            usize size{};
+        };
+
+        Image images[2]{};
+        u8 current{};
+        u64 epoch{};
+    } routes{};
+
     DescriptionStore()
     {
         providers_.fill(none);
@@ -135,7 +152,14 @@ public:
 
     ~DescriptionStore()
     {
-        visit([](auto& open) { release_file_page(open.path_pool, open.long_path); });
+        visit(
+            [](auto& open)
+            {
+                release_file_page(open.path_pool, open.long_path);
+                auto route = open.route;
+                route.clear();
+            }
+        );
         for (usize i = boot_.size(); i < ordinary / width; ++i)
         {
             if (auto* page = pages_[i])
@@ -369,6 +393,11 @@ public:
         }
         release_file_page(open.path_pool, open.long_path);
         open.long_path = nullptr;
+        if (open.route.groups)
+        {
+            routes.listeners.fetch_sub(1, std::memory_order_release);
+        }
+        open.route.clear();
         // Publication overwrites every field before the next lookup.
         open.used = false;
         auto& list = id < ordinary ? normal_ : reserve_;

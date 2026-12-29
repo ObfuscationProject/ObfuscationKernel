@@ -209,6 +209,10 @@ void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescript
         link_epoll_channel(id, 0, R::pty_read, pty_wait_key(open.pty_endpoint));
         link_epoll_channel(id, 1, R::pty_write, pty_wait_key(open.pty_endpoint));
     }
+    else if (open.route.socket)
+    {
+        link_epoll_channel(id, 0, R::device_read, route_wait_key(id));
+    }
     else if (open.native_udp_handle)
     {
         link_epoll_channel(id, 0, R::udp_receive, open.native_udp_handle & 0xffu);
@@ -727,7 +731,9 @@ std::optional<PollSource> SchedulerState::poll_source(u16 id, EpollTicket ticket
         .input_console = open->input_console,
         .console = open->console,
         .node = open->node != nullptr,
-        .unix_endpoint = static_cast<bool>(open->unix_endpoint)
+        .unix_endpoint = static_cast<bool>(open->unix_endpoint),
+        .route_socket = open->route.socket,
+        .route_ready = open->route.ready()
     };
 }
 

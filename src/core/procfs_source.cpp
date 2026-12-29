@@ -11,6 +11,7 @@
 #include "ok/fs/module_file_table.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/smp/hotplug.hpp"
+#include "ok/user/linux_route_dump.hpp"
 #include "ok/user/native_shared_files.hpp"
 #include "storage_accounting.hpp"
 
@@ -669,6 +670,30 @@ fs::ProcInterface interface(void* context)
     return out;
 }
 
+std::optional<u64> temporary_iid(void* context)
+{
+    u64 iid{};
+    auto bytes = std::as_writable_bytes(std::span{&iid, 1});
+    const auto got = kernel_of(context).posix().getrandom(bytes, 1);
+    return got && got.value() == bytes.size() ? std::optional<u64>{iid} : std::nullopt;
+}
+
+Result<i32> ipv6_conf(void* context, std::string_view key, std::optional<i32> value)
+{
+    auto& kernel = kernel_of(context);
+    const bool admin = value && kernel.posix().user_credentials().euid == 0;
+    using Access = net::ServiceScope::Access;
+    const net::ServiceScope service{value ? Access::update : Access::inspect};
+    auto result =
+        kernel.network_interface()
+            .ipv6_setting(key, value, admin, kernel.posix().entropy_source() ? temporary_iid : nullptr, context);
+    if (result && value)
+    {
+        user::linux_bootstrap::RouteNotifications<abi::linux_user::configured_native_profile()>::publish(kernel);
+    }
+    return result;
+}
+
 Status adjust_oom(void* context, u64 pid, u64 image, i32 adjustment)
 {
     auto& kernel = kernel_of(context);
@@ -1123,7 +1148,8 @@ fs::ProcSource kernel_proc_source(Kernel& kernel)
         .hostname = [](void* context) { return kernel_of(context).posix().hostname(); },
         .interrupt = [](void* context, u16 vector, std::span<u64> counts)
         { return kernel_of(context).interrupts().sample(vector, counts); },
-        .page_size = arch::execution::page_size
+        .page_size = arch::execution::page_size,
+        .ipv6_conf = ipv6_conf
     };
 }
 } // namespace ok

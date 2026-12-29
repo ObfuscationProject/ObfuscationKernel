@@ -1224,6 +1224,8 @@ struct PollSource
     u32 flags, pid_target;
     u16 process_job, pipe, unix_write_pipe;
     bool child_events, readable, writable, input_console, console, node, unix_endpoint;
+    bool route_socket{};
+    u8 route_ready{};
 
     [[nodiscard]] bool process_local() const
     {
@@ -2000,6 +2002,44 @@ public:
         udp,
         route
     };
+
+    auto& route_monitor()
+    {
+        return descriptions_.routes;
+    }
+
+    // Do not carry ofd_table into packet allocation or wake delivery.
+    PinnedDescription next_route_listener(u16& cursor, u32 group)
+    {
+        const OfdTableLock::Guard table(ofd_table_);
+        while (cursor < max_open_descriptions)
+        {
+            const u16 id = cursor++;
+            auto* open = open_description(id);
+            if (open && (open->route.groups & group) && open->references && open->references != ~usize{0})
+            {
+                ++open->references;
+                return {*this, id, open, true};
+            }
+        }
+        return {};
+    }
+
+    template <class Visit>
+    void visit_route_sockets(Visit&& visit) const
+    {
+        const OfdTableLock::Guard table(ofd_table_);
+        descriptions_.visit(
+            [&](const auto& open)
+            {
+                if (open.route.socket)
+                {
+                    visit(open.route);
+                }
+            }
+        );
+    }
+
     [[nodiscard]] SocketProvider socket_provider(const ProcessResources& resources, i32 fd) const;
     [[nodiscard]] bool is_unix_socket(u16 description) const;
     Status reserve_unix_bind(u16 description, std::string_view name);

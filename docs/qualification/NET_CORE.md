@@ -472,18 +472,20 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   | `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFMTU`, `SIOCGIFHWADDR` | index 1, MTU, `ARPHRD_ETHER` and the MAC |
   | `SIOCGIFFLAGS` / `SIOCSIFFLAGS` | `IFF_UP`, `IFF_BROADCAST`, `IFF_RUNNING`, `IFF_MULTICAST`; only `IFF_UP` changes |
   | `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR` | EADDRNOTAVAIL without an address; the broadcast is 0 for /31 and /32 |
-  | `SIOCSIFADDR` | the classful prefix (`inet_abc_len`); 0.0.0.0 removes the address; class D/E EINVAL; the same address changes nothing |
+  | AF_INET6 `SIOCSIFADDR` / `SIOCDIFADDR` | 24-byte in6_ifreq with a 32-bit prefix length and index. Duplicate EEXIST, missing EADDRNOTAVAIL |
+  | AF_INET6 `SIOCADDRT` / `SIOCDELRT` | 72-byte ILP32 or 80-byte LP64 in6_rtmsg. On-link and gateway routes. Missing ESRCH |
+  | IPv4 `SIOCSIFADDR` | the classful prefix (`inet_abc_len`); 0.0.0.0 removes the address; class D/E EINVAL; the same address changes nothing |
   | `SIOCSIFNETMASK` | contiguous masks only (EINVAL); EADDRNOTAVAIL without an address |
-  | `SIOCADDRT` / `SIOCDELRT` | EEXIST, ENETUNREACH (off-link gateway), ENETDOWN (down), ENODEV (on-link route without `rt_dev`, or another device), ESRCH; `rt_metric` - 1 is the metric; `RTF_REJECT` EOPNOTSUPP |
+  | IPv4 `SIOCADDRT` / `SIOCDELRT` | EEXIST, ENETUNREACH (off-link gateway), ENETDOWN (down), ENODEV (on-link route without `rt_dev`, or another device), ESRCH; `rt_metric` - 1 is the metric; `RTF_REJECT` EOPNOTSUPP |
 
   The request is copied first (EFAULT), then changes need euid 0 (EPERM,
-  Linux CAP_NET_ADMIN), then `SIOCSIFADDR`/`SIOCSIFNETMASK` need `AF_INET`
+  Linux CAP_NET_ADMIN), then IPv4 `SIOCSIFADDR`/`SIOCSIFNETMASK` need `AF_INET`
   (EINVAL), then the name must be "eth0" (ENODEV; alias labels such as
   "eth0:1" included). `SIOCSIFMTU`, `SIOCSIFHWADDR`, `SIOCSIFBRDADDR` and the
   destination and metric requests are EOPNOTSUPP; other requests and other
   descriptors keep the terminal path (ENOTTY). The native personality has no
-  interface ioctls. There is no route listing (Linux has rtnetlink and
-  `/proc/net/route`), and rtnetlink stays out of scope.
+  interface ioctls. The [network module](../modules/network.md#linux-interface-enumeration-and-socket-options)
+  lists the current rtnetlink requests and limits.
 - **Boot without IPv4.** A distribution's `network_interface` may return a
   configuration without IPv4; the link activates with IPv6 only and the
   address comes later from user space. The OS DHCP fixture does this; the

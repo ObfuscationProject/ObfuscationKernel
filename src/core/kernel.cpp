@@ -4,6 +4,7 @@
 #include "../interrupt/shutdown.hpp"
 #include "../user/native_lifecycle.hpp"
 #include "network_accounting.hpp"
+#include "ok/abi/linux_native.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/smp.hpp"
 #include "ok/arch/terminal_power.hpp"
@@ -18,6 +19,7 @@
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/process.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/user/linux_route_dump.hpp"
 #include "ok/user/native_futex_wake_operation_sdk_profile.hpp"
 #include "ok/user/runtime.hpp"
 
@@ -1049,6 +1051,7 @@ Status Kernel::poll_network()
     };
     const auto result =
         native_ethernet_executor_.poll(native_tcp_, native_udp_, native_tcp_waits_, transport, iss, now, pass);
+    user::linux_bootstrap::RouteNotifications<abi::linux_user::configured_native_profile()>::publish(*this);
     if (result && pass.device)
     {
         network_sampled_ = true;

@@ -5199,7 +5199,8 @@ void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource s
     if (reason == R::pipe_read || reason == R::pipe_write || reason == R::udp_receive || reason == R::tcp_stream
         || reason == R::pty_read || reason == R::pty_write
         || (reason == R::device_read
-            && ((key >> 56) == (timerfd_wait_key({}) >> 56) || (key >> 56) == (inotify_wait_key({}) >> 56))))
+            && ((key >> 56) == (timerfd_wait_key({}) >> 56) || (key >> 56) == (inotify_wait_key({}) >> 56)
+                || (key >> 16) == (route_wait_key(0) >> 16))))
     {
         announce_channel(reason, key, source);
     }

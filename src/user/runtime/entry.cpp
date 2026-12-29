@@ -3155,6 +3155,25 @@ void route_io(
     route.bail_out = !route.free;
 }
 
+template <lu::Profile P>
+bool route_transfer_call(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    lu::ClassifiedCall<P> classified
+)
+{
+    if (!linux_bootstrap::route_data_call(classified.socket()))
+    {
+        return false;
+    }
+    const auto args = lu::NativeBridge<P>::decode_call(thread.native_frame, 1);
+    return thread.batch_installation
+           || (args
+               && kernel.scheduler().socket_provider(process.resources(), static_cast<i32>(args.value().arguments[0]))
+                      == sched::SchedulerState::SocketProvider::route);
+}
+
 template <lu::Profile Profile>
 SyscallRoute route_linux(
     Kernel& kernel,
@@ -3208,6 +3227,11 @@ SyscallRoute route_linux(
         {
             route_io(kernel, process, thread, route);
         }
+        return route;
+    }
+    if (route_transfer_call(kernel, process, thread, classified))
+    {
+        route.family = smp::KernelFamily::net;
         return route;
     }
     if (dispatch_policy::bkl_required<Profile>(operation))
@@ -6117,7 +6141,7 @@ user_entry:
                     result = 0;
                     dispatch_captured_socket(kernel, *process, *running);
                 }
-                else if (linux && classified.batch())
+                else if (linux && (classified.batch() || route_transfer_call(kernel, *process, *running, classified)))
                 {
                     result = linux_udp_delay_slot ? -95 : dispatch_batch(kernel, *process, *running, complete);
                 }

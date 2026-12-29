@@ -39,6 +39,9 @@ and the [proc manual](https://man7.org/linux/man-pages/man5/proc.5.html).
 | `cpuinfo` | Online processor numbers and the architecture name |
 | `sys/kernel/pid_max` | Exclusive task number limit |
 | `sys/kernel/random/boot_id`, `sys/kernel/random/uuid` | Version 4 UUID from trusted random bytes, cached for the boot or fresh per read. EAGAIN without entropy |
+| `sys/net/ipv6/conf/eth0/disable_ipv6` | 1 suspends IPv6 and clears learned configuration. 0 restores manual configuration and restarts DAD where required |
+| `sys/net/ipv6/conf/eth0/accept_ra` | 0 stops solicitation and ignores new advertisements. Existing leases age normally. Both 1 and 2 accept advertisements on this host |
+| `sys/net/ipv6/conf/eth0/use_tempaddr` | -1 or 0 removes temporary addresses, 1 enables them while preferring stable addresses, 2 prefers temporary addresses |
 | `sys/vm/overcommit_memory` | Read-only 0 for ordinary admission. Quotas and backing availability still apply |
 | `PID/maps` | User area ranges, permissions, private/shared mode and stack or heap markers. File offsets, devices and inode numbers are placeholders |
 | `PID/limits` | Linux resource names, current and maximum values and units |
@@ -138,6 +141,12 @@ clear dumpability. Fork inherits it and ordinary exec resets it.
 Descriptor directories are 0500. The io and fdinfo files are 0400.
 A read checks access again even for a descriptor opened earlier.
 Opening a read-only attribute for writing fails with EACCES even for root.
+The three eth0 IPv6 controls are root-owned 0644 files. Each write
+checks effective UID 0 and accepts one decimal value at offset zero
+with an optional final newline. Privacy requires a platform IID
+callback or trusted entropy source. Enabling it without either returns
+EOPNOTSUPP. Transient entropy failures defer generation. The controls
+apply to the configured Ethernet interface only.
 The owner or root may write a signed decimal value to `oom_score_adj`
 at offset zero. The kernel rechecks the executable image under the task
 lock before changing the value. Only root can lower the inherited floor.

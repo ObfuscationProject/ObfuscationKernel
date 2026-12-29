@@ -11,6 +11,7 @@
 #include "ok/abi/linux_open.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/interrupt/interrupt.hpp"
+#include "ok/net/interface.hpp"
 #include "ok/posix/posix.hpp"
 
 #include <cstdio>
@@ -39,6 +40,13 @@ constinit fs::ProcFileSystem constant; // the kernel runs no dynamic initializer
 struct Model
 {
     std::array<fs::ProcProcess, sched::max_processes> processes{};
+    net::EthernetInterface nic{};
+
+    Model()
+    {
+        CHECK(nic.configure({{2, 1, 2, 3, 4, 5}, 1500, {}, true, []() -> std::optional<u64> { return 7; }}));
+    }
+
     usize count{};
     u64 self{1}, installation{3};
     u32 flags{02000002};
@@ -283,6 +291,20 @@ struct Model
                 counts[0] = 5;
                 counts[2] = 6;
                 return "timer";
+            },
+            .ipv6_conf =
+                [](void* context, std::string_view key, std::optional<i32> value)
+            {
+                auto& model = *static_cast<Model*>(context);
+                bool admin = false;
+                for (usize i = 0; i < model.count; ++i)
+                {
+                    if (model.processes[i].pid == model.self)
+                    {
+                        admin = model.processes[i].credentials.euid == 0;
+                    }
+                }
+                return model.nic.ipv6_setting(key, value, admin);
             }
         };
     }
@@ -566,7 +588,25 @@ void tree()
     CHECK(at(constant, "42")->list().value().count == fs::ProcFileSystem::pid_file_count);
     CHECK(has(text(at(constant, "cpuinfo")), "processor\t: 2"));
     auto* sys = at(constant, "sys");
-    CHECK(sys && sys->list().value().count == 2);
+    CHECK(sys && sys->list().value().count == 3);
+    auto* conf = sys->lookup("net")->lookup("ipv6")->lookup("conf");
+    auto* eth = conf->lookup("eth0");
+    CHECK(eth && eth->lookup("..") == conf && eth->list().value().count == 3);
+    CHECK(eth->directory_path(constant.root()).value().view() == "/sys/net/ipv6/conf/eth0");
+    auto* disable = eth->lookup("disable_ipv6");
+    auto* privacy = eth->lookup("use_tempaddr");
+    auto* accept = eth->lookup("accept_ra");
+    CHECK(text(disable) == "0\n" && text(privacy) == "2\n" && text(accept) == "1\n");
+    auto set = [](auto* node, std::string_view input, usize offset = 0)
+    { return node->write(offset, std::as_bytes(std::span{input})); };
+    model.self = 1;
+    CHECK(set(privacy, "-1\n") && text(privacy) == "-1\n");
+    CHECK(set(accept, "0") && text(accept) == "0\n");
+    CHECK(!set(accept, "1x") && !set(accept, "3") && !set(disable, "1", 1) && !set(privacy, "-2"));
+    CHECK(!set(disable, "") && !set(disable, "100000000000000000000000000000000") && text(disable) == "0\n");
+    CHECK(set(disable, "1\n") && !model.nic.config().ipv6);
+    model.self = 42;
+    CHECK(!set(disable, "0") && !set(privacy, "2") && !set(accept, "1") && text(disable) == "1\n");
     auto* random = sys->lookup("kernel")->lookup("random");
     CHECK(random && random->lookup("..") == sys->lookup("kernel"));
     CHECK(text(random->lookup("uuid")) != text(random->lookup("uuid")));
@@ -745,6 +785,23 @@ usize opens()
     {
         CHECK(f->posix.activate(pid));
         model.self = pid;
+        constexpr auto path6 = "/proc/sys/net/ipv6/conf/eth0/accept_ra";
+        const auto change = f->posix.open(path6, posix::o_WRONLY | posix::o_TRUNC);
+        if (pid == root.value())
+        {
+            CHECK(change);
+            constexpr std::array<std::byte, 2> input{std::byte{'0'}, std::byte{'\n'}};
+            CHECK(f->posix.write(change.value(), input));
+            CHECK(f->posix.close(change.value()));
+        }
+        else
+        {
+            CHECK(!change && change.status().code() == StatusCode::denied);
+        }
+        const auto read6 = f->posix.open(path6, 0);
+        std::array<std::byte, 2> data{};
+        CHECK(read6 && f->posix.read(read6.value(), data).value() == 2 && data[0] == std::byte{'0'});
+        CHECK(f->posix.close(read6.value()));
         // Everyone reads everyone's; nobody writes, root included.
         for (const auto other : {root.value(), user.value()})
         {

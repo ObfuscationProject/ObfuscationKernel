@@ -40,6 +40,7 @@ enum class InterfaceIoctl : u8
     set_metric,
     set_mtu,
     set_hardware_address,
+    delete_address, // SIOCDIFADDR on AF_INET6 only
     count,
     probe_lease
 };
@@ -48,10 +49,10 @@ inline constexpr usize interface_ioctl_supported = static_cast<usize>(InterfaceI
 // SIOCGIFADDR, SIOCSIFADDR, SIOCGIFBRDADDR, SIOCGIFNETMASK, SIOCSIFNETMASK,
 // SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFINDEX; then SIOCGIFDSTADDR,
 // SIOCSIFDSTADDR, SIOCSIFBRDADDR, SIOCGIFMETRIC, SIOCSIFMETRIC, SIOCSIFMTU,
-// SIOCSIFHWADDR.
+// SIOCSIFHWADDR, SIOCDIFADDR.
 inline constexpr std::array<u32, static_cast<usize>(InterfaceIoctl::count)> interface_ioctl_numbers{
     0x890bU, 0x890cU, 0x8910U, 0x8912U, 0x8913U, 0x8914U, 0x8915U, 0x8916U, 0x8919U, 0x891bU, 0x891cU,
-    0x8921U, 0x8927U, 0x8933U, 0x8917U, 0x8918U, 0x891aU, 0x891dU, 0x891eU, 0x8922U, 0x8924U
+    0x8921U, 0x8927U, 0x8933U, 0x8917U, 0x8918U, 0x891aU, 0x891dU, 0x891eU, 0x8922U, 0x8924U, 0x8936U
 };
 inline constexpr usize interface_name_size = 16; // IFNAMSIZ
 inline constexpr u16 iff_up = 0x1U, iff_broadcast = 0x2U, iff_running = 0x40U, iff_multicast = 0x1000U;
@@ -82,6 +83,21 @@ struct InterfaceIoctlLayout final
 {
     static constexpr usize word = Codec<Selected>::profile.word_bytes;
     static constexpr bool big_endian = Codec<Selected>::profile.big_endian;
+    // in6_ifreq has two 32-bit scalars after the address. in6_rtmsg
+    // aligns its unsigned long after the metric at offset 56.
+    static constexpr usize in6_ifreq_size = 24, in6_rtmsg_size = word == 8 ? 80 : 72;
+    static constexpr usize rt6_flags = word == 8 ? 72 : 64, rt6_index = rt6_flags + 4;
+
+    [[nodiscard]] static constexpr net::wire::Ipv6 ipv6(std::span<const u8> bytes, usize at)
+    {
+        net::wire::Ipv6 result{};
+        for (usize i = 0; i < result.size(); ++i)
+        {
+            result[i] = bytes[at + i];
+        }
+        return result;
+    }
+
     // struct ifreq: the name, then a union of a sockaddr, short flags, int
     // index/MTU and struct ifmap (two unsigned longs, a short, three chars).
     static constexpr usize ifreq_size = interface_name_size + (word == 8 ? 24 : 16);

@@ -42,6 +42,7 @@
 #include "ok/user/native_futex.hpp"
 #include "ok/user/native_owned_stat_request.hpp"
 #include "ok/user/native_select.hpp"
+#include "ok/user/native_shared_files.hpp"
 #include "ok/user/native_signal_info.hpp"
 #include "ok/user/native_signal_mask.hpp"
 #include "ok/user/native_sleep.hpp"
@@ -747,20 +748,32 @@ i64 dispatch(
     using Messages = lu::UnixMessageCodec<Profile>;
     using Memfd = lu::MemfdCodec<Profile>;
     const auto network = classified.socket();
-    if (network == lu::TcpCall::socket || network == lu::TcpCall::sendto || network == lu::TcpCall::recvfrom)
+    const bool route_data = route_data_call(network);
+    const bool route_options = network == RouteCall::setsockopt || network == RouteCall::getsockopt;
+    if (network == RouteCall::socket || route_data || route_options || network == RouteCall::bind
+        || network == RouteCall::connect || network == RouteCall::getsockname || network == RouteCall::getpeername)
     {
-        const bool opening = network == lu::TcpCall::socket;
-        const auto call = Bridge::decode_call(frame, opening ? 3 : 4);
+        auto call = Bridge::decode_call(frame, 3);
         if (!call)
         {
             return -14;
         }
-        const auto& args = call.value().arguments;
-        if (opening ? args[0] == 16
-                    : kernel.scheduler().socket_provider(process->resources(), static_cast<i32>(args[0]))
-                          == sched::SchedulerState::SocketProvider::route)
+        const auto first = call.value().arguments[0];
+        if (network == RouteCall::socket
+                ? first == 16
+                : kernel.scheduler().socket_provider(process->resources(), static_cast<i32>(first))
+                      == sched::SchedulerState::SocketProvider::route)
         {
-            return route_dump<Profile>(kernel, *process, opening, network == lu::TcpCall::sendto, args);
+            if (route_options || network == RouteCall::sendto || network == RouteCall::recvfrom)
+            {
+                call = Bridge::decode_call_copying_stack(
+                    frame,
+                    route_options ? 5 : 6,
+                    [&](uptr address, std::span<u8> bytes)
+                    { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); }
+                );
+            }
+            return call ? route_dump<Profile>(kernel, *process, network, call.value().arguments) : -14;
         }
     }
     constexpr u32 close_range_number = Profile == lu::Profile::mips     ? 4436
@@ -1980,7 +1993,26 @@ i64 dispatch(
                 && (description->native_udp_handle || description->native_tcp_handle || description->unix_endpoint
                     || description->unix_write_pipe != sched::invalid_description || description->route.socket))
             {
-                return native::linux_interface_ioctl<Profile>(
+                bool ipv6 = false;
+                if (description->native_udp_handle)
+                {
+                    const auto family = kernel.native_udp().family(description->native_udp_handle);
+                    if (!family)
+                    {
+                        return -9;
+                    }
+                    ipv6 = family.value() == net::Family::ipv6;
+                }
+                else if (description->native_tcp_handle)
+                {
+                    const auto stream = kernel.native_tcp().snapshot(description->native_tcp_handle);
+                    if (!stream)
+                    {
+                        return -9;
+                    }
+                    ipv6 = stream.value().family == net::Family::ipv6;
+                }
+                const auto result = native::linux_interface_ioctl<Profile>(
                     kernel.network_interface(),
                     process->credentials().euid == 0,
                     *request,
@@ -1988,8 +2020,14 @@ i64 dispatch(
                     [&](u64 address, std::span<u8> bytes)
                     { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
                     [&](u64 address, std::span<const u8> bytes)
-                    { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+                    { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
+                    ipv6
                 );
+                if (!result)
+                {
+                    RouteNotifications<Profile>::publish(kernel);
+                }
+                return result;
             }
         }
         std::optional<TerminalOperation> selected;

@@ -164,6 +164,155 @@ void autoconfiguration()
     CHECK(!servers && nic.tick(7211202) && !addresses(Ipv6AddressState::deprecated));
 }
 
+void switches()
+{
+    EthernetInterface nic;
+    const auto set = [&](std::string_view key, i32 value) { return nic.ipv6_setting(key, value, true); };
+    CHECK(!set("disable_ipv6", 0));
+    CHECK(nic.configure({self, 1500, {}, false}));
+    CHECK(nic.ipv6_setting("disable_ipv6", {}, false).value() == 1);
+    CHECK(!nic.ipv6_setting("disable_ipv6", 0, false));
+    CHECK(nic.add_ipv6(dns, 64).code() == StatusCode::not_initialized);
+    CHECK(set("disable_ipv6", 0) && nic.tick(0));
+    nic.pop_control();
+    CHECK(nic.tick(1000) && nic.control_pending() == 1);
+    CHECK(set("accept_ra", 0) && !nic.control_pending());
+    nic.receive(advertisement(100, 20, 60), 1001);
+    CHECK(nic.routes6().size() == 1 && !nic.neighbours().find(router));
+    CHECK(set("accept_ra", 2) && nic.tick(1002) && nic.control_pending() == 1);
+    nic.pop_control();
+    nic.receive(advertisement(100, 20, 60), 1003);
+    CHECK(nic.routes6().size() > 1);
+    CHECK(set("use_tempaddr", 2).status().code() == StatusCode::unsupported);
+    u64 entropy = 0x123456789;
+    CHECK(nic.ipv6_setting(
+        "use_tempaddr",
+        1,
+        true,
+        [](void* p) -> std::optional<u64> { return *static_cast<u64*>(p); },
+        &entropy
+    ));
+    auto drain = [&]()
+    {
+        while (nic.control())
+        {
+            nic.pop_control();
+        }
+    };
+    CHECK(nic.tick(1003));
+    drain();
+    CHECK(nic.tick(1004));
+    drain();
+    CHECK(nic.tick(2004) && nic.source(dns).value().back() != 0x89);
+    CHECK(set("use_tempaddr", 2) && nic.source(dns).value().back() == 0x89);
+    CHECK(set("use_tempaddr", 0) && nic.source(dns).value().back() != 0x89);
+    nic.each_ipv6([](const auto& a) { CHECK(!a.temporary); });
+    CHECK(nic.add_ipv6(dns, 64) && nic.add_route6({}, 0, router, 50));
+    CHECK(nic.tick(2005) && nic.control_pending() == 1);
+    CHECK(set("disable_ipv6", 1) && !nic.control_pending());
+    CHECK(!nic.source(dns) && !nic.routable(router) && !nic.local(dns));
+    CHECK(nic.tick(5000) && !nic.control_pending());
+    CHECK(set("disable_ipv6", 0) && nic.tick(5001) && nic.control_pending() == 2);
+    drain();
+    CHECK(nic.tick(6001) && nic.local(dns));
+    CHECK(nic.routes6().lookup({}, 6001).value().metric == 50);
+    EthernetInterface small;
+    CHECK(small.configure({self, 1200, {}, false}) && !small.ipv6_setting("disable_ipv6", 0, true));
+}
+
+void manual()
+{
+    Link link;
+    auto& nic = link.nic;
+    auto second = dns;
+    ++second[15];
+    CHECK(nic.add_ipv6(dns, 64, {.valid = 4, .preferred = 2}));
+    CHECK(nic.add_ipv6(second, 64));
+    CHECK(nic.tick(1001) && nic.control_pending() == 2 && !nic.local(dns));
+    CHECK(nic.remove_ipv6(second, 64) && nic.control_pending() == 1);
+    CHECK(nic.routes6().lookup(second, 1001) && !nic.routes6().lookup(second, 5000));
+    link.drain();
+    CHECK(nic.tick(2001, false) && nic.dad_needs_rx() && !nic.local(dns));
+    nic.finish_receive();
+    CHECK(nic.local(dns) && nic.source(second).value() == dns);
+    const auto socket = link.udp.open(Family::ipv6).value();
+    CHECK(link.udp.bind(socket, dns, 9000) && link.udp.connect(socket, second, 53));
+    CHECK(nic.tick(3000));
+    bool deprecated = false;
+    nic.each_ipv6([&](const auto& a) { deprecated |= a.address == dns && a.state == Ipv6AddressState::deprecated; });
+    CHECK(deprecated && nic.local(dns));
+    CHECK(nic.tick(5000) && !nic.local(dns) && !nic.routes6().lookup(second, 5000));
+    Frame out{};
+    CHECK(link.udp.binding(socket) && !link.udp.build_datagram(socket, second, 53, {}, out));
+    CHECK(nic.add_ipv6(dns, 128) && nic.routes6().size() == 1 && nic.tick(5100));
+    CHECK(nic.set_up(false) && nic.set_up(true) && nic.tick(6200) && !nic.local(dns));
+    CHECK(nic.control_pending() == 1);
+    Frame frame{};
+    const auto group = wire::solicited_node(dns);
+    auto n = wire::build_neighbor_solicitation(std::span{frame}.subspan(14), {}, group, dns, {});
+    CHECK(n && wire::build_ethernet(frame, wire::multicast_mac(group), other, 0x86dd, n.value()));
+    CHECK(nic.receive(frame, 6201).family == Delivery::control && !nic.control_pending());
+    CHECK(nic.tick(8000) && !nic.local(dns));
+    user::linux_bootstrap::RouteReply<lu::Profile::mips> reply;
+    reply.encode({.type = 22, .family = 10}, nic);
+    CHECK(reply.bytes[64 + 18] == (128 | 64 | 8));
+    CHECK(nic.remove_ipv6(dns, 128) && nic.add_ipv6(dns, 128));
+    CHECK(nic.tick(8001));
+    link.drain();
+    CHECK(nic.tick(9001) && nic.local(dns) && nic.routes6().size() == 1);
+    CHECK(nic.remove_ipv6(dns, 128));
+
+    auto prefix = dns;
+    prefix[5] = 1;
+    const auto stable = wire::with_interface_id(mask_prefix(prefix, 64), self);
+    CHECK(nic.add_ipv6(stable, 64, {.nodad = true}));
+    CHECK(nic.receive(advertisement(10, 1, 1), 9100).family == Delivery::control);
+    CHECK(nic.add_route6({}, 0, router, 100));
+    auto manual_router = router;
+    ++manual_router.back();
+    CHECK(nic.add_route6({}, 0, manual_router, 50));
+    CHECK(nic.routes6().lookup({}, 9100).value().next_hop == manual_router);
+    CHECK(nic.remove_route6({}, 0, manual_router, 50));
+    CHECK(nic.routes6().lookup({}, 9100).value().metric == 100);
+    CHECK(nic.receive(advertisement(0, 0, 0), 9200).family == Delivery::control);
+    CHECK(nic.set_up(false) && nic.tick(2000000) && nic.set_up(true));
+    CHECK(nic.routes6().lookup({}, nic.now()).value().metric == 100);
+    CHECK(nic.local(stable) && !nic.routes6().lookup(prefix, nic.now()).value().gateway);
+    nic.each_ipv6(
+        [&](const auto& a)
+        {
+            if (a.address == stable)
+            {
+                CHECK(a.valid_until == ~u64{0} && a.preferred_until == ~u64{0});
+            }
+        }
+    );
+    CHECK(nic.remove_ipv6(stable, 64) && nic.routes6().lookup(prefix, nic.now()).value().gateway);
+}
+
+void manual_limits()
+{
+    EthernetInterface nic;
+    CHECK(nic.configure({self}));
+    auto ip = dns;
+    for (usize i = 1; i < 16; ++i)
+    {
+        ip[7] = i;
+        CHECK(nic.add_route6(ip, 64, {}, 1));
+    }
+    CHECK(nic.add_ipv6(dns, 64).code() == StatusCode::no_memory && nic.routes6().size() == 16);
+    CHECK(nic.add_route6({}, 0, router, 1).code() == StatusCode::no_memory);
+    CHECK(nic.remove_route6(ip, 64, {}, 1));
+    for (usize i = 1; i < 13; ++i)
+    {
+        ip.back() = i;
+        CHECK(nic.add_ipv6(ip, 128));
+    }
+    CHECK(nic.add_ipv6(dns, 64).code() == StatusCode::no_memory && nic.routes6().size() == 15);
+    CHECK(nic.remove_ipv6(ip, 128) && nic.add_ipv6(dns, 64));
+    CHECK(nic.routes6().size() == 16);
+}
+
 void fragments()
 {
     Link sender;
@@ -481,6 +630,9 @@ void options()
 int main()
 {
     autoconfiguration();
+    manual();
+    switches();
+    manual_limits();
     fragments();
     leases();
     mapped();

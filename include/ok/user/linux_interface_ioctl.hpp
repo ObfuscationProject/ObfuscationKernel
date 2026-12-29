@@ -11,6 +11,7 @@ namespace ok::user::native
 // name lookup. Loopback ("lo", index 2) has read-only queries.
 // Ethernet ("eth0", index 1) supports configuration:
 //
+// - AF_INET6 selects in6_ifreq for address changes and in6_rtmsg for routes.
 // - SIOCGIFCONF lists the interface while it has an IPv4 address;
 // - SIOCGIFNAME, SIOCGIFINDEX, SIOCGIFFLAGS, SIOCGIFMTU, SIOCGIFHWADDR,
 //   SIOCGIFADDR, SIOCGIFNETMASK and SIOCGIFBRDADDR read it (the address
@@ -37,13 +38,14 @@ i64 linux_interface_ioctl(
     abi::linux_user::InterfaceIoctl operation,
     u64 argument,
     Read&& read,
-    Write&& write
+    Write&& write,
+    bool ipv6 = false
 )
 {
     namespace lu = abi::linux_user;
     using Op = lu::InterfaceIoctl;
     using L = lu::InterfaceIoctlLayout<Selected>;
-    constexpr i64 eperm = -1, esrch = -3, enomem = -12, efault = -14, eexist = -17, enodev = -19, einval = -22,
+    constexpr i64 eperm = -1, esrch = -3, enobufs = -105, efault = -14, eexist = -17, enodev = -19, einval = -22,
                   eopnotsupp = -95, eafnosupport = -97, eaddrnotavail = -99, enetdown = -100, enetunreach = -101;
     constexpr auto name = net::EthernetInterface::name;
     const auto named = [&](std::span<const u8> bytes)
@@ -112,11 +114,83 @@ i64 linux_interface_ioctl(
             case StatusCode::not_initialized:
                 return enetdown;
             case StatusCode::no_memory:
-                return enomem;
+                return enobufs;
             default:
                 return einval;
         }
     };
+    if (ipv6 && (operation == Op::set_address || operation == Op::delete_address))
+    {
+        std::array<u8, L::in6_ifreq_size> request{};
+        if (!read(argument, request))
+        {
+            return efault;
+        }
+        if (!privileged)
+        {
+            return eperm;
+        }
+        const auto prefix = L::load(request, 16, 4);
+        if (prefix > 128)
+        {
+            return einval;
+        }
+        if (!nic.configured() || L::load_int(request, 20) != static_cast<i32>(nic.index))
+        {
+            return enodev;
+        }
+        const auto ip = L::ipv6(request, 0);
+        if (operation == Op::delete_address)
+        {
+            return nic.remove_ipv6(ip, prefix) ? 0 : eaddrnotavail;
+        }
+        return route_error(nic.add_ipv6(ip, prefix));
+    }
+    if (ipv6 && (operation == Op::add_route || operation == Op::delete_route))
+    {
+        std::array<u8, L::in6_rtmsg_size> request{};
+        if (!read(argument, request))
+        {
+            return efault;
+        }
+        if (!privileged)
+        {
+            return eperm;
+        }
+        const auto length = L::load16(request, 52);
+        const auto flags = L::load(request, L::rt6_flags, 4);
+        const auto index = L::load_int(request, L::rt6_index);
+        const auto metric = static_cast<u32>(L::load(request, 56, 4));
+        const auto prefix = L::ipv6(request, 0);
+        if (length > 128 || L::load16(request, 54) > 128)
+        {
+            return einval;
+        }
+        if (L::load16(request, 54) || (flags & ~u64{lu::rtf_up | lu::rtf_gateway | lu::rtf_host | 0x10000}))
+        {
+            return eopnotsupp;
+        }
+        if (!nic.configured() || (index && index != static_cast<i32>(nic.index)))
+        {
+            return enodev;
+        }
+        std::optional<net::wire::Ipv6> gateway;
+        if (flags & lu::rtf_gateway)
+        {
+            gateway = L::ipv6(request, 32);
+        }
+        if (operation == Op::delete_route)
+        {
+            return nic.remove_route6(prefix, length, gateway, metric ? std::optional<u32>{metric} : std::nullopt)
+                       ? 0
+                       : esrch;
+        }
+        if (!index && !gateway)
+        {
+            return enodev;
+        }
+        return route_error(nic.add_route6(prefix, length, gateway, metric ? metric : 1024));
+    }
     if (operation != Op::probe_lease && static_cast<usize>(operation) >= lu::interface_ioctl_supported)
     {
         return eopnotsupp;
