@@ -39,6 +39,7 @@ SOURCES = {name: ('src/net/native_udp.cpp',) for name in (
     'net6_tests', 'net6_control_tests', 'net6_pressure_tests', 'net_udp_tests', 'net_interface_config_tests')}
 SOURCES['linux_route_change_tests'] = ('src/memory/memory.cpp',)
 SOURCES['linux_route_program_tests'] = ('src/memory/memory.cpp',)
+SOURCES['net6_tests'] += ('src/memory/memory.cpp',)
 # Kernel headers outside include/ a hosted test reads (copied, not compiled).
 HEADERS = ('tests/host/net_cost.hpp', 'tests/host/tcp_test_storage.hpp', 'src/user/tcp_socketcall.hpp', 'src/user/tcp_timeout.hpp', 'src/user/tcp_transfer.hpp')
 sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
