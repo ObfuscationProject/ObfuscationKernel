@@ -152,6 +152,12 @@ usize used_frames()
 // Nothing in this model reclaims a busy cache, so its bounded wait only links.
 namespace ok::arch
 {
+// System V detach timestamps share this stationary clock.
+Result<time::EpochTime> realtime()
+{
+    return time::EpochTime{};
+}
+
 Result<u64> monotonic_nanoseconds()
 {
     return u64{1};
@@ -847,7 +853,10 @@ void check_first_touch_work()
     }
     const auto hot = pool.allocations();
     CHECK(native::native_mprotect(r, address, size, 1));
+    CHECK(!r.memory.allows_user_access(address, size, memory::page_write));
     CHECK(native::native_mprotect(r, address, size, 3));
+    CHECK(!cost.initialized_records && cost.saved_records == 32);
+    CHECK(r.memory.allows_user_access(address, size, memory::page_write));
     CHECK(native::native_munmap(r, address, size));
     // The retirement candidate still owns one record run and one token run.
     CHECK(!cost.map_rebuilds && pool.allocations() == hot + 2 && pool.user_count() == 2);
@@ -919,6 +928,15 @@ void check_demand_ranges()
     auto& pool = native::page_pool;
     constexpr usize count = 256, step = hw::page_size;
     const auto initial = pool.allocations();
+    for (usize length : {1u, 16u, 48u})
+    {
+        native::process_cost = {};
+        const auto pair = native::native_mmap(r, 0, length * step, 3, 0x22, ~uptr{0}, 0);
+        CHECK(pair && pool.reserved_count() == length && !mock::page(r.native_space, pair.value()));
+        CHECK(native::native_munmap(r, pair.value(), length * step));
+        CHECK(!pool.reserved_count() && pool.allocations() == initial);
+        CHECK(native::process_cost.initialized_records == length && native::process_cost.saved_records == length);
+    }
     const auto cold = native::native_mmap(r, 0, 16 * step, 3, 0x22, ~uptr{0}, 0);
     CHECK(cold && pool.allocations() == initial && pool.reserved_count() == 16);
     mock::fail_update = true;

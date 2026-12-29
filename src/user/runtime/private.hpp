@@ -213,6 +213,7 @@ void count_entry(std::atomic<uptr> EntryCpu::* counter);
 struct ProcessCost
 {
     void (*after_snapshot)(sched::ProcessResources&){};
+    usize initialized_records{}, saved_records{};
     usize owner_batches{}, checked_frames{}, release_batches{}, zero_batches{}, image_batches{}, image_hits{},
         fault_holds{}, lookups{}, map_rebuilds{};
     usize fork_batches{}, owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{},

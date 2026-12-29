@@ -1161,7 +1161,7 @@ namespace
 // Fixed FXSAVE/FPSIMD/ARM32 D32/RISC-V D/LoongArch scalar FPU state: no dynamic extension-state permissions.
 constexpr auto private_signal_stack_size = [](u64) noexcept { return true; };
 
-bool private_signal_can_enter(const sched::ProcessControlBlock& process, const hw::UserFrame& frame)
+bool private_signal_can_enter(const sched::ProcessControlBlock& process, const auto& frame)
 {
     // Match the backend's user PC and SP entry checks before publishing signal
     // state. A rejected destination is a bad user frame, not an exit(127).
@@ -4181,18 +4181,39 @@ std::optional<bool> RepeatContext::repeat_signal_frame(lu::Operation op)
     {
         return {};
     }
-    PrivateSignalFrame::Restored restored;
+    PrivateSignalFrame::Stack stack;
     const auto read = [&](u64 address, std::span<std::byte> bytes)
     { return hw::copy_from_user(process.resources().native_space, bytes.data(), address, bytes.size()).ok(); };
-    if (!private_signal_decode(frame, read, restored) || !private_signal_can_enter(process, restored.frame))
+    const auto raw = [](PrivateSignalFrame::Stack value, PrivateSignalFrame::Stack& out)
+    {
+        out = value;
+        return true;
+    };
+    const auto admit = [&](u64 pc, u64 sp)
+    {
+        struct Destination
+        {
+            u64 pc, sp;
+        };
+        return private_signal_can_enter(process, Destination{pc, sp});
+    };
+    if (!PrivateSignalFrame::decode_checked(
+            frame.sp,
+            frame,
+            hw::user_begin,
+            hw::user_end,
+            private_mxcsr_mask(frame),
+            read,
+            {frame, thread.native_signal_mask, stack},
+            raw,
+            admit
+        ))
     {
         return {};
     }
-    frame = restored.frame;
-    thread.native_signal_mask = restored.mask;
     apply_restored_altstack<private_signal_profile>(
         private_signal_altstacks[thread.entry_stack.slot],
-        sched::SignalAltstack{restored.stack.pointer, restored.stack.size, restored.stack.flags},
+        sched::SignalAltstack{stack.pointer, stack.size, stack.flags},
         frame.sp,
         private_signal_stack_size
     );

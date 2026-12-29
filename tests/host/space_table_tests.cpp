@@ -674,6 +674,54 @@ int patch_update()
     CHECK(hw::update_tables(before, after, model));
     CHECK(table_visits == 32 && !model.publishes);
     CHECK(!model.broken && model.prepares == 16 && model.writes == 16 && model.settles == 1);
+    // Both directions keep the leaves and still drain once per edit.
+    {
+        Tables pair{leaves, tables, 0};
+        table_visits = 0;
+        for (const auto flags : {3, 1})
+        {
+            for (usize i = 0; i < saved.size(); ++i)
+            {
+                saved[i] = pages[first + i];
+                pages[first + i].flags = flags;
+            }
+            CHECK((hw::update_tables<false, false>(before, pages, pair)));
+            for (usize i = 0; i < saved.size(); ++i)
+            {
+                CHECK(leaves.at(pages[first + i].virtual_address).flags == flags);
+            }
+        }
+        CHECK(table_visits == 64 && !pair.prepares && !pair.clears && !pair.publishes);
+        CHECK(!pair.broken && pair.writes == 32 && pair.settles == 2);
+    }
+    // A COW sibling stays read-only. Repeating that edit needs no drain.
+    {
+        Tables rights{leaves, tables, 0};
+        std::copy_n(pages.data() + first, saved.size(), saved.data());
+        for (usize i = 1; i < saved.size(); ++i)
+        {
+            pages[first + i].flags = 3;
+        }
+        pages[first].copy_on_write = 1;
+        table_visits = 0;
+        CHECK((hw::update_tables<false, false>(before, pages, rights)));
+        CHECK(table_visits == 32 && !rights.prepares && rights.writes == 15 && rights.settles == 1 && !rights.broken);
+        CHECK(leaves.at(pages[first].virtual_address).flags == 1);
+        std::copy_n(pages.data() + first, saved.size(), saved.data());
+        CHECK((hw::update_tables<false, false>(before, pages, rights)));
+        CHECK(rights.writes == 15 && rights.settles == 1);
+        // The last page needs a new table. Failure must precede all stores.
+        const auto last = first + saved.size() - 1;
+        pages[first + 1].flags = 1;
+        const auto index = pages[last].virtual_address / (8 * page_size);
+        tables.erase(index);
+        pages[last].flags = hw::page_read | hw::page_execute;
+        CHECK((!hw::update_tables<false, false>(before, pages, rights)));
+        CHECK(rights.prepares && rights.writes == 15 && rights.settles == 1);
+        tables.insert(index);
+        pages[last] = saved.back();
+        pages[first + 1] = saved[1];
+    }
     change.inserted = 15;
     CHECK(!hw::narrow_change(before, after));
     change.inserted = 16;

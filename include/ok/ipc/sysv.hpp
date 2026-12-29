@@ -387,8 +387,16 @@ struct Service
     template <class Files>
     void unmap(const void* space, uptr address, usize size, u64 pid, u64 time, Files& files)
     {
+        // A segment owns at least one page through its final detach.
+        if (!pages)
+        {
+            return;
+        }
         for (auto& m : mappings)
         {
+#ifdef OK_SYSV_UNMAP_VISIT
+            OK_SYSV_UNMAP_VISIT();
+#endif
             if (!m.id || m.space != space)
             {
                 continue;

@@ -260,26 +260,8 @@ void FrameAllocator::mark(usize index, bool value)
 
 uptr FrameAllocator::address_for(usize index) const
 {
-    usize low = 0;
-    usize high = ranges_.size();
-    while (low < high)
-    {
-        const usize middle = low + (high - low) / 2;
-        const auto& range = ranges_[middle];
-        if (index < range.first_index)
-        {
-            high = middle;
-        }
-        else if (index - range.first_index >= range.count)
-        {
-            low = middle + 1;
-        }
-        else
-        {
-            return range.base + (index - range.first_index) * page_size_;
-        }
-    }
-    return 0;
+    const auto* range = range_for(index);
+    return range ? range->base + (index - range->first_index) * page_size_ : 0;
 }
 
 Result<usize> FrameAllocator::index_of(uptr address) const
@@ -316,8 +298,7 @@ Result<usize> FrameAllocator::index_of(uptr address) const
 
 bool FrameAllocator::exact(const PhysicalFrame& frame) const
 {
-    return frame.owner == this && frame.index < frame_count_ && frame.generation != 0
-           && descriptors_[frame.index].generation == frame.generation && address_for(frame.index) == frame.address;
+    return current_generation(frame) && address_for(frame.index) == frame.address;
 }
 
 PageDescriptor* FrameAllocator::descriptor(const PhysicalFrame& frame)

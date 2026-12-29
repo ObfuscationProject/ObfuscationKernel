@@ -237,6 +237,30 @@ inline void set(u8* out, u8 value, usize size)
 }
 } // namespace detail
 
+// Compare a fixed, nonempty run of whole words, stopping at the first mismatch.
+template <usize Bytes>
+inline bool equal_words(const void* left, const void* right)
+{
+    static_assert(Bytes && Bytes % detail::width == 0);
+#if defined(__x86_64__)
+    if constexpr (detail::strings)
+    {
+        usize words = Bytes / detail::width;
+        bool equal;
+        asm volatile("repe cmpsq" : "=@cce"(equal), "+S"(left), "+D"(right), "+c"(words) : : "memory");
+        return equal;
+    }
+#endif
+    for (usize i = 0; i < Bytes; i += detail::width)
+    {
+        if (load_word(static_cast<const u8*>(left) + i) != load_word(static_cast<const u8*>(right) + i))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline void copy(void* destination, const void* source, usize count)
 {
     detail::forward(static_cast<u8*>(destination), static_cast<const u8*>(source), count);

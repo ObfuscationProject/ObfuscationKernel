@@ -8,7 +8,10 @@
 // page table, CPU or module image.
 
 #include "ok/arch/execution_spaces.hpp"
+static thread_local unsigned chunk_visits;
+#define OK_MODULE_CHUNK_VISIT() ++chunk_visits
 #include "ok/user/module_mappings.hpp"
+#undef OK_MODULE_CHUNK_VISIT
 
 #include <algorithm>
 #include <array>
@@ -226,6 +229,10 @@ void mappings()
     const uptr base = 0x50000000;
     const auto take = [&] { CHECK(table.backend().reference(&file)); };
 
+    chunk_visits = 0;
+    CHECK(table.past(parent, base, page) == base);
+    CHECK(table.admit_protection(parent, base, base + page, 1).value() == 0);
+    CHECK(!table.occupied(parent, base, base + page) && !chunk_visits);
     // One area of four object pages in the parent; refusals.
     take();
     auto area = table.add(parent, base, 4, &file, &object, 0, arch::execution::page_read | arch::execution::page_write);
@@ -234,6 +241,7 @@ void mappings()
     CHECK(table.add(parent, base + 1, 1, &file, &object, 0, 1).status().code() == StatusCode::invalid_argument);
     CHECK(table.occupied(parent, base + 3 * page, base + 9 * page) == base + 4 * page);
     CHECK(!table.occupied(child, base, base + page));
+    CHECK(chunk_visits >= user::module_mapping_pages);
     CHECK(!table.prepare(parent, base + 4 * page));
 
     // Faults install the module's frames with the area's access.

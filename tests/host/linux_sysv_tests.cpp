@@ -1,6 +1,9 @@
 // Bounded IPC objects and Linux wire layouts. No guest execution.
 #include "ok/abi/linux_dispatch.hpp"
+static unsigned unmap_visits;
+#define OK_SYSV_UNMAP_VISIT() ++unmap_visits
 #include "ok/ipc/sysv_control.hpp"
+#undef OK_SYSV_UNMAP_VISIT
 
 #include <cassert>
 #include <cstdio>
@@ -95,11 +98,16 @@ void segments()
     assert(service.inherit(&owner, &other, 42, 11));
     assert(control(Kind::shm, id, 0) == 0 && s.removed() && s.attached == 2);
     assert(service.shmget(owner, 5, 0, 0, 1, files) == -2);
+    unmap_visits = 0;
     service.unmap(&owner, 4096, 4096, 41, 12, files);
+    assert(unmap_visits == Limits::attachments);
     assert(s.attached == 2 && !first->mapped(0) && first->mapped(1));
     service.unmap(&other, 0, 0, 42, 13, files);
     service.unmap(&owner, 8192, 4096, 41, 14, files);
     assert(!files.live && !service.pages && !service.segments.find(id));
+    unmap_visits = 0;
+    service.unmap(&owner, 4096, 4096, 41, 15, files);
+    assert(!unmap_visits);
     for (usize i = 0; i < Limits::shmall * Limits::page / Limits::shmmax; ++i)
     {
         assert(service.shmget(owner, 0, Limits::shmmax, 0600, 1, files) > 0);
