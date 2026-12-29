@@ -424,8 +424,10 @@ can wrap within that lifetime lack protection against old duplicates.
 
 CPU 0 takes the network service gate inside its idle window. It converts
 absolute network milliseconds to monotonic nanoseconds with saturation.
-The earliest of the scheduler, module and network deadlines bounds the
-wait. The network deadline covers TCP retransmit, persist, delayed ACK,
+The earliest scheduler, module, storage, device poll or network deadline
+bounds the wait. CPU 0 samples the housekeeping sequence before the link
+pass. A remote IRQ drain after the pass cancels halt admission or sends
+a device IPI even if the line has already been cleared. The network deadline covers TCP retransmit, persist, delayed ACK,
 route retry, orphan retirement, FIN-WAIT-2 and TIME-WAIT. It also covers
 ARP and IPv6 neighbour probes, address and route lifetimes, duplicate
 address detection, router solicitations and the optional link diagnostic.

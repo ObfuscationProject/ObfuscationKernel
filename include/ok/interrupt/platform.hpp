@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/clock.hpp"
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/sched/wait_registration.hpp"
 #include "ok/smp/gate.hpp"
@@ -156,12 +157,35 @@ void service_slice_interrupts();
 bool wait_for_interrupt();
 // wait_for_interrupt() for a driver waiting on its own bound `line`: a top
 // half of another line on another CPU sends this CPU no IPI. Both return at
-// once while another CPU runs a bottom half, whose completion ends no halt.
+// once while another CPU runs a bottom half. Neither checks a predicate.
 bool wait_for_line(IrqLine line);
+
+// Observe before testing the condition. Publish the condition before signalling.
+// The object outlives every wait and signal, including on other CPUs.
+class EventSequence final
+{
+public:
+    [[nodiscard]] usize observe() const
+    {
+        return sequence_.load(std::memory_order_seq_cst);
+    }
+
+private:
+    friend class EventWait;
+    friend void signal_event(EventSequence&);
+    std::atomic<usize> sequence_{};
+    std::atomic<u32> waiters_{};
+};
+
+void signal_event(EventSequence& event);
+// One wait, with an absolute monotonic ns deadline. True means recheck,
+// including after unrelated interrupts. False requires a polling fallback.
+[[nodiscard]] bool wait_for_event(EventSequence& event, usize expected, u64 deadline, IrqLine line = max_irq_lines);
+
 // CPU 0 idles without the kernel lock. A remote top half that makes a line
 // pending vetoes the halt or kicks CPU 0 after admission. The caller publishes
 // idle_window before sampling the absolute monotonic deadline. The maximum
-// timestamp selects ordinary maintenance.
+// timestamp requests no timer except a narrow clock wrap guard.
 bool idle_until_interrupt(u64 deadline);
 [[nodiscard]] IrqStatistics platform_irq_statistics();
 // One CPU's share: `delivered` top halves it ran, `serviced` lines it drained,
@@ -262,6 +286,7 @@ enum class DeviceWait : u8
 inline constexpr usize device_wait_count = 3;
 
 class DeviceBinding;
+struct IrqPoll;
 Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger);
 Status unbind_device_irq(DeviceBinding& binding);
 
@@ -289,6 +314,8 @@ public:
 private:
     template <DeviceWait>
     friend class DeviceIrq;
+    friend class DeviceCompletion;
+    friend Status poll_device_irq(DeviceBinding&, IrqPoll);
     friend Status bind_device_irq(DeviceBinding&, IrqLine, IrqTrigger);
     friend Status unbind_device_irq(DeviceBinding&);
 
@@ -303,6 +330,7 @@ private:
     const DeviceWait kind_;
     void* const device_;
     const IrqHandler handler_;
+    EventSequence* progress_{};
     IrqLine line_{};
     bool bound_{};
 };
@@ -339,6 +367,19 @@ private:
         conditional_t<Kind == DeviceWait::block || Kind == DeviceWait::entropy, RequestGate, NoGate> gate_{};
 };
 
+// From the bound handler, with the device as callback context.
+// Each call to one consumes at most one record. False means empty.
+struct IrqPoll
+{
+    void (*notify)(void*, bool enabled){};
+    bool (*one)(void*){};
+    bool (*pending)(void*){};
+    usize budget{64};
+    u64 duration_ns{200'000};
+};
+
+Status poll_device_irq(DeviceBinding& binding, IrqPoll poll);
+
 struct DeviceWaitStatistics
 {
     usize interrupt{0};
@@ -352,6 +393,7 @@ class DeviceCompletion final
 public:
     explicit DeviceCompletion(const DeviceBinding& binding)
         : binding_(binding)
+        , expected_(binding.bound() ? binding.progress_->observe() : 0)
         , driven_(binding.bound())
     {
     }
@@ -364,20 +406,35 @@ public:
         return driven_ && !counted_;
     }
 
+    // Preserve the bounded retry for drivers without a request deadline.
     [[nodiscard]] bool wait()
     {
-        if (!interrupt_mode() || !wait_for_line(binding_.line()))
+        constexpr u64 retry = 10'000'000;
+        const auto now = arch::monotonic_nanoseconds();
+        if (!now || now.value() >= ~u64{0} - retry)
+        {
+            driven_ = false;
+            return false;
+        }
+        return wait(now.value() + retry);
+    }
+
+    [[nodiscard]] bool wait(u64 deadline)
+    {
+        if (!interrupt_mode() || !wait_for_event(*binding_.progress_, expected_, deadline, binding_.line()))
         {
             driven_ = false;
             return false;
         }
         static_cast<void>(drain_platform_irqs());
+        expected_ = binding_.progress_->observe();
         return true;
     }
 
 private:
     friend void count_device_wait(DeviceCompletion&);
     const DeviceBinding& binding_;
+    usize expected_;
     bool driven_;
     bool counted_{};
 };

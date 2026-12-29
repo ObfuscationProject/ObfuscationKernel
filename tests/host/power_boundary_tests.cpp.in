@@ -90,7 +90,7 @@ struct Observation
     unsigned idle{};
     unsigned waits{};
     ok::u64 deadline{};
-    unsigned network{}, audio{}, storage{};
+    unsigned network{}, audio{}, storage{}, samples{};
     unsigned userland{};
     unsigned gui{};
     unsigned boundary{};
@@ -139,6 +139,14 @@ u64 ok_network_deadline()
     // The second pass drains the blocked datagram.
     return observation.network == 1 ? network_deadline : ~u64{0};
 }
+
+namespace user::native
+{
+u64 device_poll_deadline(u64 target)
+{
+    return target;
+}
+} // namespace user::native
 
 u64 ok_userland_deadline()
 {
@@ -198,6 +206,15 @@ void lock_kernel_serving_interrupts()
 
 void drain_platform_irqs()
 {
+}
+
+void begin_housekeeping()
+{
+    if (observation.samples != observation.network || observation.samples != observation.storage)
+    {
+        throw Stop::halt;
+    }
+    ++observation.samples;
 }
 
 void service_slice_interrupts()
@@ -512,9 +529,8 @@ bool run_case(ok::SystemPowerAction action, bool healthy, bool show_shell)
             return false;
         }
     }
-    if (observation.power_queries != 0 || observation.reboot != 0 || observation.network != 1
-        || observation.audio != 1
-        || observation.userland != 1 || observation.gui != static_cast<unsigned>(show_shell)
+    if (observation.power_queries != 0 || observation.reboot != 0 || observation.network != 1 || observation.audio != 1
+        || observation.samples != 1 || observation.userland != 1 || observation.gui != static_cast<unsigned>(show_shell)
         || observation.boundary != 2 || observation.terminal != 0)
     {
         return false;
@@ -560,13 +576,13 @@ bool run_queued(Queued request, bool healthy, bool show_shell, bool lost)
                                            + (reboot     ? "reboot\n"
                                               : poweroff ? "poweroff\n"
                                                          : "halt\n");
-    return observation.boundary == (entry ? 1u : 2u) && observation.network == (entry ? 0u : 1u) && observation.audio == observation.network
-           && observation.userland == (entry ? 0u : 1u) && observation.gui == static_cast<unsigned>(show_shell)
-           && observation.terminal == 1 && observation.terminal_action == action && observation.output == expected
-           && observation.power_queries == 0 && observation.reboot == 0 && observation.debug_exits == 0
-           && observation.halts == 0 && observation.idle == 0 && observation.status_queries == 0
-           && observation.console_polls == 0 && observation.input_polls == 0 && observation.key_events == 0
-           && observation.ticks == 0;
+    return observation.boundary == (entry ? 1u : 2u) && observation.network == (entry ? 0u : 1u)
+           && observation.audio == observation.network && observation.userland == (entry ? 0u : 1u)
+           && observation.gui == static_cast<unsigned>(show_shell) && observation.terminal == 1
+           && observation.terminal_action == action && observation.output == expected && observation.power_queries == 0
+           && observation.reboot == 0 && observation.debug_exits == 0 && observation.halts == 0 && observation.idle == 0
+           && observation.status_queries == 0 && observation.console_polls == 0 && observation.input_polls == 0
+           && observation.key_events == 0 && observation.ticks == 0;
 }
 } // namespace
 

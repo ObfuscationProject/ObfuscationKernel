@@ -1,3 +1,4 @@
+#include "arch/clock_counter.hpp"
 #include "arch/mips_common/compare.hpp"
 #include "arch/ppc/decrementer.hpp"
 #include "arch/x86_common/entry_pic.hpp"
@@ -5,6 +6,7 @@
 #include "hosted_race.hpp"
 #include "interrupt/console_ring.hpp"
 #include "interrupt/event_counter.hpp"
+#include "interrupt/housekeeping.hpp"
 #include "interrupt/idle_deadline.hpp"
 #include "interrupt/shutdown.hpp"
 #include "ok/abi/linux_timer.hpp"
@@ -23,6 +25,7 @@
 #include "ok/time/latency_histogram.hpp"
 #include "ok/user/native_signal_info.hpp"
 #include "smp/cpu_time.hpp"
+#include "user/runtime/pc_service.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -44,6 +47,12 @@ using namespace ok;
 
 static u64 idle_now;
 static unsigned idle_reads;
+static bool display_due;
+
+bool ok::user::native::runtime_detail::display_service_due()
+{
+    return display_due;
+}
 
 Result<u64> ok::arch::monotonic_nanoseconds()
 {
@@ -1486,17 +1495,44 @@ static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u3
     using interrupt::IdleDeadline;
     constexpr u64 second = time::nanoseconds_per_second;
     const auto ns = [&](u64 ticks) { return (ticks * second + timer.hz - 1) / timer.hz; };
-    const auto baseline = 120 * timer.hz / timer.maximum;
+    const auto baseline = 120 * timer.hz / timer.watchdog;
+    arch::detail::CounterClock clock;
+    CHECK(clock.initialize(timer.hz, 0, timer.narrow ? 32 : 64));
     u64 empty = 0;
     for (u64 at = 0; at < 120 * timer.hz;)
     {
         IdleDeadline idle{};
-        const auto ticks = idle.ticks(ns(at), timer);
-        CHECK(ticks == timer.maximum);
-        at += ticks;
+        const auto arm = interrupt::idle_arm(
+            &idle,
+            timer,
+            [&](u64& raw)
+            {
+                raw = timer.narrow ? static_cast<u32>(at) : at;
+                return clock.at_counter(raw);
+            },
+            [&] { return at; }
+        );
+        if (!timer.narrow)
+        {
+            CHECK(arm.disarmed && !arm.ticks && idle.target == IdleDeadline::never);
+            break;
+        }
+        CHECK(arm.ticks == 0x7fffffff && !arm.disarmed);
+        at += arm.ticks;
         empty += at <= 120 * timer.hz;
+        CHECK(clock.sample(static_cast<u32>(at)).value() == at / timer.hz * second + at % timer.hz * second / timer.hz);
     }
-    CHECK(empty == baseline);
+    CHECK(empty == (timer.narrow ? 120 * timer.hz / timer.maximum : 0));
+    CHECK(IdleDeadline{second}.ticks(0, timer) == timer.hz);
+    CHECK(
+        interrupt::idle_arm(
+            nullptr,
+            timer,
+            [](u64&) { return Result<u64>{0}; },
+            [] { return u64{0}; }
+        ).ticks
+        == timer.watchdog
+    );
     CHECK(IdleDeadline{1000000}.ticks(0, timer) == expected);
     // A 3 ms deschedule during conversion cannot move a 4 ms comparator.
     u64 counter = 0xfffffff0;
@@ -1511,7 +1547,7 @@ static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u3
     const auto arm = interrupt::idle_arm(&delayed, timer, sample, read);
     const auto end = 0xfffffff0ULL + time::duration_ticks(4000000, timer.hz).value();
     CHECK(arm.compare() == end);
-    CHECK(static_cast<u32>(arm.origin) + arm.ticks == static_cast<u32>(end));
+    CHECK(static_cast<u32>(arm.origin) + static_cast<u32>(arm.ticks) == static_cast<u32>(end));
     u32 loaded{};
     CHECK(arm.countdown(timer, read, [&](u32 count) { loaded = count; }));
     CHECK(counter + loaded >= end && counter + loaded - end < timer.quantum);
@@ -1549,7 +1585,7 @@ static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u3
     {
         const u64 target = us * 1000;
         const u64 needed = time::duration_ticks(target, timer.hz).value();
-        before += (needed + timer.maximum - 1) / timer.maximum;
+        before += (needed + timer.watchdog - 1) / timer.watchdog;
         u64 elapsed = 0;
         while (elapsed < needed)
         {
@@ -1562,7 +1598,7 @@ static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u3
         CHECK(elapsed - needed < timer.quantum + 1);
         CHECK(IdleDeadline{target}.ticks(ns(elapsed), timer) == 0);
     }
-    CHECK(after == before);
+    CHECK(after == 9 && after < before);
     std::printf(
         "%s model: empty 120s %llu -> %llu, sleep wakes %zu -> %zu, 1ms ticks %u -> %u\n",
         profile,
@@ -1570,7 +1606,7 @@ static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u3
         static_cast<unsigned long long>(empty),
         before,
         after,
-        timer.maximum,
+        timer.watchdog,
         expected
     );
 }
@@ -1591,23 +1627,8 @@ static void check_one_shots()
             },
             [] { return u64{0}; }
         );
-        u64 counter{};
-        unsigned reads{};
-        const auto read = [&]
-        {
-            ++reads;
-            return counter;
-        };
-        CHECK(arm.countdown(
-            timer,
-            read,
-            [&](u32 count)
-            {
-                CHECK(count == timer.maximum);
-                counter += 12 * timer.hz / 1000000;
-            }
-        ));
-        CHECK(reads == 2);
+        CHECK(arm.disarmed && !arm.ticks);
+        CHECK(!arm.countdown(timer, [] { return u64{}; }, [](u32) { CHECK(false); }));
     }
     check_idle_timer("rv64", IdleTimer::clint(), 10000);
     check_idle_timer("aarch64", IdleTimer::generic(62500000), 62500);
@@ -1661,11 +1682,12 @@ static void check_calibrated_clock()
     CHECK(IdleDeadline{9}.ticks(10, {1000, 10}) == 0);
     CHECK(IdleDeadline{11}.ticks(10, {1000, 10}) == 1);
     CHECK(IdleDeadline{51}.ticks(10, {100000000, 1000000, 4}) == 5);
-    CHECK(IdleDeadline{~u64{0} - 1}.ticks(0, interrupt::IdleTimer::clint()) == 100000);
-    IdleDeadline maintenance{};
-    CHECK(maintenance.ticks(0, interrupt::IdleTimer::clint()) == 100000);
-    CHECK(maintenance.ticks(9000000, interrupt::IdleTimer::clint()) == 10000);
-    CHECK(maintenance.ticks(10000000, interrupt::IdleTimer::clint()) == 0);
+    CHECK(IdleDeadline{600'000'000'000}.ticks(0, interrupt::IdleTimer::clint()) == 6'000'000'000);
+    IdleDeadline capped{~u64{0} - 1};
+    const auto timer = interrupt::IdleTimer::booke();
+    CHECK(capped.ticks(0, timer) == timer.maximum);
+    CHECK(capped.ticks(capped.target - 1000000, timer) == 400000);
+    CHECK(capped.ticks(capped.target, timer) == 0);
     sched::IdleWindow window;
     window.clock_changed();
     window.begin();
@@ -2205,6 +2227,320 @@ static void check_concurrent_events()
     CHECK(frames.posted == before.posted + 3 * rounds && !events_posted());
 }
 
+// Merge both ordered streams, including a delayed scan and a delayed IPI.
+// The controller holds an IPI until the CPU accepts it. There is no tick.
+static void check_interleavings()
+{
+    struct State
+    {
+        unsigned waiter{}, producer{};
+        bool ready{}, changed{}, registered{}, send{}, pending{}, asleep{}, done{};
+    };
+
+    usize schedules{}, vetoes{}, wakes{};
+    const auto explore = [&](auto&& visit, State state) -> void
+    {
+        if (state.producer == 4 && state.waiter == 5)
+        {
+            ++schedules;
+            CHECK(state.done || (state.asleep && state.pending));
+            vetoes += state.done;
+            wakes += state.asleep;
+            return;
+        }
+        if (state.waiter < 5)
+        {
+            auto next = state;
+            switch (next.waiter++)
+            {
+                case 0:
+                    next.done = next.ready;
+                    break; // After observe().
+                case 1:
+                    next.registered = !next.done;
+                    break;
+                case 2:
+                    break; // Program the deadline.
+                case 3:
+                    next.done |= next.changed;
+                    break;
+                case 4:
+                    next.asleep = !next.done;
+                    break;
+            }
+            visit(visit, next);
+        }
+        if (state.producer < 4)
+        {
+            switch (state.producer++)
+            {
+                case 0:
+                    state.ready = true;
+                    break;
+                case 1:
+                    state.changed = true;
+                    break;
+                case 2:
+                    state.send = state.registered;
+                    break;
+                case 3:
+                    state.pending = state.send;
+                    break;
+            }
+            visit(visit, state);
+        }
+    };
+    explore(explore, {});
+    CHECK(schedules == 126 && vetoes && wakes);
+}
+
+static void check_event_wait()
+{
+    using namespace interrupt;
+    static EventSequence event;
+    static unsigned stage, halts;
+    static const auto signal = []
+    {
+        const smp::ScopedHostedCpu remote(2);
+        signal_event(event);
+    };
+    smp::detail::online.store(7);
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept { ++model_ipis[cpu]; };
+    smp::detail::ipi_wake = []() noexcept { ok_interrupt_wake(); };
+    idle_now = 10;
+    const auto ticks = platform_irq_statistics().ticks;
+    model_wait = [](WaitStage point)
+    {
+        if (stage == 1 + static_cast<unsigned>(point))
+        {
+            signal();
+        }
+        if (point == WaitStage::admitted)
+        {
+            CHECK(stage == 3 && !halts++);
+            CHECK(smp::receive_ipi() & smp::ipi_device);
+        }
+    };
+    for (smp::CpuId cpu : {0, 1})
+    {
+        const smp::ScopedHostedCpu here(cpu);
+        for (stage = 0; stage < 4; ++stage)
+        {
+            halts = 0;
+            const auto expected = event.observe();
+            smp::cpu_record(cpu).ipi_pending.store(0);
+            if (!stage)
+            {
+                signal();
+            }
+            CHECK(wait_for_event(event, expected, 100));
+            CHECK(halts == (stage == 3) && event.observe() == expected + 1);
+            const auto sent = model_ipis[cpu];
+            signal();
+            CHECK(sent == model_ipis[cpu]); // No stale registration.
+        }
+    }
+    // Both CPUs can commit on the same event. Only its producer runs next.
+    model_wait = [](WaitStage point)
+    {
+        if (point == WaitStage::admitted)
+        {
+            if (!smp::current_cpu())
+            {
+                const smp::ScopedHostedCpu other(1);
+                CHECK(wait_for_event(event, event.observe(), ~u64{0}));
+            }
+            else
+            {
+                signal();
+            }
+            CHECK(smp::receive_ipi() & smp::ipi_device);
+        }
+    };
+    CHECK(wait_for_event(event, event.observe(), 100));
+
+    // Expiry during timer programming and a signal on a spurious retry.
+    model_wait = [](WaitStage point)
+    {
+        CHECK(point != WaitStage::admitted);
+        if (point == WaitStage::armed)
+        {
+            idle_now = 100;
+        }
+    };
+    CHECK(wait_for_event(event, event.observe(), 100));
+    halts = 0;
+    model_wait = [](WaitStage point)
+    {
+        if (point == WaitStage::admitted)
+        {
+            CHECK(!halts++);
+        }
+        if (point == WaitStage::armed && halts)
+        {
+            signal();
+        }
+    };
+    CHECK(wait_for_event(event, event.observe(), 200) && halts == 1);
+
+    // The storage callback ran and the router is already empty. A new
+    // scheduler turn has also consumed the top half's return-work mark.
+    static unsigned calls{};
+    DeviceIrq<DeviceWait::block> disk(calls, +[](void*, IrqLine) { ++calls; });
+    CHECK(disk.request_gate().enter() && bind_device_irq(disk, 7, IrqTrigger::level));
+    DeviceCompletion request(disk);
+    begin_housekeeping();
+    {
+        const smp::ScopedHostedCpu other(2);
+        ok_interrupt_top_half(7);
+        CHECK(drain_platform_irqs() == 1 && calls == 1);
+    }
+    model_wait = [](WaitStage point) { CHECK(point != WaitStage::admitted); };
+    CHECK(!platform_irq_pending() && request.wait(200));
+    CHECK(unbind_device_irq(disk));
+    disk.request_gate().leave();
+    auto& work = smp::return_work[0];
+    work.begin();
+    sched::idle_window.begin();
+    CHECK(idle_until_interrupt(~u64{0}));
+    sched::idle_window.end();
+
+    static EventSource source;
+    for (const auto input : {EventSource::console, EventSource::network})
+    {
+        source = input;
+        for (stage = 2; stage <= 3; ++stage)
+        {
+            smp::cpu_record(0).ipi_pending.store(0);
+            work.begin();
+            begin_housekeeping();
+            sched::idle_window.begin();
+            model_wait = [](WaitStage point)
+            {
+                if (stage == 1 + static_cast<unsigned>(point))
+                {
+                    const smp::ScopedHostedCpu remote(1);
+                    post_event(source);
+                }
+                if (point == WaitStage::admitted)
+                {
+                    CHECK(stage == 3 && (smp::receive_ipi() & smp::ipi_device));
+                }
+            };
+            CHECK(idle_until_interrupt(~u64{0}) && take_event(input));
+            sched::idle_window.end();
+        }
+    }
+    static std::atomic<bool> active, closed;
+    closed = true;
+    active = true;
+    model_wait = [](WaitStage point)
+    {
+        CHECK(point != WaitStage::admitted);
+        if (point == WaitStage::armed)
+        {
+            const smp::ScopedHostedCpu remote(1);
+            finish_step(active, closed);
+        }
+    };
+    CHECK(wait_for_event(step_exit, step_exit.observe(), 200) && !active);
+    CHECK(platform_irq_statistics().ticks == ticks);
+    model_wait = nullptr;
+    smp::detail::ipi_sender = nullptr;
+    smp::detail::ipi_wake = nullptr;
+    smp::detail::online.store(1);
+    smp::cpu_record(0).ipi_pending.store(0);
+    work.begin();
+}
+
+static void check_irq_poll()
+{
+    using namespace interrupt;
+
+    struct Queue
+    {
+        usize records{}, consumed{}, rearmed{};
+        bool enabled{true}, race{}, edge{};
+        u64 cost{};
+        DeviceIrq<DeviceWait::block> binding{*this, handle};
+
+        static void notify(void* owner, bool enabled)
+        {
+            auto& q = *static_cast<Queue*>(owner);
+            q.enabled = enabled;
+            if (enabled)
+            {
+                ++q.rearmed;
+                if (q.race)
+                {
+                    q.race = false;
+                    ++q.records;
+                }
+            }
+        }
+
+        static bool pending(void* owner)
+        {
+            return static_cast<Queue*>(owner)->records != 0;
+        }
+
+        static bool one(void* owner)
+        {
+            auto& q = *static_cast<Queue*>(owner);
+            CHECK(!q.enabled);
+            if (!q.records)
+            {
+                return false;
+            }
+            if (q.edge)
+            {
+                q.edge = false;
+                ok_interrupt_top_half(7);
+            }
+            ++q.consumed;
+            --q.records;
+            idle_now += q.cost;
+            return true;
+        }
+
+        static void handle(void* owner, IrqLine)
+        {
+            auto& q = *static_cast<Queue*>(owner);
+            CHECK(poll_device_irq(q.binding, {notify, one, pending, 3, 100}));
+        }
+    } q;
+
+    unsigned peer{};
+    const auto handler = +[](void* context, IrqLine) { ++*static_cast<unsigned*>(context); };
+    CHECK(bind_platform_irq(7, IrqTrigger::level, handler, &peer));
+    CHECK(q.binding.request_gate().enter() && bind_device_irq(q.binding, 7, IrqTrigger::level));
+    CHECK(!poll_device_irq(q.binding, {Queue::notify, Queue::one, Queue::pending}));
+    q.records = 6;
+    ok_interrupt_top_half(7);
+    CHECK(drain_platform_irqs() == 1 && q.consumed == 3 && !q.enabled && peer == 1);
+    CHECK(platform_irq_pending());
+    q.cost = 100;
+    CHECK(drain_platform_irqs() == 1 && q.consumed == 4 && !q.enabled && peer == 1);
+    q.cost = 0;
+    q.race = true;
+    CHECK(drain_platform_irqs() == 1 && q.records == 1 && !q.enabled && peer == 1);
+    CHECK(drain_platform_irqs() == 1 && q.enabled && q.rearmed == 2 && q.consumed == 7);
+    CHECK(!platform_irq_pending() && peer == 1);
+    q.records = 5;
+    q.edge = true;
+    ok_interrupt_top_half(7);
+    CHECK(drain_platform_irqs() == 1 && q.records == 2 && peer == 2);
+    CHECK(drain_platform_irqs() == 1 && q.enabled && !q.records && peer == 3);
+    q.records = 4;
+    ok_interrupt_top_half(7);
+    CHECK(drain_platform_irqs() == 1 && platform_irq_pending());
+    CHECK(unbind_device_irq(q.binding));
+    q.binding.request_gate().leave();
+    static_cast<void>(drain_platform_irqs());
+    CHECK(!platform_irq_pending() && peer == 4 && q.records == 1);
+    CHECK(unbind_platform_irq(7, handler, &peer));
+}
+
 static void check_final_flush()
 {
     using namespace interrupt;
@@ -2257,6 +2593,8 @@ static void check_rescue_reset()
 
 int main()
 {
+    CHECK(user::native::device_poll_deadline(~u64{0}) == 10'000'000);
+    idle_reads = 0;
     check_idle_wake();
     check_cpu_snapshots();
     check_rescue_reset();
@@ -2291,8 +2629,15 @@ int main()
     check_pit();
     check_platform_drain();
     check_device_removal();
+    check_interleavings();
+    check_event_wait();
+    check_irq_poll();
     check_network_binding();
     check_concurrent_events();
+    CHECK(user::native::device_poll_deadline(~u64{0}) == ~u64{0});
+    display_due = true;
+    CHECK(user::native::device_poll_deadline(~u64{0}) == idle_now + 10'000'000);
+    CHECK(user::native::device_poll_deadline(idle_now + 1) == idle_now + 1);
     check_final_flush();
     std::puts("OK_HOST irq_wait_time model=pass");
     return 0;

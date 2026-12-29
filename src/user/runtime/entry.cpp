@@ -1,5 +1,6 @@
 // Native start/step loop, user entry and syscall dispatch.
 #include "../../fs/path_metrics.hpp"
+#include "../../interrupt/housekeeping.hpp"
 #include "../futex_word.hpp"
 #include "deadline_service.hpp"
 #include "dispatch_policy.hpp"
@@ -306,7 +307,11 @@ struct RuntimeStepGuard
         }
 #endif
         flush_emit();
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START)
+        interrupt::finish_step(runtime_step_active[cpu], steps_closed);
+#else
         runtime_step_active[cpu].store(false, std::memory_order_release);
+#endif
     }
 };
 

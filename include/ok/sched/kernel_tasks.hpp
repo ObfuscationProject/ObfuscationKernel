@@ -665,7 +665,7 @@ public:
     // to stop or, outside a task, the platform reports the calling user
     // thread interrupted (interrupted). The condition is checked first on
     // every pass, so a wake that lands with an interruption wins. Blocks a
-    // task, drives the task CPU outside a task, spins elsewhere
+    // task, drives the task CPU outside a task, waits for progress elsewhere
     // (module-services.md).
     Status wait(TaskWaitQueue& queue, WaitCondition condition, void* data, WaitMode mode, u64 timeout_ns)
     {
@@ -744,6 +744,7 @@ public:
             wake_task(*waiter->task, false);
             ++woken;
         }
+        notify_drivers();
         return woken;
     }
 
@@ -902,9 +903,13 @@ public:
                 smp::return_work[task_cpu].post();
             }
         }
-        if (earlier && idle_window.earlier(Platform::cpu() != task_cpu))
+        if (earlier)
         {
-            Platform::kick(task_cpu);
+            notify_drivers();
+            if (idle_window.earlier(Platform::cpu() != task_cpu))
+            {
+                Platform::kick(task_cpu);
+            }
         }
         return was;
     }
@@ -1955,6 +1960,20 @@ private:
         return task->state == KernelTaskState::exited;
     }
 
+    static constexpr bool event_wait = requires(usize sequence, u64 deadline) {
+        { Platform::observe() } -> std::same_as<usize>;
+        Platform::notify();
+        Platform::await(sequence, deadline);
+    };
+
+    static void notify_drivers()
+    {
+        if constexpr (event_wait)
+        {
+            Platform::notify();
+        }
+    }
+
     Status wait_outside_task(WaitCondition condition, void* data, WaitMode mode, u64 deadline)
     {
         const bool task_cpu_here = Platform::cpu() == task_cpu;
@@ -1964,6 +1983,11 @@ private:
         }
         for (;;)
         {
+            [[maybe_unused]] usize expected{};
+            if constexpr (event_wait)
+            {
+                expected = Platform::observe();
+            }
             if (condition(data))
             {
                 return Status::success();
@@ -1979,15 +2003,46 @@ private:
             if (task_cpu_here)
             {
                 ++statistics_.drives;
-                if (!run_pending(1))
+                if (run_pending(1))
                 {
-                    Platform::relax();
+                    continue;
                 }
             }
             else
             {
                 rcu_.report_quiescent();
                 poll_grace_period();
+            }
+            if constexpr (event_wait)
+            {
+                // A quiescent report changes a counter without sending an IPI.
+                if (task_cpu_here ? pending() : rcu_.work_pending())
+                {
+                    Platform::relax();
+                    continue;
+                }
+                u64 target = deadline;
+                if (task_cpu_here)
+                {
+                    const auto timer = next_timer_deadline();
+                    if (timer < target)
+                    {
+                        target = timer;
+                    }
+                }
+                // A signal or an exit need not wake a module queue.
+                if (mode == WaitMode::interruptible)
+                {
+                    const auto now = Platform::now_ns();
+                    if (now < target && target - now > 1'000'000)
+                    {
+                        target = now + 1'000'000;
+                    }
+                }
+                Platform::await(expected, target);
+            }
+            else
+            {
                 Platform::relax();
             }
         }

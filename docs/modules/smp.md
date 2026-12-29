@@ -134,7 +134,7 @@ interface number (the banked `GICD_ITARGETSR0` byte).
 IPIs are SGI 1, written to `GICD_SGIR` with the target's interface bit after
 `dsb ishst`; the receiver completes the full IAR value before it drains the
 reasons. Each CPU's local timer is its banked CNTP (PPI 30): the execution
-backend re-arms it per user entry and `wait_local` arms it one-shot at 100 Hz.
+backend re-arms it per user entry. `wait_local` disables it before WFI.
 Device SPIs are routed to any online CPU (below); `ok_interrupt_tick()` and
 `record_timer_latency()` run on CPU 0 only. Another CPU's timer reports
 `TrapKind::timer` through `local_tick()`, and an IPI in user mode reports
@@ -319,13 +319,24 @@ while it spins for the kernel lock (`lock_kernel_serving_interrupts()`).
 Bottom halves run on any CPU, with or without the kernel lock: a line's
 handlers run on one CPU at a time (the router's running flag) and take only
 ranks from `device` up (WP7a). A driver waiting for its device inside a
-syscall on a secondary CPU halts there until its line, an IPI or the local
-tick arrives; a free syscall's driver that polls with interrupts masked calls
+syscall on a secondary CPU can halt there until its line, an IPI or a
+one-shot deadline. `wait_for_event` registers each CPU before its last
+sequence check. A cross-CPU completion therefore either cancels admission
+or sends an IPI, even after a different CPU drained the line.
+A free syscall's driver that polls with interrupts masked calls
 `smp::serve_while_polling()` on every pass, which serves the CPU's top halves. The global tick, `ok_interrupt_tick()` and the timer latency histogram
 stay on CPU 0. `docs/modules/interrupts.md` describes the router, the wake
 protocol and `OK_SMP_IRQS`. A drain that gives a pending line back to
 a running handler or leaves it pending at the pass limit posts CPU 0
 again, even when it ran no handlers.
+
+Secondary idle on all three SMP profiles leaves the local timer disabled.
+A routed interrupt or an IPI for runnable work, RCU, shootdown, hotplug
+or shutdown ends the wait. RV64 enables external wakes even if a hart
+enters WFI before the PLIC starts. CPU 0 services shared deadlines.
+Shutdown closes step admission and samples an exit sequence before each
+scan. A departing step clears its active flag before signalling the wait.
+The original absolute quiesce timeout still bounds the drain.
 
 ## The kernel lock and free kernel work
 

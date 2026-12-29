@@ -653,7 +653,13 @@ and subsequent operations still see the failure.
 CPU 0 advances one periodic ticket after each deferred task pass, outside
 timer callbacks. A yielded checkpoint keeps the CPU runnable. A submitted
 request sets a 1 ms fallback deadline and an IRQ can prompt an earlier poll.
-The same deadline bounds direct user returns and idle. CPU 0 starts new
+The same deadline bounds direct user returns and idle. CPU 0 samples
+a housekeeping sequence before polling. A remote handler that completes
+after that poll vetoes the final halt or wakes it by IPI, even after the
+router summary clears. The retry still covers missing hardware interrupts.
+A driver that waits inside its own submission poll must follow the
+[device completion contract](modules.md#device-completion-and-irq-polling).
+CPU 0 starts new
 age checks at most once per second. If the tick joined another checkpoint
 before it could transfer mapped stores, it retries the hook on the pass
 that finishes the join. After eight joins it drains the next checkpoint

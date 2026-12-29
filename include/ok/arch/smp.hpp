@@ -37,8 +37,7 @@ void setup_local(ok::smp::CpuId cpu) noexcept;
 [[nodiscard]] std::string_view clock_sync_name() noexcept;
 // Raise the IPI line of `cpu`; the reasons are already in its record.
 void send_ipi(ok::smp::CpuId cpu, u64 hardware_id) noexcept;
-// Secondary idle: wait for an IPI or this CPU's local timer, acknowledge it and
-// report it through ok::smp::receive_ipi() or ok::smp::local_tick().
+// Secondary idle accepts IPIs and routed lines. CPU 0 services deadlines.
 void wait_local() noexcept;
 
 // Hotplug, on profiles that start secondaries (OK_ARCH_SMP_START).

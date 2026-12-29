@@ -411,6 +411,16 @@ not call exports that take the kernel lock (none of the services below do).
 
 ### Wait queues, timeouts and interruption
 
+Outside a task the caller samples a shared event sequence before checking
+the condition. Even a wake on an empty queue advances it. CPU 0 runs
+ready work, checks RCU and includes the next module timer in the wait.
+An earlier timer head signals progress. Any caller driving a grace period
+keeps checking it because a quiescent report need not wake the CPU.
+Callers drain IRQs on return and
+retry the predicate. Interruptible waits recheck signals and exits within
+1 ms because those need not wake the module queue. If halt admission is
+unavailable, the caller keeps serving local interrupts.
+
 A wait queue is a spin-locked list of waiters. A wait evaluates its
 condition after it enqueued itself, so a wake between the check and the
 block is never lost: the waker sets the task's `wake_pending` when the task

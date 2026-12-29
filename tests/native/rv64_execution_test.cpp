@@ -666,6 +666,8 @@ extern "C" [[noreturn]] void kernel_main()
         "IPI wakes hart 1's idle wait"
     );
     emit("RV64_NATIVE harts=2 start=pass local_timer=pass shootdown=pass remote_remap=pass idle_ipi=pass\n");
+    const auto idle_ticks = hart_one.local_ticks.load();
+    check(!wait_for([&] { return hart_one.local_ticks.load() != idle_ticks; }, 300'000), "no idle tick on hart 1");
     // Hart 1's idle wait claims the line routed to it and runs the top half.
     const auto hart_one_delivered = interrupt::platform_irq_cpu_statistics(1).delivered;
     raise_uart_line();
@@ -690,13 +692,21 @@ extern "C" [[noreturn]] void kernel_main()
     for (u32 attempt = 1;; ++attempt)
     {
         const auto waits = interrupt::platform_irq_cpu_statistics(1).waits;
-        const auto secondary_ipis = hart_one.ipis_received.load();
-        const auto sent = smp::cpu_record(0).ipis_sent.load();
+        const auto before_kick = hart_one.ipis_received.load();
         hart_one_phase.store(4, std::memory_order_release);
+        ok::smp::send_ipi(1, ok::smp::ipi_kick);
         check(
-            wait_for([&] { return interrupt::platform_irq_cpu_statistics(1).waits != waits; }),
+            wait_for(
+                [&]
+                {
+                    return interrupt::platform_irq_cpu_statistics(1).waits != waits
+                           && hart_one.ipis_received.load() != before_kick;
+                }
+            ),
             "hart 1 halts in its device wait"
         );
+        const auto secondary_ipis = hart_one.ipis_received.load();
+        const auto sent = smp::cpu_record(0).ipis_sent.load();
         raise_uart_line();
         check(
             wait_for(
@@ -734,6 +744,7 @@ extern "C" [[noreturn]] void kernel_main()
     const auto delivered_before =
         interrupt::platform_irq_cpu_statistics(0).delivered + interrupt::platform_irq_cpu_statistics(1).delivered;
     hart_one_phase.store(6, std::memory_order_release);
+    ok::smp::send_ipi(1, ok::smp::ipi_kick);
     check(
         wait_for([&] { return hart_one_phase.load(std::memory_order_acquire) == 7; }) && hart_one_accepted.load()
             && hart_one_moved.load() == 1 && interrupt::platform_irq_target(uart_line) == 0,
@@ -784,6 +795,7 @@ extern "C" [[noreturn]] void kernel_main()
         const auto boot_ipis = smp::cpu_record(0).ipis_received.load();
         const auto sent = hart_one.ipis_sent.load();
         hart_one_phase.store(8, std::memory_order_release);
+        ok::smp::send_ipi(1, ok::smp::ipi_kick);
         check(wait_for([] { return smp::in_kernel_free(1); }), "hart 1 polls in a free syscall");
         smp::bkl_lock();
         hart_one_raise.store(true, std::memory_order_release);

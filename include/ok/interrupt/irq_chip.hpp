@@ -595,8 +595,40 @@ public:
         return claimed;
     }
 
-    // Bottom half: runs every pending line's handlers once and re-enables it.
+    [[nodiscard]] bool polling_here(IrqLine line, const void* binding) const
+    {
+        return binding && smp::current_cpu() < smp::max_cpus && running_here(line)
+               && invoking_[smp::current_cpu()].binding == binding;
+    }
+
+    // Defer only this sharer. A concurrent removal takes its work with it.
+    Status defer(IrqLine line, const void* binding)
+    {
+        Guard guard(lock_);
+        if (!polling_here(line, binding))
+        {
+            return Status::denied("IRQ poll outside its handler");
+        }
+        auto& entry = lines_[line];
+        for (usize i = 0; i < entry.count; ++i)
+        {
+            if (entry.handlers[i].binding == binding)
+            {
+                entry.deferred |= 1u << i;
+                entry.pending.store(true, std::memory_order_release);
+                return {};
+            }
+        }
+        return Status::not_found("IRQ poll binding removed");
+    }
+
     usize drain()
+    {
+        return drain([](IrqLine) {});
+    }
+
+    // Complete the snapshot before dropping running ownership.
+    usize drain(auto completed)
     {
         if (smp::current_cpu() >= smp::max_cpus || !any_pending_.exchange(false, std::memory_order_acq_rel))
         {
@@ -623,6 +655,7 @@ public:
                 // `running`. The handlers run from a snapshot, without the lock.
                 std::array<Handler, max_line_handlers> handlers{};
                 usize count = 0;
+                u32 eligible{};
                 {
                     Guard guard(lock_);
                     // An unbind may have dropped the event since the scan.
@@ -642,28 +675,41 @@ public:
                     entry.running.store(self, std::memory_order_relaxed);
                     running_lines_.store(running_lines_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                     handlers = entry.handlers;
-                    count = entry.pending_count;
+                    count = entry.count;
+                    eligible = ((1u << entry.pending_count) - 1) | entry.deferred;
+                    entry.pending_count = entry.deferred = 0;
                 }
                 // A handler may be module code bound since this CPU last
                 // synchronized (ok/arch/code_publication.hpp).
                 arch::synchronize_published_code();
                 for (usize i = 0; i < count; ++i)
                 {
+                    if (!(eligible & (1u << i)))
+                    {
+                        continue;
+                    }
                     auto& current = invoking_[smp::current_cpu()];
                     const auto previous = current;
                     current = handlers[i];
                     handlers[i].handler(handlers[i].context, line);
                     current = previous;
                 }
+                completed(line);
                 Guard guard(lock_);
                 bump(serviced_[line]);
                 ++serviced;
-                if (!entry.retired && !entry.pending.load(std::memory_order_relaxed) && !chip_.unmask(line).ok())
+                // A polled device suppresses its own notifications. Keep peers live.
+                if (!entry.retired && !entry.pending_count && !chip_.unmask(line).ok())
                 {
                     bump(controller_errors_);
                 }
                 running_lines_.store(running_lines_.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
                 entry.running.store(0, std::memory_order_release);
+                if (entry.deferred)
+                {
+                    republish();
+                    break;
+                }
             }
         }
         return serviced;
@@ -757,6 +803,7 @@ private:
         bool retired{false};
         // The first handlers, those bound when the pending event arrived.
         usize pending_count{0};
+        u32 deferred{};
         std::atomic<bool> pending{false};
         // The CPU running the handlers (running_value), 0 when none. Set and
         // cleared under the lock; unbind() waits for it without the lock.
@@ -824,6 +871,8 @@ private:
         {
             --entry.pending_count;
         }
+        const auto lower = (1u << i) - 1;
+        entry.deferred = (entry.deferred & lower) | ((entry.deferred >> 1) & ~lower);
         entry.handlers[--entry.count] = {};
         if (entry.count == 0)
         {
@@ -840,6 +889,7 @@ private:
         entry.pinned = false;
         entry.retired = true;
         entry.pending_count = 0;
+        entry.deferred = 0;
         entry.pending.store(false, std::memory_order_relaxed);
     }
 

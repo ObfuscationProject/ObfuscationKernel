@@ -31,6 +31,11 @@ template<class T> concept RawRemoval = requires(T line, IrqHandler handler) {
 static_assert(!Raw<IrqLine> && !RawRemoval<IrqLine>);
 static_assert(requires(DeviceIrq<DeviceWait::entropy>& irq) {
     bind_device_irq(irq, 1, IrqTrigger::level);
+    poll_device_irq(irq, IrqPoll{});
+});
+static_assert(requires(EventSequence& event, u64 deadline) {
+    signal_event(event);
+    wait_for_event(event, event.observe(), deadline, 1);
 });
 }
 """

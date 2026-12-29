@@ -738,6 +738,7 @@ void check_device_interrupts()
         "route the SPI to CPU 1"
     );
     device_phase.store(device_user, std::memory_order_release);
+    ok::smp::send_ipi(1, ok::smp::ipi_kick);
     require(wait_for([] { return device_syscalls.load() >= 2; }), "CPU 1 reaches its EL0 loop");
     u32 serviced = 0;
     for (u32 attempt = 1;; ++attempt)
@@ -773,6 +774,9 @@ void check_device_interrupts()
         "CPU 1 left EL0"
     );
 
+    const auto idle_ticks = record.local_ticks.load();
+    require(!wait_for([&] { return record.local_ticks.load() != idle_ticks; }, 30), "no idle tick on CPU 1");
+
     // CPU 1's idle wait claims the SPI and runs the top half.
     const auto secondary_delivered = delivered_on(1);
     raise_spi();
@@ -796,14 +800,22 @@ void check_device_interrupts()
     {
         const auto waits = interrupt::platform_irq_cpu_statistics(1).waits;
         const auto secondary_serviced = interrupt::platform_irq_cpu_statistics(1).serviced;
-        const auto secondary_ipis = record.ipis_received.load();
-        const auto sent = boot.ipis_sent.load();
+        const auto before_kick = record.ipis_received.load();
         device_phase.store(device_wait, std::memory_order_release);
+        ok::smp::send_ipi(1, ok::smp::ipi_kick);
         require(
-            wait_for([&] { return interrupt::platform_irq_cpu_statistics(1).waits != waits; }),
+            wait_for(
+                [&]
+                {
+                    return interrupt::platform_irq_cpu_statistics(1).waits != waits
+                           && record.ipis_received.load() != before_kick;
+                }
+            ),
             "CPU 1 halts in its device wait"
         );
         require(!ok::smp::kernel_lock.try_lock(), "CPU 1 holds the kernel lock while it waits");
+        const auto secondary_ipis = record.ipis_received.load();
+        const auto sent = boot.ipis_sent.load();
         raise_spi();
         interrupt::lock_kernel_serving_interrupts();
         ok::smp::kernel_lock.unlock();
@@ -830,6 +842,7 @@ void check_device_interrupts()
     require(interrupt::retarget_platform_irq(spi_line, 1).ok(), "route the SPI to CPU 1 again");
     const auto delivered_before = delivered_on(0) + delivered_on(1);
     device_phase.store(device_retire, std::memory_order_release);
+    ok::smp::send_ipi(1, ok::smp::ipi_kick);
     require(
         wait_for([] { return device_phase.load(std::memory_order_acquire) == device_retired; }) && accepted.load()
             && device_moved.load() == 1 && interrupt::platform_irq_target(spi_line) == 0,
@@ -883,6 +896,7 @@ void check_device_interrupts()
         const auto boot_ipis = boot.ipis_received.load();
         const auto sent = record.ipis_sent.load();
         device_phase.store(device_free, std::memory_order_release);
+        ok::smp::send_ipi(1, ok::smp::ipi_kick);
         require(wait_for([] { return ok::smp::in_kernel_free(1); }), "CPU 1 polls in a free syscall");
         ok::smp::bkl_lock();
         raise_request.store(true, std::memory_order_release);

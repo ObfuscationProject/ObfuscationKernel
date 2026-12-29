@@ -77,6 +77,31 @@ struct Platform
         }
     }
 
+    // Outside tasks there is no task record for wake_up to enqueue.
+    static inline constinit interrupt::EventSequence progress{};
+
+    static usize observe()
+    {
+        return progress.observe();
+    }
+
+    static void notify()
+    {
+        interrupt::signal_event(progress);
+    }
+
+    static void await(usize expected, u64 deadline)
+    {
+        if (interrupt::wait_for_event(progress, expected, deadline))
+        {
+            static_cast<void>(interrupt::drain_platform_irqs());
+        }
+        else
+        {
+            relax();
+        }
+    }
+
     // Before CPU 0 switches to a task: module code another CPU published,
     // and the floating-point state the switch saves (RISC-V mstatus.FS).
     static void synchronize_code()
