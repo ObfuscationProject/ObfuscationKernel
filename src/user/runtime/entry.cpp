@@ -2928,6 +2928,21 @@ bool binds_route_pin(const SyscallRoute& route)
            && !(open->node && open->node->display_node().kind != fs::DisplayNodeKind::none);
 }
 
+// A sibling can replace a socket while the caller waits for the kernel
+// lock. A driver cannot drop that lock underneath the network gate.
+void recheck_socket_route(Kernel& kernel, sched::ProcessControlBlock& process, SyscallRoute& route)
+{
+    if (!route.free && route.family == smp::KernelFamily::net && route.pinned)
+    {
+        auto current = kernel.scheduler().pin_descriptor(process.resources(), route.fd, true);
+        if (current && current->module_file)
+        {
+            route.family = smp::KernelFamily::fd;
+            route.pinned.emplace(std::move(current));
+        }
+    }
+}
+
 // Drops a route's pin (spec 3.6) with or without the kernel lock. A last
 // reference (a sibling closed the slot during the call) releases the
 // description's node, terminal, socket path or socket here: since WP7a each
@@ -4158,6 +4173,7 @@ user_entry:
     if (!running->syscall_pending)
     {
         running->unix_connect = {};
+        running->batch_installation = running->batch_deadline = running->batch_socket_deadline = 0;
         running->module_read = {};
 #if defined(OK_STEP_SIGNALS)
         if (lock.held())
@@ -4536,6 +4552,7 @@ user_entry:
                 !lock.caller_held() && !dispatch_policy::bkl_dispatch_forced
             );
         }
+        recheck_socket_route(kernel, *process, route);
         std::optional<posix::PosixService::FileBinding> file_binding;
         if (binds_route_pin(route))
         {
@@ -4689,6 +4706,16 @@ user_entry:
                     complete = false;
                     result = 0;
                     dispatch_captured_socket(kernel, *process, *running);
+                }
+                else if (
+                    linux
+                    && lu::batch_numbers<profile>.matches(
+                        lu::NativeBridge<profile>::snapshot(running->native_frame)
+                            .integer[lu::Codec<profile>::profile.number_register]
+                    )
+                )
+                {
+                    result = linux_udp_delay_slot ? -95 : dispatch_batch(kernel, *process, *running, complete);
                 }
                 // A replacement may even route the saved connect to another socket family.
                 else if (module_closed || unix_connect_replaced(*process, *running))

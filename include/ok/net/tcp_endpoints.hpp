@@ -274,6 +274,11 @@ public:
 
     [[nodiscard]] Result<bool> local_reserved(Endpoint local) const
     {
+        return reserved_for_bind(local, 0, false);
+    }
+
+    [[nodiscard]] Result<bool> reserved_for_bind(Endpoint local, u32 uid, bool reuse) const
+    {
         if (auto s = command(); !s)
         {
             return s;
@@ -282,14 +287,14 @@ public:
         // selected packets, unaccepted children and full TIME_WAIT.
         for (const auto& slot : connections_)
         {
-            if (slot.used && slot.core->local().overlaps(local))
+            if (slot.used && slot.core->local().overlaps(local) && !(reuse && slot.reuse_port && slot.uid == uid))
             {
                 return true;
             }
         }
         for (const auto& slot : listeners_)
         {
-            if (slot.used && slot.local.overlaps(local))
+            if (slot.used && slot.local.overlaps(local) && !(reuse && slot.reuse_port && slot.uid == uid))
             {
                 return true;
             }
@@ -297,7 +302,7 @@ public:
         return false;
     }
 
-    Result<Handle> listen(Endpoint local, usize backlog, u32 uid = 0)
+    Result<Handle> listen(Endpoint local, usize backlog, u32 uid = 0, bool reuse = false)
     {
         if (auto s = command(); !s)
         {
@@ -312,7 +317,7 @@ public:
         for (const auto& slot : listeners_)
         {
             owned += (slot.used || slot.accept_holds) && slot.uid == uid;
-            if (slot.used && slot.local.overlaps(local))
+            if (slot.used && slot.local.overlaps(local) && !(reuse && slot.reuse_port && slot.uid == uid))
             {
                 return Status::already_exists("TCP listener endpoint is reserved");
             }
@@ -336,6 +341,8 @@ public:
             ++slot.generation;
             slot.local = local;
             slot.backlog = backlog;
+            slot.reuse_port = reuse;
+            slot.next_listener = 0;
             slot.uid = uid;
             slot.references = 1;
             slot.sequence = 1;
@@ -382,7 +389,7 @@ public:
         return {};
     }
 
-    Result<Handle> connect(Endpoint local, Endpoint peer, u32 iss, u64 now, u32 uid = 0)
+    Result<Handle> connect(Endpoint local, Endpoint peer, u32 iss, u64 now, u32 uid = 0, bool reuse = false)
     {
         if (auto s = command_time(now); !s)
         {
@@ -414,6 +421,7 @@ public:
             return opened;
         }
         allocate(slot);
+        slot.reuse_port = reuse;
         now_ = now;
         return connection_handle(i);
     }
@@ -1084,29 +1092,41 @@ private:
             }
             return result;
         }
-        usize owner = Listeners;
+        usize first = Listeners;
         for (usize i = 0; i < Listeners; ++i)
         {
             if (listeners_[i].used && listeners_[i].references && !listeners_[i].terminal
                 && listeners_[i].local.overlaps(local))
             {
+                // Prefer a specific address, then rotate new tuples within that group.
+                if (first == Listeners
+                    || (listeners_[first].local.address.unspecified() && !listeners_[i].local.address.unspecified()))
+                {
+                    first = i;
+                }
+            }
+        }
+        if (first == Listeners || !(fields.flags & tcp_syn) || (fields.flags & (tcp_ack | tcp_rst | tcp_fin)))
+        {
+            return IngressResult{false, false, true};
+        }
+        usize owner = Listeners;
+        for (usize offset = 0; offset < Listeners; ++offset)
+        {
+            const usize i = (listeners_[first].next_listener + offset) % Listeners;
+            const auto& candidate = listeners_[i];
+            if (candidate.used && candidate.references && !candidate.terminal
+                && candidate.local == listeners_[first].local && children(i) < candidate.backlog)
+            {
                 owner = i;
                 break;
             }
         }
-        if (owner == Listeners || !(fields.flags & tcp_syn) || (fields.flags & (tcp_ack | tcp_rst | tcp_fin)))
+        if (owner == Listeners || !ensure_listener(owner))
         {
-            return IngressResult{false, false, true};
+            return IngressResult{true, false, true};
         }
         auto& listener_slot = listeners_[owner];
-        if (!ensure_listener(owner))
-        {
-            return IngressResult{true, false, true};
-        }
-        if (children(owner) >= listener_slot.backlog)
-        {
-            return IngressResult{true, false, true};
-        }
         auto available = vacant(listener_slot.uid);
         if (!available)
         {
@@ -1141,6 +1161,8 @@ private:
         }
         allocate(slot);
         slot.references = 0;
+        listeners_[first].next_listener = owner + 1;
+        slot.reuse_port = listener_slot.reuse_port;
         slot.parent = true;
         slot.parent_slot = owner;
         slot.parent_generation = listener_slot.generation;
@@ -1445,16 +1467,16 @@ private:
         u64 accept_operation{}, accept_queue_order{};
         u32 references{};
         usize parent_slot{};
-        bool used{}, exhausted{}, terminal{}, parent{}, closing{}, abort_pending{};
+        bool used{}, exhausted{}, terminal{}, parent{}, closing{}, abort_pending{}, reuse_port{};
     };
 
     struct ListenerSlot
     {
         Endpoint local{};
         u64 generation{}, sequence{};
-        usize backlog{}, accept_holds{};
+        usize backlog{}, accept_holds{}, next_listener{};
         u32 references{}, uid{};
-        bool used{}, exhausted{}, terminal{};
+        bool used{}, exhausted{}, terminal{}, reuse_port{};
     };
 
     static Status stale()
@@ -1676,7 +1698,7 @@ private:
         slot.references = 1;
         slot.used = true;
         ++connection_count_;
-        slot.terminal = slot.parent = slot.closing = slot.abort_pending = false;
+        slot.reuse_port = slot.terminal = slot.parent = slot.closing = slot.abort_pending = false;
         slot.parent_generation = slot.queue_order = slot.retire_deadline = slot.accept_operation =
             slot.accept_queue_order = 0;
         slot.parent_slot = 0;

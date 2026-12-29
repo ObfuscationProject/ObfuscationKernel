@@ -94,6 +94,7 @@ struct StatCodec final
             // Volatile shared files have no admitted epoch timestamps or device identity.
             // Statx reports only fields supplied by that explicit provider.
             // Anonymous inodes report the same fields.
+            const bool mounted = status.mount_id != fs::VirtualFileSystem::automatic_mount_id;
             put(0,
                 4,
                 status.provider == posix::FileStatusProvider::volatile_shared_file
@@ -101,7 +102,12 @@ struct StatCodec final
                         || status.provider == posix::FileStatusProvider::anonymous_inode
                         || status.provider == posix::FileStatusProvider::anonymous_socket
                     ? 0x71f
-                    : 0x7ff);
+                : mounted ? 0x17ff
+                          : 0x7ff);
+            if (mounted)
+            {
+                put(144, 8, status.mount_id);
+            }
             put(4, 4, status.block_size);
             put(16, 4, status.link_count);
             put(20, 4, status.uid);

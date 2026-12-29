@@ -1949,6 +1949,27 @@ void blocking_streams(Kernel& kernel)
         expect(invoke(kernel, group, 55, {fd, 1, option == 21 ? 67u : 66u, address_pointer, name_length_pointer}) == 0);
         expect(!std::memcmp(mock::memory.data() + 768, value, 16));
     };
+    constexpr auto batch = lu::batch_numbers<lu::Profile::x86_64>;
+    auto message = [&]
+    {
+        const u64 vector[]{payload_pointer, 4};
+        const u64 header[]{0, 0, hw::user_begin + 512, 1, 0, 0, 0, 0};
+        std::memcpy(mock::memory.data() + 512, vector, sizeof(vector));
+        std::memcpy(mock::memory.data() + 768, header, sizeof(header));
+    };
+    auto batch_timeout = [&](uptr fd, u32 number)
+    {
+        message();
+        invoke(kernel, group, number, {fd, address_pointer, 1}, true);
+        const auto deadline = mock::now + 5000000;
+        expect(thread.batch_socket_deadline == deadline);
+        mock::now += 1000000;
+        mock::entry_trap = {hw::TrapKind::timer};
+        CHECK(native::step(kernel));
+        expect(thread.syscall_pending && thread.batch_socket_deadline == deadline);
+        mock::now = deadline;
+        resume(-11);
+    };
     const auto udp = static_cast<uptr>(invoke(kernel, group, 41, {2, 2, 0}));
     address({127, 0, 0, 1}, 7202);
     expect(invoke(kernel, group, 49, {udp, address_pointer, 16}) == 0);
@@ -1962,6 +1983,18 @@ void blocking_streams(Kernel& kernel)
     mock::now += 5000001;
     resume(-11);
     expect(!native::linux_udp_receive_objects.accounting().live_objects);
+    batch_timeout(udp, batch.receive);
+    for (u64 nanos : {250000u, 9000000u})
+    {
+        const u64 duration[]{0, nanos};
+        std::memcpy(mock::memory.data() + 1024, duration, sizeof(duration));
+        message();
+        invoke(kernel, group, batch.receive, {udp, address_pointer, 1, 0, hw::user_begin + 1024}, true);
+        const bool explicit_first = nanos < 5000000;
+        expect(kernel.scheduler().earliest_deadline() == mock::now + (explicit_first ? nanos : 1000000));
+        mock::now += 10000000;
+        resume(explicit_first ? 0 : -11);
+    }
     expect(invoke(kernel, group, 3, {udp}) == 0);
 
     const auto listener = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
@@ -2132,6 +2165,7 @@ void blocking_streams(Kernel& kernel)
     resume(capacity);
     expect(invoke(kernel, group, 0, {child, buffer, capacity}) == capacity);
     timeout(child, 20, 5000);
+    batch_timeout(child, batch.receive);
     sched::idle_window.begin();
     invoke(kernel, group, 0, {child, payload_pointer, 4}, true);
     expect(!sched::idle_window.valid() && kernel.scheduler().earliest_deadline() == mock::now + 5000000);
@@ -2200,6 +2234,7 @@ void blocking_streams(Kernel& kernel)
     mock::now += 5000001;
     resume(partial);
     expect(invoke(kernel, group, 44, {child, input, 1, OK_MSG_DONTWAIT}) == -11);
+    batch_timeout(child, batch.send);
     invoke(kernel, group, 1, {child, input, 1}, true);
     mock::now += 5000001;
     resume(-11);
@@ -2212,7 +2247,8 @@ void blocking_streams(Kernel& kernel)
         CHECK(file && kernel.posix().unlink("/tcp-blocked"));
         const auto fd = static_cast<uptr>(file.value());
         CHECK(kernel.posix().pwrite(file.value(), bytes, 0).value() == bytes.size());
-        invoke(kernel, group, 326, {fd, 0, child, 0, bytes.size(), 0}, true);
+        expect(invoke(kernel, group, 326, {fd, 0, child, 0, bytes.size(), 0}) == -22);
+        invoke(kernel, group, 40, {child, fd, 0, bytes.size()}, true);
         expect(native::file_request_count() == 1);
         std::array<std::byte, block> drained{};
         for (usize left = partial; left;)
@@ -2263,6 +2299,23 @@ void blocking_streams(Kernel& kernel)
     resume(0);
     expect(invoke(kernel, group, 3, {dup}) == 0);
     expect(invoke(kernel, group, 3, {client}) == 0);
+    {
+        const auto writer = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
+        address({127, 0, 0, 1}, 7203);
+        expect(invoke(kernel, group, 42, {writer, address_pointer, 16}) == 0);
+        const auto reader = static_cast<uptr>(invoke(kernel, group, 43, {listener}));
+        expect(invoke(kernel, group, 48, {writer, 1}) == 0);
+        message();
+        auto* queue = native::private_signal_queue(thread);
+        expect(invoke(kernel, group, batch.send, {writer, address_pointer, 1, OK_MSG_NOSIGNAL}) == -32);
+        expect(!queue->pending_mask().contains(13));
+        expect(invoke(kernel, group, batch.send, {writer, address_pointer, 1}) == -32);
+        expect(queue->pending_mask().contains(13));
+        native::PrivateSignalQueue::Delivery pending;
+        CHECK(queue->peek({}, pending) && queue->consume(pending));
+        expect(invoke(kernel, group, 3, {writer}) == 0);
+        expect(invoke(kernel, group, 3, {reader}) == 0);
+    }
     for (bool unread : {false, true})
     {
         const auto writer = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));

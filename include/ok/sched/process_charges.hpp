@@ -5,7 +5,8 @@ namespace ok::sched
 {
 // Credentials move under the kernel lock. A final unpin can release a
 // charge on another CPU long after the process disappeared from lookups.
-class ProcessCharges
+template <usize Capacity>
+class UidCharges
 {
     struct Account
     {
@@ -14,10 +15,10 @@ class ProcessCharges
     };
 
     smp::SpinLock lock_{};
-    std::array<u16, max_processes> heads_{};
-    std::array<Account, max_processes> accounts_{};
+    std::array<u16, Capacity> heads_{};
+    std::array<Account, Capacity> accounts_{};
     u16 free_{}, created_{};
-    usize limit_{max_processes};
+    usize limit_{Capacity};
 
     u16& locate(u32 uid)
     {
@@ -47,7 +48,7 @@ class ProcessCharges
         auto& link = locate(uid);
         if (!link)
         {
-            // At most one account per occupied or reserved process slot.
+            // At most one account per occupied or reserved slot.
             if (free_)
             {
                 link = free_;
@@ -72,12 +73,19 @@ public:
     bool admits(u32 uid)
     {
         const smp::ScopedSpinLock guard(lock_);
-        if (!uid || limit_ >= max_processes)
+        if (!uid || limit_ >= Capacity)
         {
             return true;
         }
         auto index = locate(uid);
         return index && accounts_[index - 1].references < limit_;
+    }
+
+    usize count(u32 uid)
+    {
+        const smp::ScopedSpinLock guard(lock_);
+        const auto index = locate(uid);
+        return index ? accounts_[index - 1].references : 0;
     }
 
     void acquire(u32 uid)
@@ -99,4 +107,6 @@ public:
         remove(uid);
     }
 };
+
+using ProcessCharges = UidCharges<max_processes>;
 } // namespace ok::sched

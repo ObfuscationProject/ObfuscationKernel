@@ -496,19 +496,23 @@ struct FileCopy
     bool big_endian{}, range{}, source_placed{}, target_placed{}, started{}, stream{};
 };
 
-[[nodiscard]] inline bool copies(const sched::OpenFileDescription* entry)
+[[nodiscard]] inline i64 copy_endpoint_error(const sched::OpenFileDescription* entry, bool range)
 {
     if (entry && entry->used && entry->native_shared_file)
     {
-        return true;
+        return 0;
     }
     if (!entry || !entry->used || !entry->node || entry->module_file || entry->pipe != sched::invalid_description
         || entry->console || entry->input_console)
     {
-        return false;
+        return -22;
     }
     const auto metadata = entry->node->query_metadata();
-    return metadata && metadata.value().type == fs::NodeType::regular;
+    if (range && metadata && metadata.value().type == fs::NodeType::directory)
+    {
+        return -21;
+    }
+    return metadata && metadata.value().type == fs::NodeType::regular ? 0 : -22;
 }
 
 // The bytes from slice.progress.done to `size`. The source is read at its base
@@ -518,7 +522,7 @@ struct FileCopy
 template <class Read, class Slice = Unbounded>
 i64 copy_files(
     posix::PosixService& posix,
-    sched::OpenFileDescription& source,
+    const sched::PinnedDescription& pinned_source,
     sched::OpenFileDescription& target,
     FileCopy& copy,
     usize& size,
@@ -527,6 +531,7 @@ i64 copy_files(
     Slice&& slice = {}
 )
 {
+    auto& source = *pinned_source.get();
     auto& total = slice.progress.done;
     const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
     if (!copy.started)
@@ -548,11 +553,7 @@ i64 copy_files(
         if (copy.range
             && (source.node ? source.node == target.node : source.native_shared_file == target.native_shared_file))
         {
-            if (!source.node)
-            {
-                return -22;
-            }
-            const auto metadata = source.node->query_metadata();
+            const auto metadata = posix.fstat(pinned_source);
             if (!metadata)
             {
                 return failure(metadata.status());
@@ -683,13 +684,26 @@ i64 linux_copy_file(
     const u64 count = a[range ? 4 : 3] & Codec::word_mask;
     const bool stream =
         !target->unix_datagram && (target->pipe != sched::invalid_description || target->native_tcp_handle);
-    if (stream && range && a[3])
-    {
-        return -29;
-    }
-    if (count > limit || !copies(source.get()) || (!stream && !copies(target.get())))
+    if (count > limit)
     {
         return -22;
+    }
+    if (const auto error = copy_endpoint_error(source.get(), range))
+    {
+        return error;
+    }
+    if (range || !stream)
+    {
+        if (const auto error = copy_endpoint_error(target.get(), range))
+        {
+            return error;
+        }
+    }
+    if (range
+        && (source->mount_id != target->mount_id
+            || bool(source->native_shared_file) != bool(target->native_shared_file)))
+    {
+        return -18;
     }
     if (target->flags & posix::o_APPEND)
     {
@@ -729,7 +743,7 @@ i64 linux_copy_file(
     {
         return error;
     }
-    if (source.get() == target.get() && !copy.source_placed && !copy.target_placed)
+    if (!range && count && source.get() == target.get() && !copy.source_placed && !copy.target_placed)
     {
         return -22; // One position cannot be both ends.
     }
@@ -756,7 +770,7 @@ i64 linux_copy_file(
         {
             const auto read = [&](std::span<std::byte> bytes, usize at)
             { return posix.pread(*source.get(), bytes, at); };
-            const auto moved = copy_files(posix, *source.get(), *target.get(), copy, size, limit, read);
+            const auto moved = copy_files(posix, source, *target.get(), copy, size, limit, read);
             settle_source(
                 posix.file_position_lock(source.get(), false),
                 *source.get(),

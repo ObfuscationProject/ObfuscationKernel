@@ -21,6 +21,11 @@ Implemented baseline syscall groups:
   `close_range`, `dup`, `dup2`, `dup3`, `fcntl`, `ioctl`.
   Native `close_range` accepts inclusive ordered bounds and zero flags.
   Numbers beyond the descriptor ceiling are ignored after validation.
+  Linux also accepts CLOEXEC and private-table UNSHARE. See
+  [Linux file and descriptor flags](../POSIX.md#linux-file-and-descriptor-flags).
+- Linux socket batches use direct sendmmsg and recvmmsg numbers, including
+  recvmmsg_time64 on profiles with that entry. See the [socket and
+  interface limits](network.md#linux-interface-enumeration-and-socket-options).
 - Paths and metadata: `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`,
   `newfstatat`, `mkdir`, `mkdirat`, `unlink`, `unlinkat`, `chdir`, `fchdir`,
   `getcwd`, `access`, `faccessat`, `faccessat2`, `getdents64`.

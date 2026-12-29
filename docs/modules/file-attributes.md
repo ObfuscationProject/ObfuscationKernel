@@ -62,3 +62,10 @@ native stat-table projection boundaries. The separate OS
 `tools/jbd2/test_file_attributes.py` consumes an exact exported SDK and boots actual
 Virtio-backed probes. Native service dup/fork checks are distinct from user-mode
 Linux/musl calls, native SMP and physical hardware claims.
+
+A VFS path or an open VFS file reports STATX_MNT_ID even when a caller
+requests only basic statistics. The statx result contains the
+mount slot captured with the lookup or descriptor in stx_mnt_id (byte
+144). Slot zero is the built-in root. Anonymous files have no mount
+identity. Slots may be reused after unmount. STATX_MNT_ID_UNIQUE,
+creation time and direct I/O alignment are absent from the returned mask.

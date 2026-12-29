@@ -43,8 +43,8 @@ Higher numbers use 128-slot leaves allocated before taking the files lock
 and published after a recheck. Leaves survive close and are returned at
 resource teardown. Used, reserved and close-on-exec bitmaps let allocation,
 range close and exec skip whole words. Lowering NOFILE affects new numbers
-only. The ceiling stays at 64. Hosted models can compile all translation
-units with `-DOK_HOSTED_MAX_PROCESS_FDS=1024` to exercise the wider table.
+only. The ceiling is 1024. A hosted build may set
+`OK_HOSTED_MAX_PROCESS_FDS` to a value from 64 through 1024 in all units.
 
 Descriptor slots hold a stable pointer and ID in the scheduler's open-file-description pool.
 A bootstrap page holds stdio. Further groups of eight descriptions and their
@@ -210,8 +210,23 @@ execution stub and verifies that selected or blocked process identities survive.
 
 `ProcessResources::limits` holds the process's own soft and hard values:
 `RLIMIT_AS` and `RLIMIT_DATA` in bytes (default unlimited), `RLIMIT_STACK`
-(8 MiB soft, no maximum) and `RLIMIT_NOFILE` (64, the size of the descriptor
+(8 MiB soft, no maximum), `RLIMIT_NPROC` (default unlimited) and `RLIMIT_NOFILE` (1024, the size of the descriptor
 table, which no request may exceed). Fork copies them and exec keeps them.
+
+Fork and thread creation count tasks of the real UID, including staged
+children and unreaped process leaders. An addition above the soft limit
+returns `EAGAIN`. Zero is a limit. Real UID zero is exempt. A Linux change
+of real UID succeeds even above the limit and marks the process for a
+second check at execve or execveat. If still above it, exec returns
+`EAGAIN` before replacing the image. Returning within the limit at exec
+or successfully creating a child clears the mark. Lowering the limit alone
+does not mark a process. See [execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html).
+
+The global table has 4096 open file descriptions. Each nonzero effective
+UID can hold at most 2048. A claim at that ceiling returns `EMFILE`.
+The charge follows the creator until the last reference or reservation
+goes away. Duplicates, forked slots and transferred references share the
+original charge. A credential change does not transfer it.
 
 A new descriptor takes a number below the soft open-file limit, whichever call
 makes it: open, pipe, socket, accept, `SCM_RIGHTS`, `dup2`, `fcntl(F_DUPFD)`.
@@ -240,9 +255,9 @@ program maps for its own threads do not grow. As on Linux, exec takes argument
 and environment strings with their pointers up to a quarter of the soft stack
 limit, 128 KiB at least and 256 KiB of strings at most (`E2BIG`).
 
-Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set the four
+Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set the five
 resources with the common UAPI numbers (`RLIMIT_DATA` 2, `RLIMIT_STACK` 3,
-`RLIMIT_NOFILE` 7, `RLIMIT_AS` 9) and the `ok_rlimit` layout. A soft value above
+`RLIMIT_NPROC` 6, `RLIMIT_NOFILE` 7, `RLIMIT_AS` 9) and the `ok_rlimit` layout. A soft value above
 its maximum is `EINVAL`; raising a maximum requires effective UID 0 (`EPERM`).
 Other resources keep the static service values and remain read-only.
 

@@ -1,10 +1,12 @@
 #pragma once
 #include "ok/core/lowest_bit.hpp"
 #include "ok/sched/file_pages.hpp"
+#include "ok/sched/process_charges.hpp"
 #include "ok/sched/resources.hpp"
 
 namespace ok::sched
 {
+inline constexpr usize descriptions_per_uid = max_open_descriptions / 2;
 using DescriptionPositionLock = smp::RankedSpinLock<smp::LockRank::ofd_position>;
 
 // Mutations under ofd_table. A descriptor or pin keeps its page and lock stable.
@@ -19,6 +21,7 @@ class DescriptionStore final : private NonCopyable
     {
         std::array<OpenFileDescription, width> records{};
         std::array<DescriptionPositionLock, width> positions{};
+        std::array<u32, width> owners{};
         std::array<u16, width> provider_next{};
         std::array<EpollRegistration*, width> watches{};
         std::array<u16, width> pending{};
@@ -34,6 +37,7 @@ class DescriptionStore final : private NonCopyable
         usize available{};
     };
 
+    UidCharges<max_open_descriptions> charges_{};
     Page boot_{};
     std::array<Page*, max_open_descriptions / width> pages_{};
     std::array<u16, max_open_descriptions / width> next_{};
@@ -217,8 +221,12 @@ public:
         pages_[id / width]->records[id % width] = open;
     }
 
-    Result<u16> claim(FilePages* pool, bool system, OpenFileDescription open)
+    Result<u16> claim(FilePages* pool, bool system, OpenFileDescription open, u32 uid = 0)
     {
+        if (uid && charges_.count(uid) >= descriptions_per_uid)
+        {
+            return Status::process_file_limit("per-user open file limit");
+        }
         if (open.native_tcp_handle || open.native_shared_file)
         {
             for (u16 id = providers_[bucket(open)]; id != none; id = provider_next(id))
@@ -259,6 +267,12 @@ public:
             unlink(list, page);
         }
         --list.available;
+        // Keep the charge across publication of a prepared description.
+        page.owners[id % width] = uid;
+        if (uid)
+        {
+            charges_.acquire(uid);
+        }
         open.references = 0;
         publish(id, open);
         return id;
@@ -283,6 +297,10 @@ public:
             {
                 *link = provider_next(id);
             }
+        }
+        if (const auto uid = pages_[id / width]->owners[id % width])
+        {
+            charges_.release(uid);
         }
         open = {};
         auto& list = id < ordinary ? normal_ : reserve_;

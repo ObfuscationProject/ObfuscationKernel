@@ -1,4 +1,5 @@
 // Native and Linux UDP receive owners, TCP immediate operations and UDP socket calls.
+#include "batch.hpp"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -728,6 +729,16 @@ linux_udp::OperationScratch& linux_udp_operations()
 #endif
 } // namespace
 
+i64 dispatch_batch(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+)
+{
+    return batch_messages<lu::configured_native_profile()>(kernel, process, thread, linux_udp_operations(), complete);
+}
+
 // UDP errors are already target-numbered. Generic bootstrap translation would
 // change MIPS ENOTSOCK (95) into EOPNOTSUPP (122).
 template <lu::Profile Target>
@@ -1315,7 +1326,9 @@ Result<usize> copy_linux_udp_received(Kernel& kernel, memory::ObjectHandle objec
          .flags = operation.flags,
          .message = operation.message,
          .vectors = operation.vectors,
-         .vector_count = operation.vector_count}
+         .vector_count = operation.vector_count,
+         .control = operation.control,
+         .control_length = operation.control_length}
     );
     return access.live() ? received : Result<usize>{Status::denied("Linux UDP receive lost borrowed completion")};
 } // The access destructor runs here, before any result/origin/object/OFD retirement.

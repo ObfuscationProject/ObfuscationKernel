@@ -7,9 +7,9 @@
 
 namespace ok::user::native
 {
-// The Linux interface and routing ioctls on an AF_INET or AF_INET6 socket
-// (sock_do_ioctl -> dev_ioctl, devinet_ioctl, ip_rt_ioctl), reduced to the
-// kernel's one Ethernet interface `nic` ("eth0", index 1):
+// Linux interface ioctls also accept the Unix socket musl uses for
+// name lookup. Loopback ("lo", index 2) has read-only queries.
+// Ethernet ("eth0", index 1) supports configuration:
 //
 // - SIOCGIFCONF lists the interface while it has an IPv4 address;
 // - SIOCGIFNAME, SIOCGIFINDEX, SIOCGIFFLAGS, SIOCGIFMTU, SIOCGIFHWADDR,
@@ -22,7 +22,7 @@ namespace ok::user::native
 //   EEXIST, an off-link gateway ENETUNREACH, a missing route ESRCH).
 //
 // Changes need `privileged` (euid 0 for Linux CAP_NET_ADMIN): EPERM after the
-// request is copied, as Linux orders it. Names other than "eth0" (alias
+// request is copied, as Linux orders it. Other names (alias
 // labels such as "eth0:1" included) are ENODEV; reject routes and the other
 // recognised requests are EOPNOTSUPP. Returns 0 or a negative generic Linux
 // errno (linux_bootstrap::complete translates the MIPS numbers).
@@ -236,6 +236,39 @@ i64 linux_interface_ioctl(
     request[lu::interface_name_size - 1] = 0;
     const std::span<u8> field{request.data() + L::ifreq_union, L::ifreq_size - L::ifreq_union};
     const auto reply = [&]() -> i64 { return write(argument, request) ? 0 : efault; };
+    if (operation == Op::get_name && L::load_int(request, L::ifreq_union) == 2)
+    {
+        for (usize i = 0; i < lu::interface_name_size; ++i)
+        {
+            request[i] = i == 0 ? 'l' : i == 1 ? 'o' : 0;
+        }
+        return reply();
+    }
+    if (request[0] == 'l' && request[1] == 'o' && !request[2])
+    {
+        if (operation == Op::get_index || operation == Op::get_mtu)
+        {
+            L::store_int(request, L::ifreq_union, operation == Op::get_index ? 2 : 65536);
+            return reply();
+        }
+        if (operation == Op::get_flags)
+        {
+            L::store16(request, L::ifreq_union, 0x49);
+            return reply();
+        }
+        if (operation == Op::get_address || operation == Op::get_netmask)
+        {
+            L::put_ipv4(
+                request,
+                L::ifreq_union,
+                {static_cast<u8>(operation == Op::get_address ? 127 : 255),
+                 0,
+                 0,
+                 static_cast<u8>(operation == Op::get_address)}
+            );
+            return reply();
+        }
+    }
     if (operation == Op::get_name)
     {
         if (!nic.configured()

@@ -104,6 +104,7 @@ struct FileStatus
     u64 blocks{0};
     fs::FileAttributes attributes{};
     FileStatusProvider provider{FileStatusProvider::filesystem};
+    usize mount_id{fs::VirtualFileSystem::automatic_mount_id};
 };
 
 struct ClockTime

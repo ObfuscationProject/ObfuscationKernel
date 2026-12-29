@@ -199,6 +199,7 @@ struct ThreadControlBlock
     // Linux comm. The leader's is the process's (ProcessControlBlock::command_name).
     FixedString<max_command_name> name{};
     bool named{false};
+    bool no_new_privs{};
     arch::CpuContext context{};
     arch::execution::UserFrame native_frame{};
     bool native_active{false};
@@ -210,6 +211,9 @@ struct ThreadControlBlock
     bool syscall_delay_slot{false};
     DeadlineWait native_deadline{};
     WaitRegistration wait_registration{};
+
+    // The first transfer in a batch may sleep before making progress.
+    u64 batch_deadline{}, batch_socket_deadline{}, batch_installation{};
 
     // A parked module read borrows no reference across a wait.
     ModuleFileHandle module_read{};
@@ -1225,6 +1229,10 @@ public:
         {
             return Status::interrupted("thread group has a pending exit or transition");
         }
+        if (exceeds_nproc(*process, true))
+        {
+            return Status::would_block("real UID task limit reached");
+        }
         // An exited record that holds nothing is reused before a free slot;
         // the leader's slot never is.
         ThreadControlBlock* retired = nullptr;
@@ -1289,6 +1297,7 @@ public:
     [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
     // With publish=false only the builder, under the kernel lock, can address the embryo.
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
+    [[nodiscard]] bool exceeds_nproc(const ProcessControlBlock& process, bool creating) const;
     [[nodiscard]] ProcessControlBlock* staged_fork(ProcessId parent, ProcessId child);
     [[nodiscard]] Status discard_fork(ProcessId parent, ProcessId child);
     // Trusted serialized process mechanisms. Native and Linux syscall boundaries
@@ -1774,7 +1783,8 @@ public:
         other,
         unix_socket,
         tcp,
-        udp
+        udp,
+        route
     };
     [[nodiscard]] SocketProvider socket_provider(const ProcessResources& resources, i32 fd) const;
     [[nodiscard]] bool is_unix_socket(u16 description) const;

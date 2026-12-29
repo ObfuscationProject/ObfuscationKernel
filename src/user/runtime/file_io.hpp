@@ -788,9 +788,10 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
                     const fs::SyncScope reading(source.node, sync);
                     return kernel.posix().pread(source, bytes, at);
                 };
+                const sched::PinnedDescription source_pin{scheduler, request.source, &source, false};
                 return linux_file_io::copy_files(
                     kernel.posix(),
-                    source,
+                    source_pin,
                     *open,
                     request.call.copy,
                     request.call.size,

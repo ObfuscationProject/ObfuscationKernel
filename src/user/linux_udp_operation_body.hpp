@@ -564,12 +564,21 @@ private:
                 {
                     return error<Target>(Error::e_io);
                 }
+                if (request.domain == static_cast<i32>(C::af_inet6) && !backend.service().configured())
+                {
+                    return error<Target>(Error::e_afnosupport);
+                }
                 if (!activated
                     && (backend.service().configured() || !backend.service().interface()
                         || request.domain != static_cast<i32>(C::af_inet)))
                 {
                     return status_error<Target>(activated);
                 }
+            }
+            const auto* nic = backend.service().interface();
+            if (request.domain == static_cast<i32>(C::af_inet6) && (!nic || !nic->configured() || !nic->config().ipv6))
+            {
+                return error<Target>(Error::e_afnosupport);
             }
             const auto endpoint = backend.service().open(
                 request.domain == static_cast<i32>(C::af_inet6) ? net::Family::ipv6 : net::Family::ipv4,
@@ -970,8 +979,41 @@ private:
             {
                 return error<Target>(Error::e_io);
             }
+            net::IpAddress source{};
+            if (request.control_length)
+            {
+                using Message = lu::UnixMessageCodec<Target>;
+                constexpr usize data = Message::cmsg_header_bytes, length = data + 12;
+                constexpr usize space = (length + Message::word_bytes - 1) & ~(Message::word_bytes - 1);
+                if (!destination.v4() || request.control_length < length || request.control_length > space)
+                {
+                    return error<Target>(Error::e_inval);
+                }
+                std::array<u8, length> info{};
+                auto control = std::span{info};
+                if (!Message::range(request.control, length)
+                    || !access.read(request.control, std::as_writable_bytes(control)))
+                {
+                    return error<Target>(Error::e_fault);
+                }
+                if (Message::load(control.first(Message::word_bytes)) != length
+                    || Message::load(control.subspan(data - 8, 4)) || Message::load(control.subspan(data - 4, 4)) != 8)
+                {
+                    return error<Target>(Error::e_inval);
+                }
+                const auto index = Message::load(control.subspan(data, 4));
+                if (index && index != (destination.loopback() ? 2 : net::EthernetInterface::index))
+                {
+                    return -19;
+                }
+                source = net::IpAddress{info[data + 4], info[data + 5], info[data + 6], info[data + 7]};
+                if (!source.unspecified() && !backend.service().local_address(source))
+                {
+                    return error<Target>(Error::e_addrnotavail);
+                }
+            }
             const auto built =
-                backend.service().build_datagram(endpoint, destination, port, {payload_.data(), count}, frame_);
+                backend.service().build_datagram(endpoint, destination, port, {payload_.data(), count}, frame_, source);
             if (!built)
             {
                 return built.status().code() == StatusCode::denied ? error<Target>(Error::e_acces)
@@ -1016,7 +1058,9 @@ private:
                  .flags = request.flags,
                  .message = request.message,
                  .vectors = request.vectors,
-                 .vector_count = request.vector_count}
+                 .vector_count = request.vector_count,
+                 .control = request.control,
+                 .control_length = request.control_length}
             );
             if (received)
             {

@@ -17,6 +17,7 @@ struct ReceiveOutput
     // A message's header and vectors (UdpRequest); `payload` is unused then.
     u64 message{}, vectors{};
     u32 vector_count{};
+    u64 control{}, control_length{};
 };
 
 // Moves `bytes` from or to the vectors of a message, in their order, with
@@ -184,7 +185,9 @@ public:
         }
         if (output.message)
         {
-            if (auto status = message_result<Target>(access, output.message, copied < actual); !status)
+            if (auto status = message_result<
+                    Target>(access, output, copied < actual, service, original_endpoint, packet.destination);
+                !status)
             {
                 return status;
             }
@@ -193,14 +196,59 @@ public:
     }
 
 private:
-    // msg_flags and the length of the control data, of which there is none.
     template <abi::linux_user::Profile Target, class Access>
-    static Status message_result(Access& access, u64 header, bool truncated)
+    static Status message_result(
+        Access& access,
+        const ReceiveOutput& output,
+        bool truncated,
+        net::NativeUdpService& service,
+        u32 endpoint,
+        net::IpAddress destination
+    )
     {
         using Message = abi::linux_user::UnixMessageCodec<Target>;
         std::array<u8, Message::word_bytes> control{};
         std::array<u8, 4> flags{};
-        Message::store(flags, truncated ? trunc : 0);
+        const auto header = output.message;
+        u32 bits = truncated ? trunc : 0;
+        const auto options = service.options(endpoint);
+        if (destination.v4() && options && options.value().packet_info)
+        {
+            constexpr usize data = Message::cmsg_header_bytes, length = data + 12;
+            constexpr usize space = (length + Message::word_bytes - 1) & ~(Message::word_bytes - 1);
+            std::array<u8, space> record{};
+            auto bytes = std::span{record};
+            const usize used = output.control_length < space ? static_cast<usize>(output.control_length) : space;
+            if (used < length || !output.control)
+            {
+                bits |= Message::control_truncated;
+            }
+            if (output.control && used >= data)
+            {
+                Message::store(bytes.first(Message::word_bytes), used < length ? used : length);
+                Message::store(bytes.subspan(data - 4, 4), 8);
+                const auto* nic = service.interface();
+                const auto address = destination.ipv4();
+                auto local = address;
+                if (!destination.loopback() && nic && nic->ipv4_address())
+                {
+                    local = *nic->ipv4_address();
+                }
+                Message::store(bytes.subspan(data, 4), destination.loopback() ? 2 : net::EthernetInterface::index);
+                for (usize i = 0; i < 4; ++i)
+                {
+                    bytes[data + 4 + i] = local[i];
+                    bytes[data + 8 + i] = address[i];
+                }
+                if (!Message::range(output.control, used)
+                    || !access.write(output.control, std::as_bytes(bytes.first(used))))
+                {
+                    return Status::fault("UDP packet information output");
+                }
+                Message::store(control, used);
+            }
+        }
+        Message::store(flags, bits);
         if (auto status = access.write(header + Message::flags_offset, std::as_bytes(std::span{flags})); !status)
         {
             return status;
