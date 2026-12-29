@@ -155,7 +155,8 @@ struct Waiter
     i64 result{};
 };
 
-inline constexpr u64 wait_prefix = u64{0x53} << 56;
+// 0x53 and 0x54 are the file request channels, 0x57 message queue readiness.
+inline constexpr u64 wait_prefix = u64{0x56} << 56;
 
 constexpr bool wait_key(u64 key)
 {

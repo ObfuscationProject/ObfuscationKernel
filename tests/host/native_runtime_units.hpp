@@ -13,6 +13,7 @@
 #include "../../src/user/runtime/jobctl.cpp"
 #include "../../src/user/runtime/loader.cpp"
 #include "../../src/user/runtime/module_files.cpp"
+#include "../../src/user/runtime/mqueue.cpp"
 #include "../../src/user/runtime/net.cpp"
 #include "../../src/user/runtime/pipe.cpp"
 #include "../../src/user/runtime/pty.cpp"

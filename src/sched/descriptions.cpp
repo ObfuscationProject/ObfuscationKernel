@@ -15,6 +15,7 @@
 // clang-format on
 #include "../fs/inotify.hpp"
 #include "../fs/path_metrics.hpp"
+#include "../ipc/mqueue.hpp"
 #include "ok/audio/node.hpp"
 
 namespace ok::sched
@@ -617,6 +618,10 @@ Status SchedulerState::release_description(u16 id)
     Status result = Status::success();
     if (last)
     {
+        if (retired.desktop.kind == DesktopKind::mqueue)
+        {
+            mqueue::close(retired.desktop);
+        }
         if (retired.desktop.kind == DesktopKind::inotify)
         {
             fs::notify::release(retired.desktop);
@@ -854,6 +859,14 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
         const OfdGuard table(ofd_table_);
         if (const auto* open = open_description(description))
         {
+            if (open->desktop.kind == DesktopKind::mqueue)
+            {
+                const mqueue::Lock::Guard hold(mqueue::lock);
+                if (auto* q = mqueue::find(open->desktop); q && q->registration.owner == &resources)
+                {
+                    q->registration = {};
+                }
+            }
             job = open->process_job;
             stream = static_cast<bool>(open->native_tcp_handle);
             if (stream || open->native_udp_handle)

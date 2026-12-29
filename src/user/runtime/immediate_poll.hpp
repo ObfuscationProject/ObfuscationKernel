@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../fs/inotify.hpp"
+#include "../../ipc/mqueue.hpp"
 #include "ok/abi/linux_select.hpp"
 #include "ok/net/tcp_stream_poll.hpp"
 #include "private.hpp"
@@ -87,6 +88,10 @@ class ImmediatePoll
                 return (state.value().readable ? OK_POLLIN : 0) | (state.value().writable ? OK_POLLOUT : 0);
             }
             return {};
+        }
+        if (file.desktop.kind == Kind::mqueue)
+        {
+            return sched::mqueue::readiness(file.desktop);
         }
         if (file.desktop.kind == Kind::inotify)
         {

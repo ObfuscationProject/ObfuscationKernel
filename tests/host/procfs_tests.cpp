@@ -604,7 +604,7 @@ void tree()
     CHECK(at(constant, "42")->list().value().count == fs::ProcFileSystem::pid_file_count);
     CHECK(has(text(at(constant, "cpuinfo")), "processor\t: 2"));
     auto* sys = at(constant, "sys");
-    CHECK(sys && sys->list().value().count == 3);
+    CHECK(sys && sys->list().value().count == 4);
     auto* conf = sys->lookup("net")->lookup("ipv6")->lookup("conf");
     auto* eth = conf->lookup("eth0");
     CHECK(eth && eth->lookup("..") == conf && eth->list().value().count == 3);
@@ -623,6 +623,14 @@ void tree()
     CHECK(set(disable, "1\n") && !model.nic.config().ipv6);
     model.self = 42;
     CHECK(!set(disable, "0") && !set(privacy, "2") && !set(accept, "1") && text(disable) == "1\n");
+    auto* mq = sys->lookup("fs")->lookup("mqueue");
+    CHECK(mq && mq->lookup("..") == sys->lookup("fs") && mq->list().value().count == 8);
+    CHECK(mq->directory_path(constant.root()).value().view() == "/sys/fs/mqueue");
+    CHECK(text(mq->lookup("queues_max")) == "256\n" && text(mq->lookup("msg_max")) == "10\n");
+    CHECK(text(mq->lookup("msgsize_max")) == "8192\n" && text(mq->lookup("msg_default")) == "10\n");
+    CHECK(text(mq->lookup("msgsize_default")) == "8192\n" && text(mq->lookup("bytes_max")) == "8388608\n");
+    CHECK(text(mq->lookup("user_default")) == "819200\n" && text(mq->lookup("waiters_max")) == "256\n");
+    CHECK(!mq->lookup("msg_max")->write(0, {}));
     auto* random = sys->lookup("kernel")->lookup("random");
     CHECK(random && random->lookup("..") == sys->lookup("kernel"));
     CHECK(text(random->lookup("uuid")) != text(random->lookup("uuid")));

@@ -1,0 +1,81 @@
+# Linux POSIX message queues
+
+The Linux personality shares one queue namespace. A libc strips the leading
+slash before the syscall. The remaining name is a single component of at
+most 255 bytes. The creator's effective IDs and file creation mask set the
+owner, group and permissions. A subsequent open checks effective IDs and
+supplementary groups. Only the owner or root can remove the name.
+Unlink makes the name immediately reusable. Open descriptions, including
+ones pinned by a waiter, keep the old queue alive.
+
+| Operation | ABI |
+| --- | --- |
+| mq_open, mq_unlink | Target open flags and a NUL-terminated name |
+| mq_getsetattr | Eight target longs, with four zeroed reserved words on output |
+| mq_timedsend, mq_timedreceive | Native timespec on every profile except rv32 |
+| mq_timedsend_time64, mq_timedreceive_time64 | Kernel timespec on all five 32-bit profiles, including rv32 |
+| mq_notify | A 64-byte sigevent with a target-width value word |
+
+The generated profile table selects each operation. O32 takes the fifth
+argument from the caller's stack. Message priorities run from 0 through
+32767. The queue keeps equal priorities in arrival order. The receive
+buffer must cover the configured message size even for a zero-byte
+message. Copying the payload and optional priority precedes removal.
+
+Senders and receivers each wait in arrival order. A sender keeps a private
+copy of its input while blocked. A receiver retains the output addresses.
+Each wait owns a counted description reference and a scheduler ticket.
+Only the head of each list can make progress. Retirement, including an
+output fault, passes the turn on. Absolute CLOCK_REALTIME deadlines use
+the scheduler deadline tree and are sampled again on wake or a wall
+clock change. A caught signal interrupts a timed wait with EINTR even
+under SA_RESTART. An untimed wait uses the usual syscall restart policy.
+
+## File operations and notification
+
+Each open has its own nonblocking bit and status read position. Dup, fork
+and SCM_RIGHTS share the open description. Fresh descriptors have
+FD_CLOEXEC. The regular-file status has size 80 and a link count of zero
+after unlink. Reads return the Linux QSIZE, NOTIFY, SIGNO and NOTIFY_PID
+line. Poll and select report data and space independently. Epoll tracks
+both transitions across independent opens of the same queue.
+
+A queue admits one registration. SIGEV_NONE consumes it silently.
+SIGEV_SIGNAL supplies SI_MESGQ, the sender's process ID and real UID,
+and the registering caller's value. A send into an empty queue fires it
+unless a receiver is waiting. Signal queue exhaustion fails that send
+with EAGAIN and leaves the registration in place. Closing any descriptor
+for the queue in the registering process cancels the registration,
+including descriptor teardown at exit. Other processes cannot cancel it.
+SIGEV_THREAD returns EOPNOTSUPP. The routing netlink service does not
+implement the libc notification cookie protocol.
+
+## Bounds and lifetime
+
+The [limits](../../include/ok/sched/mqueue_limits.hpp) appear as decimal,
+read-only files in `/proc/sys/fs/mqueue`.
+
+| File | Meaning |
+| --- | --- |
+| queues_max | 256 queues, including unlinked queues still held open |
+| msg_max, msg_default | 10 messages per queue |
+| msgsize_max, msgsize_default | 8192 bytes per message |
+| bytes_max | 8 MiB of queue and staged payload pages system-wide |
+| user_default | Initial soft and hard RLIMIT_MSGQUEUE of 819200 bytes |
+| waiters_max | 256 fixed continuation slots system-wide |
+
+The page pool supplies one metadata page and the page-rounded product
+of mq_maxmsg and mq_msgsize on creation. The creator's real UID owns
+this reservation until the last reference and name are both gone.
+An over-limit creation returns EMFILE. A blocked sender additionally
+reserves page-rounded payload space against its real UID until completion
+or cancellation. A failed reservation returns ENOMEM. This accounting
+uses kernel page costs and can differ from Linux's byte charge for
+headers and priority nodes. The queue and message ceilings also apply
+to root. The scheduler's final resource drain removes unused names.
+
+The signal gate serializes operations and waiter retirement. The queue
+lock protects the namespace, page accounting, close cancellation and
+metadata snapshots. Copies, signal generation and wakeups run outside
+the queue lock. There is no mountable mqueue filesystem or /dev/mqueue
+directory. Queue operations use the dedicated namespace.

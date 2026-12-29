@@ -1,6 +1,7 @@
 #include "ok/fs/procfs.hpp"
 
 #include "ok/ipc/sysv.hpp"
+#include "ok/sched/mqueue_limits.hpp"
 
 namespace ok::fs
 {
@@ -35,9 +36,19 @@ constexpr std::array<std::string_view, ProcFileSystem::control_count> control_na
     "ipv6",
     "conf",
     "eth0",
+    "fs",
+    "mqueue",
     "disable_ipv6",
     "use_tempaddr",
     "accept_ra",
+    "queues_max",
+    "msg_max",
+    "msgsize_max",
+    "msg_default",
+    "msgsize_default",
+    "bytes_max",
+    "user_default",
+    "waiters_max",
     "overcommit_memory",
     "uuid",
     "boot_id",
@@ -72,6 +83,7 @@ constexpr Kind parent_of(Kind kind)
         case Kind::kernel:
         case Kind::vm:
         case Kind::sys_net:
+        case Kind::sys_fs:
             return Kind::sys;
         case Kind::ipv6:
             return Kind::sys_net;
@@ -83,6 +95,8 @@ constexpr Kind parent_of(Kind kind)
         case Kind::use_tempaddr:
         case Kind::accept_ra:
             return Kind::eth0;
+        case Kind::mqueue:
+            return Kind::sys_fs;
         case Kind::random:
         case Kind::pid_max:
             return Kind::kernel;
@@ -98,6 +112,10 @@ constexpr Kind parent_of(Kind kind)
         case Kind::memory:
             return Kind::pressure;
         default:
+            if (kind >= Kind::mq_queues_max && kind <= Kind::mq_waiters_max)
+            {
+                return Kind::mqueue;
+            }
             return kind >= Kind::dev ? Kind::net : Kind::kernel;
     }
 }
@@ -713,7 +731,7 @@ Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* proc
 {
     const bool folder = kind == Kind::root || kind == Kind::pid || kind == Kind::task || kind == Kind::fd
                         || kind == Kind::fdinfo || kind == Kind::net || kind == Kind::sysvipc || kind == Kind::sys
-                        || (kind >= Kind::kernel && kind <= Kind::eth0) || kind == Kind::pressure,
+                        || (kind >= Kind::kernel && kind <= Kind::mqueue) || kind == Kind::pressure,
                link = kind == Kind::self || process_link(kind) || kind == Kind::link;
     const auto type = folder ? NodeType::directory : link ? NodeType::symlink : NodeType::regular;
     // Linux gives procfs files size 0; a symlink's size is its target's here,
@@ -983,7 +1001,7 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
 {
     auto& owner = *owner_;
     if (kind_ == Kind::pressure || kind_ == Kind::net || kind_ == Kind::sysvipc
-        || (kind_ >= Kind::sys && kind_ <= Kind::eth0))
+        || (kind_ >= Kind::sys && kind_ <= Kind::mqueue))
     {
         if (child == "..")
         {
@@ -1184,7 +1202,7 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         static_cast<void>(entry.name.assign(name));
     };
     if (kind_ == Kind::pressure || kind_ == Kind::net || kind_ == Kind::sysvipc
-        || (kind_ >= Kind::sys && kind_ <= Kind::eth0))
+        || (kind_ >= Kind::sys && kind_ <= Kind::mqueue))
     {
         for (const auto& item : owner_->controls_)
         {
@@ -1308,7 +1326,7 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
     }
     if (&root == &owner_->root_
         && (kind_ == Kind::pressure || kind_ == Kind::net || kind_ == Kind::sysvipc
-            || (kind_ >= Kind::sys && kind_ <= Kind::eth0)))
+            || (kind_ >= Kind::sys && kind_ <= Kind::mqueue)))
     {
         static_cast<void>(path.assign(
             kind_ == Kind::pressure  ? "/pressure"
@@ -1321,6 +1339,8 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
             : kind_ == Kind::eth0    ? "/sys/net/ipv6/conf/eth0"
             : kind_ == Kind::kernel  ? "/sys/kernel"
             : kind_ == Kind::vm      ? "/sys/vm"
+            : kind_ == Kind::sys_fs  ? "/sys/fs"
+            : kind_ == Kind::mqueue  ? "/sys/fs/mqueue"
                                      : "/sys/kernel/random"
         ));
         return path;
@@ -1595,6 +1615,22 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
                 text.name(process.name.view()).put('\n');
                 break;
         }
+        return result;
+    }
+    if (kind_ >= Kind::mq_queues_max && kind_ <= Kind::mq_waiters_max)
+    {
+        namespace mq = sched::mqueue;
+        constexpr std::array values{
+            mq::queues_max,
+            mq::msg_max,
+            mq::msgsize_max,
+            mq::msg_default,
+            mq::msgsize_default,
+            mq::total_bytes,
+            mq::user_bytes,
+            mq::waiters_max
+        };
+        text.number(values[static_cast<usize>(kind_) - static_cast<usize>(Kind::mq_queues_max)]).put('\n');
         return result;
     }
     switch (kind_)

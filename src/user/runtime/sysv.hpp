@@ -7,6 +7,11 @@ namespace ok::user::native
 inline namespace runtime_detail
 {
 namespace sv = ::ok::ipc::sysv;
+// Each kind of descriptor wait has a tag of its own; 0x53 and 0x54 are the file requests'.
+static_assert(
+    !sv::wait_key(sched::mqueue_wait_key({}, false)) && !sv::wait_key(sched::mqueue_block_key)
+    && !sv::wait_key(u64{0x53} << 56) && !sv::wait_key(u64{0x54} << 56)
+);
 using SysvGuard = sv::Service::Lock::Guard;
 
 u64 sysv_time()

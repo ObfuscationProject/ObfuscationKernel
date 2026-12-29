@@ -40,6 +40,11 @@ struct PendingSignalInfo
         return maximum_signal == 128 ? -3 : -2;
     }
 
+    [[nodiscard]] static constexpr i32 message_code(u32 maximum_signal) noexcept
+    {
+        return maximum_signal == 128 ? -4 : -3;
+    }
+
     [[nodiscard]] constexpr bool valid(u32 maximum_signal) const noexcept
     {
         if ((maximum_signal != 64 && maximum_signal != 128) || !signal || signal > maximum_signal)
@@ -53,6 +58,10 @@ struct PendingSignalInfo
         if (code == supplied)
         {
             return !child_status;
+        }
+        if (code == message_code(maximum_signal))
+        {
+            return sender_pid && sender_pid <= 0x7fffffffU && !timer && !overrun && !child_status;
         }
         if (code == -1)
         {
@@ -157,6 +166,13 @@ public:
     [[nodiscard]] constexpr Enqueue enqueue_value(PendingSignalInfo info)
     {
         return info.queued_value() && info.valid(MaximumSignal) ? enqueue_checked(info) : Enqueue::invalid;
+    }
+
+    [[nodiscard]] constexpr Enqueue enqueue_message(PendingSignalInfo info)
+    {
+        return info.code == PendingSignalInfo::message_code(MaximumSignal) && info.valid(MaximumSignal)
+                   ? enqueue_checked(info)
+                   : Enqueue::invalid;
     }
 
     // Kernel callers only; no user-supplied siginfo or sender fields enter here.

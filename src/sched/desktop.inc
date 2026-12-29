@@ -186,6 +186,14 @@ void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescript
         }
         ready = timer->expirations && (node.entry.events & epoll_read);
     }
+    else if (open.desktop.kind == DesktopKind::mqueue)
+    {
+        link_epoll_channel(id, 0, desktop_wait, mqueue_wait_key(open.desktop, false));
+        link_epoll_channel(id, 1, desktop_wait, mqueue_wait_key(open.desktop, true));
+        const auto events = mqueue::readiness(open.desktop);
+        ready = ((events & 1) && (node.entry.events & epoll_read))
+                || ((events & 4) && (node.entry.events & epoll_write));
+    }
     else if (open.desktop.kind == DesktopKind::inotify)
     {
         link_epoll_channel(id, 0, desktop_wait, inotify_wait_key(open.desktop));
@@ -392,6 +400,11 @@ void SchedulerState::announce_channel(ThreadWaitReason reason, u64 key, WakeSour
             for (auto* node = descriptions_.watches(id); node; node = node->reverse)
             {
                 if (node->entry.disabled || node->scan || (output && !(node->entry.events & epoll_write)))
+                {
+                    continue;
+                }
+                if (open->desktop.kind == DesktopKind::mqueue
+                    && !(node->entry.events & ((key & 0x8000) ? epoll_write : epoll_read)))
                 {
                     continue;
                 }
@@ -952,6 +965,7 @@ void SchedulerState::expire_timer(u16 id, TimerfdObject& timer, u64 now, bool se
 
 void SchedulerState::timerfd_clock_changed()
 {
+    wake_waiters(desktop_wait, mqueue_timed_key);
     for (usize i = 0; i < max_timerfd_objects; ++i)
     {
         DesktopHandle handle;

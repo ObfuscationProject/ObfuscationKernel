@@ -62,6 +62,8 @@ OPERATIONS += ['sched_getscheduler', 'sched_setscheduler', 'sched_getparam', 'sc
 OPERATIONS += ['mlock', 'mlock2', 'munlock', 'mlockall', 'munlockall']
 OPERATIONS += ['shmget', 'shmat', 'shmdt', 'shmctl', 'semget', 'semop', 'semtimedop', 'semtimedop_time64', 'semctl',
                'msgget', 'msgsnd', 'msgrcv', 'msgctl', 'ipc']
+OPERATIONS += ['mq_open', 'mq_unlink', 'mq_timedsend', 'mq_timedreceive', 'mq_timedsend_time64',
+               'mq_timedreceive_time64', 'mq_notify', 'mq_getsetattr']
 ERRORS += ['ESRCH']
 ERRORS += ['ENOTTY']
 CONSOLE_IOCTLS = ['TIOCSCTTY', 'TIOCGSID', 'TIOCGPGRP', 'TIOCSPGRP']

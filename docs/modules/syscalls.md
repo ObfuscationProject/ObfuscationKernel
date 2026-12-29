@@ -51,6 +51,9 @@ within a thread group. The ordinary credential check still applies.
 A caller-supplied timer code cannot acknowledge a kernel timer. A full
 real-time queue gives EAGAIN. Standard signals coalesce.
 
+The [POSIX message queue calls](mqueue.md) use the generated Linux
+numbers, the locked runtime dispatcher and the shared descriptor table.
+
 The Linux getrandom adapter accepts NONBLOCK, RANDOM and INSECURE.
 RANDOM with INSECURE or unknown flags gives EINVAL. All valid requests
 use the same trusted source. A missing source returns EAGAIN for a

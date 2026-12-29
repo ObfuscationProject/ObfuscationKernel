@@ -592,6 +592,17 @@ void description_channels(
         {
             scan.add(Reason::device_read, sched::eventfd_wait_key(handle));
         }
+        else if (handle.kind == sched::DesktopKind::mqueue)
+        {
+            if (requested & (OK_POLLIN | read_normal))
+            {
+                scan.add(Reason::device_read, sched::mqueue_wait_key(handle, false));
+            }
+            if (output)
+            {
+                scan.add(Reason::device_read, sched::mqueue_wait_key(handle, true));
+            }
+        }
         else if (handle.kind == sched::DesktopKind::inotify)
         {
             scan.add(Reason::device_read, sched::inotify_wait_key(handle));

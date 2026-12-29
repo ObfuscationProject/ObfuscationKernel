@@ -127,7 +127,12 @@ struct RestartAdapter
         if (Codec::syscall_number(Operation::semop) == number || Codec::syscall_number(Operation::semtimedop) == number
             || Codec::syscall_number(Operation::semtimedop_time64) == number
             || Codec::syscall_number(Operation::msgsnd) == number || Codec::syscall_number(Operation::msgrcv) == number
-            || Codec::syscall_number(Operation::ipc) == number || Codec::syscall_number(Operation::sendfile) == number
+            || Codec::syscall_number(Operation::ipc) == number
+            || Codec::syscall_number(Operation::mq_timedsend) == number
+            || Codec::syscall_number(Operation::mq_timedreceive) == number
+            || Codec::syscall_number(Operation::mq_timedsend_time64) == number
+            || Codec::syscall_number(Operation::mq_timedreceive_time64) == number
+            || Codec::syscall_number(Operation::sendfile) == number
             || Codec::syscall_number(Operation::sendfile64) == number
             || Codec::syscall_number(Operation::copy_file_range) == number
             || Codec::syscall_number(Operation::open) == number || Codec::syscall_number(Operation::openat) == number

@@ -384,10 +384,11 @@ JobSignalOutcome jobctl_enqueue(
                    ? JobSignalOutcome::accepted
                    : JobSignalOutcome::retry;
     }
-    if (info.queued_value())
+    const bool message = info.code == sched::PendingSignalInfo::message_code(JobActions::max_signal);
+    if (info.queued_value() || message)
     {
         using Result = PrivateProcessQueue::Queue::Enqueue;
-        const auto result = state.shared.enqueue_value(info);
+        const auto result = message ? state.shared.enqueue_message(info) : state.shared.enqueue_value(info);
         if (result == Result::full)
         {
             return JobSignalOutcome::full;
@@ -1828,7 +1829,8 @@ struct ModuleCallAccess
 
     static bool restartable(const Selection& selection)
     {
-        return !selection.timed_socket && !ipc::sysv::wait_key(selection.binding.key);
+        return !selection.timed_socket && !ipc::sysv::wait_key(selection.binding.key)
+               && selection.binding.key != sched::mqueue_timed_key;
     }
 
     static i64 interrupted_result(const Selection&)
@@ -1851,6 +1853,7 @@ struct ModuleCallAccess
         {
             sysv_cancel(thread.owner, thread.tid);
         }
+        cancel_queue_waits(kernel, thread.owner, thread.tid);
     }
 };
 

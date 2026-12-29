@@ -12,6 +12,7 @@
 #include "ok/sched/desktop_objects.hpp"
 #include "ok/sched/file_limits.hpp"
 #include "ok/sched/module_file_handle.hpp"
+#include "ok/sched/mqueue_limits.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/user/native_mapping_pages.hpp"
@@ -769,6 +770,7 @@ struct ResourceLimits
         std::array<ResourceLimit, 16> values{};
         values.fill(ResourceLimit{});
         values[4] = {0, ~u64{0}};
+        values[mqueue::resource] = {mqueue::user_bytes, mqueue::user_bytes};
         values[13] = values[14] = {0, 0};
         return values;
     }();

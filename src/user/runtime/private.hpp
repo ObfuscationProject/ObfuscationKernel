@@ -1238,6 +1238,14 @@ void sysv_release(sched::ProcessControlBlock&, bool);
 void sysv_unmap(sched::ProcessResources&, uptr, usize);
 bool sysv_fork(sched::ProcessResources&, sched::ProcessResources&, u64);
 void sysv_shutdown();
+i64 queue_call(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    lu::Operation op,
+    bool& complete
+);
+void cancel_queue_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 usize file_request_count();
 void interrupt_file_wait(Kernel& kernel, sched::ThreadControlBlock& thread, sched::WaitTicket ticket);

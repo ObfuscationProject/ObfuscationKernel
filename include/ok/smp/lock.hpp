@@ -48,7 +48,8 @@ enum class LockRank : u8
     net_stack = 38,
     ram_topology = 39,
     page_cache = 40,
-    sysv = 40,    // IPC tables, outside task and shared-file locks.
+    sysv = 40, // IPC tables, outside task and shared-file locks.
+    mqueue = 41,
     inotify = 41, // Never nested with the window service.
     window = 41,  // The window service (ok/window/service.hpp).
     futex_bucket = 42,

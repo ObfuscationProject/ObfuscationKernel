@@ -296,9 +296,19 @@ public:
         ipv6,
         conf,
         eth0,
+        sys_fs,
+        mqueue,
         disable_ipv6,
         use_tempaddr,
         accept_ra,
+        mq_queues_max,
+        mq_msg_max,
+        mq_msgsize_max,
+        mq_msg_default,
+        mq_msgsize_default,
+        mq_bytes_max,
+        mq_user_default,
+        mq_waiters_max,
         overcommit,
         uuid,
         boot_id,
@@ -463,7 +473,7 @@ private:
         {
             return kind_ == Kind::root || kind_ == Kind::pid || kind_ == Kind::task || kind_ == Kind::fd
                    || kind_ == Kind::fdinfo || kind_ == Kind::net || kind_ == Kind::sysvipc || kind_ == Kind::sys
-                   || (kind_ >= Kind::kernel && kind_ <= Kind::eth0) || kind_ == Kind::pressure;
+                   || (kind_ >= Kind::kernel && kind_ <= Kind::mqueue) || kind_ == Kind::pressure;
         }
 
         ProcFileSystem* owner_{};

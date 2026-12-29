@@ -19,6 +19,7 @@ lock helpers.
 | `runtime/futex.cpp` | futex wait/wake/requeue/wake-op, shared futex keys, robust lists and `clear_child_tid` |
 | `runtime/pipe.cpp` | Blocking pipe read/write continuations, including vectored I/O |
 | `runtime/desktop.cpp` | Desktop descriptors, epoll, blocking record lock and flock continuations, and mremap |
+| `runtime/mqueue.cpp` | Linux POSIX queue calls, transfers and blocking wait owners |
 | `runtime/pty.cpp` | PTY pair I/O continuations and their owners (raw and ptmx-style pairs), PTY VTIME expiry, the job-control gate of slave reads and writes |
 | `runtime/tty.cpp` | Terminals: console ingress, echo and OPOST output, prepared console reads, terminal ioctls, the job-control gate of every terminal call, the terminal signal outboxes, and the SDK marker checks (docs/modules/tty.md) |
 | `runtime/net.cpp` | Native and Linux UDP receive owners, TCP immediate operations, native UDP socket calls |

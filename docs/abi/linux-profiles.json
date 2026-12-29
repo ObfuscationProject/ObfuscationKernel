@@ -512,7 +512,15 @@
         "msgsnd": 400,
         "msgrcv": 401,
         "msgctl": 402,
-        "ipc": 117
+        "ipc": 117,
+        "mq_open": 277,
+        "mq_unlink": 278,
+        "mq_timedsend": 279,
+        "mq_timedreceive": 280,
+        "mq_timedsend_time64": 418,
+        "mq_timedreceive_time64": 419,
+        "mq_notify": 281,
+        "mq_getsetattr": 282
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1125,7 +1133,15 @@
         "msgsnd",
         "msgrcv",
         "msgctl",
-        "ipc"
+        "ipc",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1421,7 +1437,15 @@
         "msgsnd": 69,
         "msgrcv": 70,
         "msgctl": 71,
-        "ipc": null
+        "ipc": null,
+        "mq_open": 240,
+        "mq_unlink": 241,
+        "mq_timedsend": 242,
+        "mq_timedreceive": 243,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 244,
+        "mq_getsetattr": 245
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1992,7 +2016,13 @@
         "msgget",
         "msgsnd",
         "msgrcv",
-        "msgctl"
+        "msgctl",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2288,7 +2318,15 @@
         "msgsnd": 189,
         "msgrcv": 188,
         "msgctl": 187,
-        "ipc": null
+        "ipc": null,
+        "mq_open": 180,
+        "mq_unlink": 181,
+        "mq_timedsend": 182,
+        "mq_timedreceive": 183,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 184,
+        "mq_getsetattr": 185
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2831,7 +2869,13 @@
         "msgget",
         "msgsnd",
         "msgrcv",
-        "msgctl"
+        "msgctl",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3127,7 +3171,15 @@
         "msgsnd": 301,
         "msgrcv": 302,
         "msgctl": 304,
-        "ipc": null
+        "ipc": null,
+        "mq_open": 274,
+        "mq_unlink": 275,
+        "mq_timedsend": 276,
+        "mq_timedreceive": 277,
+        "mq_timedsend_time64": 418,
+        "mq_timedreceive_time64": 419,
+        "mq_notify": 278,
+        "mq_getsetattr": 279
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3736,7 +3788,15 @@
         "msgget",
         "msgsnd",
         "msgrcv",
-        "msgctl"
+        "msgctl",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4032,7 +4092,15 @@
         "msgsnd": 189,
         "msgrcv": 188,
         "msgctl": 187,
-        "ipc": null
+        "ipc": null,
+        "mq_open": 180,
+        "mq_unlink": 181,
+        "mq_timedsend": 182,
+        "mq_timedreceive": 183,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 184,
+        "mq_getsetattr": 185
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4574,7 +4642,13 @@
         "msgget",
         "msgsnd",
         "msgrcv",
-        "msgctl"
+        "msgctl",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4870,7 +4944,15 @@
         "msgsnd": 189,
         "msgrcv": 188,
         "msgctl": 187,
-        "ipc": null
+        "ipc": null,
+        "mq_open": 180,
+        "mq_unlink": 181,
+        "mq_timedsend": null,
+        "mq_timedreceive": null,
+        "mq_timedsend_time64": 418,
+        "mq_timedreceive_time64": 419,
+        "mq_notify": 184,
+        "mq_getsetattr": 185
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5408,7 +5490,13 @@
         "msgget",
         "msgsnd",
         "msgrcv",
-        "msgctl"
+        "msgctl",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5704,7 +5792,15 @@
         "msgsnd": 189,
         "msgrcv": 188,
         "msgctl": 187,
-        "ipc": null
+        "ipc": null,
+        "mq_open": 180,
+        "mq_unlink": 181,
+        "mq_timedsend": 182,
+        "mq_timedreceive": 183,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 184,
+        "mq_getsetattr": 185
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6242,7 +6338,13 @@
         "msgget",
         "msgsnd",
         "msgrcv",
-        "msgctl"
+        "msgctl",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6538,7 +6640,15 @@
         "msgsnd": 4400,
         "msgrcv": 4401,
         "msgctl": 4402,
-        "ipc": 4117
+        "ipc": 4117,
+        "mq_open": 4271,
+        "mq_unlink": 4272,
+        "mq_timedsend": 4273,
+        "mq_timedreceive": 4274,
+        "mq_timedsend_time64": 4418,
+        "mq_timedreceive_time64": 4419,
+        "mq_notify": 4275,
+        "mq_getsetattr": 4276
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7133,7 +7243,15 @@
         "msgsnd",
         "msgrcv",
         "msgctl",
-        "ipc"
+        "ipc",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7429,7 +7547,15 @@
         "msgsnd": 5067,
         "msgrcv": 5068,
         "msgctl": 5069,
-        "ipc": null
+        "ipc": null,
+        "mq_open": 5230,
+        "mq_unlink": 5231,
+        "mq_timedsend": 5232,
+        "mq_timedreceive": 5233,
+        "mq_timedsend_time64": null,
+        "mq_timedreceive_time64": null,
+        "mq_notify": 5234,
+        "mq_getsetattr": 5235
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -8002,7 +8128,13 @@
         "msgget",
         "msgsnd",
         "msgrcv",
-        "msgctl"
+        "msgctl",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -8298,7 +8430,15 @@
         "msgsnd": 400,
         "msgrcv": 401,
         "msgctl": 402,
-        "ipc": 117
+        "ipc": 117,
+        "mq_open": 262,
+        "mq_unlink": 263,
+        "mq_timedsend": 264,
+        "mq_timedreceive": 265,
+        "mq_timedsend_time64": 418,
+        "mq_timedreceive_time64": 419,
+        "mq_notify": 266,
+        "mq_getsetattr": 267
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -8892,7 +9032,15 @@
         "msgsnd",
         "msgrcv",
         "msgctl",
-        "ipc"
+        "ipc",
+        "mq_open",
+        "mq_unlink",
+        "mq_timedsend",
+        "mq_timedreceive",
+        "mq_timedsend_time64",
+        "mq_timedreceive_time64",
+        "mq_notify",
+        "mq_getsetattr"
       ],
       "linux_errno_crosschecks": [
         "EPERM",

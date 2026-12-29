@@ -198,6 +198,12 @@ signalfd have no type bits, mode 0600 and one inode number for all. All belong
 to user 0, because the kernel does not keep who made them, and have no times:
 `statx` leaves these out of its mask.
 
+## Linux POSIX queues
+
+[Named message queues](modules/mqueue.md) share open descriptions and
+use the Linux mq_* syscalls. Their read-only limits appear under
+`/proc/sys/fs/mqueue`.
+
 ## Linux file and descriptor flags
 
 `close_range` uses inclusive unsigned endpoints and ignores holes. A reversed
