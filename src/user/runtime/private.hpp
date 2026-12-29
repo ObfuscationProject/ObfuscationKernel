@@ -2323,6 +2323,9 @@ bool private_timer_call(
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
 bool private_timer_review_pending();
+void private_timer_accounted(usize slot, sched::ProcessId pid);
+u64 private_timer_cpu_deadline(Kernel& kernel);
+void private_timer_unignore(sched::ProcessId pid, u32 signal);
 void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info);
 void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo& info, bool shared);
 

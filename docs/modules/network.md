@@ -235,19 +235,24 @@ Layers:
   peer data triggers a reset. After the peer consumes the pending reset
   error, further writes fail with EPIPE.
 - An orphan can wait 60 seconds in FIN-WAIT-2 from the later of last close
-  and acknowledgment of its FIN. A full table can reuse an unpinned orphan
-  in this state. Live half-closed connections keep their slots.
+  and acknowledgment of its FIN. Connection or memory pressure can evict
+  the oldest unpinned orphan in this state. Live half-closed connections
+  and TIME-WAIT tuples keep their slots.
 - TCP has 192 stream slots, 160 connection slots, 32 listeners and up to
   64 queued children per listener. An effective UID can hold 128 streams,
   128 connections and 16 listeners. The process descriptor limit remains
   64 including standard I/O, the listener and any other open files.
-  Each connection starts with 16 KiB per direction by default. TCP advertises
+  Established connections default to 16 KiB per direction. TCP advertises
   a 1460-byte MSS for IPv4 and 1440 for IPv6 on a 1500-byte MTU.
   Active and passive opens derive the local MSS from the interface MTU
   less 40 bytes for IPv4 or 60 for IPv6. IPv6 follows changes to the
   router-advertised MTU. IPv4 loopback keeps its 1460-byte MSS.
   TCP offers the local MSS and uses the smallest of that value, the
   peer's offer and any learned path limit for NewReno, data and retries.
+  A nonzero peer offer below 88 bytes counts as 88, leaving at least 48
+  bytes for data even with 40 bytes of options. A missing or zero offer
+  retains the 536-byte default. The path MTU floors of 576 bytes for IPv4
+  and 1280 for IPv6 already leave more than 88 bytes after headers.
   Frame overflow spends no routing retries.
 - `NetworkStack`/`SocketTable` (`net.hpp`) remain the loopback debug stack of
   the rescue shell and task manager.
@@ -314,20 +319,44 @@ See [NET_CORE](../qualification/NET_CORE.md) and
 
 The native table allocates a control block and two separate rings from the
 kernel object allocator on active open or receipt of a listener's SYN.
-A ring can grow to 1 MiB. Ring storage is limited to 4 MiB per opening
-effective UID and 6 MiB for the table, including replacement allocations.
-The listener owns the charges for its children, including queued children.
-They stay with the connection through close until slot reclamation.
-The control blocks have their own table charge and connection count limits.
+Each half-open child uses two 4 KiB rings. Its SYN-ACK advertises 4096
+unscaled bytes and chooses the shift for the receive size in force at
+the SYN. A valid final ACK obtains both requested rings before any ACK
+payload is accepted. If either allocation fails, the child keeps its
+small rings and the SYN-ACK retransmission timer. The listener's opening
+effective UID pays for its children, including queued children.
+
+The base accounts allow 4 MiB per UID and 6 MiB per table for default
+and explicitly sized rings. All 128 default pairs for one UID consume
+exactly 4 MiB. The 160 table slots need 5 MiB. Automatic growth above
+the default sizes shares a separate 2 MiB allowance, also capped at 2 MiB
+per UID. Growth stops if the combined charge would cross either base
+limit. Subsequent default pairs can still use the full base accounts.
+Explicit settings can exhaust those accounts. The maximum combined
+commitment is 6 MiB per UID and 8 MiB per table. A serialized replacement
+can temporarily take another 1 MiB. Control blocks have a separate charge.
+Physical allocation can fail earlier, including from fragmentation.
 
 TCP doubles the send ring on ACK progress when at least half the ring was
 queued and the congestion window reaches half its size. It doubles the
 receive ring when the application drains half a ring within a measured
 RTT (100 ms before a nonzero sample). Without scaling, automatic growth
-stops at 64 KiB. The old allocation stays live until the new one holds
-the retained data and all receive gaps at their original sequence offsets.
+stops at 64 KiB. With scaling a ring can reach 1 MiB. The old allocation
+stays live until the new one holds the retained data and all receive gaps
+at their original sequence offsets.
 Failed growth leaves the size and bytes intact. Automatic retries wait
 one second. Standalone transport models can still use fixed in-object rings.
+
+Empty automatic rings return to their default size after ten seconds
+idle. Last close also trims empty pinned rings, waiting for ACKs before
+trimming any retained output. Under allocation pressure the table first
+trims empty automatic rings and then reclaims eligible FIN-WAIT-2 orphans.
+An idle receive ring with outstanding window credit retains the growth
+reservation for that credit. The receiver restores backing before accepting
+new data and leaves the bytes unacknowledged on allocation failure.
+Out-of-order ranges prevent trimming. TIME-WAIT needs only the control
+block for duplicate FINs and the final ACK. A live reader after SHUT_WR
+keeps its unread receive data until the last read or close.
 
 Linux `SO_SNDBUF` and `SO_RCVBUF` pin the selected direction to the
 requested payload capacity rounded up to 4 KiB pages, clamped to 4 KiB

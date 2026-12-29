@@ -234,6 +234,70 @@ void service(Kernel& kernel, u64 at)
     expect(native::runtime_status().ok());
 }
 
+// Exercise the step's real return-work reset and idle admission with no runnable owner.
+void quiet(Kernel& kernel, Group g, u64 deadline)
+{
+    auto& scheduler = kernel.scheduler();
+    CHECK(scheduler.block_process(g.pid));
+    for (unsigned pass = 0; pass < 3; ++pass)
+    {
+        static_cast<void>(native::step(kernel));
+        expect(native::runtime_status().ok() && !smp::return_work[0].pending());
+        expect(!native::private_timer_review_pending() && scheduler.earliest_deadline() == deadline);
+        expect(native::idle());
+    }
+    scheduler.leave_idle(0);
+    CHECK(scheduler.set_runnable(g.pid));
+}
+
+void service_due(Kernel& kernel, u64 at)
+{
+    mock::now = at;
+    std::array<u16, sched::max_processes> slots{};
+    auto count = kernel.scheduler().expire_deadlines(at, slots);
+    expect(count == 1);
+    native::private_timer_service_due(kernel, at, {slots.data(), count});
+}
+
+void idle_timers(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    scheduler.set_accounting_clock([]() noexcept -> u64 { return mock::now; });
+    for (u32 which : {0u, 1u, 2u})
+    {
+        const auto g = create(kernel);
+        const u32 signal = which ? 25 + which : 14;
+        action(kernel, g, signal);
+        mock::now = 100 * ms;
+        itimerval(scratch, 0, 5000);
+        expect(call(kernel, g, g.pid, Op::setitimer, {which, scratch, 0}) == 0);
+        mock::now = which ? 1000 * ms : 105 * ms - 1;
+        quiet(kernel, g, which ? ~u64{0} : 105 * ms);
+        expect(!pending(kernel, g, signal));
+        if (!which)
+        {
+            service_due(kernel, 105 * ms);
+        }
+        else
+        {
+            CHECK(scheduler.activate_thread(g.pid, g.peer));
+            const auto slot = scheduler.find(g.pid)->process_slot();
+            scheduler.account_user_mode(sched::SchedulerState::UserEntry::begin);
+            expect(native::private_timer_review_pending());
+            expect(native::private_timer_cpu_deadline(kernel) == 1005 * ms);
+            mock::now = 1005 * ms;
+            scheduler.account_user_mode(sched::SchedulerState::UserEntry::trapped);
+            scheduler.put_prev(0);
+            native::private_timer_accounted(slot, g.pid);
+            native::private_timer_service_due(kernel, mock::now, {});
+            expect(!native::private_timer_review_pending());
+        }
+        expect(pending(kernel, g, signal) && take(kernel, g).signal == signal);
+        retire(kernel, g);
+    }
+    scheduler.set_accounting_clock(nullptr);
+}
+
 void cpu_timers(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -445,9 +509,10 @@ void posix_timers(Kernel& kernel)
     native::private_timer_service_due(kernel, mock::now, {});
     expect(kernel.scheduler().earliest_deadline() == ~u64{0});
     native::PrivateProcessQueue::Delivery queued;
-    expect(
-        shared(kernel, g).peek({}, queued) && queued.info == (sched::PendingSignalInfo{40, -2, 0, 0, 0, 6, 3, 0x55})
-    );
+    quiet(kernel, g, ~u64{0});
+    expect(shared(kernel, g).peek({}, queued));
+    native::private_timer_preview(g.pid, queued.info);
+    expect(queued.info == (sched::PendingSignalInfo{40, -2, 0, 0, 0, 6, 3, 0x55}));
     // The x86_64 SA_SIGINFO frame sees SI_TIMER, si_tid, si_overrun and si_value.
     auto* p = kernel.scheduler().find(g.pid);
     auto& leader = thread(kernel, g.pid, g.pid);
@@ -575,7 +640,7 @@ void posix_timers(Kernel& kernel)
         t.native_signal_mask = {};
     }
     sigaction(kernel, g, 42, handler);
-    service(kernel, 13081 * ms);
+    service_due(kernel, 13081 * ms);
     native::PrivateProcessQueue::Delivery requeued;
     expect(shared(kernel, g).peek({}, requeued) && requeued.info.timer == 10 && requeued.info.overrun == 4);
     // A SIGEV_THREAD_ID target that exits takes its queued record along; the
@@ -681,7 +746,10 @@ void secondary_dequeue(Kernel& kernel)
             auto now = mock::now;
             expect(native::housekeeping(kernel, lock, smp::current_cpu(), now));
             native::PrivateProcessQueue::Delivery queued;
-            expect(shared(kernel, g).peek({}, queued) && queued.info.overrun == 3);
+            // A queued record no longer forces secondary housekeeping.
+            expect(shared(kernel, g).peek({}, queued) && queued.info.overrun == 0);
+            native::private_timer_preview(g.pid, queued.info);
+            expect(queued.info.overrun == 3);
         }
         // Two more periods pass before the syscall takes the queued record.
         mock::now = 15006 * ms;
@@ -730,8 +798,12 @@ void secondary_retry(Kernel& kernel)
         expect(call(kernel, g, g.pid, Op::timer_settime, {id, 0, spec, 0}) == 0);
     }
     service(kernel, 16001 * ms);
-    expect(take(kernel, g).timer == 0 && kernel.scheduler().earliest_deadline() == ~u64{0});
-    // Only an owed one-shot remains. No heap deadline can admit CPU 1.
+    const auto retried = native::private_timer_counters().retried;
+    mock::now = 16002 * ms - 1;
+    quiet(kernel, g, 16002 * ms);
+    expect(native::private_timer_counters().retried == retried && take(kernel, g).timer == 0);
+    // The retry deadline admits CPU 1 even if CPU 0 is still asleep.
+    mock::now = 16002 * ms;
     {
         const smp::ScopedHostedCpu secondary{1};
         native::StepLock lock;
@@ -949,13 +1021,18 @@ void realtime_timers(Kernel& kernel)
     expect(call(kernel, g, g.pid, Op::timer_settime, {0, 1, spec, 0}) == 0);
     expect(call(kernel, g, g.pid, Op::timer_gettime, {0, old_spec}) == 0 && spec_value(old_spec) == 500 * ms);
     expect(kernel.scheduler().earliest_deadline() == 20500 * ms);
+    const auto samples = mock::realtime_reads;
+    quiet(kernel, g, 20500 * ms);
+    expect(mock::realtime_reads == samples);
     mock::epoch = {999, 0};
     mock::now = 20001 * ms;
+    sched::idle_window.clock_changed();
     native::private_timer_service_due(kernel, mock::now, {});
     expect(kernel.scheduler().earliest_deadline() == 21501 * ms);
     expect(!pending(kernel, g, 43));
     mock::epoch = {1000, 600000000};
     mock::now = 20002 * ms;
+    sched::idle_window.clock_changed();
     native::private_timer_service_due(kernel, mock::now, {});
     expect(kernel.scheduler().earliest_deadline() == ~u64{0});
     expect(pending(kernel, g, 43) && take(kernel, g).timer == 0);
@@ -976,6 +1053,15 @@ void realtime_timers(Kernel& kernel)
     expect(kernel.scheduler().earliest_deadline() == ~u64{0});
     expect(!pending(kernel, g, 43));
     expect(call(kernel, g, g.pid, Op::timer_settime, {0, 1, spec, 0}) < 0);
+    mock::realtime_fail = false;
+    mock::epoch = {5999, 990000000};
+    sched::idle_window.clock_changed();
+    native::private_timer_service_due(kernel, mock::now, {});
+    mock::now = 20210 * ms - 1;
+    quiet(kernel, g, 20210 * ms);
+    mock::epoch = {6000, 0};
+    service_due(kernel, 20210 * ms);
+    expect(pending(kernel, g, 43) && take(kernel, g).timer == 0);
     retire(kernel, g);
 }
 
@@ -1098,6 +1184,7 @@ int main()
     static Kernel kernel;
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    idle_timers(kernel);
     itimer_real(kernel);
     cpu_timers(kernel);
     posix_timers(kernel);

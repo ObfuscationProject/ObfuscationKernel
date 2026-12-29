@@ -4460,10 +4460,16 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
         return false;
     }
     RetainedEntry retained{running->entry_stack, {chosen.pid, chosen.tid}, cpu};
+#if defined(OK_STEP_SIGNALS)
+    const auto timer_slot = process->process_slot();
+#endif
     const auto put_prev = [&]
     {
         retained.end();
         static_cast<void>(kernel.posix().activate(0));
+#if defined(OK_STEP_SIGNALS)
+        private_timer_accounted(timer_slot, chosen.pid);
+#endif
     };
     if (resume_needs_lock(kernel, *picked, *process, *running) && lock.take_for(chosen.pid))
     {

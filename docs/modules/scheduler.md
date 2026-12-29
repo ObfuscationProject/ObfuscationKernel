@@ -278,7 +278,7 @@ Consumers still inspect each source under its own synchronization.
   signal generation, deferred stops, display lease acquisition, IRQs
   (including a drain restoring pending work), events, timers, ready
   tasks, RCU requests, network updates, wall clock changes, pending storage
-  polls, mapped file drains, audio drain, timer reviews, hotplug and
+  polls, mapped file drains, audio drain, CPU timer changes, hotplug and
   shutdown invalidate CPU 0's decision. See the [publication sites and
   tests](../qualification/SYSCALL_RETURN.md#work-that-ends-a-turn).
 - Stop, exit and freeze publish run flags and inspect owners under the
@@ -737,8 +737,11 @@ It alternates due threads and timers, taking the oldest due entry in each
 tree. Reinserted timers join the tail even at deadline zero. Both minima
 contribute to the published deadline. The pre-lock pass expires only thread
 tickets, leaving all timer slots for the locked pass. The signal gate
-serializes timer reviews, indexed by nonempty words. Before resolving a
-picked wait, the owner checks its process timer key under the signal gate.
+serializes one-shot reviews of charged CPU slices and clock changes.
+Interval timers share the process key with a one-millisecond retry for
+owed signals. Queued signals do not keep the idle CPU awake.
+Before resolving a picked wait, the owner checks its process timer key
+under the signal gate.
 A due key runs just that process’s interval and POSIX timers. A timed signal
 wait uses the same sample, so a matching signal wins at the deadline even
 when earlier insertions used up the housekeeping budget.
