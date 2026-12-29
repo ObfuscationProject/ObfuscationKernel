@@ -515,6 +515,13 @@ void transfer(Kernel& kernel, bool stream, bool writing, Event event)
     if (event == Event::signal_ready)
     {
         race([&] { free_step(kernel); }, change);
+        if (thread.syscall_pending)
+        {
+            // The data arrived after the probe had looked: the call is queued, not lost.
+            CHECK(thread.queued_cpu == 1);
+            CHECK(scheduler.wait_snapshot(process, thread).completion == sched::WaitCompletion::ready);
+            free_step(kernel);
+        }
     }
     else if (thread.syscall_pending)
     {
