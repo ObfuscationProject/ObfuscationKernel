@@ -977,7 +977,7 @@ Result<bool> desktop_readiness(Kernel& kernel, PollWait& wait, usize index, u16&
         return true;
     }
     timer = description->desktop.kind == sched::DesktopKind::timerfd;
-    return desktop_poll_events(kernel, wait, index, description->desktop.kind, events);
+    return desktop_poll_events(kernel, wait, index, description->desktop, events);
 }
 
 Result<usize> poll_batch(Kernel& kernel, PollWait& wait);
