@@ -392,6 +392,12 @@ void set_return_value(UserFrame& frame, i64 value);
 [[nodiscard]] bool user_range(const AddressSpace& space, uptr address, usize size, bool write = false);
 Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size);
 Status copy_to_user(const AddressSpace& space, uptr destination, const void* source, usize size);
+// A refused copy of at most one page has touched neither half on this backend.
+#if defined(OK_ARCH_TARGET_X86_64)
+inline constexpr bool checks_split_copy = true;
+#else
+inline constexpr bool checks_split_copy = false;
+#endif
 #if defined(OK_NATIVE_PROBE_HOOKS)
 // Native probes only: called between a copy's range check and its own lookup
 // of the space (the rv64 retired-space regression test).

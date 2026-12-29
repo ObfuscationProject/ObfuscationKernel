@@ -1,4 +1,6 @@
 #include "../driver/pci_internal.hpp"
+#include "../interrupt/housekeeping.hpp"
+#include "../user/runtime/pc_service.hpp"
 #include "ok/arch/arch.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
@@ -172,6 +174,7 @@ namespace ok::detail
         {
             static_cast<void>(ok::interrupt::drain_platform_irqs());
         }
+        ok::interrupt::begin_housekeeping();
         if (!native_shutdown_pending())
         {
             if (ok::audio::lifecycle)
@@ -295,7 +298,7 @@ namespace ok::detail
             const auto module = ok::sched::kernel_timer_deadline();
             const auto timers = scheduler < module ? scheduler : module;
             const auto network = ok::ok_network_deadline();
-            const auto target = timers < network ? timers : network;
+            const auto target = ok::user::native::device_poll_deadline(timers < network ? timers : network);
             if (!native_shutdown_pending() && target && (!native_userland_started || ok::ok_userland_idle())
                 && !ok::sched::kernel_tasks_pending() && !ok::interrupt::events_posted() && !ok::smp::hotplug::pending()
                 && !ok::audio::drain_pending() && ok::sched::idle_window.valid())

@@ -71,7 +71,8 @@ Status Ext4FileSystem::cache_bind(memory::MemoryManager* memory, u32 pages)
     static constexpr mapped::Provider provider{
         Ext4Node::sole_reference,
         Ext4Node::mapped_data_lost,
-        Ext4Node::check_mapping_write
+        Ext4Node::check_mapping_write,
+        Ext4Node::transfer
     };
     mapped::provider = &provider;
     return Status::success();
@@ -85,6 +86,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     usize ahead
 )
 {
+    OK_PATH_COUNT(file_lookups);
     if (auto found = node.cache_.lookup(index); found)
     {
         return found;
@@ -306,6 +308,7 @@ Status Ext4FileSystem::cache_read(Ext4Node& node, u32 ino, const Inode& inode, u
         {
             length = out.size() - done;
         }
+        OK_PATH_COUNT(staged_copies);
         bulk::copy(out.data() + done, bytes_of(frame.value()) + within, length);
         done += length;
     }
@@ -324,9 +327,11 @@ Status Ext4FileSystem::cache_write(
     Ext4Node::WritePrefix* prefix
 )
 {
+    auto* transfer = prefix ? prefix->transfer : nullptr;
+    const usize size = transfer ? transfer->size : in.size();
     // An overwrite in one checked extent needs neither allocation nor
     // intermediate inode saves. Cold and sparse writes keep prefix accounting.
-    if (in.size() <= positioned_bytes && offset + in.size() <= le32(inode.data() + 4))
+    if (!transfer && in.size() <= positioned_bytes && offset + in.size() <= le32(inode.data() + 4))
     {
         u32 run{};
         auto block = map(inode, static_cast<u32>(offset / block_size_), ino, false, &run);
@@ -371,15 +376,15 @@ Status Ext4FileSystem::cache_write(
             }
         }
     }
-    for (usize done = 0; done < in.size();)
+    for (usize done = 0; done < size;)
     {
         const usize position = offset + done;
         const u64 index = position / page_bytes;
         const usize within = position % page_bytes;
         usize length = page_bytes - within;
-        if (length > in.size() - done)
+        if (length > size - done)
         {
-            length = in.size() - done;
+            length = size - done;
         }
         // A commit here exposes nothing of this page yet: reserve room for
         // all of its allocations before the first one.
@@ -396,7 +401,7 @@ Status Ext4FileSystem::cache_write(
             return frame.status();
         }
         bool deferred{};
-        if (!done && !offset && in.size() <= page_bytes && !le32(inode.data() + 4))
+        if (!done && !offset && size <= page_bytes && !le32(inode.data() + 4))
         {
             auto reserve = reserve_small(ino, inode);
             if (!reserve)
@@ -405,6 +410,9 @@ Status Ext4FileSystem::cache_write(
             }
             deferred = reserve.value();
         }
+        // Staged writes can cross a checkpoint between pages. A saved
+        // inode records the accepted prefix even on an in-place overwrite.
+        bool save = !transfer || deferred || maintained() || position + length > le32(inode.data() + 4);
         for (u32 logical = first; !deferred && logical <= last; ++logical)
         {
             auto mapped = map(inode, logical, ino);
@@ -416,6 +424,7 @@ Status Ext4FileSystem::cache_write(
             {
                 continue;
             }
+            save = true;
             auto allocation = allocate(false);
             if (!allocation)
             {
@@ -426,12 +435,25 @@ Status Ext4FileSystem::cache_write(
                 return status;
             }
         }
+        std::span destination{bytes_of(frame.value()) + within, length};
+        if (transfer)
+        {
+            if (!transfer->copy(transfer->context, destination))
+            {
+                return transfer->decline();
+            }
+            OK_PATH_COUNT(direct_copies);
+        }
+        else
+        {
+            OK_PATH_COUNT(staged_copies);
+            bulk::copy(destination.data(), in.data() + done, length);
+        }
         auto dirty = node.cache_.dirty_frame(frame.value());
         if (!dirty)
         {
             return io_status(dirty.status());
         }
-        bulk::copy(bytes_of(frame.value()) + within, in.data() + done, length);
         if (dirty.value())
         {
             ++report_.dirty_pages;
@@ -446,9 +468,17 @@ Status Ext4FileSystem::cache_write(
             inode[6] = std::byte(size >> 16);
             inode[7] = std::byte(size >> 24);
         }
-        if (auto status = save_inode(ino, inode); !status.ok())
+        if (save)
         {
-            return status;
+            if (auto status = save_inode(ino, inode, true); !status.ok())
+            {
+                return status;
+            }
+        }
+        else if (io_ino_ != ino)
+        {
+            io_record_ = inode;
+            io_ino_ = ino;
         }
         if (deferred)
         {
@@ -464,7 +494,7 @@ Status Ext4FileSystem::cache_write(
         }
         if (mapped::operations)
         {
-            mapped::operations->written(node, position, in.subspan(done - length, length));
+            mapped::operations->written(node, position, destination);
         }
     }
     return Status::success();
@@ -554,6 +584,7 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
             {
                 break;
             }
+            OK_PATH_COUNT(writeback_maps);
             auto physical = map(inode, static_cast<u32>(logical), ino);
             if (!physical)
             {
@@ -588,8 +619,15 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
             {
                 return status;
             }
-            auto* bytes = state.data.data() + state.blocks * block_size_;
-            bulk::copy(bytes, bytes_of(frame.value()) + k * block_size_, block_size_);
+            // A single submission borrows the dirty frame until completion.
+            // Tagged runs need contiguous storage across independent frames.
+            const auto* bytes = bytes_of(frame.value()) + k * block_size_;
+            if (queue_)
+            {
+                auto* copy = state.data.data() + state.blocks * block_size_;
+                bulk::copy(copy, bytes, block_size_);
+                bytes = copy;
+            }
             if (merge)
             {
                 last->bytes = {last->bytes.data(), last->bytes.size() + block_size_};
@@ -669,6 +707,10 @@ Status Ext4FileSystem::complete_writeback(bool ordered)
             ++report_.written_back_pages;
         }
     }
+    if (!report_.dirty_pages)
+    {
+        nodes_[state.cursor.node].cache_dirty_ = false;
+    }
     write_sequence_ += state.blocks;
     return {};
 }
@@ -676,8 +718,9 @@ Status Ext4FileSystem::complete_writeback(bool ordered)
 Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::next_writeback(bool fresh_only)
 {
     auto& cursor = checkpoint_.cursor;
-    for (; cursor.node < nodes_.size(); ++cursor.node)
+    for (; report_.dirty_pages && cursor.node < nodes_.size(); ++cursor.node)
     {
+        OK_PATH_COUNT(writeback_visits);
         auto& node = nodes_[cursor.node];
         if (!node.cache_dirty_ || !node.ino_)
         {

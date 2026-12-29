@@ -234,6 +234,9 @@ namespace
     OK_MODULE_EXPORT(interrupt::drain_platform_irqs);
     OK_MODULE_EXPORT(interrupt::wait_for_interrupt);
     OK_MODULE_EXPORT(interrupt::wait_for_line);
+    OK_MODULE_EXPORT(interrupt::wait_for_event);
+    OK_MODULE_EXPORT(interrupt::signal_event);
+    OK_MODULE_EXPORT(interrupt::poll_device_irq);
     OK_MODULE_EXPORT(interrupt::count_device_wait);
     OK_MODULE_EXPORT(interrupt::pci_intx_line);
     OK_MODULE_EXPORT(interrupt::virtio_mmio_line);

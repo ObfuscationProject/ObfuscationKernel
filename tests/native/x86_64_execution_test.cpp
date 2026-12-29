@@ -757,6 +757,7 @@ void check_device_interrupts()
         "route the COM1 line to CPU 1"
     );
     device_phase.store(device_user, std::memory_order_release);
+    ok::smp::send_ipi(1, ok::smp::ipi_kick);
     u32 serviced = 1;
     for (usize attempt = 1;; ++attempt)
     {
@@ -816,13 +817,22 @@ void check_device_interrupts()
     for (usize attempt = 1;; ++attempt)
     {
         const auto waits = interrupt::platform_irq_cpu_statistics(1).waits;
-        const auto secondary_ipis = record.ipis_received.load();
-        const auto sent = boot.ipis_sent.load();
+        const auto before_kick = record.ipis_received.load();
         device_phase.store(device_wait, std::memory_order_release);
+        ok::smp::send_ipi(1, ok::smp::ipi_kick);
         require(
-            wait_for([&] { return interrupt::platform_irq_cpu_statistics(1).waits != waits; }, 2'000'000'000),
+            wait_for(
+                [&]
+                {
+                    return interrupt::platform_irq_cpu_statistics(1).waits != waits
+                           && record.ipis_received.load() != before_kick;
+                },
+                2'000'000'000
+            ),
             "CPU 1 halts in its device wait"
         );
+        const auto secondary_ipis = record.ipis_received.load();
+        const auto sent = boot.ipis_sent.load();
         raise_uart_line();
         require(
             wait_for(
@@ -868,6 +878,7 @@ void check_device_interrupts()
     );
     const auto boot_delivered = delivered_on(0);
     device_phase.store(device_retire, std::memory_order_release);
+    ok::smp::send_ipi(1, ok::smp::ipi_kick);
     require(
         wait_for([] { return device_phase.load(std::memory_order_acquire) == device_retired; }, 2'000'000'000)
             && device_accepted.load() && device_moved.load() == 1 && interrupt::platform_irq_target(uart_line) == 0,
@@ -908,6 +919,7 @@ void check_device_interrupts()
         const auto boot_ipis = boot.ipis_received.load();
         const auto sent = record.ipis_sent.load();
         device_phase.store(device_free, std::memory_order_release);
+        ok::smp::send_ipi(1, ok::smp::ipi_kick);
         require(wait_for([] { return ok::smp::in_kernel_free(1); }, 2'000'000'000), "CPU 1 polls in a free syscall");
         ok::smp::bkl_lock();
         device_raise.store(true, std::memory_order_release);

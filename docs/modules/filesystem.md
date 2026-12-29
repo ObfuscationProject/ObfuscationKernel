@@ -350,6 +350,20 @@ A fault at a vector or page boundary returns the transferred prefix, or
 EFAULT before progress. Only that prefix advances the shared offset.
 Positioned transfers preserve it unless the v2 caller selects the shared
 position.
+
+Scalar positioned I/O checks the requested address bounds once. For a
+chunk within one ext4 cache page the mapped-file and provider gates
+cover the cache lookup and the user copy. The architecture checks the
+live permissions of each user leaf. On x86_64 it checks both leaves of a
+split range before changing either. Other backends stage split ranges.
+If the fast copy refuses the range, the gates open before user access
+resolves a fault. The staged transfer counts accessible bytes up to the
+faulting page, including when a write must wait for a checkpoint. A
+fault on the first byte returns EFAULT. Append, inline data, writes
+across a gap, chunks spanning cache pages and reads with a live mapped
+file overlay use the ordinary provider path. Descriptor writes still
+update mapped views under the same gate.
+
 `fsync` and `fdatasync` reach the node's synchronization operation. RAM nodes
 have no persistent backing. The runtime uses its current description pin for
 the immediate RAM sync. A persistent sync still fails as unsupported.
@@ -550,10 +564,11 @@ expansion, search permissions and retained-reference cleanup still apply.
 
 A scalar positioned transfer can stage up to 64 KiB for providers that
 opt in through `positioned_range()` and for native shared files. Two
-nonblocking staging buffers bound this memory. Contention, append,
-unsupported providers and a failed wide user copy use the ordinary
-4 KiB chunks. A failed read copy retries smaller pieces to preserve the
-accessible prefix.
+nonblocking staging buffers bound this memory. Contention, append and
+unsupported providers use ordinary 4 KiB chunks. On a failed copy spanning
+user pages, staging retries up to each page boundary. A parked write
+retains the short count even when more than 4 KiB succeeded. Resuming
+the checkpoint cannot consume a newly accessible suffix.
 
 FAT32 and exFAT keep one range of up to 64 KiB under the volume gate.
 The key includes the node and a 64-bit offset. A contained read skips

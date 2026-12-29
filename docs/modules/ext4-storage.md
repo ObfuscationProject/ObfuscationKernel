@@ -53,6 +53,12 @@ before making the detached inode available for cleanup. Publication and
 reader wakes happen after provider admission ends. A suspended write or
 truncate reports its completed change when the sync ticket settles.
 
+For a linear directory, the duplicate search retains the first usable
+gap and its verified block until insertion. Removal retains the matching
+block and preceding record offset. Only the current provider operation
+can use these images. Inline expansion requires a new search and indexed
+insertion still uses the htree writer.
+
 The separate `Ext4MountedMetadata` provider orders successful namespace
 publications and orphan retirement at the verified epoch transition.
 It takes the queue lock before the mount lock. After dropping the mount
@@ -113,8 +119,8 @@ the provider gate. Between operations the frame allocator can also evict
 clean, unpinned data and metadata under the reclaim lock. An operation
 excludes eviction while it borrows cache pages. Pressure during this
 interval requests eviction at handoff. A suspended checkpoint retains
-its batch and scratch buffers, so clean pages are reclaimable between
-gate holds. Submitted pages stay dirty until write-back completes.
+its batch and borrows dirty data frames, so clean pages are reclaimable
+between gate holds. Submitted pages stay dirty until write-back completes.
 The next operation publishes the updated cache count.
 
 Recovery treats a torn trailing descriptor as the end of the log. A device
@@ -237,8 +243,11 @@ search in the sorted page index. Matching first and last keys at the
 expected distance prove that the intervening pages are present. The
 provider copies each contiguous frame run once. VM overlays still apply.
 An in-place write within one initialized extent can dirty the range in
-one pass. Maintained mounts stage one timestamp update. Unqualified
-overwrites need no inode write and still get a device barrier.
+one pass. Maintained mounts stage one timestamp update. A resident range
+or a direct single-page overwrite on an unqualified mount can omit the
+inode write when neither size nor mapping changes. Both still require a
+device barrier. The per-page staging path saves the inode at each accepted
+prefix because reclaim can commit it before the next page faults.
 
 The maintained timestamp policy keeps strict access updates. The opt-in
 `relatime` policy also accepts an access time newer than both mtime and
@@ -302,8 +311,19 @@ Ordered write-back tests freshness against committed ownership. The mount
 keeps the last group's home descriptor flag and bitmap across waits, separate
 from the data the driver borrows. The frozen transaction excludes mutations
 and home metadata writes have yet to start. A group change replaces the
-snapshot. Journal preparation reuses the buffer for payloads. Each checkpoint
-starts with no group selected.
+snapshot. Each checkpoint starts with no group selected. Single submissions
+borrow frozen journal images or dirty frames until completion. A payload
+starting with JBD2 magic needs a separate escaped copy. Tagged queues
+pack adjacent blocks into mount-owned runs so independent frames can
+share one submission.
+
+The mount records allocations from both the ordinary allocator and
+delayed placement. An undo may leave this flag set. Without allocations, ordered write-back has no new
+blocks to classify and skips its page walk. The overwrite pass stops
+after retiring the last dirty page. Neither shortcut removes a barrier.
+Staged inode reads verify and copy the requested record. Updates patch
+that record in place after saving undo, except at page acceptance where
+the next step irrevocably accepts the page into the batch.
 
 A mask on each dirty page records exactly which 1, 2 or 4 KiB blocks
 completed in the ordered pass. The page stays dirty and ineligible for
@@ -518,9 +538,9 @@ A read-only mapping of an unsupported range cannot gain write access
 through mprotect. Admission reserves no space and cannot predict later
 changes to the file or failures during inline conversion.
 
-Captured writes resolve append, copy each accepted cache-page chunk and
+Descriptor writes resolve append, copy each accepted cache-page chunk and
 update its mapped aliases under the same `mapped_file` hold. The writer
-can then park with the mount's copy frozen. Resuming the ticket advances
+can then park with the dirty storage frame frozen. Resuming the ticket advances
 only the checkpoint. It never recopies input or updates an alias. A store
 made while the writer sleeps therefore survives its completion.
 
@@ -665,13 +685,16 @@ recovery and the shutdown seal run to completion.
 1. In ordered mode the mount visits dirty nodes, pages and filesystem
    blocks in order. It saves the inode image and all three positions. It
    classifies allocations against the committed home blocks synchronously.
-   Each fresh block goes home from an immutable mount-owned copy. The page
+   A single submission borrows a dirty frame under checkpoint exclusion.
+   A tagged queue uses an immutable mount-owned copy for each run. The page
    stays dirty throughout this pass. For a tagged queue, both data passes
    merge adjacent physical blocks within one file and phase, up to the
    transfer limit. One batch holds at most eight requests and 32 KiB of
    copied data. It credits completed pages only after every tag succeeds.
 2. The mount keeps the current descriptor, log position and payload
-   count across queue waits. It updates the journal superblock, sets and flushes the recovery marker
+   count across queue waits. A single payload can use the frozen transaction
+   block directly. Escaped and queued payloads use mount-owned copies.
+   It updates the journal superblock, sets and flushes the recovery marker
    when required, writes payloads and descriptors, flushes, then writes the
    commit record. Adjacent payloads share transfers up to the device
    limit. All retire before their descriptor. The isolated commit write uses FUA
@@ -748,7 +771,13 @@ write.
 
 A yielded checkpoint keeps the CPU runnable. A submitted
 request sets a 1 ms fallback deadline and an IRQ can prompt an earlier poll.
-The same deadline bounds direct user returns and idle. CPU 0 starts new
+The same deadline bounds direct user returns and idle. CPU 0 samples
+a housekeeping sequence before polling. A remote handler that completes
+after that poll vetoes the final halt or wakes it by IPI, even after the
+router summary clears. The retry still covers missing hardware interrupts.
+A driver that waits inside its own submission poll must follow the
+[device completion contract](modules.md#device-completion-and-irq-polling).
+CPU 0 starts new
 age checks at most once per second. If the tick joined another checkpoint
 before it could transfer mapped stores, it retries the hook on the pass
 that finishes the join. After eight joins it drains the next checkpoint
@@ -831,13 +860,19 @@ open at depth six takes 25 cache hits and copies 29,440 bytes (19 inode
 records and six 4 KiB directory blocks). The model also checks the reads
 of a small static image (script probe, ELF prefix, one load segment),
 allocator pressure, replacement, abort, block reuse, concurrent gate
-owners, checksums and failed reads. It does not enter user mode.
+owners, checksums and failed reads. For a small linear directory it
+counts one parent block per create or removal. For a single dirty
+overwrite it checks one block mapping and no journal payload copy.
+It does not enter user mode.
 
 `python3 scripts/test_split_file_io.py` compares delayed and synchronous
 write and flush traces and final images, injects failed barriers and
 exercises an arriving writer with a two-page cache. It also checks report
 visibility during a flush, automatic commits, wait races, concurrent pollers,
 competing calls, cancellation and draining a periodic checkpoint before sealing.
+The cached scalar cases check the actual frame addresses at the user-copy
+and driver boundaries, a second-page fault followed by a delayed commit,
+descriptor close during the wait and visibility through a mapped alias.
 The truncate cases cover stop during admission, completion by path or
 descriptor and group exit during an unpublished `O_TRUNC` open.
 After a shrink inside a block, a captured append spans the retained block

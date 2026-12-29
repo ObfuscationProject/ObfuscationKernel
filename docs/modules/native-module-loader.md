@@ -209,10 +209,11 @@ CPU once its device is acquired.
 - libgcc helpers on the 32-bit profiles;
 - the clock and the CPU index (inline on AArch64);
 - serialized configuration access, [PCI function ownership and resource
-  services](drivers.md#native-pci-attachment) and typed device IRQ binding.
+  services](drivers.md#native-pci-attachment), typed device IRQ binding and
+  [event waits, signals and bounded queue polling](modules.md#device-completion-and-irq-polling).
 
-Debug builds add the in-guest check's callback. The SDK
-exporter reads the table back from the shipped `kernel.elf` into
+Debug builds add the in-guest check's callback. Adding an export widens
+the module ABI. The SDK exporter reads the table back from the shipped `kernel.elf` into
 `module/exports.txt`.
 
 ### Kernel state in header-inline code

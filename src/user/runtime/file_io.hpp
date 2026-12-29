@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../fs/inotify.hpp"
+#include "../../fs/mapped_file.hpp"
 #include "../../fs/split_sync.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -166,7 +167,7 @@ inline Status wait_for(sched::SchedulerState& scheduler, Request& owner, sched::
     return {};
 }
 
-inline Status acquire(sched::SchedulerState& scheduler, Request& request)
+inline Status acquire(sched::SchedulerState& scheduler, Request& request, bool queue = true)
 {
     if (request.owns)
     {
@@ -198,6 +199,10 @@ inline Status acquire(sched::SchedulerState& scheduler, Request& request)
             predecessor = other;
         }
         link = &other->next;
+    }
+    if (predecessor && !queue)
+    {
+        return {};
     }
     *link = &request;
     if (predecessor)
@@ -545,6 +550,45 @@ struct Slice
     };
     bool yielded{};
 
+    static std::optional<Result<usize>> try_page(
+        const sched::OpenFileDescription& entry,
+        const hw::AddressSpace& space,
+        bool writing,
+        uptr address,
+        usize size,
+        usize offset
+    )
+    {
+        if (!entry.node || entry.native_shared_file || !size || size > hw::page_size - offset % hw::page_size
+            || (writing ? !entry.writable : !entry.readable) || entry.pipe != sched::invalid_description
+            || entry.pty_endpoint || entry.console || entry.input_console || !fs::mapped::provider
+            || !fs::mapped::provider->transfer)
+        {
+            return {};
+        }
+        auto copy = [&](std::span<std::byte> bytes) { return uaccess::try_page_copy(space, address, bytes, writing); };
+        fs::mapped::Transfer transfer{
+            size,
+            writing,
+            &copy,
+            [](void* context, std::span<std::byte> bytes) { return (*static_cast<decltype(copy)*>(context))(bytes); }
+        };
+        const auto result = [&]() -> Result<usize>
+        {
+            const fs::mapped::Hold hold;
+            if (!entry.node->page_cache())
+            {
+                return transfer.decline();
+            }
+            return fs::mapped::provider->transfer(*entry.node, offset, transfer);
+        }();
+        if (transfer.retry && !result && result.status().code() == StatusCode::fault)
+        {
+            return {};
+        }
+        return fs::notify::transferred(entry, writing ? fs::notify::modify : fs::notify::access, result);
+    }
+
     bool stop()
     {
         if (scheduler.exit_pending(request.caller.pid) || stop_signal(request).load(std::memory_order_acquire))
@@ -682,7 +726,10 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         {
             publish_write(scheduler, request);
             const auto done = request.progress.done;
-            if (sync.accepted < sync.length || done == call.size)
+            // A staged scalar write can fault before filling its input buffer.
+            const bool short_input = (call.kind == Kind::linux_positioned || call.kind == Kind::positioned)
+                                     && !call.vectors.count && request.progress.short_input;
+            if (sync.accepted < sync.length || done == call.size || short_input)
             {
                 if (call.vector_flags & (linux_file_io::rwf_dsync | linux_file_io::rwf_sync))
                 {
@@ -1081,6 +1128,7 @@ i64 begin(
             const auto result = [&]
             {
                 const fs::SyncScope scope(pin->node, request.sync);
+                Slice slice{scheduler, request};
                 return linux_file_io::positioned_rw<posix::PositionedWritePolicy::native>(
                     access,
                     false,
@@ -1088,9 +1136,11 @@ i64 begin(
                     call.address,
                     call.size,
                     call.offset,
-                    call.limit
+                    call.limit,
+                    slice
                 );
             }();
+            request.progress = {};
             if (!request.sync.mount)
             {
                 request.caller = {};

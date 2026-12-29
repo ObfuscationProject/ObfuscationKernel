@@ -78,8 +78,19 @@ returns busy inside a local snapshot of the line. Defer removal of self
 or peer until the snapshot finishes. A failed final mask leaves the
 handler registered for retry.
 
-If the line is already running, a drain leaves it pending. Both that
-path and the two-pass limit republish the summary and post CPU 0.
+If the line is already running, a drain leaves it pending. Every retry
+(running line, two-pass limit or deferred handler) republishes the summary,
+posts CPU 0 and scans line and any-line waiters outside the router lock.
+A waiter can have sampled the completed batch before this publication.
+Only hardware arrivals can move affinity to a sole waiter.
+A handler can use [bounded polling](modules.md#device-completion-and-irq-polling).
+The router combines deferred sharers with the hardware snapshot, drops
+removed sharers and yields the line after a deferred pass. The device
+suppresses its own notifications. The controller reopens the shared line
+unless another hardware interrupt is pending. Before draining a pending
+batch the CPU serves its local controller once, as for a file slice.
+This bounded service runs without halting or recursively draining, even
+when a busy queue prevents both idle and user entry.
 
 Any CPU can drain pending lines. CPU 0's loop keeps the big kernel lock
 (BKL) during boot and forced dispatch (`smp_unlocked=n`). In the normal
@@ -149,9 +160,29 @@ the waiter's controller until its halt claims it, so no wake is lost. On
 aarch64, rv64 and x86_64 (on the I/O APIC) a driver waiting inside a
 syscall on a secondary CPU can halt there. A caller that already holds the
 kernel lock retains it across the wait. An x86_64 boot left on the 8259
-fallback polls there.
+fallback polls there. This includes finite and unlimited event waits on
+specific lines and on any line. The `software_event` selector omits the
+line subscription for a condition independent of device service.
 
-The boot loop calls `idle_until_interrupt()`. A remote top half publishes
+A line wait alone cannot detect a remote completion that already drained
+the line. For a predicate use `wait_for_event`. Sample before the predicate.
+The waiter publishes its CPU bit and tests the expected sequence after
+programming the timer, with local interrupts masked on every profile.
+The producer publishes the condition, increments the sequence and reads
+the waiter mask. These four operations on the event are sequentially
+consistent on SMP. If the last check sees the old sequence, publication
+precedes the increment and hence the mask scan. The waiter either left
+already or receives a device IPI that stays pending across halt admission.
+If the scan misses registration, the last check sees the change. On UP a
+local interrupt stays pending through masked admission. Each retry repeats
+the check. The hosted IRQ model enumerates the 126 merges of five waiter
+steps and four producer steps without a timer interrupt.
+
+The boot loop samples its housekeeping sequence after draining and before
+audio, network, storage and console service. Each completed handler snapshot
+advances both its line sequence and the housekeeping sequence. This covers
+a remote completion even if a later scheduler turn consumed the original
+work mark. `idle_until_interrupt()` checks the saved sample. A remote top half publishes
 the pending line and posts CPU 0. This prevents a halt or kicks CPU 0
 if it has committed to sleep. A secondary can also drain the line at
 its next step. Before runtime admission it drains only while it can
@@ -165,9 +196,10 @@ readable record supplies the IRQ or poll origin for a reader wake.
 Lease changes use thread attribution
 ([display and input](display-input.md)).
 
-Construct a `DeviceCompletion` from the device binding for each request.
-Use its `interrupt_mode()` to select the initial path and `wait()` for
-the line wait and drain. Refusal switches only this request to polling.
+Construct a `DeviceCompletion` from the device binding before the first
+probe of each request. Use its `interrupt_mode()` to select the initial
+path and `wait(deadline)` for the sequence wait and drain. Recheck on
+return. Refusal switches only this request to polling.
 After success `count_device_wait(completion)` uses the binding's kind and
 the effective mode once. Immediate readiness on a live binding counts as
 interrupt completion. After IRQ retirement it counts all completions
@@ -329,8 +361,8 @@ An earlier remote head cancels the window and sends one kick after
 the queue lock is released. Further arms share that wake. A clock setting
 also forces a new pass for realtime projections. A kick after the final
 check stays pending for the masked wait. UP kernels omit the remote
-compare-exchange and keep local cancellation. Device waits keep their original
-watchdog and line protocol. PC secondary idle and user timers are described below.
+compare-exchange and keep local cancellation. Legacy line waits retain
+a watchdog. A request can supply its own absolute deadline instead.
 
 CPU 0 rechecks kernel task and RCU work after publishing the window.
 A remote RCU kick cancels admission and sends an IPI even when no
@@ -347,16 +379,29 @@ ARM writes the absolute physical compare register, RISC-V writes
 The BookE and LoongArch countdowns subtract elapsed counter ticks just
 before loading. LoongArch uses the architecture interrupt save and restore
 operations on every exit. Only the hardware load rounds up to the timer
-quantum. The expiry check uses the original end. The following limits
-preserve the maintenance interval on an empty machine.
+quantum. The expiry check uses the original end.
 
-| Boot CPU | Idle timer | Maximum per wait |
+Idle has no periodic reload. A routed device interrupt, IPI or programmed
+one-shot ends sleep. A spurious wake retries admission. The free-running
+counter measures elapsed time across sleep. Only Malta needs a sample
+before its 32-bit Count wraps. Long finite deadlines may need multiple
+hardware arms. The loop reselects the earliest deadline on each pass.
+
+| Boot CPU | Finite deadline | No deadline |
 | --- | --- | --- |
-| aarch64, arm32 | Physical generic timer | CNTFRQ / 100 |
-| rv64, rv32 | CLINT, split write on RV32 | 100,000 ticks |
-| loongarch64 | TCFG, rounded up to four ticks | Stable frequency / 100 rounded down to four ticks |
-| mips, mips64 | CP0 Compare, calibrated Count rate | 1,000,000 counts (6.25 ms at 160 MHz) |
-| ppc | BookE decrementer | 4,000,000 ticks |
+| aarch64, arm32 | Absolute physical compare | Disable CNTP |
+| rv64, rv32 | Absolute CLINT compare, split write on RV32 | Maximum compare, MTIE clear |
+| loongarch64 | TCFG up to 0xfffffffc ticks | Only HWI0 enabled |
+| mips, mips64 | CP0 Compare up to 0x7fffffff counts | Half-wrap guard, about 13.4 s at 160 MHz |
+| ppc | BookE decrementer up to 0x7fffffff ticks | Decrementer interrupt disabled |
+| i386, x86_64 | LAPIC or PIT one-shot as below | Disarm both |
+
+On every profile a polled console, input or attached playback device,
+a leased or retiring display or the hotplug test can require service
+within 10 ms. The rescue loop also honors device polling. The network
+and storage services supply their own deadlines. An earlier target wins.
+An idle secondary waits for a routed line or IPI. CPU 0 owns shared
+deadline service and wakes CPUs for runnable work.
 
 A spurious wake retains the absolute target. BookE, LoongArch and
 Malta check the counter after programming and return to service if
@@ -364,10 +409,8 @@ the original count has elapsed. This covers a missed Compare match or a
 decrementer expiry erased by the status clear. For a software deadline,
 BookE and LoongArch retry loads spanning more than 10 µs, each time
 subtracting a fresh counter reading from the same end. Three slow loads
-return to service. With no software deadline a live watchdog suffices.
-User entry and driver waits still retry missed writes until the full
-watchdog is live. Without a clock and without a deadline, idle retains
-the profile's original timer setting.
+return to service. User entry and legacy driver waits retain their
+watchdogs. Without a usable clock a finite idle deadline refuses sleep.
 
 ### i386 and x86_64
 
@@ -382,7 +425,7 @@ working local APIC. Standalone execution probes still exercise IRQ0.
 Idle takes the earliest absolute deadline. A CPU with no work or deadline
 can halt indefinitely. User entry also checks local competitors. CPU 0
 includes the scheduler, module and storage timers, network, device and
-deferred work. Competition, polled services and device waits retain a
+deferred work. Competition, polled services and legacy device waits retain a
 10 ms service bound. A deadline already due gets another kernel pass
 before idle. User entry has a 10 µs minimum countdown for forward progress.
 

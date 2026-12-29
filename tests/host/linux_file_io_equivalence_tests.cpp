@@ -826,8 +826,8 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(seek(0, 0) == 0);
     CHECK(both(O::write, {0, memory_end - 5000, 9000}) == 4096 && seek(0, 1) == 4096);
     CHECK(both(O::write, {0, memory_end - 5, 9000}) == -14 && seek(0, 1) == 4096);
-    CHECK(both(O::pwrite64, {0, memory_end - 5000, 9000, 0}, 3) == 4096);
-    CHECK(both(O::pread64, {0, memory_end - 5000, 9000, 0}, 3) == 4096);
+    CHECK(both(O::pwrite64, {0, memory_end - 5000, 9000, 0}, 3) == 5000);
+    CHECK(both(O::pread64, {0, memory_end - 5000, 9000, 0}, 3) == 5000);
     // Vectored calls through the locked dispatcher: chunks cross the ranges, and
     // empty ranges anywhere are skipped.
     {

@@ -29,6 +29,13 @@ public:
         return state_.load(std::memory_order_acquire) == waiting && !wall_changed_.load(std::memory_order_acquire);
     }
 
+    // A device wait can also be driving CPU 0's deadline window.
+    [[nodiscard]] bool cancelled() const
+    {
+        const auto state = state_.load(std::memory_order_acquire);
+        return state == notified || (state == waiting && wall_changed_.load(std::memory_order_acquire));
+    }
+
     [[nodiscard]] bool interrupt()
     {
         // UP kernels have no remote writer and i386 has no CMPXCHG.

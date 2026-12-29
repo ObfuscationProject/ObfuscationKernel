@@ -2440,7 +2440,7 @@ bool private_timer_call(
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
 void private_timer_selected(Kernel& kernel, sched::ProcessControlBlock& process, u64 now);
-bool private_timer_review_pending();
+bool private_timer_review_pending(bool entering_user = true);
 bool private_timer_armed(usize slot);
 void private_timer_accounted(usize slot, sched::ProcessId pid);
 u64 private_timer_cpu_deadline(Kernel& kernel);

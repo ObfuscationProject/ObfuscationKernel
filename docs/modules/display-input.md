@@ -111,8 +111,9 @@ change, the pass updates the readiness clock and skips node wakes, even
 while a revocation event remains readable. A mode change wakes from its
 ioctl. A woken read re-dispatches. A new lease posts CPU 0. While the
 lease is active CPU 0 runs a full pass between entries. When every thread
-sleeps it halts as usual; the halt limit of about 10 ms then paces the
-service, including for event-only presents.
+sleeps, a lease or pending retirement requests a service deadline within
+10 ms, including for event-only presents. Clearing the last such request
+removes this reason to wake.
 
 While a lease is active the kernel publishes the attached input devices
 for IRQ handlers. Construct an `interrupt::InputIrq` with the device and

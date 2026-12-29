@@ -4,6 +4,7 @@
 // process and waits, with the kernel lock released, until each left its CPU
 // through its own put_prev (spec 4.8).
 #include "../../arch/entry_fp.hpp"
+#include "../../interrupt/housekeeping.hpp"
 #include "dispatch_policy.hpp"
 #if defined(OK_KERNEL_FREESTANDING) && (defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64))
 #include "../../arch/x86_common/timer.hpp"
@@ -165,7 +166,7 @@ static void prepare_user_timer(Kernel& kernel, smp::CpuId cpu)
         shot.earlier(scheduler.earliest_deadline());
         shot.earlier(sched::kernel_timer_deadline());
         shot.earlier(kernel.network_deadline());
-        service |= sched::kernel_tasks_pending() || interrupt::events_posted() || pc_poll_due()
+        service |= sched::kernel_tasks_pending() || interrupt::events_posted() || device_poll_due()
                    || smp::hotplug::pending() || audio::drain_pending();
     }
     // Last, after any serving waits. A prior post vetoes an unbounded run.
@@ -487,8 +488,15 @@ Status wait_other_steps(Kernel& kernel)
     Status result{};
     u32 kicked = 0;
     usize rounds = 1000000;
-    while (busy())
+    for (;;)
     {
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START)
+        const auto observed = interrupt::step_exit.observe();
+#endif
+        if (!busy())
+        {
+            break;
+        }
         smp::rcu_checkpoint();
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
         {
@@ -499,11 +507,26 @@ Status wait_other_steps(Kernel& kernel)
         }
         kick(kicked);
         kicked = 0;
-        const smp::SpinningScope spinning;
-        for (usize spin = 0; spin < 64; ++spin)
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START)
+        if (start && start.value() < ~u64{0} - sched::quiesce_report_ns
+            && interrupt::wait_for_event(
+                interrupt::step_exit,
+                observed,
+                start.value() + sched::quiesce_report_ns,
+                interrupt::software_event
+            ))
         {
-            host.serve();
-            arch::ArchOperations{}.spin_pause();
+            static_cast<void>(interrupt::drain_platform_irqs());
+        }
+        else
+#endif
+        {
+            const smp::SpinningScope spinning;
+            for (usize spin = 0; spin < 64; ++spin)
+            {
+                host.serve();
+                arch::ArchOperations{}.spin_pause();
+            }
         }
         const auto now = arch::monotonic_nanoseconds();
         if (busy() && (!--rounds || !start || !now || now.value() - start.value() >= sched::quiesce_report_ns))

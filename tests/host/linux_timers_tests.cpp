@@ -294,6 +294,8 @@ void idle_timers(Kernel& kernel)
             CHECK(scheduler.activate_thread(g.pid, g.peer));
             scheduler.account_user_mode(sched::SchedulerState::UserEntry::begin);
             expect(native::private_timer_review_pending());
+            // A module wait consumes no user interval, even with a selected owner.
+            expect(!native::private_timer_review_pending(false));
             expect(native::private_timer_cpu_deadline(kernel) == 1005 * ms);
             // ITIMER_PROF crosses its threshold in the syscall, after the trap.
             mock::now = (which == 2 ? 1001 : 1005) * ms;
@@ -331,6 +333,7 @@ void idle_timers(Kernel& kernel)
                 }
                 smp::return_work[0].begin();
                 expect(!native::idle() && !pending(kernel, g, signal));
+                expect(native::private_timer_review_pending(false));
                 native::StepLock lock;
                 expect(native::housekeeping(kernel, lock, 0, mock::now));
             }

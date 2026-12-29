@@ -1,5 +1,6 @@
 // Native start/step loop, user entry and syscall dispatch.
 #include "../../fs/path_metrics.hpp"
+#include "../../interrupt/housekeeping.hpp"
 #include "../futex_word.hpp"
 #include "deadline_service.hpp"
 #include "dispatch_policy.hpp"
@@ -308,7 +309,11 @@ struct RuntimeStepGuard
         }
 #endif
         flush_emit();
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START)
+        interrupt::finish_step(runtime_step_active[cpu], steps_closed);
+#else
         runtime_step_active[cpu].store(false, std::memory_order_release);
+#endif
     }
 };
 
@@ -2488,6 +2493,31 @@ void service_job_signals(Kernel& kernel)
     }
 }
 
+bool service_deadlines(Kernel& kernel)
+{
+    // Due deadlines (spec 4.6): thread keys time out, retry or probe their
+    // wait here; due process keys run their timers below. Poll timeouts,
+    // sleeps and PTY VTIME timers are thread keys, so no step scans them.
+    std::array<u16, sched::max_processes> due_timers;
+    usize due_timer_count = 0;
+    // Publish seat readiness at the expiry sample before completing polls.
+    const auto expiry =
+        expire_at_sample(kernel.scheduler(), [&] { return display_service(kernel); }, due_timers, due_timer_count);
+    if (!expiry)
+    {
+        fail_runtime(expiry.status());
+        return false;
+    }
+    const auto now = expiry.value();
+    kernel.scheduler().sample_load(now);
+    kernel.posix().set_monotonic_time(now, arch::clock_resolution_ns());
+#if defined(OK_STEP_SIGNALS)
+    // A picked waiter also checks its own timer key if this pass leaves a backlog.
+    private_timer_service_due(kernel, now, {due_timers.data(), due_timer_count});
+#endif
+    return true;
+}
+
 // Housekeeping (spec 4.10): pending process work and the global
 // wait tables, run by one CPU at a time (the try-only housekeeping token)
 // under the kernel lock, which their tables still need. CPU 0 runs them on
@@ -2602,25 +2632,11 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         started = false;
         return false;
     }
-    // Due deadlines (spec 4.6): thread keys time out, retry or probe their
-    // wait here; due process keys run their timers below. Poll timeouts,
-    // sleeps and PTY VTIME timers are thread keys, so no step scans them.
-    std::array<u16, sched::max_processes> due_timers;
-    usize due_timer_count = 0;
-    // Publish seat readiness at the expiry sample before completing polls.
-    const auto expiry =
-        expire_at_sample(kernel.scheduler(), [&] { return display_service(kernel); }, due_timers, due_timer_count);
-    if (!expiry)
+    if (!service_deadlines(kernel))
     {
-        fail_runtime(expiry.status());
         return false;
     }
-    now = expiry.value();
-    kernel.scheduler().sample_load(now);
-    kernel.posix().set_monotonic_time(now, arch::clock_resolution_ns());
 #if defined(OK_STEP_SIGNALS)
-    // A picked waiter also checks its own timer key if this pass leaves a backlog.
-    private_timer_service_due(kernel, now, {due_timers.data(), due_timer_count});
     // Terminal signals queued by scheduler paths, then kernel signals owed to
     // waits that could not take them, retry here.
     tty_drain_outbox(kernel);
@@ -2632,8 +2648,6 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         started = false;
         return false;
     }
-#else
-    static_cast<void>(due_timer_count);
 #endif
 #ifdef OK_PRIVATE_POLL_MASK
     // A stop never interrupts a wait; settle the ones only parked threads can take.
@@ -3889,6 +3903,7 @@ struct ReturnBudget
     u64 previous{start};
     unsigned stalled{};
     std::optional<i64> committed{};
+    bool file_pending{};
     smp::FreeSyscall transfer{smp::FreeSyscall::count};
     smp::KernelFamily committed_family{smp::KernelFamily::pipe};
     Classified classified{};
@@ -4134,36 +4149,49 @@ bool repeat_clock(const sched::ProcessControlBlock& process, uptr output, bool w
     return true;
 }
 
-// A one-chunk RAM read cannot park or take a position or writer claim.
-// Publish it to group stop and exec just like a resumable request.
-[[gnu::noinline]] std::optional<i64> repeat_pread(
+// No sibling can replace the installed description. Publish to stop and
+// exec, but only construct a continuation if a checkpoint actually parks.
+[[gnu::noinline]] std::optional<i64> repeat_file(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    const hw::UserFrame& frame
+    const hw::UserFrame& frame,
+    smp::FreeSyscall name,
+    ReturnBudget& budget
 )
 {
+    using S = smp::FreeSyscall;
     constexpr auto profile = lu::configured_native_profile();
     using Bridge = lu::NativeBridge<profile>;
     using Codec = lu::Codec<profile>;
+    const bool writing = name == S::pwrite64;
+    const bool syncing = name == S::fsync || name == S::fdatasync;
     constexpr usize arguments = Codec::profile.word_bytes == 8 ? 4 : (Codec::profile.aligned_64bit_pairs ? 6 : 5);
-    const auto call = Bridge::decode_call_copying_stack(
+    auto call = Bridge::decode_call_copying_stack(
         frame,
-        arguments,
+        syncing ? 1 : arguments,
         [](uptr, std::span<u8>) { return Status::fault("stack arguments need a capture"); }
     );
-    if (!call || !call.value().arguments[2] || call.value().arguments[2] > hw::page_size
-        || call.value().arguments[2] > sched::pipe_capacity)
+    if (!call
+        || (!syncing
+            && (!call.value().arguments[2] || call.value().arguments[2] > hw::page_size
+                || call.value().arguments[2] > sched::pipe_capacity)))
     {
         return {};
     }
     auto& scheduler = kernel.scheduler();
     const auto fd = static_cast<i32>(call.value().arguments[0]);
-    const auto pin = scheduler.pin_descriptor(process.resources(), fd, false);
-    if (!pin || !pin->node || !pin->node->ram_node() || !pin->node->concurrent_io() || pin->module_file
-        || pin->native_shared_file || locked_device(*pin.get()) || pin->control.kind != fs::ControlNodeKind::none
+    auto pin = scheduler.pin_descriptor(process.resources(), fd, writing || syncing);
+    if (!pin || !pin->node || !pin->node->concurrent_io() || pin->module_file || pin->native_shared_file
+        || locked_device(*pin.get()) || pin->control.kind != fs::ControlNodeKind::none
+        || pin->pipe != sched::invalid_description || pin->unix_write_pipe != sched::invalid_description
         || pin->pty_endpoint || pin->unix_endpoint || pin->unix_datagram || pin->native_udp_handle
         || pin->native_tcp_handle || kernel.vfs().shm_file(pin->node))
+    {
+        return {};
+    }
+    const bool ram = name == S::pread64 && pin->node->ram_node();
+    if (!ram && (!fs::mapped::provider || !fs::mapped::provider->transfer || !pin->node->page_cache()))
     {
         return {};
     }
@@ -4175,20 +4203,79 @@ bool repeat_clock(const sched::ProcessControlBlock& process, uptr output, bool w
     }
     file_io::publish(request, {process.pid(), thread.tid}, index);
     request.admitted = true;
-    const bool admitted = file_io::acquire(scheduler, request) && request.owns;
+    request.writer = writing ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
+    const bool admitted = file_io::acquire(scheduler, request, false) && request.owns;
     std::optional<i64> result;
     if (admitted)
     {
         linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, pin.get()};
-        result = linux_file_io::linux_positioned_io<profile>(access, false, call.value());
-        file_io::drop_claims(scheduler, request);
+        if (ram)
+        {
+            result = linux_file_io::linux_positioned_io<profile>(access, false, call.value());
 #ifdef OK_SERVICE_POINT
-        OK_SERVICE_POINT(ram_reads);
+            OK_SERVICE_POINT(ram_reads);
 #endif
+        }
+        else
+        {
+            auto& sync = request.sync;
+            sync.started = budget.sample;
+            sync.yield = file_io::sync_slice;
+            {
+                const fs::SyncScope scope(pin->node, sync);
+                if (syncing)
+                {
+                    result = file_io::sync_result(pin->node->sync(), false);
+                }
+                else
+                {
+                    file_io::Slice slice{scheduler, request};
+                    result = linux_file_io::linux_positioned_io<profile>(
+                        access,
+                        writing,
+                        call.value(),
+                        [&](i32, uptr address, usize size, u64 offset, u64 limit)
+                        {
+                            return linux_file_io::positioned_rw<posix::PositionedWritePolicy::linux_append>(
+                                access,
+                                writing,
+                                fd,
+                                address,
+                                size,
+                                offset,
+                                limit,
+                                slice
+                            );
+                        }
+                    );
+                }
+            }
+            if (sync.retry)
+            {
+                // No data crossed the gate. The captured path can join afresh.
+                result.reset();
+            }
+            else if (sync.mount)
+            {
+                // Only a write or barrier can own a checkpoint. All input
+                // is consumed. Wait registration must follow frame capture.
+                request.description = pin.take_reference();
+                request.fd = fd;
+                request.call.kind = syncing ? file_io::Kind::sync : file_io::Kind::linux_positioned;
+                request.call.writing = writing;
+                request.call.size = syncing ? 0 : static_cast<usize>(call.value().arguments[2]);
+                request.unlocked = true;
+                budget.file_pending = true;
+                return 0;
+            }
+            sync = {};
+            request.progress = {};
+        }
+        file_io::drop_claims(scheduler, request);
     }
-    // No vector, ticket or provider state was installed.
     request.caller = {};
     request.owns = request.admitted = false;
+    request.writer = 0;
     request.index = 0;
     file_io::active[index].store(0, std::memory_order_release);
     return result;
@@ -4487,9 +4574,12 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
             fd = static_cast<i32>(Bridge::argument<0>(frame));
             family = F::fd;
         }
-        else if (op == O::pread64)
+        else if (op == O::pread64 || op == O::pwrite64 || op == O::fsync || op == O::fdatasync)
         {
-            name = S::pread64;
+            name = op == O::pread64    ? S::pread64
+                   : op == O::pwrite64 ? S::pwrite64
+                   : op == O::fsync    ? S::fsync
+                                       : S::fdatasync;
             family = F::file_io;
         }
         else if (op == O::read || op == O::write)
@@ -4741,15 +4831,19 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         spill();
         const auto moved = family == F::net ? repeat_socket(socket, description)
                            : owns_image() && !process.departed() && !smp::return_work[cpu].pending()
-                               ? repeat_pread(kernel, *slot.process, thread, frame)
+                               ? repeat_file(kernel, *slot.process, thread, frame, name, *direct_budget)
                                : std::optional<i64>{};
         if (!moved)
         {
             --direct_budget->entries;
             return false;
         }
-        complete_io(thread, io_call(op), *moved);
-        if (*moved < 0 || smp::return_work[cpu].pending())
+        // A parked write is accounted when its checkpoint completes.
+        if (!direct_budget->file_pending)
+        {
+            complete_io(thread, io_call(op), *moved);
+        }
+        if (direct_budget->file_pending || *moved < 0 || smp::return_work[cpu].pending())
         {
             direct_budget->committed = *moved;
             direct_budget->committed_family = family;
@@ -4877,6 +4971,59 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
 #endif
     return finished_repeat(direct_budget, cpu, last_trap, family, name);
 }
+
+#if defined(OK_KERNEL_FREESTANDING)
+bool wait_for_module_event(interrupt::EventSequence& progress, usize expected, u64 deadline)
+{
+    const auto wait = [&](u64 target) { return interrupt::wait_for_event(progress, expected, target); };
+    if (!runtime_kernel || !started || shutdown_admission_closed || native_shutdown_pending())
+    {
+        return wait(deadline);
+    }
+    auto& kernel = *runtime_kernel;
+    const auto review = []
+    {
+#if defined(OK_STEP_SIGNALS)
+        // A sleeping caller consumes no user CPU timer budget.
+        return private_timer_review_pending(false);
+#else
+        return false;
+#endif
+    };
+    const auto service = [&]
+    {
+        // A teardown holding either gate can itself be waiting for this module.
+        StepLock lock;
+        const bool owned = signal_gate.owned_by_current_cpu();
+        std::optional<HousekeepingTurn> turn;
+        if (!owned || lock.held())
+        {
+            turn.emplace(lock, false);
+        }
+        if (!owned && !signal_gate.try_enter())
+        {
+            return;
+        }
+        if (turn && *turn)
+        {
+            sched::idle_window.reviewing_clock();
+            static_cast<void>(service_deadlines(kernel));
+        }
+        else if (!display_service_due())
+        {
+            if (const auto now = arch::monotonic_nanoseconds())
+            {
+                kernel.scheduler().expire_wait_deadlines(now.value());
+            }
+        }
+        if (!owned)
+        {
+            signal_gate.leave();
+        }
+    };
+    return wait_with_deadlines(kernel.scheduler(), deadline, arch::monotonic_nanoseconds, review, service, wait);
+}
+#endif
 
 // The last step found nothing, and nothing was queued here since: CPU 0's
 // loop may complete waits between its step and its idle wait.
@@ -5556,6 +5703,17 @@ user_entry:
             if (budget.transfer != smp::FreeSyscall::count)
             {
                 smp::count_free_syscall(budget.transfer);
+            }
+            if (budget.file_pending)
+            {
+                running->syscall_pending = true;
+                step_guard.file_slice = true;
+                bool complete = true;
+                file_io::park_sync(kernel.scheduler(), file, complete);
+                file_io::settle_stop(kernel, *process);
+                settle_park(kernel, lock, cpu);
+                put_prev();
+                return runtime_failure.ok();
             }
             // Only UDP can commit an error in the local transport path. It is already target-numbered.
             const auto status = budget.committed_family == smp::KernelFamily::net && *budget.committed < 0

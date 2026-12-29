@@ -562,11 +562,8 @@ Status stop_secondary_cpu([[maybe_unused]] Kernel& kernel, [[maybe_unused]] CpuI
         return failed(status.code() == StatusCode::busy ? "mask-busy" : "scheduler", status);
     }
     // A refused stop must never let the target retire its membership.
-    set_state(cpu, CpuState::stopping);
-    // Out of user mode first (its window), then its park; a held kernel lock
-    // is released for the park wait (wait_unlocked).
-    const auto generation = record.user_generation.load(std::memory_order_acquire);
-    send_ipi(cpu, ipi_kick | ipi_reschedule);
+    const auto generation = detail::request_park(cpu);
+    // Leave the user window before releasing the kernel lock for the park.
     if ((generation & 1) != 0)
     {
         static_cast<void>(wait_for(

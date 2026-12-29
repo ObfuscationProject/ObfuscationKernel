@@ -233,13 +233,8 @@ void send_ipi(ok::smp::CpuId cpu, u64) noexcept
 
 void wait_local() noexcept
 {
-    // Like the boot CPU's idle wait: WFI wakes on a pending IRQ with IRQs
-    // masked, and the wait claims it from this CPU's interface. A one-shot
-    // 100 Hz local timer bounds it. A device line routed here runs its top
-    // half once the interrupt service owns the GIC.
-    u64 frequency;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    asm volatile("msr cntp_tval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(frequency / 100), "r"(u64{1}) : "memory");
+    // CPU 0 owns deadlines. Routed lines and SGIs wake WFI even with IRQs masked.
+    asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
     asm volatile("dsb sy; wfi" : : : "memory");
     ok::smp::local_interrupt_wake();
     ok::smp::rcu_resume();
@@ -249,7 +244,6 @@ void wait_local() noexcept
     {
         return;
     }
-    asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
     if (id < 16)
     {
         asm volatile("dmb ish" : : : "memory");

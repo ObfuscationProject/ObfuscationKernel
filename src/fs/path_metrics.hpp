@@ -21,6 +21,8 @@ struct PathMetrics
     unsigned description_retains{}, desktop_purges{}, retired_copies{};
     unsigned notify_checks{}, notify_locks{}, notify_pages{};
     unsigned node_locks{}, directory_searches{}, cache_bytes{}, time_decodes{};
+    unsigned file_lookups{}, staged_copies{}, direct_copies{}, directory_blocks{};
+    unsigned undo_images{}, log_copies{}, writeback_visits{}, writeback_maps{};
 };
 
 inline thread_local PathMetrics path_metrics;

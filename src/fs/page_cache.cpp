@@ -407,8 +407,18 @@ Status FilePageCache::mark_uptodate(u64 index)
 
 Status FilePageCache::mark_dirty(u64 index)
 {
-    auto* descriptor = memory_ ? state(index) : nullptr;
-    if (!descriptor)
+    if (!memory_)
+    {
+        return Status::not_found("file page is not cached");
+    }
+    const auto frame = lookup(index);
+    return frame ? dirty_frame(frame.value()).status() : frame.status();
+}
+
+Result<bool> FilePageCache::dirty_frame(const memory::PhysicalFrame& frame)
+{
+    auto* descriptor = memory_->frames().descriptor(frame);
+    if (!descriptor || descriptor->kind != static_cast<u8>(memory::PageKind::page_cache))
     {
         return Status::not_found("file page is not cached");
     }
@@ -416,12 +426,13 @@ Status FilePageCache::mark_dirty(u64 index)
     {
         return Status::invalid_argument("only an uptodate page can become dirty");
     }
-    if (!(descriptor->flags & dirty_flag))
+    const bool clean = !(descriptor->flags & dirty_flag);
+    if (clean)
     {
         account_dirty(memory_->frames(), 1);
     }
     descriptor->flags = static_cast<u8>((descriptor->flags | dirty_flag) & ~submitted_flag);
-    return Status::success();
+    return clean;
 }
 
 bool FilePageCache::read_resident(usize offset, std::span<std::byte> out) const
@@ -455,23 +466,6 @@ bool FilePageCache::read_resident(usize offset, std::span<std::byte> out) const
         out = out.subspan(length);
     }
     return true;
-}
-
-Result<bool> FilePageCache::dirty_frame(const memory::PhysicalFrame& frame)
-{
-    auto* descriptor = memory_->frames().descriptor(frame);
-    if (!descriptor || !(descriptor->flags & uptodate_flag)
-        || descriptor->kind != static_cast<u8>(memory::PageKind::page_cache))
-    {
-        return Status::fault("invalid dirty file frame");
-    }
-    const bool fresh = !(descriptor->flags & dirty_flag);
-    if (fresh)
-    {
-        account_dirty(memory_->frames(), 1);
-    }
-    descriptor->flags = static_cast<u8>((descriptor->flags | dirty_flag) & ~submitted_flag);
-    return fresh;
 }
 
 Result<usize> FilePageCache::overwrite_resident(usize offset, std::span<const std::byte> in)

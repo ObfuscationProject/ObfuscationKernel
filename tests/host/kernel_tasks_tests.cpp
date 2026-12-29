@@ -150,6 +150,27 @@ struct ModelPlatform
     }
 
     static inline std::atomic<bool> relaxed{};
+    static inline std::atomic<usize> progress{};
+    static inline thread_local void (*admit)(usize, u64){};
+
+    static usize observe()
+    {
+        return progress.load();
+    }
+
+    static void notify()
+    {
+        ++progress;
+    }
+
+    static void await(usize expected, u64 deadline)
+    {
+        if (admit)
+        {
+            admit(expected, deadline);
+        }
+        relax();
+    }
 
     static void relax()
     {
@@ -377,6 +398,33 @@ void wait_queues()
     CHECK(now() - start >= 5 * ms && tasks.statistics().drives > 0);
     drive([&] { return setter.state == KernelTaskState::exited; });
     finish(setter);
+    // A remote wake after the last false sample vetoes a non-task halt.
+    static Flag raced;
+    static bool admitted{};
+    ModelPlatform::admit = [](usize expected, u64 deadline)
+    {
+        CHECK(!admitted && deadline == wait_forever && expected != ModelPlatform::observe());
+        admitted = true;
+    };
+    CHECK(tasks.wait(
+        raced.queue,
+        [](void*)
+        {
+            if (raced.set)
+            {
+                return true;
+            }
+            const smp::ScopedHostedCpu other(1);
+            raced.set = true;
+            CHECK(!tasks.wake_up(raced.queue, 0));
+            return false;
+        },
+        nullptr,
+        WaitMode::uninterruptible,
+        wait_forever
+    ));
+    CHECK(admitted);
+    ModelPlatform::admit = nullptr;
     // Timeout outside a task.
     CHECK(
         tasks.wait(
@@ -2332,6 +2380,37 @@ void concurrent_work(unsigned rounds)
 
 // ---- RCU ---------------------------------------------------------------------------------
 
+// No other CPU drives the period. Its final report raises no interrupt.
+void remote_grace_wait()
+{
+    const smp::ScopedHostedCpu other(1);
+    CHECK(domain.join());
+    const auto target = domain.request_period();
+    TaskWaitQueue queue{};
+    unsigned probes{};
+    ModelPlatform::admit = [](usize, u64) { CHECK(false); };
+    CHECK(tasks.wait(
+        queue,
+        [](void* data)
+        {
+            auto& count = *static_cast<unsigned*>(data);
+            if (++count == 2)
+            {
+                const smp::ScopedHostedCpu boot(0);
+                domain.report_quiescent();
+            }
+            tasks.poll_grace_period();
+            return !domain.work_pending();
+        },
+        &probes,
+        WaitMode::uninterruptible,
+        wait_forever
+    ));
+    ModelPlatform::admit = nullptr;
+    CHECK(probes == 2 && domain.grace_periods() == target);
+    CHECK(domain.depart());
+}
+
 void rcu()
 {
     static std::atomic<int> callbacks{0};
@@ -2747,6 +2826,7 @@ int main()
     stop_with_late_item(false);
     stop_with_late_item(true);
     delayed_lifetime();
+    remote_grace_wait();
     rcu();
     CHECK(tasks.statistics().canary_failures == 0 && tasks.statistics().live == 0);
 #if defined(OK_HOSTED_LOCK_MODEL)

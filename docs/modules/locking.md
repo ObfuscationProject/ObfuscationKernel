@@ -721,7 +721,10 @@ So does every syscall whose `bkl_required` row is `unlocked`
    pending flag and the TX drain. The poller tests it inside the same gate.
    Unlocked steps read it with acquire ordering before dispatch or secondary IRQ
    draining. CPU 0 closes steps and waits for empty slots, then stops the
-   secondaries through hotplug. Both waits drop the BKL. Park acknowledges
+   secondaries through hotplug. Both waits drop the BKL. The slot wait
+   samples the step-exit sequence before scanning, kicks active CPUs and
+   waits to the original timeout. Exiting steps publish an empty slot
+   before signalling. Park acknowledges
    completion of any bottom half that passed the flag check. Only then
    does CPU 0 close local IRQ drains and device waits before producer reset.
 5. **CPU 0 rescue and the kernel GUI.** `Kernel::tick` (once native userland

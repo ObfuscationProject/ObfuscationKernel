@@ -1076,10 +1076,10 @@ void private_timer_selected(Kernel& kernel, sched::ProcessControlBlock& process,
     }
 }
 
-bool private_timer_review_pending()
+bool private_timer_review_pending(bool entering_user)
 {
     const auto cpu = smp::current_cpu();
-    const auto* current = runtime_kernel ? runtime_kernel->scheduler().cpu_slot(cpu).process : nullptr;
+    const auto* current = entering_user && runtime_kernel ? runtime_kernel->scheduler().cpu_slot(cpu).process : nullptr;
     return (!cpu && review_pending.load(std::memory_order_acquire))
            || (current && private_timer_armed(current->process_slot()));
 }

@@ -41,6 +41,115 @@ cycles, missing required dependencies, missing required services, duplicate
 service publication, capability mismatches, and resource budgets that cannot
 cover the requested execution/threading model.
 
+## Device completion and IRQ polling
+
+The pending IRQ changes leave the module ABI number at 107 for this
+worktree. Rebuild modules against the matching SDK. The import table adds
+three functions in `ok::interrupt` from `ok/interrupt/platform.hpp`.
+
+- `signal_event(EventSequence&)` advances a sequence and kicks every
+  registered remote CPU. Publish the completion first. Signals may coalesce.
+- `wait_for_event(EventSequence&, usize expected, u64 deadline, IrqLine line = max_irq_lines)`
+  makes one wait attempt. The deadline is absolute monotonic time in ns.
+  All ones means no deadline. A line restricts remote notifications for new
+  and republished IRQ work. The default accepts any line. Sequence signals
+  always reach registered waiters.
+- `poll_device_irq(DeviceBinding&, IrqPoll)` requests bounded queue service
+  from the binding's own bottom half.
+
+Use a bound line or the default for any wait that depends on device
+service. On x86_64 with the 8259 fallback, only CPU 0 receives device
+interrupts. Secondary device waits return false even with a deadline.
+Serve local interrupts and poll the device there. For a purely software
+condition that can progress independently of IRQ drains, pass
+`software_event` as the last argument. This skips line subscription and
+allows a secondary to sleep until a software signal, deadline or other
+wake on either PC route.
+
+Keep the event and binding alive until users and callbacks have stopped.
+Sample `EventSequence::observe()` **before** testing readiness. Use the
+device's normal locking or release/acquire protocol for data and ownership.
+Do not reset the sequence or let the counter wrap back to its sampled value
+between sample and admission. A true wait result means recheck, including
+on expiry and unrelated interrupts. A false result requires polling, for
+example before IRQ startup, after retirement or without a usable clock.
+Wait in a sleepable context with no spin lock, RCU reader or lock needed by
+the producer. A wait retains the caller's kernel lock.
+
+For example, let `q.progress` be an `EventSequence`. After publishing
+a completion the handler calls `signal_event(q.progress)`. The submitter
+can use this loop with `ok` and `ok::interrupt` in scope.
+
+```cpp
+for (;;)
+{
+    const auto expected = q.progress.observe();
+    if (q.consume_ready())
+    {
+        return true;
+    }
+    const auto now = arch::monotonic_nanoseconds();
+    if (!now || now.value() >= deadline)
+    {
+        return q.final_probe();
+    }
+    if (wait_for_event(q.progress, expected, deadline, q.irq.line()))
+    {
+        drain_platform_irqs();
+    }
+    else
+    {
+        smp::serve_while_polling();
+        q.poll_hardware();
+    }
+}
+```
+
+For a request completed by the bound handler, construct
+`DeviceCompletion` before the first device check. Its `wait(deadline)`
+uses the kernel's per-line sequence, drains handlers and samples again
+before the caller's next check. The existing `wait()` keeps a bounded
+retry. Always check the request itself, including on shared lines.
+
+For module wait queues and completions outside a kernel task, CPU 0
+also drives scheduler deadlines while the native runtime is active.
+An earlier scheduler timer can end a sleep attempt. Keep the original
+request deadline across rechecks. The [module wait rules](module-services.md)
+describe how these waits run ready tasks and service timers.
+
+For moderation, acknowledge device causes and call
+`poll_device_irq(irq, {notify, one, pending, 64, 200'000})` on every
+invocation, including a deferred pass with no fresh cause. All three
+callbacks receive the bound device pointer. `notify(void*, bool)`
+disables or enables this queue's notifications and completes the required
+device writes. `one(void*)` consumes at most one record and returns false
+on empty. `pending(void*)` checks for work without consuming it. The
+driver supplies DMA synchronization, MMIO ordering and bounded callbacks.
+Both budgets must be positive. Defaults are 64 records and 200 µs,
+capped at 256 records and 1 ms. The first bounded `one` attempt runs even
+if disabling notifications already took the time budget. The kernel
+checks elapsed time between records. Allow for a callback in progress
+and the final pending and rearm checks when choosing the budget.
+
+A busy queue stays suppressed and runs on a subsequent drain. On empty,
+the kernel enables notifications, fences and checks again. A racing
+record suppresses notifications again and schedules another pass. Other
+sharers can still interrupt. Between pending batches the kernel gives
+the local controller a bounded opportunity to deliver fresh interrupts.
+Republishing a retry wakes line and any-line waiters without moving the
+line. The kernel retains no poll callback pointers.
+Handle errors with the driver's normal fallback and quiesce before removal.
+
+The new `EventSequence` holds an atomic machine word and an atomic CPU
+mask. `IrqPoll` holds the three callbacks, record budget and ns limit.
+`DeviceBinding` gains a sequence pointer, affecting derived `DeviceIrq`
+objects. `DeviceCompletion` gains the expected machine word.
+`IrqRouter::Line` gains a deferred-sharer mask. The router adds
+`polling_here`, `defer` and drain overloads for completion and retry
+publication. The `software_event` selector is an inline constant. It adds
+no import or storage to a binding. The inline `sched::IdleWindow::cancelled`
+query uses existing state. Task and wait queue layouts are unchanged.
+
 ## Lifecycle
 
 `start_all()` sorts modules by dependency and then by init priority. A module

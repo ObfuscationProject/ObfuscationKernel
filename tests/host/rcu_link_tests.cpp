@@ -88,6 +88,40 @@ void check_reader()
     );
 }
 
+void consumed_park_kick()
+{
+    auto& record = cpu_record(1);
+    const auto online = smp::detail::online.exchange(3);
+    const auto sender = smp::detail::ipi_sender;
+    smp::detail::ipi_sender = [](CpuId cpu, u64) noexcept
+    {
+        assert(cpu == 1 && return_work[cpu].pending());
+        assert(cpu_record(cpu).state.load() == static_cast<u8>(CpuState::stopping));
+    };
+    for (bool admitted : {false, true})
+    {
+        record.state.store(static_cast<u8>(CpuState::online));
+        {
+            ScopedHostedCpu target(1);
+            return_work[1].begin();
+            assert(record.state.load() == static_cast<u8>(CpuState::online));
+            if (admitted)
+            {
+                assert(return_work[1].try_idle());
+            }
+        }
+        const auto before = record.user_generation.load();
+        assert(smp::detail::request_park(1) == before);
+        ScopedHostedCpu target(1);
+        assert((receive_ipi() & (ipi_kick | ipi_reschedule)) == (ipi_kick | ipi_reschedule));
+        assert(!return_work[1].try_idle());
+        return_work[1].begin();
+        assert(record.state.load() == static_cast<u8>(CpuState::stopping));
+    }
+    smp::detail::online.store(online);
+    smp::detail::ipi_sender = sender;
+}
+
 void mixed_clients()
 {
     static_assert(decltype(rcu_state)::capacity == max_cpus);
@@ -462,6 +496,7 @@ void exhaustion()
 int main()
 {
     stress_checks();
+    consumed_park_kick();
     mixed_clients();
     const BklGuard guard;
     submissions();

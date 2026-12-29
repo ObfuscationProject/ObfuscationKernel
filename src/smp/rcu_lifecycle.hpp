@@ -3,6 +3,7 @@
 #include "ok/arch/smp.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/rcu.hpp"
+#include "ok/smp/return_work.hpp"
 
 namespace ok::smp::detail
 {
@@ -10,6 +11,17 @@ inline bool change_state(CpuRecord& record, CpuState from, CpuState to)
 {
     auto expected = static_cast<u8>(from);
     return record.state.compare_exchange_strong(expected, static_cast<u8>(to), std::memory_order_acq_rel);
+}
+
+inline u32 request_park(CpuId cpu)
+{
+    auto& record = cpu_record(cpu);
+    record.state.store(static_cast<u8>(CpuState::stopping), std::memory_order_release);
+    // The target may consume the kick while still spinning for the kernel lock.
+    return_work[cpu].post_before_wake();
+    const auto generation = record.user_generation.load(std::memory_order_acquire);
+    send_ipi(cpu, ipi_kick | ipi_reschedule);
+    return generation;
 }
 
 inline void retire_participant(CpuRecord& record)
