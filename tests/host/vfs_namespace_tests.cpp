@@ -1,3 +1,4 @@
+#include "ok/fs/unix.hpp"
 #include "ok/fs/vfs.hpp"
 
 #include <cstdio>
@@ -263,7 +264,7 @@ void statistics()
     auto& vfs = *storage;
     const auto now = [&] { return vfs.lookup("/tmp")->filesystem_statistics().value(); };
     const auto empty = now();
-    CHECK(empty.files == built_in_ram_nodes && empty.free_files == built_in_ram_nodes - 3 && empty.name_max == 31);
+    CHECK(empty.files == built_in_ram_nodes && empty.free_files == built_in_ram_nodes - 3 && empty.name_max == 255);
     CHECK(empty.blocks == max_ram_file_buffers && empty.free_blocks == max_ram_file_buffers);
     CHECK(vfs.create("/tmp/f", NodeType::regular) && vfs.create("/tmp/d", NodeType::directory));
     CHECK(now().free_files == empty.free_files - 2 && now().free_blocks == empty.free_blocks - 1);
@@ -475,8 +476,91 @@ void retained_provider_handoff_model()
     CHECK(file.reuse_attempts >= 2 && !file.unsafe_reuses && !sub.unsafe_reuses);
 }
 
+void path_limits()
+{
+    static_assert(sizeof(PathString) < 256);
+    auto storage = std::make_unique<VirtualFileSystem>();
+    auto& vfs = *storage;
+    std::string path;
+    for (int i = 0; i < 16; ++i)
+    {
+        path += "/" + std::string(i == 15 ? 254 : 255, 'a' + i);
+        CHECK(vfs.create(path, NodeType::directory));
+    }
+    CHECK(path.size() == 4095);
+    {
+        MountNamespace mounts;
+        CHECK(mounts.mount(path, {}) && mounts.lookup_mount(path));
+        CHECK(mounts.mount(path + "/", {}).code() == StatusCode::name_too_long);
+        CHECK(mounts.mount("/" + std::string(256, 'x'), {}).code() == StatusCode::name_too_long);
+        RamNode configured;
+        FileBuffer buffer{};
+        CHECK(configured.configure("manual", NodeType::symlink, &buffer));
+        CHECK(configured.write(0, bytes("abc")));
+        std::array<std::byte, 2> part{};
+        CHECK(configured.read_link(part).value() == 2 && !std::memcmp(part.data(), "ab", 2));
+    }
+    CHECK(vfs.mount_ram_owned(path + "/").status().code() == StatusCode::name_too_long);
+    auto dir = vfs.resolve({}, path);
+    CHECK(dir && vfs.directory_path(*dir.value().node()).value() == path);
+    const ResolveContext start{.start = dir.value().handle()};
+    CHECK(vfs.create(start, "d", NodeType::directory, 0755, 0, 0));
+    auto child = vfs.resolve(start, "d");
+    CHECK(child && vfs.directory_path(*child.value().node()).status().code() == StatusCode::name_too_long);
+    CHECK(child.value().release() && vfs.remove(start, "d", true));
+    CHECK(vfs.stat(path + "/").status().code() == StatusCode::name_too_long);
+    CHECK(vfs.create("/" + std::string(256, 'x'), NodeType::regular).code() == StatusCode::name_too_long);
+    CHECK(vfs.create({}, "/long", NodeType::symlink, 0777, 0, 0, path));
+    CHECK(vfs.stat("/long") && vfs.stat("/long/").status().code() == StatusCode::name_too_long);
+    CHECK(vfs.create({}, "/too", NodeType::symlink, 0777, 0, 0, path + "/").code() == StatusCode::name_too_long);
+    CHECK(!vfs.stat("/too"));
+    auto link = vfs.resolve({}, "/long", FinalComponent::no_follow);
+    CHECK(link && vfs.unlink("/long"));
+    for (int round = 0; round < 2; ++round)
+    {
+        for (int i = 0; i < 200; ++i)
+        {
+            CHECK(vfs.create({}, "/tmp/l" + std::to_string(i), NodeType::symlink, 0777, 0, 0, path.substr(0, 512)));
+        }
+        CHECK(vfs.stat("/tmp/l199"));
+        for (int i = 0; i < 200; ++i)
+        {
+            CHECK(vfs.unlink("/tmp/l" + std::to_string(i)));
+        }
+    }
+    auto tail = link.value().node()->read(511, 3584);
+    CHECK(tail && tail.value().size == 3584 && !std::memcmp(tail.value().data.data(), path.data() + 511, 3584));
+    CHECK(link.value().release());
+    auto mounted = vfs.mount_ram_owned(path);
+    CHECK(mounted && vfs.directory_path(*vfs.lookup(path)).value() == path);
+    MountSnapshot snapshot{};
+    CHECK(vfs.mount_snapshot(1, snapshot).code() == StatusCode::name_too_long);
+    CHECK(vfs.mount_ram_owned(path + "a").status().code() == StatusCode::name_too_long);
+    {
+        std::array<PathString, parked_path_pages> parked;
+        for (auto& name : parked)
+        {
+            CHECK(name.assign_parked(path));
+        }
+        PathString more;
+        CHECK(more.assign_parked(path).code() == StatusCode::no_memory && more.assign_parked("/short"));
+        CHECK(more.assign(path)); // Calls that finish still have pages.
+    }
+    std::array<PathString, path_pages.size()> all;
+    for (auto& name : all)
+    {
+        CHECK(name.assign(path));
+    }
+    PathString blocked;
+    CHECK(blocked.assign(path).code() == StatusCode::no_memory);
+    CHECK(all.front().view() == path);
+    all.front().clear();
+    CHECK(blocked.assign(path));
+}
+
 int main()
 {
+    path_limits();
     object_starts_and_root_boundaries();
     independent_buffer_reuse();
     links_and_replacement();

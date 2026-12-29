@@ -115,6 +115,50 @@ void roundtrip(usize count)
     CHECK(decoded.count == 0);
 }
 
+void long_names()
+{
+    auto plan = record_images(5);
+    plan.old_name.fill('a');
+    plan.new_name.fill('z');
+    auto event = update();
+    event.old_name = {plan.old_name.data(), plan.old_name.size()};
+    event.new_name = {plan.new_name.data(), plan.new_name.size()};
+    plan.old_name_length = plan.new_name_length = 255;
+    for (usize at = 200; at < 455; ++at)
+    {
+        plan.before[0][at] = 'a';
+        plan.after[0][at] = 0;
+        plan.before[1][at] = 0;
+        plan.after[1][at] = 'z';
+    }
+    Block descriptor{};
+    CHECK(Codec::encode(event, plan, descriptor));
+    std::array<Block, 5> before{};
+    Ext4RegularMoveWitness decoded{};
+    CHECK(Codec::decode(descriptor, plan.after, before, decoded));
+    CHECK(
+        before == plan.before && decoded.update.old_name == event.old_name && decoded.update.new_name == event.new_name
+    );
+    Ext4NamespacePlan replacement{};
+    replacement.count = plan.count;
+    replacement.before = plan.before;
+    replacement.after = plan.after;
+    Ext4NamespaceUpdate change{};
+    change.source_name = event.old_name;
+    change.destination_name = event.new_name;
+    Block record{};
+    CHECK(Ext4NamespaceWitnessCodec::encode(change, replacement, record));
+    Ext4NamespaceWitness restored{};
+    CHECK(Ext4NamespaceWitnessCodec::decode(record, replacement.after, before, restored));
+    CHECK(
+        before == plan.before && restored.update.source_name == event.old_name
+        && restored.update.destination_name == event.new_name
+    );
+
+    descriptor[141] = 254;
+    CHECK(!Codec::decode(descriptor, plan.after, before, decoded));
+}
+
 void corruptions()
 {
     const auto plan = record_images(5);
@@ -230,6 +274,7 @@ int main()
     roundtrip(3);
     roundtrip(4);
     roundtrip(5);
+    long_names();
     corruptions();
     refusals_and_names();
     std::printf("EXT4_REGULAR_MOVE_WITNESS_MODEL_PASS checks=%zu\n", checks);

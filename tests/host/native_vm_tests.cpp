@@ -2734,6 +2734,21 @@ void check_areas_follow_the_records()
 
 // mremap (desktop ABI): grow in place, move with the same frames, shrink,
 // refusals that change nothing.
+void check_madvise()
+{
+    Fixture fixture;
+    auto& resources = fixture.resources;
+    auto mapped = fixture.map(hw::page_size);
+    CHECK(mapped);
+    const auto address = mapped.value();
+    auto byte = [&]() -> unsigned char&
+    { return *reinterpret_cast<unsigned char*>(mock::page(resources.native_space, address)->physical_address); };
+    byte() = 77;
+    CHECK(native::native_madvise(resources, address, 1, 3) && byte() == 77);
+    CHECK(!native::native_madvise(resources, address + 1, 1, 4) && byte() == 77);
+    CHECK(native::native_madvise(resources, address, 1, 4) && !byte());
+}
+
 void check_mremap_anonymous()
 {
     Fixture fixture;
@@ -3190,6 +3205,7 @@ int main(int argc, char** argv)
     check_fixed_replacement();
     check_program_break();
     check_areas_follow_the_records();
+    check_madvise();
     check_mremap_anonymous();
     check_resizable_unsealed_shared_file();
     check_named_shared_file();

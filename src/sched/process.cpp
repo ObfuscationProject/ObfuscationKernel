@@ -261,6 +261,25 @@ Status MemoryMap::add_area(memory::VmArea area)
     return Status::success();
 }
 
+void MemoryMap::merge_neighbours()
+{
+    usize used = 0;
+    for (usize index = 0; index < count_; ++index)
+    {
+        const auto& area = areas_[index];
+        if (used && areas_[used - 1].base + areas_[used - 1].length == area.base
+            && areas_[used - 1].permissions == area.permissions)
+        {
+            areas_[used - 1].length += area.length;
+        }
+        else
+        {
+            areas_[used++] = area;
+        }
+    }
+    count_ = used;
+}
+
 Status MemoryMap::clone_from(const MemoryMap& source)
 {
     MemoryMap copy{source.pool_};

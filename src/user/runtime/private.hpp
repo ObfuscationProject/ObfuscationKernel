@@ -194,6 +194,16 @@ void count_entry(std::atomic<uptr> EntryCpu::* counter);
 // Every outcome on every CPU.
 [[nodiscard]] u64 entry_total();
 
+#ifdef OK_PROCESS_COST_MODEL
+struct ProcessCost
+{
+    void (*after_snapshot)(sched::ProcessResources&){};
+    usize owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{}, protected_pages{};
+};
+
+inline thread_local ProcessCost process_cost;
+#endif
+
 struct QuarantinedSpace
 {
     enum class Ownership : u8
@@ -206,21 +216,29 @@ struct QuarantinedSpace
     Pages pages;
 
     // Per-record state lives in the directory's retirement bytes.
+    u8& state(usize index)
+    {
+#ifdef OK_PROCESS_COST_MODEL
+        ++process_cost.retirement;
+#endif
+        return pages.retirement(index);
+    }
+
     RetirementField<Ownership, 3, 0> ownership(usize index)
     {
-        return {&pages.retirement(index)};
+        return {&state(index)};
     }
 
     RetirementField<bool, 4, 2> pin_held(usize index)
     {
-        return {&pages.retirement(index)};
+        return {&state(index)};
     }
 
     void reset(Ownership value)
     {
         for (usize index = 0; index < pages.size(); ++index)
         {
-            pages.retirement(index) = u8(value);
+            state(index) = u8(value);
         }
     }
 
@@ -1100,6 +1118,7 @@ struct LockWait
 extern ThreadTable<LockWait> lock_waits;
 void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 usize file_request_count();
+void interrupt_file_wait(Kernel& kernel, sched::ThreadControlBlock& thread, sched::WaitTicket ticket);
 void cancel_file_requests(Kernel& kernel, sched::ProcessId pid);
 Status wait_for_file_requests(sched::SchedulerState& scheduler, sched::ProcessControlBlock& process, bool& complete);
 void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid);
@@ -1478,12 +1497,13 @@ Result<uptr> native_mmap_module(
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
 void release_address_space(sched::ProcessResources& resources);
+bool mapped_files_pending();
 void drain_mapped_files();
 // After userland retired: writes what is left once more, then reports and
 // drops pages refused for lack of space or unsupported writes.
 Status shutdown_mapped_files(bool& data_lost);
 
-// Retirement only queues file work under mm. The outer call drains it.
+// An unlocked outer call can help retirement after dropping mm.
 struct MappedRetirement
 {
     sched::ProcessResources& owner;
@@ -1501,6 +1521,7 @@ const memory::PhysicalFrame* owned_frame(const Pages& pages, const hw::PageMappi
 // The memory areas of a whole directory, ascending, neighbours of equal access
 // joined. Every change of a live space keeps its areas in this form.
 Status page_memory_map(const Pages& pages, sched::MemoryMap& map);
+Status retire_validated_pages(QuarantinedSpace& saved);
 Status discharge_quarantine(QuarantinedSpace& saved, bool all = false, uptr begin = 0, usize size = 0);
 Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners = true);
 Status retry_quarantined_retirement();
@@ -1508,9 +1529,14 @@ void release(hw::AddressSpace& space, Pages& pages);
 // Teardown of an exiting process's memory: release() plus its seat0 retirement.
 void release_process_memory(sched::ProcessControlBlock& process);
 Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false, std::span<std::byte>* unpublished = nullptr);
-// Native VM retains allocation handles in the canonical registry. Backends only
-// receive accessible mappings; PROT_NONE retains backing without a user PTE.
-Result<hw::AddressSpace> create_page_space(const Pages& pages);
+
+// Linux image diagnostics collected during the frame validation pass.
+struct ImageFrames
+{
+    uptr first{~uptr{0}}, last{};
+};
+
+Result<hw::AddressSpace> create_page_space(const Pages& pages, ImageFrames* range = nullptr);
 bool shared_pool_page(const Pages& pages, const hw::PageMapping& page);
 
 Status store(Pages& pages, uptr address, const void* data, usize count);
@@ -1548,7 +1574,7 @@ Result<uptr> native_brk(sched::ProcessResources& resources, uptr address);
 Status store(Pages& pages, uptr address, const void* data, usize count);
 Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result);
 
-inline Status pathname_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
+inline Status pathname_from_user(const hw::AddressSpace& space, uptr address, PathString& path)
 {
     return uaccess::copy_pathname(space, address, path);
 }

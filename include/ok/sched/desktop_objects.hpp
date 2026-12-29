@@ -266,14 +266,41 @@ struct EventfdObject
     bool semaphore{};
 };
 
-// A timerfd: times are monotonic nanoseconds (CLOCK_MONOTONIC and
-// CLOCK_BOOTTIME run on the monotonic clock; a CLOCK_REALTIME timer takes
-// relative times only). Expirations are accounted lazily by expire().
+// Absolute realtime settings keep their wall deadline across clock steps.
+struct TimerfdTime
+{
+    u64 monotonic;
+    u64 wall;
+
+    constexpr TimerfdTime(u64 now, u64 epoch = 0)
+        : monotonic(now)
+        , wall(epoch)
+    {
+    }
+};
+
 struct TimerfdObject
 {
     bool used{};
     u32 generation{};
     i32 clock{};
+    bool realtime{};
+
+    [[nodiscard]] u64 now(TimerfdTime sample) const
+    {
+        return realtime ? sample.wall : sample.monotonic;
+    }
+
+    [[nodiscard]] u64 deadline(TimerfdTime sample) const
+    {
+        if (!next || !realtime)
+        {
+            return next;
+        }
+        const auto left = next > sample.wall ? next - sample.wall : 0;
+        return left > ~u64{0} - sample.monotonic ? ~u64{0} : sample.monotonic + left;
+    }
+
     u64 next{};        // Next expiration; 0 disarmed.
     u64 interval{};    // 0: one-shot.
     u64 expirations{}; // Unread expirations.
@@ -289,7 +316,7 @@ struct TimerfdObject
         if (interval)
         {
             count += (now - next) / interval;
-            next += count * interval;
+            next = count > (~u64{0} - next) / interval ? 0 : next + count * interval;
         }
         else
         {
@@ -412,6 +439,14 @@ public:
         {
             *signals = {};
         }
+    }
+
+    [[nodiscard]] DesktopHandle wall_timer(usize slot) const
+    {
+        const auto& t = timerfds_[slot];
+        return t.used && t.realtime && t.next
+                   ? DesktopHandle{DesktopKind::timerfd, static_cast<u16>(slot), t.generation}
+                   : DesktopHandle{};
     }
 
     [[nodiscard]] TimerfdObject* timerfd(DesktopHandle handle)

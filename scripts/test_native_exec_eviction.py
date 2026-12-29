@@ -11,6 +11,7 @@ def sha(path):
 
 def main():
  parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output',type=Path,required=True)
+ parser.add_argument('--eager',action='store_true',help='Copy private pages eagerly instead of sharing them at fork')
  parser.add_argument('--arch',choices=('all',*ARCHES),default='all');parser.add_argument('--sanitize',action='store_true');parser.add_argument('--cxx',default='g++');args=parser.parse_args()
  root=Path(__file__).resolve().parents[1];out=args.output.resolve();out.mkdir(parents=True,exist_ok=False);source=out/'source'
  arches=ARCHES if args.arch=='all' else (args.arch,)
@@ -42,6 +43,7 @@ def main():
   if not cxx.is_file() or not xmake.is_file():raise ValueError('xmake and compiler required')
   record['tool_sha256']={str(p):sha(p) for p in (cxx,xmake)}
   flags=['-frtti','-pthread','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-pthread','-Wl,--gc-sections']
+  if not args.eager:flags+=['-DOK_NATIVE_COW_FORK']
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
   lua=['set_project("hosted-runtime-native-exec-eviction")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']
   for arch in arches:
@@ -51,6 +53,8 @@ def main():
   for arch in arches:
    run([xmake,'build','-P',source,'-j2','-v','native-exec-eviction-'+arch],arch+'-build')
    binary=source/'bin'/('native-exec-eviction-'+arch);output=run([binary],arch+'-run')
+   for row in output.splitlines():
+    if row.startswith('cost '):print(arch,row,flush=True)
    expected='PASS native exec eviction checks='
    if expected not in output or 'scope=hosted-model model_cpus=2 guest=0 smp=0' not in output:raise ValueError('missing exact exec eviction success marker')
    record['rows'].append(dict(architecture=arch,status='passed',binary_sha256=sha(binary),output=output.strip()));save();print('PASS',arch,'hosted native exec eviction',flush=True)

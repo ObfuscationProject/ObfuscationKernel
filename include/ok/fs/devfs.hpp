@@ -13,6 +13,7 @@ namespace ok::fs
 // fixed set of nodes that live as long as the object; where it is mounted
 // (normally /dev) is distribution policy.
 //
+//   fd       link to /proc/self/fd
 //   null     reads end of file, writes are discarded
 //   zero     reads zero bytes, writes are discarded
 //   full     reads zero bytes, writes fail with ENOSPC
@@ -42,10 +43,13 @@ public:
         full,
         controlling,
         console,
-        multiplexer
+        multiplexer,
+        random,
+        urandom,
+        fd
     };
-    static constexpr usize device_count = 6;
-    static constexpr usize root_entry_count = device_count + 2; // The devices, pts and shm.
+    static constexpr usize device_count = 8;
+    static constexpr usize root_entry_count = device_count + 3; // The devices, pts, shm and fd.
     // With every seat0 device attached: displays, seat0 and the input directory.
     // Module nodes and directories add up to ModuleFileTable::root_entry_capacity.
     static constexpr usize max_root_entry_count =
@@ -105,7 +109,7 @@ private:
         , pts_root_(*this)
         , shm_root_(*this, true)
         , input_root_(*this)
-        , devices_{Device{*this, Kind::null}, Device{*this, Kind::zero}, Device{*this, Kind::full}, Device{*this, Kind::controlling}, Device{*this, Kind::console}, Device{*this, Kind::multiplexer}}
+        , devices_{Device{*this, Kind::null}, Device{*this, Kind::zero}, Device{*this, Kind::full}, Device{*this, Kind::controlling}, Device{*this, Kind::console}, Device{*this, Kind::multiplexer}, Device{*this, Kind::random}, Device{*this, Kind::urandom}}
         , pts_{PtsDevice{*this, static_cast<u16>(Index)}...}
         , displays_{SeatDevice{*this, {DisplayNodeKind::display, 0}}, SeatDevice{*this, {DisplayNodeKind::display, 1}}, SeatDevice{*this, {DisplayNodeKind::display, 2}}, SeatDevice{*this, {DisplayNodeKind::display, 3}}}
         , inputs_{SeatDevice{*this, {DisplayNodeKind::input, 0}}, SeatDevice{*this, {DisplayNodeKind::input, 1}}, SeatDevice{*this, {DisplayNodeKind::input, 2}}, SeatDevice{*this, {DisplayNodeKind::input, 3}}, SeatDevice{*this, {DisplayNodeKind::input, 4}}, SeatDevice{*this, {DisplayNodeKind::input, 5}}, SeatDevice{*this, {DisplayNodeKind::input, 6}}, SeatDevice{*this, {DisplayNodeKind::input, 7}}}
@@ -208,7 +212,7 @@ private:
             return &owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         Node* lookup(std::string_view child) override;
 
         Status create(std::string_view, NodeType) override
@@ -264,7 +268,7 @@ private:
             return &owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         Node* lookup(std::string_view child) override;
 
         Status create(std::string_view, NodeType) override
@@ -449,7 +453,7 @@ private:
             return &owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         Node* lookup(std::string_view child) override;
 
         Status create(std::string_view, NodeType) override
@@ -568,7 +572,7 @@ private:
             return &owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         Node* lookup(std::string_view child) override;
 
         Status create(std::string_view, NodeType) override
@@ -591,6 +595,7 @@ private:
         u16 index_;
     };
 
+    Device fd_{*this, Kind::fd};
     Directory root_;
     Subdirectory pts_root_, shm_root_;
     InputDirectory input_root_;

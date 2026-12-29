@@ -17,14 +17,19 @@ model in the hosted tests.
 | `loadavg` | load averages 0.00 (not kept), running/total processes, the newest PID |
 | `version` | the kernel's name and release |
 | `self` | a symlink to the reading process's PID |
+| `PID/fd/N` | Descriptor links, also under `self/fd` and through the devfs link `/dev/fd` |
 | `PID/stat` | Linux's 52 fields |
 | `PID/statm`, `PID/status` | sizes in pages; name, state, IDs, memory, threads |
 | `PID/cmdline` | the arguments of the last exec with their NULs |
 | `PID/comm` | the name: the last component of the executed path, 15 bytes |
 
+The usual 4095-byte pathname limit includes the mount prefix. Reading
+`self` copies the caller's decimal PID directly into the link buffer,
+without a terminating NUL. Following it preserves the remaining path.
+
 The kernel's own records (idle, drivers, modules) are listed in state I,
 as idle kernel threads without memory; `ps` shows their names in brackets.
-Fields the kernel has no value for are zero (page faults, priorities, the
+Fields the kernel has no value for are zero (page faults, the
 controlling terminal). `VmSize` and `VmRSS` are equal, since native mappings
 are eager; a page shared after a fork counts in both processes.
 
@@ -38,11 +43,17 @@ and is independent of wall-clock settings.
 
 ## Who may read what
 
-Every file is 0444 and belongs to the process's effective user, so every user
+Descriptor directories are 0500. The source checks the reader against the
+target IDs for other processes unless the reader is root. Listings resume
+at the next descriptor number. Links show the recorded open path or a
+synthetic name for anonymous files. Path strings do not track later renames
+or implement Linux magic-link reopening.
+
+Every ordinary file is 0444 and belongs to the process's effective user, so every user
 may list all processes and read the files above, as on Linux without
 `hidepid`. Ending a process is `kill`, whose own permission rules do not
 change. What Linux puts behind its ptrace check does not exist here:
-`environ`, `maps`, `mem`, `fd`, `exe`, `cwd` and `root` are absent, and the
+`environ`, `maps`, `mem`, `exe`, `cwd` and `root` are absent, and the
 code, stack and register addresses, signal masks and `wchan` in `stat` are 0.
 Opening a file for writing is EACCES, for root too. A name's control
 characters and backslashes are escaped, so a process cannot forge a line of

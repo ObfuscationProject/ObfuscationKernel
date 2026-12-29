@@ -200,7 +200,12 @@ does not move while it waits and the clock reaches it after a bounded amount of
 others' work, so no thread that spins, sleeps and wakes, or forks starves
 another. A steal takes the entry the victim would run next and carries its lag
 over. Without an accounting clock (the hosted models) the default is FIFO.
-The `priority` field still orders kernel records only.
+The `priority` field still orders kernel records only. Linux getpriority
+and setpriority select a thread, process group or real UID. Nice values
+range from -20 to 19 and are inherited on fork and clone. Each step up
+charges about 25 percent more virtual runtime. CPU usage is unweighted.
+The raw getpriority result is 20 minus the lowest matching nice value.
+Raising priority requires root.
 
 Playback refill can break a FIFO tie once. On the running stream's writable
 edge the node names the last writer by its non-reused thread ID. A local pick

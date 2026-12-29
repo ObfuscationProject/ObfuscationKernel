@@ -186,14 +186,15 @@ public:
         usize name_length,
         usize control_length,
         bool truncated,
-        bool close_on_exec
+        bool close_on_exec,
+        bool short_message = false
     )
     {
         store(header.subspan(name_length_offset, 4), name_length);
         store(header.subspan(control_length_offset, word_bytes), control_length);
         store(
             header.subspan(flags_offset, 4),
-            (truncated ? control_truncated : 0) | (close_on_exec ? cmsg_cloexec : 0)
+            (short_message ? 0x20u : 0u) | (truncated ? control_truncated : 0) | (close_on_exec ? cmsg_cloexec : 0)
         );
     }
 };

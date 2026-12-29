@@ -3723,7 +3723,13 @@ namespace
 {
 // Linux kill_pid_info for one process. The signal is in the Linux numbering;
 // a native recipient takes its native counterpart.
-i64 private_process_kill_one(Kernel& kernel, user::ProcessSignalSender sender, u64 raw_pid, u64 raw_signal)
+i64 private_process_kill_one(
+    Kernel& kernel,
+    user::ProcessSignalSender sender,
+    u64 raw_pid,
+    u64 raw_signal,
+    const sched::PendingSignalInfo* queued = nullptr
+)
 {
     using Codec = SignalActionCodec<private_signal_profile>;
     const auto pid = static_cast<i32>(raw_pid);
@@ -3777,11 +3783,10 @@ i64 private_process_kill_one(Kernel& kernel, user::ProcessSignalSender sender, u
     {
         return -22;
     }
-    return private_job_signal_result(private_generate_signal(
-        kernel,
-        recipient,
-        {{translated, 0, static_cast<u32>(sender.pid), sender.credentials.uid}, target.thread->tid}
-    ));
+    auto info = queued ? *queued
+                       : sched::PendingSignalInfo{translated, 0, static_cast<u32>(sender.pid), sender.credentials.uid};
+    info.signal = translated;
+    return private_job_signal_result(private_generate_signal(kernel, recipient, {info, target.thread->tid}));
 }
 
 // Native kill for one process: native numbers, translated for a Linux recipient.
@@ -3964,6 +3969,68 @@ bool private_signal_call(
                            || is(Operation::sigreturn)
 #endif
         ;
+    if (is(Operation::pidfd_send_signal))
+    {
+        const auto& a = call.arguments;
+        result = [&]() -> i64
+        {
+            if (static_cast<u32>(a[3]))
+            {
+                return -22;
+            }
+            auto file = kernel.scheduler().pin_descriptor(process.resources(), static_cast<i32>(a[0]), true);
+            if (!file || !file->pid_target)
+            {
+                return -9;
+            }
+            sched::PendingSignalInfo info{};
+            if (a[2])
+            {
+                using Wire = SignalInfoCodec<private_signal_profile>;
+                std::array<std::byte, Wire::bytes> data{};
+                if (!uaccess::copy_from_user(process.resources().native_space, data.data(), a[2], data.size()))
+                {
+                    return -14;
+                }
+                auto read = [&](usize start, usize width = 4)
+                {
+                    u64 value = 0;
+                    for (usize i = 0; i < width; ++i)
+                    {
+                        value |= std::to_integer<u64>(data[start + i])
+                                 << (8 * (Wire::Abi::profile.big_endian ? width - i - 1 : i));
+                    }
+                    return value;
+                };
+                if (read(0) != static_cast<u32>(a[1]))
+                {
+                    return -22;
+                }
+                const auto code = static_cast<i32>(read(Wire::code_offset));
+                if (code >= 0 || code == -6)
+                {
+                    return -1;
+                }
+                if (code != -1)
+                {
+                    return -95;
+                }
+                info.code = code;
+                info.sender_pid = read(Wire::pid_offset);
+                info.sender_uid = read(Wire::uid_offset);
+                info.value = read(Wire::value_offset, Wire::Abi::profile.word_bytes);
+            }
+            const TaskTableLookup table{kernel.scheduler().task_table_lock()};
+            return private_process_kill_one(
+                kernel,
+                user::process_signal_sender(process),
+                file->pid_target,
+                a[1],
+                a[2] ? &info : nullptr
+            );
+        }();
+        return true;
+    }
     if (!is(Operation::rt_sigaction) && !returning && !is(Operation::kill) && !is(Operation::tgkill)
         && !is(Operation::tkill) && !is(Operation::rt_sigpending) && !is(Operation::sigaltstack))
     {

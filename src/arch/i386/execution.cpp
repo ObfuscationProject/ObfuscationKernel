@@ -1,3 +1,4 @@
+#include "../installed_leaves.hpp"
 #include "../x86_common/entry_pic.hpp"
 #include "../x86_common/pit.hpp"
 #include "ok/arch/execution_spaces.hpp"
@@ -35,7 +36,7 @@ struct Space
 {
     Table* pdpt{};
     Table* directory{};
-    usize tables{};
+    InstalledLeaves<> tables{};
 };
 
 constinit SpaceTable<Space> spaces;
@@ -302,16 +303,18 @@ Status release_tables(Space& value)
     Status result{};
     if (value.directory)
     {
-        for (auto& entry : value.directory->entries)
-        {
-            if (entry & present)
+        value.tables.visit(
+            [&](usize index)
             {
-                auto* leaf = reinterpret_cast<Table*>(entry & address_mask);
-                release_table(leaf, result);
-                entry = 0;
-                --value.tables;
+                auto& entry = value.directory->entries[index];
+                if (entry & present)
+                {
+                    auto* leaf = reinterpret_cast<Table*>(entry & address_mask);
+                    release_table(leaf, result);
+                    entry = 0;
+                }
             }
-        }
+        );
     }
     release_table(value.directory, result);
     release_table(value.pdpt, result);
@@ -348,7 +351,7 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& value, uptr root)
         {
             ++report.address_spaces;
-            report.table_pages += 2 + value.tables;
+            report.table_pages += 2 + value.tables.size();
             if (!value.pdpt || !value.directory || root != reinterpret_cast<uptr>(value.pdpt))
             {
                 report.failure = Status::io_error("native backend has an inconsistent table owner");
@@ -523,7 +526,7 @@ Result<AddressSpace> create_space(MappingView mappings)
                 return fail(table.status());
             }
             directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
-            ++value.tables;
+            value.tables.add((mapping.virtual_address >> 21) & 511);
         }
         reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
             leaf_entry(mapping);
@@ -601,7 +604,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         void install(usize index, Table* table)
         {
             value.directory->entries[index] = reinterpret_cast<uptr>(table) | present | writable | user;
-            ++value.tables;
+            value.tables.add(index);
         }
 
         u64& leaf(uptr address)
@@ -675,7 +678,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
             return table.status();
         }
         directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
-        ++value->tables;
+        value->tables.add((page.virtual_address >> 21) & 511);
     }
     auto& entry = reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(page.virtual_address >> 12) & 511];
     if (entry & present)

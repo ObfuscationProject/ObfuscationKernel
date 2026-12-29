@@ -89,6 +89,21 @@ public:
         return Enqueue::queued;
     }
 
+    // A queued value must never degrade to a bare pending bit.
+    [[nodiscard]] typename Queue::Enqueue enqueue_value(sched::PendingSignalInfo info)
+    {
+        if (!owner_.process)
+        {
+            return Queue::Enqueue::invalid;
+        }
+        const auto result = queue_.enqueue_value(info);
+        if (result == Queue::Enqueue::queued && info.signal >= 32)
+        {
+            fallback_[info.signal - 32] = 0;
+        }
+        return result;
+    }
+
     // Automatic lifecycle events never use the lossy realtime fallback.
     [[nodiscard]] Enqueue enqueue_child_exit(sched::ChildExitStatus status, u32 child_pid, u32 child_uid)
     {

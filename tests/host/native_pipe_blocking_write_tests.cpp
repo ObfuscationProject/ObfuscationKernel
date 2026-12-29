@@ -323,6 +323,157 @@ void allocation_failure(Kernel& kernel, bool vector, bool progress)
     retire(kernel, g);
 }
 
+#ifdef OK_BLOCKING_WRITE_PRIVATE_TEST
+void interrupt_wait(Kernel& kernel, Group g, int signal, i64 number)
+{
+    auto* p = kernel.scheduler().find(g.pid);
+    auto* t = kernel.scheduler().find_thread(g.pid, g.writer);
+    auto& f = t->native_frame;
+    auto* action = native::private_signal_table(kernel, g.pid)->find(10);
+    CHECK(action);
+    action->handler = handler;
+    action->restorer = handler + 4;
+    action->flags = 0x04000004 | (signal == 2 ? 0x10000000 : 0);
+    auto* queue = native::private_signal_queue(*t);
+    CHECK(queue && queue->enqueue({10, -6, 777, 888}) == native::PrivateSignalQueue::Enqueue::queued);
+    expect(native::private_terminal_signal_complete(kernel, *p, *t));
+    expect(!native::file_request_count());
+    expect(!t->syscall_pending && f.pc == (signal == 2 ? site : site + 2));
+    expect(result(kernel, g) == (signal == 2 ? number : -4));
+}
+#endif
+
+void datagram_wait(Kernel& kernel, bool writing, bool gone = false)
+{
+    auto g = create(kernel);
+    auto& service = kernel.posix();
+    auto pair = service.unix_socketpair(0, true);
+    CHECK(pair);
+    g.fds = pair.value();
+    if (writing)
+    {
+        filled(kernel, g);
+    }
+    frame(kernel, g, false, 3);
+    auto* t = kernel.scheduler().find_thread(g.pid, g.writer);
+    auto& f = t->native_frame;
+    f.registers[14] = writing ? 44 : 45;
+    step(kernel);
+    expect(t->syscall_pending);
+    leader(kernel, g);
+    if (gone)
+    {
+        CHECK(service.close(g.fds[0]));
+        step(kernel);
+        expect(!t->syscall_pending && result(kernel, g) == -111);
+        retire(kernel, g);
+        return;
+    }
+    if (writing)
+    {
+        drain(kernel, g, sched::pipe_capacity, 0, false);
+    }
+    else
+    {
+        CHECK(service.write(g.fds[0], {mock::memory.data() + (data - hw::user_begin), 5}).value() == 5);
+    }
+    step(kernel);
+    complete(kernel, g, 3);
+    if (writing)
+    {
+        drain(kernel, g, 3, 0);
+    }
+    retire(kernel, g);
+}
+
+void fifo_open(Kernel& kernel, bool writing, int signal = 0)
+{
+    auto g = create(kernel);
+    auto& service = kernel.posix();
+    constexpr char path[] = "/open-wait";
+    CHECK(service.mkfifoat(posix::at_FDCWD, path, 0600));
+    frame(kernel, g, false, 0);
+    std::memcpy(mock::memory.data() + (data - hw::user_begin), path, sizeof(path));
+    auto* t = kernel.scheduler().find_thread(g.pid, g.writer);
+    auto& f = t->native_frame;
+    f.registers[14] = 257;
+    f.registers[9] = static_cast<uptr>(posix::at_FDCWD);
+    f.registers[10] = data;
+    f.registers[11] = writing ? 1 : 0;
+    step(kernel);
+    expect(t->syscall_pending && native::file_request_count() == 1);
+#ifdef OK_BLOCKING_WRITE_PRIVATE_TEST
+    if (signal)
+    {
+        interrupt_wait(kernel, g, signal, 257);
+        leader(kernel, g);
+        expect(service.open(path, posix::o_WRONLY | posix::o_NONBLOCK).status().code() == StatusCode::no_device);
+        CHECK(service.unlink(path));
+        retire(kernel, g);
+        return;
+    }
+#else
+    static_cast<void>(signal);
+#endif
+    leader(kernel, g);
+    auto other = service.open(path, (writing ? posix::o_RDONLY : posix::o_WRONLY) | posix::o_NONBLOCK);
+    CHECK(other && service.unlink(path) && service.close(other.value()));
+    step(kernel);
+    expect(!t->syscall_pending && result(kernel, g) >= 0 && !native::file_request_count());
+    leader(kernel, g);
+    const auto info = service.fstat(static_cast<i32>(result(kernel, g)));
+    expect(info && !info.value().link_count && info.value().type == fs::NodeType::fifo);
+    retire(kernel, g);
+}
+
+void stream_copy(Kernel& kernel, bool range, bool socket, int signal)
+{
+    auto g = create(kernel);
+    auto& service = kernel.posix();
+    if (socket)
+    {
+        auto pair = service.unix_socketpair();
+        CHECK(pair);
+        g.fds = pair.value();
+    }
+    const auto source = service.open("/stream-source", posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(source && service.unlink("/stream-source"));
+    CHECK(service.pwrite(source.value(), {mock::memory.data() + (data - hw::user_begin), 32}, 0).value() == 32);
+    filled(kernel, g);
+    frame(kernel, g, false, 0);
+    auto* p = kernel.scheduler().find(g.pid);
+    auto* t = kernel.scheduler().find_thread(g.pid, g.writer);
+    auto& f = t->native_frame;
+    f.registers[14] = range ? 326 : 40;
+    f.registers[9] = range ? source.value() : g.fds[1];
+    f.registers[10] = range ? 0 : source.value();
+    f.registers[11] = range ? g.fds[1] : 0;
+    f.registers[5] = range ? 0 : 32;
+    f.registers[7] = 32;
+    step(kernel);
+    expect(t->syscall_pending && native::file_request_count() == 1);
+    const auto origin = native::syscall_origins.identity(*p, *t);
+    expect(native::syscall_origins.bound_module_call(origin, f).has_value());
+#ifdef OK_BLOCKING_WRITE_PRIVATE_TEST
+    if (signal)
+    {
+        interrupt_wait(kernel, g, signal, range ? 326 : 40);
+        leader(kernel, g);
+        CHECK(service.seek(source.value(), 0, posix::SeekWhence::current).value() == 0);
+        retire(kernel, g);
+        return;
+    }
+#else
+    static_cast<void>(signal);
+#endif
+    drain(kernel, g, sched::pipe_capacity, 0, false);
+    CHECK(service.close(source.value()));
+    step(kernel);
+    complete(kernel, g, 32);
+    drain(kernel, g, 32, 0);
+    retire(kernel, g);
+}
+
 void unix_send(Kernel& kernel)
 {
     auto g = create(kernel);
@@ -734,6 +885,24 @@ int main()
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     unix_send(kernel);
+    datagram_wait(kernel, true, true);
+#ifdef OK_BLOCKING_WRITE_PRIVATE_TEST
+    fifo_open(kernel, false, 1);
+    fifo_open(kernel, false, 2);
+#endif
+    for (bool direction : {false, true})
+    {
+        datagram_wait(kernel, direction);
+        fifo_open(kernel, direction);
+        for (bool socket : {false, true})
+        {
+            stream_copy(kernel, direction, socket, 0);
+#ifdef OK_BLOCKING_WRITE_PRIVATE_TEST
+            stream_copy(kernel, direction, socket, 1);
+            stream_copy(kernel, direction, socket, 2);
+#endif
+        }
+    }
     for (bool vector : {false, true})
     {
         full_request(kernel, vector);

@@ -15,12 +15,13 @@ struct RamDirectoryIndex final : smp::RcuHead
 {
     struct Entry
     {
-        FixedString<max_path_segment> name{};
+        u16 offset{}, length{};
         RamNode* node{};
         u64 inode{};
     };
 
     u64 directory{};
+    std::array<char, 2304> names{};
     std::array<Entry, indexed_child_nodes> entries{};
     // One-based offsets. A half-full table always has a terminator.
     static constexpr usize buckets = 2 * indexed_child_nodes;
@@ -34,8 +35,13 @@ struct RamDirectoryIndex final : smp::RcuHead
             hash = hash * 33 + c;
         }
         usize slot = hash % buckets;
-        while (table[slot] && entries[table[slot] - 1].name.view() != name)
+        while (table[slot])
         {
+            const auto& entry = entries[table[slot] - 1];
+            if (std::string_view{names.data() + entry.offset, entry.length} == name)
+            {
+                break;
+            }
             slot = (slot + 1) % buckets;
         }
         return slot;
@@ -112,6 +118,7 @@ inline void RamDirectoryIndex::remember(RamNode& parent, RamNode& held)
     index->directory = parent.metadata_.attributes.inode;
     index->table.fill(0);
     u8 count = 0;
+    u16 used_bytes{};
     for (auto* child = parent.first_child_; child; child = child->next)
     {
         auto* node = child->node;
@@ -129,8 +136,18 @@ inline void RamDirectoryIndex::remember(RamNode& parent, RamNode& held)
         {
             return;
         }
-        index->entries[count] = {child->name, node, inode};
-        index->table[index->bucket(child->name.view())] = ++count;
+        const auto name = child->name.view();
+        // Never publish a partial index or borrow mutable entry bytes.
+        if (name.size() > index->names.size() - used_bytes)
+        {
+            return;
+        }
+        index->entries[count] = {used_bytes, static_cast<u16>(name.size()), node, inode};
+        for (char c : name)
+        {
+            index->names[used_bytes++] = c;
+        }
+        index->table[index->bucket(name)] = ++count;
     }
     reservation.publish(parent.index_);
     parent.index_hits_ = indexed;

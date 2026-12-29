@@ -2275,6 +2275,8 @@ Status KernelDebugShell::append_node_type(fs::NodeType type)
             return append("dev");
         case fs::NodeType::symlink:
             return append("link");
+        case fs::NodeType::fifo:
+            return append("fifo");
         case fs::NodeType::socket:
             return append("socket");
     }
@@ -2567,9 +2569,11 @@ Result<std::string_view> KernelDebugShell::resolve_path(std::string_view path)
     }
     path = trim(path);
     FixedString<96> joined;
+    PathString cwd;
     if (path.empty() || path == ".")
     {
-        path = kernel_->posix().getcwd();
+        cwd = kernel_->posix().getcwd();
+        path = cwd.view();
     }
     if (!path.empty() && path.front() != '/')
     {

@@ -40,11 +40,23 @@ struct PosixTimer
     time::IntervalTimer timer{};
 };
 
+struct CpuTimer
+{
+    time::IntervalTimer timer{};
+    bool owed{};
+
+    bool active() const
+    {
+        return owed || timer.state() != TimerState::disarmed;
+    }
+};
+
 struct ProcessTimers
 {
     sched::ProcessId pid{};
     time::IntervalTimer real{};
     bool real_owed{};
+    std::array<CpuTimer, 2> cpu{};
     i32 next_id{};
     std::array<PosixTimer, posix_timers_per_process> posix{};
 };
@@ -371,7 +383,8 @@ constinit std::atomic<bool> review_pending{};
 u64 timers_next(const ProcessTimers& timers, bool& review)
 {
     constexpr u64 never = sched::DeadlineHeap<sched::deadline_keys>::never;
-    review = timers.real_owed || timers.real.state() == TimerState::signalled;
+    review = timers.cpu[0].active() || timers.cpu[1].active() || timers.real_owed
+             || timers.real.state() == TimerState::signalled;
     u64 next = timers.real.state() == TimerState::armed ? timers.real.expiry() : never;
     u64 wall = never;
     for (const auto& timer : timers.posix)
@@ -455,6 +468,37 @@ bool service_timers(Kernel& kernel, ProcessTimers& timers, u64 now)
         return false;
     }
     service_real(kernel, *process, timers, now);
+    if (timers.cpu[0].active() || timers.cpu[1].active())
+    {
+        const auto usage = kernel.scheduler().cpu_usage(*process, 0);
+        using Info = SignalInfoCodec<private_signal_profile>;
+        for (usize i = 0; i < timers.cpu.size(); ++i)
+        {
+            auto& cpu = timers.cpu[i];
+            if (cpu.timer.expire(usage.user + (i ? usage.system : 0)))
+            {
+                ++timer_counters.expired;
+                cpu.owed = true;
+                // CPU intervals advance even while the standard signal is pending.
+                cpu.timer.dequeued();
+            }
+            if (!cpu.owed)
+            {
+                continue;
+            }
+            const auto signal = i ? Info::profiling_alarm : Info::virtual_alarm;
+            const auto sent = private_timer_signal(kernel, *process, 0, {signal, 128, 0, 0});
+            cpu.owed = sent == PrivateTimerSend::retry;
+            if (cpu.owed)
+            {
+                ++timer_counters.retried;
+            }
+            if (sent == PrivateTimerSend::sent)
+            {
+                ++timer_counters.signalled;
+            }
+        }
+    }
     for (auto& timer : timers.posix)
     {
         if (!timer.used)
@@ -705,8 +749,8 @@ i64 set_itimer(sched::ProcessControlBlock& process, const std::array<u64, 6>& a,
         }
         next = decoded.value();
     }
-    // ITIMER_VIRTUAL and ITIMER_PROF need CPU-time accounting, which is absent.
-    if (static_cast<i32>(static_cast<u32>(a[0])) != 0)
+    const u32 which = a[0];
+    if (which > 2)
     {
         return -22;
     }
@@ -715,9 +759,13 @@ i64 set_itimer(sched::ProcessControlBlock& process, const std::array<u64, 6>& a,
     {
         return -11;
     }
-    settle_real(*timers);
-    const auto old = timers->real.itimer(now);
-    timers->real.set(now, {next.value, next.interval}, false);
+    if (!which)
+    {
+        settle_real(*timers);
+    }
+    auto& timer = which ? timers->cpu[which - 1].timer : timers->real;
+    const auto old = timer.itimer(now);
+    timer.set(now, {next.value, next.interval}, false);
     if (next.value)
     {
         ++timer_counters.armed;
@@ -732,16 +780,21 @@ i64 set_itimer(sched::ProcessControlBlock& process, const std::array<u64, 6>& a,
 
 i64 get_itimer(sched::ProcessControlBlock& process, const std::array<u64, 6>& a, u64 now)
 {
-    if (static_cast<i32>(static_cast<u32>(a[0])) != 0)
+    const u32 which = a[0];
+    if (which > 2)
     {
         return -22;
     }
     auto* timers = find_timers(process.pid());
+    time::TimerSetting setting{};
     if (timers)
     {
-        settle_real(*timers);
+        if (!which)
+        {
+            settle_real(*timers);
+        }
+        setting = (which ? timers->cpu[which - 1].timer : timers->real).itimer(now);
     }
-    const auto setting = timers ? timers->real.itimer(now) : time::TimerSetting{};
     std::array<u8, TimerCodec::itimerval_bytes> bytes{};
     TimerCodec::encode_itimerval(bytes, {setting.interval, setting.value});
     return uaccess::copy_to_user(process.resources().native_space, a[1], bytes.data(), bytes.size()) ? 0 : -14;
@@ -818,13 +871,16 @@ bool private_timer_call(
     const auto format = TimerCodec::word == 8 || is(Operation::timer_settime64) || is(Operation::timer_gettime64)
                             ? lu::TimeFormat::kernel_timespec
                             : lu::TimeFormat::legacy_timespec;
-    if (is(Operation::getitimer))
+    if (is(Operation::getitimer) || is(Operation::setitimer))
     {
-        result = get_itimer(process, a, now.value());
-    }
-    else if (is(Operation::setitimer))
-    {
-        result = set_itimer(process, a, now.value());
+        u64 base = now.value();
+        const u32 which = a[0];
+        if (which == 1 || which == 2)
+        {
+            const auto usage = kernel.scheduler().cpu_usage(process, 0);
+            base = usage.user + (which == 2 ? usage.system : 0);
+        }
+        result = is(Operation::getitimer) ? get_itimer(process, a, base) : set_itimer(process, a, base);
     }
     else if (is(Operation::alarm))
     {
@@ -933,7 +989,8 @@ bool private_timer_service(Kernel& kernel, u64 now)
         {
             continue;
         }
-        pending |= timers.real.state() != TimerState::disarmed || timers.real_owed;
+        pending |= timers.cpu[0].active() || timers.cpu[1].active() || timers.real.state() != TimerState::disarmed
+                   || timers.real_owed;
         for (const auto& timer : timers.posix)
         {
             if (timer.used)

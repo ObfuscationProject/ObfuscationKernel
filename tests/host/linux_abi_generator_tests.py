@@ -62,6 +62,21 @@ ENCODED_CONSOLE_IOCTL = """
 
 
 class LinuxAbiGeneratorTests(unittest.TestCase):
+    def test_positioned_vector_numbers(self):
+        generic = (69, 70, 286, 287)
+        expected = {
+            'i386': (333, 334, 378, 379), 'x86_64': (295, 296, 327, 328),
+            'arm32': (361, 362, 392, 393), 'aarch64': generic,
+            'rv32': generic, 'rv64': generic, 'loongarch64': generic,
+            'mips': (4330, 4331, 4361, 4362), 'mips64': (5289, 5290, 5321, 5322),
+            'ppc': (320, 321, 380, 381),
+        }
+        manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())
+        calls = ('preadv', 'pwritev', 'preadv2', 'pwritev2')
+        self.assertEqual({row['architecture']: tuple(row['syscall_numbers'][op] for op in calls)
+                          for row in manifest['profiles']}, expected)
+
+
     def test_console_ioctl_profiles_errno_and_source_pins(self):
         manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())
         self.assertEqual(len(manifest['profiles']), 10)
@@ -365,6 +380,24 @@ class LinuxAbiGeneratorTests(unittest.TestCase):
                     'loongarch64': None, 'mips': 4029, 'mips64': 5033, 'ppc': 29}
         self.assertEqual({row['architecture']: row['syscall_numbers']['pause'] for row in manifest['profiles']},
                          expected)
+
+    def test_descriptor_memory_and_identity_numbers(self):
+        manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())
+        names = ('execveat', 'pidfd_open', 'pidfd_send_signal', 'madvise', 'fadvise64', 'fadvise64_64',
+                 'arm_fadvise64_64', 'fallocate', 'getpriority', 'setpriority', 'sethostname')
+        generic = (281, 434, 424, 233, 223, None, None, 47, 141, 140, 161)
+        expected = {
+            'i386': (358, 434, 424, 219, 250, 272, None, 324, 96, 97, 74),
+            'x86_64': (322, 434, 424, 28, 221, None, None, 285, 140, 141, 170),
+            'aarch64': generic, 'rv64': generic, 'loongarch64': generic,
+            'arm32': (387, 434, 424, 220, None, 270, 270, 352, 96, 97, 74),
+            'rv32': (281, 434, 424, 233, None, 223, None, 47, 141, 140, 161),
+            'mips': (4356, 4434, 4424, 4218, 4254, None, None, 4320, 4096, 4097, 4074),
+            'mips64': (5316, 5434, 5424, 5027, 5215, None, None, 5279, 5137, 5138, 5165),
+            'ppc': (362, 434, 424, 205, 233, 254, None, 309, 96, 97, 74),
+        }
+        self.assertEqual({row['architecture']: tuple(row['syscall_numbers'][name] for name in names)
+                          for row in manifest['profiles']}, expected)
 
     def test_resource_limit_calls(self):
         manifest = json.loads((ROOT / 'docs/abi/linux-profiles.json').read_text())

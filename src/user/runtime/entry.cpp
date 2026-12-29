@@ -22,6 +22,29 @@ inline namespace runtime_detail
 namespace
 {
 SharedNativeCapture<lu::configured_native_profile()> shared_capture{entry_stacks};
+
+// The extra byte distinguishes an oversized pipe write. A parked call
+// retains its own request, never this dispatch buffer.
+struct TransferBuffer
+{
+    std::atomic_flag busy{};
+    alignas(16) std::array<std::byte, sched::pipe_capacity + 1> bytes{};
+};
+
+constinit std::array<TransferBuffer, 32> transfer_buffers{};
+
+struct TransferLease
+{
+    TransferBuffer* slot{};
+
+    ~TransferLease()
+    {
+        if (slot)
+        {
+            slot->busy.clear(std::memory_order_release);
+        }
+    }
+};
 #if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
 memory::TaskRuns stack_runs;
 
@@ -219,6 +242,20 @@ Status wait_for_file_requests(sched::SchedulerState& scheduler, sched::ProcessCo
     }
     file_io::end_drain(scheduler, process);
     return {};
+}
+
+void interrupt_file_wait(Kernel& kernel, sched::ThreadControlBlock& thread, sched::WaitTicket ticket)
+{
+    auto& scheduler = kernel.scheduler();
+    auto* process = scheduler.find(thread.owner);
+    if (process)
+    {
+        auto& file = file_io::requests[process->thread_index(thread)];
+        if (file.caller.tid == thread.tid && file.stream_wait != sched::ThreadWaitReason::none && file.ticket == ticket)
+        {
+            file_io::release(scheduler, file);
+        }
+    }
 }
 
 void cancel_file_requests(Kernel& kernel, sched::ProcessId pid)
@@ -586,7 +623,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             process->resources().personality == Personality::native,
             *operation,
             a,
-            [&](uptr address, FixedString<256>& path)
+            [&](uptr address, PathString& path)
             {
                 return native_metadata::copy_path(
                     address,
@@ -902,13 +939,16 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             return -14;
         }
-        return error(
-            user::set_realtime_checked(
-                {requested.seconds, requested.nanoseconds},
-                process->credentials(),
-                [](time::EpochTime value) { return arch::set_realtime_now(value); }
-            )
+        auto status = user::set_realtime_checked(
+            {requested.seconds, requested.nanoseconds},
+            process->credentials(),
+            [](time::EpochTime value) { return arch::set_realtime_now(value); }
         );
+        if (status)
+        {
+            kernel.scheduler().timerfd_clock_changed();
+        }
+        return error(status);
     }
     if (number == N::clock_gettime || number == N::clock_getres)
     {
@@ -1399,7 +1439,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         || number == N::linkat)
     {
         const bool relative = number == N::renameat || number == N::renameat2 || number == N::linkat;
-        FixedString<256> source, destination;
+        PathString source, destination;
         if (auto status = pathname_from_user(space, a[relative ? 1 : 0], source); !status.ok())
         {
             return error(status);
@@ -1441,7 +1481,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     if (number == N::symlink || number == N::symlinkat)
     {
-        FixedString<256> target, path;
+        PathString target, path;
         if (auto status = pathname_from_user(space, a[0], target); !status.ok())
         {
             return error(status);
@@ -1594,8 +1634,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     {
         request.args[1] = static_cast<u64>(static_cast<__INTPTR_TYPE__>(a[1]));
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity + 1> buffer;
-    FixedString<256> path;
+    constexpr usize capacity = sched::pipe_capacity + 1;
+    PathString path;
     int path_arg = -1, output_arg = -1, input_arg = -1;
     usize output_size = 0, input_size = 0;
     bool variable_output = false;
@@ -1615,7 +1655,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             input_arg = 1;
             const usize limit = number == N::write && description && description->pipe != sched::invalid_description
-                                    ? buffer.size()
+                                    ? capacity
                                     : sched::pipe_capacity;
             input_size = a[2] < limit ? a[2] : limit;
             request.args[2] = input_size;
@@ -1673,14 +1713,14 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -22;
             }
-            output_size = a[size_arg] < buffer.size() ? a[size_arg] : buffer.size();
+            output_size = a[size_arg] < path_capacity ? a[size_arg] : path_capacity - 1;
             request.args[size_arg] = output_size;
             variable_output = true;
             break;
         }
         case N::getcwd:
             output_arg = 0;
-            output_size = a[1] < buffer.size() ? a[1] : buffer.size();
+            output_size = a[1] < capacity ? a[1] : capacity;
             request.args[1] = output_size;
             break;
         case N::uname:
@@ -1697,7 +1737,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             break;
         case N::getrandom:
             output_arg = 0;
-            output_size = a[1] < buffer.size() ? a[1] : buffer.size();
+            output_size = a[1] < capacity ? a[1] : capacity;
             request.args[1] = output_size;
             variable_output = true;
             break;
@@ -1808,6 +1848,25 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             );
         }
     }
+    alignas(16) std::array<std::byte, 256> small;
+    std::span<std::byte> buffer{small};
+    TransferLease lease;
+    if (input_size > small.size() || output_size > small.size())
+    {
+        for (auto& slot : transfer_buffers)
+        {
+            if (!slot.busy.test_and_set(std::memory_order_acquire))
+            {
+                lease.slot = &slot;
+                buffer = slot.bytes;
+                break;
+            }
+        }
+        if (!lease.slot)
+        {
+            return -12;
+        }
+    }
     if (input_arg >= 0)
     {
         if (!uaccess::copy_from_user(space, buffer.data(), a[input_arg], input_size))
@@ -1818,9 +1877,9 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     if (output_arg >= 0)
     {
-        // readlink has no side effects: validate only the bytes it returns,
-        // so unused capacity may extend beyond the caller's mapped buffer.
-        if (number != N::readlink && number != N::readlinkat
+        // Path queries copy only the returned bytes. Unused capacity can
+        // extend beyond the caller's mapped buffer.
+        if (number != N::readlink && number != N::readlinkat && number != N::getcwd
             && !uaccess::user_range(space, a[output_arg], output_size, true))
         {
             return -14;
@@ -1870,6 +1929,10 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     if (output_arg >= 0)
     {
+        if (number == N::getcwd)
+        {
+            output_size = static_cast<usize>(result.value) + 1;
+        }
         if (variable_output)
         {
             if (result.value < 0 || static_cast<u64>(result.value) > output_size)
@@ -2436,10 +2499,12 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     {
         runtime_failure = retired;
     }
-    drain_mapped_files();
-    if (auto retired = shared_files.retry_retirement(); !retired)
+    if (shared_files.retirement_pending())
     {
-        runtime_failure = retired;
+        if (auto retired = shared_files.retry_retirement(); !retired)
+        {
+            runtime_failure = retired;
+        }
     }
     if (!runtime_failure)
     {
@@ -2665,13 +2730,19 @@ void bind_descriptor_wait(
 )
 {
     const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+    const auto& file = file_io::requests[process.thread_index(thread)];
+    const bool stream_wait =
+        file.caller.tid && file.stream_wait != sched::ThreadWaitReason::none && file.ticket == wait.ticket;
+    const bool packet_wait =
+        !pipe_continuation(thread).object.pool && !file.caller.tid
+        && (wait.reason == sched::ThreadWaitReason::pipe_write || wait.reason == sched::ThreadWaitReason::pipe_read);
     const bool lock_wait =
         wait.reason == sched::ThreadWaitReason::device_read && ((wait.key >> 56) == 0x46 || (wait.key >> 56) == 0x49);
     if (process.resources().personality != Personality::linux
         || (!wait.active && wait.completion != sched::WaitCompletion::ready)
         || wait.wait_class == sched::WaitClass::deferred
-        || (device_only && wait.reason != sched::ThreadWaitReason::device_read)
-        || (!lock_wait
+        || (device_only && !stream_wait && !packet_wait && wait.reason != sched::ThreadWaitReason::device_read)
+        || (!lock_wait && !stream_wait && !packet_wait
             && linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)
                    == lu::UnixPathCall::none))
     {
@@ -3566,7 +3637,9 @@ i64 free_call(
             complete,
             native
         );
-        if (!complete && (route.family == smp::KernelFamily::unix_socket || route.family == smp::KernelFamily::fd)
+        if (!complete
+            && (route.family == smp::KernelFamily::unix_socket || route.family == smp::KernelFamily::fd
+                || route.family == smp::KernelFamily::vfs)
             && !pipe_continuation(thread).object.pool)
         {
             bind_descriptor_wait(kernel, process, thread);
@@ -3834,6 +3907,20 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
     // runnable, and each CPU takes the next one from its own queue or steals
     // one. UP profiles and -smp 1 use queue 0.
     lock.release();
+    if (cpu == 0 && mapped_files_pending())
+    {
+        // The forced-lock arm entered the step with its caller's hold.
+        if (lock.caller_held())
+        {
+            smp::bkl_unlock();
+        }
+        drain_mapped_files();
+        if (lock.caller_held())
+        {
+            ServingAcquire::take();
+            smp::bkl_mark_work();
+        }
+    }
     if (!runtime_failure || !started)
     {
         started = false;
@@ -3979,7 +4066,7 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
                 finish(kernel, chosen.pid, 127);
             }
         }
-        else if (!file.caller.tid)
+        else if (!file.caller.tid || file.stream_wait != sched::ThreadWaitReason::none)
         {
             bind_descriptor_wait(kernel, *process, *running);
         }

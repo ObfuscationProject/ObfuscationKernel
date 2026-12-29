@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <string>
 using namespace ok;
 using Store = user::native::SharedMemoryFiles;
 static usize checks{};
@@ -167,6 +168,9 @@ void named_files(Fixture& f)
     reinterpret_cast<std::byte*>(frame.value().address)[1904] = std::byte{22};
     CHECK(service.pread(reopened.value(), data, 6000).value() == 6 && data[0] == std::byte{22});
     CHECK(service.unlink(path) && !service.open(path, o_RDWR));
+    CHECK(service.pwrite(reopened.value(), bytes("end"), 8 * 4096).value() == 3);
+    CHECK(f.store.file_page(frame.value()).value().handle == handle && f.store.info(handle).value().aliases == 1);
+    CHECK(service.ftruncate(reopened.value(), 8192) && f.store.owns(frame.value()));
     CHECK(!service.fstat(reopened.value()).value().link_count && service.close(reopened.value()));
     CHECK(f.store.valid(handle) && f.store.mount_usage().used == 2);
     auto fresh = service.open(path, create, 0600);
@@ -217,6 +221,30 @@ void large_ram_filesystem(LargeFixture& f)
     CHECK(user && service.activate(user.value()));
     CHECK(f.vfs.lookup("/tmp")->filesystem_statistics().value().files == fs::max_ram_nodes);
 
+    {
+        const auto long_name = "/tmp/" + std::string(255, 't');
+        const auto target = std::string(4095 - long_name.size(), '/') + long_name;
+        const auto file = service.open(long_name, o_CREAT | o_EXCL | o_RDWR, 0600);
+        CHECK(file && service.close(file.value()));
+        const auto name = [](usize i) { return (i % 2 ? "/tmp/link" : "/dev/shm/link") + std::to_string(i); };
+        for (usize i = 0; i < 100; ++i)
+        {
+            CHECK(service.symlinkat(target, at_FDCWD, name(i)));
+        }
+        auto held = f.vfs.resolve({}, name(0), fs::FinalComponent::no_follow);
+        CHECK(held && service.link(name(0), "/dev/shm/alias"));
+        CHECK(service.unlink("/dev/shm/alias"));
+        for (usize i = 0; i < 100; ++i)
+        {
+            CHECK(service.stat(name(i)) && service.unlink(name(i)));
+        }
+        std::array<std::byte, 4096> buffer{};
+        auto read = held.value().node()->read_link(buffer);
+        CHECK(read && read.value() == target.size() && !std::memcmp(buffer.data(), target.data(), target.size()));
+        CHECK(held.value().release() && service.unlink(long_name));
+        CHECK(!f.pool.user_count() && !f.store.ledger().files);
+    }
+
     // One file of twenty pages: across a page, a hole, its size, no loss.
     const auto fd = service.open("/tmp/large", o_CREAT | o_EXCL | o_RDWR, 0600).value();
     CHECK(service.pwrite(fd, bytes("edge"), 4094).value() == 4);
@@ -254,7 +282,7 @@ void large_ram_filesystem(LargeFixture& f)
         }
         CHECK(f.vfs.create(name(5), fs::NodeType::regular).code() == StatusCode::already_exists);
         const auto pages = f.vfs.ram_node_pages();
-        CHECK(pages && pages < 60);
+        CHECK(pages && pages <= (names - fs::built_in_ram_nodes + 16) / (4096 / sizeof(fs::RamNode)) + 1);
         usize seen = 0;
         for (;;)
         {

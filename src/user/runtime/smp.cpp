@@ -524,3 +524,17 @@ bool step_from_kernel_loop(Kernel& kernel)
     return stepped;
 }
 } // namespace ok::user::native
+
+namespace ok::user::linux_credentials
+{
+bool freeze(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid, bool& complete)
+{
+    // Reuse the reversible phase of exec. Losing callers retry at the boundary.
+    const auto result = native::quiesce_group(kernel, pid, tid, sched::GroupTransition::exec);
+    if (result == sched::QuiesceResult::lost)
+    {
+        complete = false;
+    }
+    return result == sched::QuiesceResult::quiesced;
+}
+} // namespace ok::user::linux_credentials

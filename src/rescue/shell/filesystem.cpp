@@ -172,6 +172,9 @@ Status KernelDebugShell::command_ls(std::string_view path)
             case fs::NodeType::symlink:
                 type = 'l';
                 break;
+            case fs::NodeType::fifo:
+                type = 'p';
+                break;
             case fs::NodeType::socket:
                 type = 's';
                 break;

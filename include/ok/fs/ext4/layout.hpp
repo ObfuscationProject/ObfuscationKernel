@@ -292,6 +292,7 @@ public:
     Result<Node*> lookup_child(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
@@ -324,7 +325,7 @@ public:
         std::string_view new_name,
         const RenameCheck& check
     ) override;
-    Result<FixedString<96>> directory_path(const Node& root) const override;
+    Result<PathString> directory_path(const Node& root) const override;
     Node* lookup(std::string_view child) override;
     Status create(std::string_view name, NodeType type) override;
     Result<Node*> create_child(std::string_view name, const InitialNodeAttributes& attributes) override;
@@ -416,7 +417,7 @@ private:
         std::string_view new_name,
         const RenameCheck* check = nullptr
     );
-    Result<FixedString<96>> directory_path_active(const Node& root) const;
+    Result<PathString> directory_path_active(const Node& root) const;
     Status remove_active(std::string_view name, bool directory, const ResolveContext& context, RemovalCheck* check);
     Status chmod_active(u32 mode);
     ModeChangeResult change_mode_active(u32 mode, user::Credentials caller);
@@ -438,6 +439,14 @@ private:
     // Durable write-back: this node's file pages; dirty until written home.
     FilePageCache cache_{};
     bool cache_dirty_{false};
+    bool reserved_{};
+    Ext4Node* hash_next_{};
+    Ext4Node* owner_next_{};
+    // Vacant, idle or ready for last-close cleanup, under identity_lock_.
+    Ext4Node* next_{};
+    Ext4Node** previous_{};
+    void enqueue(Ext4Node*& head);
+    void dequeue();
 };
 
 // ext4 writer with two admitted profiles; unsupported on-disk features are
@@ -824,18 +833,22 @@ private:
     };
 
     Result<u32> symlink_block(const Inode& inode) const;
-    Result<FileBuffer> read_symlink(const Inode& inode, usize offset, usize count) const;
+    Result<usize> read_symlink(const Inode& inode, usize offset, std::span<std::byte> out) const;
     Status zero_tail(const Inode& inode);
     Status resize(Ext4Node& owner, Inode& inode, usize size, SyncTicket* ticket = nullptr);
     Status destroy(u32 ino);
-    Ext4Node* evict_locked();
-    Ext4Node* node(u32 ino, std::string_view name);
-    Ext4Node* node_locked(u32 ino, std::string_view name);
+    void add_slot(Ext4Node& slot, bool reserved);
+    bool grow_nodes();
+    Ext4Node* reserve_node(bool system);
+    Result<Ext4Node*> node(u32 ino, std::string_view name, bool system, bool retained = false, bool exposed = false);
+    Ext4Node* find_locked(u32 ino);
+    void publish_locked(Ext4Node& node, u32 ino);
+    void retire_locked(Ext4Node& node);
     Metadata metadata(const Inode& inode) const;
     Status writable(const Inode& inode, bool recovering = false) const;
-    // A socket inode the durable writer accepts: no flags, size, blocks or
+    // A special inode the durable writer accepts: no flags, size, blocks or
     // block map (what Linux and e2fsck expect of a special inode).
-    [[nodiscard]] static bool socket_inode(const Inode& inode);
+    [[nodiscard]] static bool blockless_inode(const Inode& inode);
     driver::BlockDevice* device_{nullptr};
     u64 write_sequence_{0};
     bool mounted_{false};
@@ -931,7 +944,47 @@ private:
     MountedRootRetentionDomain root_retention_{};
     Ext4DurableReport report_{};
     Ext4DurableReport published_report_{};
-    std::array<Ext4Node, 128> nodes_{};
+
+    // Stable addresses and indices, including across a split checkpoint.
+    struct NodeTable
+    {
+        static constexpr usize ordinary = 128, reserve = 32, page_bytes = 4096;
+        static constexpr usize width = page_bytes / sizeof(Ext4Node);
+        using Page = std::array<Ext4Node, width>;
+        static_assert(width && sizeof(Page) <= page_bytes);
+        std::array<Ext4Node, ordinary + reserve> local{};
+        std::array<Page*, 512> pages{};
+        memory::MemoryManager* memory{};
+        memory::ChargeAccount bytes{};
+        usize count{};
+
+        ~NodeTable();
+
+        usize size() const
+        {
+            return local.size() + count * width;
+        }
+
+        Ext4Node& operator[](usize index)
+        {
+            return const_cast<Ext4Node&>(static_cast<const NodeTable&>(*this)[index]);
+        }
+
+        const Ext4Node& operator[](usize index) const
+        {
+            if (index < local.size())
+            {
+                return local[index];
+            }
+            index -= local.size();
+            return (*pages[index / width])[index % width];
+        }
+    } nodes_{};
+
+    std::array<Ext4Node*, 512> identities_{}, owners_{};
+    Ext4Node* vacant_[2]{};
+    Ext4Node* idle_[2]{};
+    Ext4Node* ready_{};
     // Under identity_lock_: unlinked identities and the subset with no references.
     usize detached_{}, ready_detached_{};
     FixedString<name_capacity + 64> seal_refusal_{};
@@ -974,9 +1027,9 @@ requires requires(DataRange range, u32 start, u32 count) {
     const auto unsupported = [] { return Status::unsupported("ext4 allocated block layout unavailable"); };
     constexpr u32 extents = 0x80000;
     const u32 type = r16(0) & mode_type_mask, size = r32(4), sectors = r32(28), flags = r32(32);
-    if (type == mode_socket)
+    if (type == mode_socket || type == mode_fifo)
     {
-        return u64{0}; // It names an address and owns no block.
+        return u64{0}; // Special inodes own no blocks.
     }
     if (type != mode_regular && type != mode_directory && type != mode_symlink)
     {
@@ -1124,6 +1177,88 @@ requires requires(DataRange range, u32 start, u32 count) {
 
 namespace ext4_checked
 {
+// Version one reserved 32 bytes per name. Extend only the slots that
+// need it, keeping the remaining descriptor space for the preimage.
+struct WitnessNames
+{
+    usize first{}, second{};
+
+    constexpr WitnessNames(usize a, usize b = 0)
+        : first(a < 32 ? 0 : a + 1 - 32)
+        , second(b < 32 ? 0 : b + 1 - 32)
+    {
+    }
+
+    // Version two uses the spare top bits of a 1 KiB patch length.
+    // Directory insertion often overwrites zeros. Removal clears a name
+    // whose bytes are already present in the descriptor.
+    struct Patch
+    {
+        usize length{}, stored{};
+        u16 encoded{};
+
+        [[nodiscard]] u8 byte(std::span<const u8> descriptor, usize cursor, usize index, usize name = 0) const
+        {
+            if (encoded & 0x8000)
+            {
+                return 0;
+            }
+            return index < stored ? descriptor[cursor + index] : descriptor[name + index - stored];
+        }
+    };
+
+    [[nodiscard]] Patch decode_patch(u16 encoded, usize source = 0) const
+    {
+        const usize length = encoded & 0x3fff;
+        if (encoded == length)
+        {
+            return {length, length, encoded};
+        }
+        if (extra() && (encoded >> 14) == 2)
+        {
+            return {length, 0, encoded};
+        }
+        if (first && (encoded >> 14) == 1 && source && source <= length)
+        {
+            return {length, length - source, encoded};
+        }
+        return {};
+    }
+
+    [[nodiscard]] Patch patch(std::span<const u8> bytes, std::string_view source = {}) const
+    {
+        const auto length = u16(bytes.size());
+        if (extra())
+        {
+            bool zeros = true;
+            for (const auto byte : bytes)
+            {
+                zeros &= !byte;
+            }
+            if (zeros)
+            {
+                return decode_patch(length | 0x8000);
+            }
+            if (first && !source.empty()
+                && std::string_view{reinterpret_cast<const char*>(bytes.data()), bytes.size()}.ends_with(source))
+            {
+                return decode_patch(length | 0x4000, source.size());
+            }
+        }
+        return decode_patch(length);
+    }
+
+    [[nodiscard]] constexpr usize extra() const
+    {
+        return first + second;
+    }
+
+    [[nodiscard]] constexpr u16 version() const
+    {
+        return extra() ? 2 : 1;
+    }
+};
+
 [[nodiscard]] constexpr u16 le16(std::span<const u8> bytes, usize at)
 {
     return u16{bytes[at]} | (u16{bytes[at + 1]} << 8);

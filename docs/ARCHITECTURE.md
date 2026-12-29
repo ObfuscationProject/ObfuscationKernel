@@ -1,103 +1,90 @@
-# Architecture Overview
+# Architecture overview
 
-The kernel uses C++23 with build-time architecture and scheduler policies.
-Concepts/templates provide static dispatch on these hot paths. Virtual interfaces
-are reserved for actual runtime device and module-service boundaries.
+ObfuscationKernel provides mechanisms: processes, memory, files, networking,
+terminals, windows and drivers' interfaces. ObfuscationOS decides how they are used.
+Everything a user sees, the picture composition included, is a program outside
+the kernel.
 
-## Layers
+```mermaid
+flowchart TB
+  subgraph OS["ObfuscationOS, user mode"]
+    APPS["applications, desktop shell, compositor, services"]
+    LIBS["musl and okgui, or okcrt"]
+  end
+  subgraph ENTRY["system calls"]
+    LINUX["Linux personality<br/>src/user, include/ok/abi"]
+    NATIVE["native interface<br/>include/ok/uapi"]
+  end
+  subgraph SVC["kernel services"]
+    WINDOW["windows<br/>src/window"]
+    SCHED["processes, scheduler, signals<br/>src/sched, src/user"]
+    TTY["terminals, pipes, sockets, epoll<br/>src/sched, src/posix"]
+    FS["VFS, page cache, ext4<br/>src/fs"]
+    NET["IPv4, IPv6, UDP, TCP<br/>src/net, include/ok/net"]
+  end
+  subgraph PLAT["platform"]
+    MM["frames, slab, address spaces<br/>src/memory, src/user/runtime"]
+    IRQ["interrupts, clocks, CPUs<br/>src/interrupt, src/smp"]
+    ARCH["ten architecture backends<br/>src/arch"]
+  end
+  DRV["driver modules, built by ObfuscationOS"]
+  APPS --> LIBS --> LINUX & NATIVE
+  LINUX & NATIVE --> SVC --> PLAT
+  DRV --> SVC
+  DRV --> IRQ
+```
 
-- `include/ok/arch`: CPU profile traits and architecture operation interface.
-- `src/arch/<arch>`: concrete architecture operation implementations and
-  guarded inline assembly.
-- `include/ok/interrupt`: interrupt handler registration and dispatch.
-- `include/ok/memory`: physical frame allocation and address-space interface.
-- `include/ok/sched`: process/thread model and scheduler policy.
-- `include/ok/ipc`: bounded message channels.
-- `include/ok/syscall`: POSIX-oriented syscall table and handlers.
-- `include/ok/uapi`: C-compatible public ABI constants and native structs for
-  downstream user-space experiments.
-- `include/ok/posix`: bounded POSIX file descriptor and metadata service.
-- `include/ok/driver`: driver base class plus console, timer, block, display,
-  PCIe, USB, and input drivers.
-- `include/ok/gui`: restartable GUI compositor module and fixed-capacity
-  surface/window API.
-- `include/ok/apps`: kernel-resident applications such as `oksh`, file manager,
-  task manager, and `top`; these are scheduler-visible programs, not kernel
-  modules.
-- `include/ok/fs`: RAM-backed VFS node model.
-- `include/ok/user`: user-mode transition gateway.
-- `include/ok/core`: kernel composition, module management, and shared types.
-- `src/rescue`: kernel-resident rescue diagnostics (debug shell, file manager, task manager) that run on top of core,
-  POSIX, scheduler, VFS, and GUI services.
+## Where things are
 
-## C++ Design Rules
+| Directory | Contents | Document |
+| --- | --- | --- |
+| `src/arch`, `include/ok/arch` | Entry, address spaces and CPU operations of each profile | [static dispatch](modules/static-dispatch.md) |
+| `src/core` | Startup, the service loop, module management | [modules](modules/modules.md) |
+| `src/memory` | Physical frames, slab, entry stacks | [memory](modules/memory.md) |
+| `src/sched` | Process and thread records, run queues, waits, pipes and Unix sockets | [scheduler](modules/scheduler.md) |
+| `src/user` | Program start, address spaces, both system call interfaces, signals | [user mode](modules/user-mode.md) |
+| `src/posix`, `src/fs` | Descriptors, path resolution, RAM files, ext4, FAT | [filesystem](modules/filesystem.md) |
+| `src/net` | Protocols and sockets | [network](modules/network.md) |
+| `src/window` | Desktops, windows, focus, input, the clipboard and the lock | [window service](modules/window-service.md) |
+| `src/smp`, `src/interrupt` | Locks, RCU, secondary CPUs, interrupt controllers | [SMP](modules/smp.md), [locking](modules/locking.md), [RCU](modules/rcu.md) |
+| `src/audio` | Playback for one session at a time | [audio](modules/audio.md) |
+| `src/rescue`, `src/gui` | The rescue shell and its screen, built only with `kernel_gui` | [debug shell](modules/debug-shell.md) |
 
-Architecture operations are selected by `ArchitectureOperations<A, Instructions>`
-and the `ArchOperations` alias for the configured build. Each ISA supplies a
-static `NativeInstructions<A>` backend; no architecture vtable is needed.
-Scheduler selection uses a constrained policy template. Dynamic device discovery
-and module services may still use virtual interfaces because their providers are
-selected at runtime. Templates do not by themselves prove performance; validate
-algorithmic costs, allocation, cache behavior and synchronization separately.
+## Rules of the code
 
-RTTI is intentionally enabled so type metadata is available to kernel code.
-Current freestanding code avoids `dynamic_cast` in core paths to keep the ABI
-surface explicit and self-contained.
+- Freestanding C++23. Architecture operations and the scheduler policy are
+  selected when the kernel is built, through concepts and templates. Virtual
+  interfaces exist only where a provider is chosen while the system runs:
+  devices and modules.
+- Kernel objects have an owner and a charge. Allocation can fail and every
+  caller handles that. Fixed limits are written down with the object.
+- Locks have ranks and a CPU takes them in rising order. Work that may wait does
+  not hold a spin lock.
 
-The kernel target is freestanding. Dynamic allocation and hosted containers are
-kept out of `okernel`; fixed-capacity containers provide the current storage
-model.
+## Interfaces
 
-## Module Modes
+Three version numbers are separate contracts:
 
-`KernelConfig::modes` carries the mode selection for the main subsystems:
-memory translation, interrupt dispatch, SMP topology, scheduler policy, IPC
-delivery, syscall dispatch, driver I/O, filesystem, and user-mode transition
-strategy. The current implementation keeps the safe defaults active, but every
-mode is stored in the owning subsystem and covered by the debug test path so
-future implementations can switch behavior without changing the boot contract.
+| Interface | Consumer | Where |
+| --- | --- | --- |
+| Module ABI | Driver modules and boot extensions of ObfuscationOS, built for one exact SDK | `include/ok/core/module.hpp` |
+| UAPI | Native programs: numbers, errors, records and device requests | `include/ok/uapi` |
+| SDK manifest schema | The build of ObfuscationOS | `tools/export_sdk.py` |
 
-## Public ABI Boundary
+Programs for musl use the Linux system call conventions of their profile. That
+is source compatibility for ports. Running Linux binaries is not promised.
 
-Kernel-internal C++ headers are not the downstream user-space ABI. The public
-0.1.x user-space header is `include/ok/uapi/syscall.h`, which freezes syscall
-numbers, errno values, descriptor/memory flags, and a small set of native ABI
-structs. The roadmap tests assert that this C header stays aligned with the
-kernel syscall table and POSIX facade.
+## Start
 
-## Boot Flow
-
-For `i386` and `x86_64`, the system boot path is:
-
-1. The raw `kernel.bin` boot sector is executed by BIOS/QEMU at `0x7c00`.
-2. The boot sector loads the kernel payload into memory and enters protected
-   mode.
-3. `src/arch/i386/boot.S` clears normal `.bss`, sets up the bootstrap stack,
-   and calls `kernel_main`; `src/arch/x86_64/boot.S` additionally builds early
-   identity page tables and enables PAE plus long mode before calling
-   `kernel_main`.
-4. `kernel_main` initializes serial/VGA output, selects debug or normal mode,
-   and calls the architecture-independent kernel entry.
-
-`ok::Kernel::boot` then performs the generic boot sequence:
-
-1. Select architecture operations from xmake's configured architecture.
-2. Initialize physical memory from a memory map.
-3. Register and start built-in drivers.
-4. Create and schedule the idle process.
-5. Register built-in drivers as scheduler-visible `drv:<name>` daemon
-   processes, then bind `ModuleManager` so non-core modules run as
-   `mod:<name>` kernel processes such as `mod:kernel-gui`.
-6. Register timer interrupt and baseline syscalls.
-7. Create `/tmp/kernel.log` in the RAM VFS.
-
-The debug test suite then validates one operation from every core module.
-
-For `aarch64`, QEMU loads the ARM64 `Image`-style payload directly with
-`-kernel`; the platform path uses the QEMU virt PL011 UART. `arm32`, `rv64`,
-`rv32`, `loongarch64`, `mips`, `mips64`, and `ppc` use direct ELF `-kernel`
-boot paths with board-specific UART setup. RISC-V uses `-bios none -kernel`;
-MIPS/MIPS64 use Malta; PPC uses ppce500.
+1. The profile's entry code (`src/arch/<profile>`) enables the kernel's CPU mode.
+   i386 and x86_64 start from a BIOS disk image, the others from the image the
+   board's loader starts.
+2. The kernel reads its memory map (E820 or FDT), sets up the allocators, and
+   finds the interrupt controllers, the clock and the way to switch the power off.
+3. Secondary CPUs come online on x86_64, aarch64 and rv64.
+4. The boot extension of ObfuscationOS loads the driver modules and mounts the root,
+   which replays its journal if the last run ended without a shutdown.
+5. The window service publishes its node and the first program, `/init`, starts.
 
 ## Architecture-Specific Operations
 
@@ -125,35 +112,24 @@ architecture entry files for implemented system targets.
 
 ## Distribution boundary
 
-ObfuscationOS is an artifact consumer, not a kernel source container. The
-`kernel-sdk` target exports a self-contained SDK under `build/sdk/<arch>/<mode>`;
-the OS validates the manifest before using headers, libraries and boot artifacts.
-All ten kernel architecture profiles remain supported, and ObfuscationOS supplies
-userland for the same ten profiles.
+ObfuscationOS consumes an artifact. The `kernel-sdk` target exports a
+self-contained SDK under `build/sdk/<arch>/<mode>`, and the OS checks its
+manifest before it uses a header, a library or a boot artifact. Both repositories
+support the same ten profiles.
 
-The kernel retains the compositor, surface/input services, essential platform
-drivers, native module/driver interfaces and its diagnostic shell. The greeter,
-session policy, system dock and application presentation are OS-owned extensions.
-They are compiled in the OS repository against the exported SDK. The initial
-extension integration is static composition at distribution-image link time; it
-does not claim that arbitrary external ELF modules are relocated at runtime.
+The kernel keeps the window service, the display and input interfaces, essential
+platform support and the rescue shell. ObfuscationOS owns the device drivers, the
+compositor, the desktop, sessions and accounts. Its drivers are relocatable
+modules the kernel links when the system starts.
 
-Linux driver adaptation and its PCI behavior-model tests also live in
-ObfuscationOS. POSIX APIs, Linux user syscall conventions and Linux driver APIs
-are distinct contracts. Native module metadata parsers do not establish Linux
-module binary compatibility.
+POSIX interfaces, the Linux system call conventions and Linux driver interfaces
+are three different contracts. Reading the metadata of a Linux module says
+nothing about running it.
 
-## Execution maturity
+## What is tested, and what is not
 
-Boot assembly and platform I/O execute on the target. Runtime user address spaces,
-process scheduling, user-mode entry and several driver primitives are still
-behavior models. In particular, the scheduler selects records but does not yet
-perform hardware register/stack context switches. Keep that distinction visible
-in test output and avoid presenting state-model success as isolation, IRQ
-delivery, AP startup or user ELF execution.
-
-The next mechanism refactor should unify process resource ownership, connect
-thread scheduling to architecture context switches, and implement hardware page
-tables and user trap/return paths through each architecture backend. Preserve
-the architecture matrix while giving each mechanism its own hardware acceptance
-tests.
+All ten profiles run their own tests, the desktop and the storage paths in QEMU.
+Secondary CPUs are tested on three. Models that run on the build host say so in
+their output and prove no hardware behaviour. No profile has been qualified on a
+physical machine. Speed against Linux is measured in QEMU
+([study](PERFORMANCE_VS_LINUX.md)).

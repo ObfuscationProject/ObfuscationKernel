@@ -563,7 +563,7 @@ independent skeptic, found these, fixed before the merge:
   ([Qualified realtime](QUALIFIED_REALTIME.md)). The ppc DS1338 reader and
   loongarch64 LS7A calendar enable also postdate these runs. Neither reader
   depends on RTC interrupt delivery.
-- `ITIMER_VIRTUAL`, `ITIMER_PROF` and CPU-time clocks are refused: there is
-  no CPU-time accounting. Other limits of the timer calls are in
+- These runs predate CPU accounting and the hosted coverage of
+  `ITIMER_VIRTUAL` and `ITIMER_PROF`. For current limits see
   [Linux interval timers](../abi/linux-timers.md).
 - No local APIC or I/O APIC; the 8259 only.

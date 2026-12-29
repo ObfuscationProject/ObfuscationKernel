@@ -366,7 +366,9 @@ void capacity(const Bytes& baseline, const std::string& output)
     Device disk(baseline);
     fs::Ext4FileSystem volume;
     CHECK(volume.mount(disk));
-    for (unsigned i = 0; i < 127; ++i)
+    // No allocator. A direct kernel caller can also use the backed reserve.
+    constexpr unsigned available = 128 - 1 + 32;
+    for (unsigned i = 0; i < available; ++i)
     {
         CHECK(volume.root()->create_child("cache-" + std::to_string(i), {fs::NodeType::regular, 0600, 1, 2}));
     }

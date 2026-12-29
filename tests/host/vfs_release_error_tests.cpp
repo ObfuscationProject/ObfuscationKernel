@@ -198,9 +198,9 @@ struct CountedNode final : fs::Node
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
 
-    Result<FixedString<96>> directory_path(const fs::Node& root) const override
+    Result<PathString> directory_path(const fs::Node& root) const override
     {
-        FixedString<96> result;
+        PathString result;
         if (&root == this)
         {
             static_cast<void>(result.assign("/"));
@@ -248,6 +248,19 @@ struct Fixture
 
 void resolver_handoffs()
 {
+    {
+        Fixture f;
+        for (auto& slot : fs::provider_reads)
+        {
+            CHECK(!slot.busy.test_and_set());
+        }
+        CHECK(f.vfs->resolve({}, "/link").status().code() == StatusCode::no_memory);
+        for (auto& slot : fs::provider_reads)
+        {
+            slot.busy.clear();
+        }
+        CHECK(f.vfs->resolve({}, "/link"));
+    }
     {
         Fixture f;
         f.dir.fail_release_at = 1;

@@ -23,6 +23,7 @@ class OpenCodec final
     static constexpr bool ppc = Selected == Profile::ppc;
 
 public:
+    static constexpr u32 path = 010000000;
     static constexpr u32 create = mips ? 0400 : 0100;
     static constexpr u32 exclusive = mips ? 02000 : 0200;
     static constexpr u32 no_ctty = mips ? 04000 : 0400;
@@ -49,7 +50,7 @@ public:
     static u32 status_flags(const sched::OpenFileDescription& description)
     {
         const auto snapshot = description.flags.snapshot();
-        u32 flags = snapshot & 3;
+        u32 flags = snapshot & posix::o_PATH ? path : snapshot & 3;
         if (snapshot & posix::o_APPEND)
         {
             flags |= append;
@@ -97,6 +98,13 @@ public:
 
     static Result<OpenRequest> decode(u64 flags)
     {
+        if (flags & path)
+        {
+            return OpenRequest{
+                posix::o_PATH | (flags & directory ? posix::o_DIRECTORY : 0)
+                | (flags & nofollow ? posix::o_NOFOLLOW : 0) | (flags & cloexec ? posix::o_CLOEXEC : 0)
+            };
+        }
         if ((flags & ~u64{admitted}) != 0 || (flags & 3) == 3)
         {
             return Status::invalid_argument("Linux open flags are unsupported or access mode is invalid");

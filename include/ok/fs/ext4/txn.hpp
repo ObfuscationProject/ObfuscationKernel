@@ -1089,7 +1089,7 @@ private:
         for (usize offset = 0; offset < 1012;)
         {
             const usize length = ext4_checked::le16(old, offset + 4);
-            if (!length || length > 1012 - offset)
+            if (length < 8 || length > 1012 - offset || old[offset + 6] > length - 8)
             {
                 return Status::io_error("ext4 create replay final directory bounds");
             }
@@ -1525,14 +1525,14 @@ private:
         for (usize offset = 0; offset < 1012;)
         {
             const usize length = ext4_checked::le16(create_after_[count - 1], offset + 4);
-            if (!length || length > 1012 - offset)
+            if (length < 8 || length > 1012 - offset || create_after_[count - 1][offset + 6] > length - 8)
             {
                 return Status::io_error("ext4 create replay final directory entry bounds");
             }
             const u32 inode = ext4_checked::le32(create_after_[count - 1], offset);
             const usize name_length = create_after_[count - 1][offset + 6];
             if (inode >= first.value() && inode < first.value() + 4 && inode != parent.value() && name_length
-                && name_length <= 31 && create_after_[count - 1][offset + 7] == 1)
+                && create_after_[count - 1][offset + 7] == 1)
             {
                 const auto name = std::string_view{
                     reinterpret_cast<const char*>(create_after_[count - 1].data() + offset + 8),
@@ -5667,7 +5667,7 @@ private:
     u32 journal_first_{}, inode_group_{}, parent_table_{}, new_table_{}, parent_block_{}, block_group_{},
         candidate_block_{};
     bool directory_create_{}, initialization_required_{}, initialization_complete_{};
-    std::array<char, 32> candidate_name_{};
+    std::array<char, name_capacity> candidate_name_{};
     Ext4CreateUpdate candidate_update_{};
     usize home_count_{};
     Ext4CreatePlan plan_{};

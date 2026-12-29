@@ -259,6 +259,8 @@ namespace
     OK_MODULE_EXPORT(smp::cpu_modes);
     OK_MODULE_EXPORT(smp::spin_service);
     OK_MODULE_EXPORT(fs::name_gate);
+    OK_MODULE_EXPORT(path_pages);
+    OK_MODULE_EXPORT(fs::provider_reads);
     OK_MODULE_EXPORT(smp::lock_stat_cpus);
     OK_MODULE_EXPORT(smp::check_cpus);
 #if defined(OK_LOCK_DEBUG)

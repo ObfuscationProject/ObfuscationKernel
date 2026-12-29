@@ -359,9 +359,9 @@ void image_reads(Kernel& kernel)
         page.fill(std::byte{0xaa});
     }
     native::Arguments arguments;
-    FixedString<256> path("/count/program");
+    PathString path("/count/program");
     native::Executable input;
-    CHECK(native::resolve_scripts(kernel, path, arguments, input));
+    CHECK(native::resolve_scripts(kernel, path, path.view(), arguments, input));
     CHECK(file.pins == 1);
     auto image = native::load(kernel, path.view(), arguments, input);
     if (!image)
@@ -420,10 +420,10 @@ void image_reads(Kernel& kernel)
 
 void scripts(Kernel& kernel)
 {
-    auto resolve = [&](FixedString<256>& path, native::Arguments& args)
+    auto resolve = [&](PathString& path, native::Arguments& args)
     {
         native::Executable input;
-        return native::resolve_scripts(kernel, path, args, input);
+        return native::resolve_scripts(kernel, path, path.view(), args, input);
     };
     CHECK(kernel.vfs().create_readonly_file(
         "/interp",
@@ -434,13 +434,20 @@ void scripts(Kernel& kernel)
         0755
     ));
     CHECK(kernel.vfs().create_readonly_file("/one", bytes("#! /interp  -x -y \t\nexit\n"), 0755));
+    {
+        const auto script = std::string(4091, '/') + "/one";
+        PathString path;
+        native::Arguments arguments;
+        CHECK(path.assign(script) && resolve(path, arguments));
+        CHECK(path.view() == "/interp" && arguments.argv(2) == script);
+    }
     CHECK(kernel.vfs().create_readonly_file("/two", bytes("#!/one\n"), 0755));
     CHECK(kernel.vfs().create_readonly_file("/bare", bytes("#!/interp\n"), 0755));
     CHECK(kernel.vfs().create_readonly_file("/empty", bytes("#!   \n"), 0755));
     CHECK(kernel.vfs().create_readonly_file("/text", bytes("echo plain\n"), 0755));
     CHECK(kernel.vfs().create_readonly_file("/hidden", bytes("#!/interp\n"), 0644));
     {
-        FixedString<256> path("/one");
+        PathString path("/one");
         native::Arguments arguments;
         CHECK(arguments.push_argv("one-name") && arguments.push_argv("a"));
         CHECK(resolve(path, arguments));
@@ -450,7 +457,7 @@ void scripts(Kernel& kernel)
         CHECK(arguments.argv(2) == "/one" && arguments.argv(3) == "a");
     }
     {
-        FixedString<256> path("/two");
+        PathString path("/two");
         native::Arguments arguments;
         CHECK(arguments.push_argv("two") && arguments.push_argv("b"));
         CHECK(resolve(path, arguments));
@@ -459,7 +466,7 @@ void scripts(Kernel& kernel)
         CHECK(arguments.argv(3) == "/two" && arguments.argv(4) == "b");
     }
     {
-        FixedString<256> path("/bare");
+        PathString path("/bare");
         native::Arguments arguments;
         CHECK(resolve(path, arguments));
         CHECK(path.view() == "/interp" && arguments.argc() == 2 && arguments.argv(1) == "/bare");
@@ -473,20 +480,20 @@ void scripts(Kernel& kernel)
         {
             CHECK(kernel.vfs().create_readonly_file("/nest" + std::to_string(level), bytes(bodies[level]), 0755));
         }
-        FixedString<256> path("/nest3");
+        PathString path("/nest3");
         native::Arguments arguments;
         CHECK(resolve(path, arguments) && path.view() == "/interp");
-        FixedString<256> deep("/nest4");
+        PathString deep("/nest4");
         native::Arguments deeper;
         CHECK(resolve(deep, deeper).code() == StatusCode::too_many_symlinks);
     }
     {
-        FixedString<256> path("/empty");
+        PathString path("/empty");
         native::Arguments arguments;
         CHECK(resolve(path, arguments).code() == StatusCode::exec_format);
-        FixedString<256> hidden("/hidden");
+        PathString hidden("/hidden");
         CHECK(resolve(hidden, arguments).code() == StatusCode::denied);
-        FixedString<256> text("/text");
+        PathString text("/text");
         CHECK(resolve(text, arguments) && text.view() == "/text");
         auto loaded = native::load(kernel, "/text", arguments);
         CHECK(!loaded && loaded.status().code() == StatusCode::exec_format);

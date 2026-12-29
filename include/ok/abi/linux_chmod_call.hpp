@@ -1,7 +1,7 @@
 #pragma once
-
 #include "ok/abi/linux_user.hpp"
 #include "ok/core/fixed.hpp"
+#include "ok/core/path.hpp"
 #include "ok/fs/mode_change.hpp"
 #include "ok/syscall/linux.hpp"
 
@@ -92,7 +92,7 @@ struct ChmodCallAdapter final
     }
 
     template <typename ReadPath, typename Change>
-    requires requires(ReadPath read, Change change, u64 address, FixedString<256>& path, ChmodRequest request) {
+    requires requires(ReadPath read, Change change, u64 address, PathString& path, ChmodRequest request) {
         { read(address, path) } -> std::same_as<Status>;
         { change(request, path.view()) } -> std::same_as<fs::ModeChangeResult>;
     }
@@ -104,7 +104,7 @@ struct ChmodCallAdapter final
             return -syscall::ErrnoMapper::errno_for(decoded.status());
         }
         const auto& request = decoded.value();
-        FixedString<256> path;
+        PathString path;
         if (!request.direct_fd)
         {
             // Linux chmod does not have statx's NULL-as-empty shortcut.

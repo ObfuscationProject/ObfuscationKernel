@@ -2,11 +2,13 @@
 #include "unavailable_realtime.hpp"
 // Actual Linux adapter/common native copy boundary with hosted mappings only.
 #include "native_runtime_units.hpp"
+#include "ok/fs/devfs.hpp"
 #include "ok/fs/procfs.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <tuple>
 using namespace ok;
 namespace native = ok::user::native;
@@ -243,6 +245,12 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     kernel.scheduler().set_accounting_clock([]() noexcept { return cpu_clock; });
     auto peer = kernel.scheduler().create_thread(pid, kernel.scheduler().find(pid)->leader().context);
     CHECK(peer && peer.value() != pid && kernel.scheduler().activate_thread(pid, peer.value()));
+    CHECK(std::get<0>(call(lu::Operation::getpriority, {0, 0})) == 20);
+    CHECK(std::get<0>(call(lu::Operation::setpriority, {0, 0, 7})) == 0);
+    CHECK(std::get<0>(call(lu::Operation::getpriority, {0, peer.value()})) == 13);
+    CHECK(std::get<0>(call(lu::Operation::getpriority, {2, 0})) == 20);
+    CHECK(std::get<0>(call(lu::Operation::setpriority, {0, 0, 0})) == -13);
+    CHECK(sched::nice_runtime(1000, 7) > 1000 && sched::nice_runtime(1000, -7) < 1000);
     kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::begin);
     cpu_clock += 1200003000;
     kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::trapped);
@@ -365,6 +373,33 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
         CHECK(kernel.posix().exit(child.value(), 0));
         CHECK(kernel.posix().wait(pid, child.value()));
     }
+    constexpr uptr bad_fd = static_cast<uptr>(-1);
+    using O = lu::Operation;
+    if (lu::Codec<P>::syscall_number(O::fstatfs))
+    {
+        CHECK(std::get<0>(call(O::fstatfs, {bad_fd, 0})) == -9);
+    }
+    if (lu::Codec<P>::syscall_number(O::fstatfs64))
+    {
+        constexpr uptr size = P == lu::Profile::i386 ? 84 : P == lu::Profile::mips ? 96 : 88;
+        CHECK(std::get<0>(call(O::fstatfs64, {bad_fd, size, 0})) == -9);
+    }
+    CHECK(std::get<0>(call(lu::Codec<P>::syscall_number(O::fcntl) ? O::fcntl : O::fcntl64, {bad_fd, 1})) == -9);
+    CHECK(std::get<0>(call(lu::Operation::pidfd_open, {0, 0})) == -22);
+    auto pfd = std::get<0>(call(lu::Operation::pidfd_open, {pid, 0}));
+    CHECK(pfd >= 0 && kernel.posix().pin(pfd)->pid_target == pid);
+    CHECK(kernel.posix().close(pfd));
+    CHECK(std::get<0>(call(lu::Operation::sethostname, {hw::user_begin, 6})) == -1);
+    const auto saved = kernel.posix().user_credentials();
+    CHECK(kernel.posix().set_identity(0, 0));
+    std::memset(mock::memory.data(), 'h', 64);
+    CHECK(std::get<0>(call(lu::Operation::sethostname, {hw::user_begin, 65})) == -22);
+    CHECK(std::get<0>(call(lu::Operation::sethostname, {hw::user_begin, 64})) == 0);
+    CHECK(std::get<0>(call(lu::Operation::uname, {hw::user_begin + 512})) == 0);
+    CHECK(
+        !std::memcmp(mock::memory.data(), mock::memory.data() + 512 + 65, 64) && mock::memory[512 + 129] == std::byte{}
+    );
+    CHECK(kernel.posix().set_credentials(saved));
     auto exec = call(lu::Operation::execve, {hw::user_begin, hw::user_begin + 8, hw::user_begin + 16, 0}, -14);
     CHECK(std::get<0>(exec) == -14 && std::get<1>(exec) == 1 && std::get<2>(exec).number == OK_SYS_EXECVE);
     if (lu::Codec<P>::syscall_number(lu::Operation::wait4))
@@ -493,8 +528,28 @@ void waitid_rv32(Kernel& kernel, sched::ProcessId pid, sched::ProcessId adopted)
     bool done = true;
     const auto* before_reap = kernel.scheduler().find(pid);
     const auto adopted_uid = kernel.scheduler().find(adopted)->credentials().uid;
+    auto fd = kernel.scheduler().create_pidfd(pid, adopted, posix::o_NONBLOCK);
+    CHECK(fd);
+    const auto poll = [&]
+    {
+        auto pin = kernel.posix().pin(fd.value());
+        return native::retained_description_readiness<posix::ReadinessPolicy::linux>(
+                   kernel,
+                   pid,
+                   pin.id(),
+                   posix::ReadyEvents::readable
+        )
+            .value()
+            .events;
+    };
+    CHECK(poll() == posix::ReadyEvents::none);
+    CHECK(call(3, fd.value(), output, 4, 0, done) == -11 && done);
     CHECK(kernel.posix().exit(adopted, 27));
-    CHECK(call(0, 0, output, 4, 0, done) == 0 && done);
+    CHECK(poll() == posix::ReadyEvents::readable);
+    CHECK(call(3, fd.value(), output, 4, 0, done) == 0 && done);
+    CHECK(poll() == (posix::ReadyEvents::readable | posix::ReadyEvents::hangup));
+    CHECK(kernel.posix().close(fd.value()));
+    CHECK(call(3, fd.value(), output, 4, 0, done) == -9);
     // Reaping the adopted child frees its slot in place: the caller's PCB stays.
     CHECK(kernel.scheduler().find(pid) == before_reap);
     CHECK(field(12) == adopted && field(16) == adopted_uid && field(20) == 27);
@@ -513,7 +568,7 @@ void waitid_rv32(Kernel& kernel, sched::ProcessId pid, sched::ProcessId adopted)
     CHECK(kernel.scheduler().find(child.value()));
     // P_PGID names a group: no child is in group <child pid>.
     CHECK(call(2, child.value(), output, 5, 0, done) == -10 && callbacks == 0);
-    CHECK(call(3, 0, output, 5, 0, done) == -22 && call(2, 0x80000000U, output, 5, 0, done) == -22);
+    CHECK(call(3, 0, output, 5, 0, done) == -9 && call(2, 0x80000000U, output, 5, 0, done) == -22);
     CHECK(call(1, child.value(), output, 0x1000000, 0, done) == -22 && callbacks == 0);
     CHECK(call(1, child.value(), output, 0x14, 0, done) == -22 && callbacks == 0);
     CHECK(call(1, child.value(), output, 0x1000005, 0, done) == 0 && done && callbacks == 0);
@@ -564,6 +619,53 @@ void waitid_rv32(Kernel& kernel, sched::ProcessId pid, sched::ProcessId adopted)
 void procfs_idle(Kernel& kernel)
 {
     kernel_procfs.attach(kernel_proc_source(kernel));
+    static fs::DeviceFileSystem dev;
+    CHECK(kernel.vfs().create("/proc", fs::NodeType::directory));
+    CHECK(kernel.vfs().mount("/proc", kernel_procfs.root()));
+    CHECK(kernel.vfs().mount("/dev", dev.root()));
+    auto& service = kernel.posix();
+    auto file = service.open("/dev/null", posix::o_RDONLY);
+    CHECK(file);
+    const auto name = std::to_string(file.value());
+    std::array<std::byte, 96> link{};
+    for (const auto& path :
+         {"/proc/self/fd/" + name, "/proc/" + std::to_string(service.getpid()) + "/fd/" + name, "/dev/fd/" + name})
+    {
+        const auto read = service.readlinkat(posix::at_FDCWD, path, link);
+        CHECK(read && std::string_view(reinterpret_cast<const char*>(link.data()), read.value()) == "/dev/null");
+    }
+    auto dir = service.open("/dev/fd", posix::o_DIRECTORY);
+    CHECK(dir);
+    bool listed = false;
+    CHECK(
+        service.enumerate_directory<posix::DirectoryPolicy::linux>(
+            dir.value(),
+            [&](const fs::DirectoryEntry& entry, u64) -> Result<usize>
+            {
+                if (entry.name.view() == name)
+                {
+                    listed = entry.metadata.type == fs::NodeType::symlink;
+                }
+                return usize{1};
+            }
+        )
+        && listed
+    );
+    CHECK(service.close(dir.value()) && service.close(file.value()));
+    CHECK(!service.readlinkat(posix::at_FDCWD, "/dev/fd/" + name, link));
+    // A directory whose name does not fit must not shorten the file's path.
+    const auto deep = "/" + std::string(100, 'd');
+    CHECK(kernel.vfs().create(deep, fs::NodeType::directory));
+    CHECK(kernel.vfs().create(deep + "/file", fs::NodeType::regular));
+    dir = service.open(deep, posix::o_DIRECTORY);
+    CHECK(dir);
+    file = service.openat(dir.value(), "file", posix::o_RDONLY);
+    CHECK(file);
+    const auto read = service.readlinkat(posix::at_FDCWD, "/proc/self/fd/" + std::to_string(file.value()), link);
+    CHECK(
+        read && std::string_view(reinterpret_cast<const char*>(link.data()), read.value()) == "(path too long)"
+        && service.close(file.value()) && service.close(dir.value())
+    );
     const auto check = [](std::string_view name, std::string_view prefix)
     {
         auto* node = kernel_procfs.root().lookup(name);

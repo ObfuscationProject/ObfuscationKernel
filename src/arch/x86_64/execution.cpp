@@ -1,3 +1,4 @@
+#include "../installed_leaves.hpp"
 #include "../x86_common/entry_pic.hpp"
 #include "../x86_common/pit.hpp"
 #include "cpu_local.hpp"
@@ -48,7 +49,7 @@ struct Space
     Table* pml4{};
     Table* pdpt{};
     Table* directory{};
-    usize tables{};
+    InstalledLeaves<> tables{};
     detail::TlbSpaceTag tlb{};
 };
 
@@ -65,6 +66,7 @@ constinit detail::TlbSpaceIds space_ids{};
 constexpr uptr cr4_pcide = uptr{1} << 17;
 constexpr uptr cr3_keep = uptr{1} << 63;
 u64 kernel_pdpt[512]{};
+constinit InstalledLeaves<> kernel_slots;
 bool initialized = false;
 
 struct [[gnu::packed]] DescriptorPointer
@@ -389,16 +391,18 @@ Status release_tables(Space& value)
     Status result{};
     if (value.directory)
     {
-        for (auto& entry : value.directory->entries)
-        {
-            if (entry & present)
+        value.tables.visit(
+            [&](usize index)
             {
-                auto* leaf = reinterpret_cast<Table*>(entry & address_mask);
-                release_table(leaf, result);
-                entry = 0;
-                --value.tables;
+                auto& entry = value.directory->entries[index];
+                if (entry & present)
+                {
+                    auto* leaf = reinterpret_cast<Table*>(entry & address_mask);
+                    release_table(leaf, result);
+                    entry = 0;
+                }
             }
-        }
+        );
     }
     release_table(value.directory, result);
     release_table(value.pdpt, result);
@@ -496,7 +500,7 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& value, uptr root)
         {
             ++report.address_spaces;
-            report.table_pages += 3 + value.tables;
+            report.table_pages += 3 + value.tables.size();
             if (!value.pml4 || !value.pdpt || !value.directory || root != reinterpret_cast<uptr>(value.pml4))
             {
                 report.failure = Status::io_error("native backend has an inconsistent table owner");
@@ -530,7 +534,11 @@ Status initialize()
     const auto* boot_pdpt = reinterpret_cast<const Table*>(boot_pml4->entries[0] & address_mask);
     for (usize i = 0; i < 512; ++i)
     {
-        kernel_pdpt[i] = boot_pdpt->entries[i];
+        kernel_pdpt[i] = boot_pdpt->entries[i] & ~user;
+        if (i != 1 && (kernel_pdpt[i] & present))
+        {
+            kernel_slots.add(i);
+        }
     }
     // boot.S writes the driver window with literal addresses: hold it to the
     // address the drivers are given.
@@ -644,10 +652,7 @@ Result<AddressSpace> create_space(MappingView mappings)
         *table = allocated.value();
     }
     value.pml4->entries[0] = reinterpret_cast<uptr>(value.pdpt) | present | writable | user;
-    for (usize i = 0; i < 512; ++i)
-    {
-        value.pdpt->entries[i] = kernel_pdpt[i] & ~user;
-    }
+    kernel_slots.visit([&](usize i) { value.pdpt->entries[i] = kernel_pdpt[i]; });
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present | writable | user;
     for (const auto& mapping : mappings)
     {
@@ -665,7 +670,7 @@ Result<AddressSpace> create_space(MappingView mappings)
                 return fail(table.status());
             }
             directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
-            ++value.tables;
+            value.tables.add((mapping.virtual_address >> 21) & 511);
         }
         reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
             leaf_entry(mapping);
@@ -793,7 +798,7 @@ static void install_table(Space& value, usize index, Table* table)
         reinterpret_cast<uptr>(table) | present | writable | user,
         std::memory_order_release
     );
-    ++value.tables;
+    value.tables.add(index);
 }
 
 // Pages that appear, go or change (execution.hpp), in update_tables' order.

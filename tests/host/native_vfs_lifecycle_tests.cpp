@@ -233,8 +233,8 @@ struct Fixture
             kernel.vfs(),
             pid,
             target.tid,
-            [&](u64 pointer, FixedString<256>& path)
-            { return native::string_from_user(process().resources().native_space, pointer, path); },
+            [&](u64 pointer, PathString& path)
+            { return native::pathname_from_user(process().resources().native_space, pointer, path); },
             [](uptr, std::span<u8>) { return Status::unsupported(); },
             [&](u64 pointer, usize size)
             { return hw::user_range(process().resources().native_space, pointer, size, true); },
@@ -488,7 +488,8 @@ void image_transaction(Kernel& kernel, Provider& provider, unsigned mode)
     usize callbacks{};
     sched::WaitTicket replacement{};
     const auto context = f.thread(caller).context;
-    const auto memory = f.process().resources().memory;
+    sched::MemoryMap memory;
+    require(memory.clone_from(f.process().resources().memory).ok());
     auto replaced = native::replace_entry_stacks(
         native::entry_stacks,
         f.process(),
@@ -611,7 +612,8 @@ void retired_leader_transaction(Kernel& kernel, Provider& provider, bool failed)
     const auto before = native::entry_stacks.accounting();
     usize callbacks{};
     const auto context = f.thread(caller).context;
-    const auto memory = f.process().resources().memory;
+    sched::MemoryMap memory;
+    require(memory.clone_from(f.process().resources().memory).ok());
     const auto replaced = native::replace_entry_stacks(
         native::entry_stacks,
         f.process(),

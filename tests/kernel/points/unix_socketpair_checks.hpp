@@ -98,6 +98,29 @@ inline Status check_unix_socketpair_ownership(sched::SchedulerState& scheduler)
     {
         return Status::fault("socketpair final close leaked an open description");
     }
+    auto datagrams = scheduler.create_unix_socketpair(resources, false, 0, {}, true);
+    if (!datagrams)
+    {
+        return datagrams.status();
+    }
+    {
+        Cleanup packets{scheduler, resources, datagrams.value()};
+        if (!scheduler.send_unix_rights(resources, packets.fds[0], input, {})
+            || !scheduler.send_unix_rights(resources, packets.fds[0], {}, {}))
+        {
+            return Status::fault("datagram enqueue failed");
+        }
+        auto packet = scheduler.prepare_unix_receive(resources, packets.fds[1], std::span{output}.first(1), 0);
+        if (!packet || packet.value().message_size() != 2 || !packet.value().commit())
+        {
+            return Status::fault("short datagram receive failed");
+        }
+        auto empty = scheduler.prepare_unix_receive(resources, packets.fds[1], output, 0);
+        if (!empty || empty.value().bytes() || !empty.value().commit())
+        {
+            return Status::fault("empty datagram lost");
+        }
+    }
     // More iterations than the buffer capacity expose leaked reservations.
     for (usize iteration = 0; iteration <= sched::max_process_pipes; ++iteration)
     {

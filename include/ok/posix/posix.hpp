@@ -32,6 +32,7 @@ inline constexpr u32 o_NOCTTY = 0x0100;
 inline constexpr u32 o_NOFOLLOW = 0x020000;
 inline constexpr u32 o_TRUNC = 0x0200;
 inline constexpr u32 o_CLOEXEC = 0x080000;
+inline constexpr u32 o_PATH = 0x400000;
 inline constexpr u32 o_DIRECTORY = 0x0200000;
 inline constexpr Fd at_FDCWD = -100;
 inline constexpr u32 at_SYMLINK_NOFOLLOW = 0x0100;
@@ -375,11 +376,12 @@ public:
         u64 max_regular_size,
         Truncation* pending = nullptr
     );
+    Result<usize> copy_to_stream(const sched::OpenFileDescription& target, std::span<const std::byte> data);
     Result<Fd> finish_truncate(Truncation& pending, usize size);
     Result<Fd> publish_truncate(Truncation& pending);
     Result<std::array<Fd, 2>> pipe(u32 flags = 0);
-    Result<std::array<Fd, 2>> unix_socketpair(u32 flags = 0);
-    Result<Fd> unix_socket(u32 flags = 0);
+    Result<std::array<Fd, 2>> unix_socketpair(u32 flags = 0, bool datagram = false);
+    Result<Fd> unix_socket(u32 flags = 0, bool datagram = false);
     // The syscall owner captures and retains this canonical description before
     // copying any pathname or output capacity from userspace.
     Status bind_unix_description(u16 description, std::string_view path);
@@ -392,7 +394,10 @@ public:
         Fd fd,
         std::span<const std::byte> payload,
         std::span<const Fd> descriptors,
-        bool nonblocking = false
+        bool nonblocking = false,
+        std::string_view destination = {},
+        u64* wait_key = nullptr,
+        const sched::OpenFileDescription* expected = nullptr
     );
     Result<sched::UnixReceive> prepare_unix_receive(
         Fd fd,
@@ -401,7 +406,8 @@ public:
         bool peek = false,
         bool close_on_exec = false,
         bool nonblocking = false,
-        usize credential_capacity = ~usize{0}
+        usize credential_capacity = ~usize{0},
+        const sched::OpenFileDescription* expected = nullptr
     );
     Result<Fd> memfd_create(std::string_view name, u32 flags);
     // The caller owns the endpoint until this successfully publishes its OFD.
@@ -423,6 +429,7 @@ public:
     [[nodiscard]] Result<DescriptorReadiness> ready_description(u16 id, ReadyEvents requested) const;
     template <ReadinessPolicy Policy>
     [[nodiscard]] Result<DescriptorReadiness> poll_description(u16 id, ReadyEvents requested) const;
+    Status fallocate(Fd fd, u32 mode, i64 offset, i64 length);
     Status close(Fd fd);
     Status close_range(Fd first, Fd last);
     Result<Fd> duplicate(Fd fd, Fd minimum = 0, u32 flags = 0);
@@ -463,6 +470,7 @@ public:
     Result<usize> writev(Fd fd, std::span<const IoVector> vectors);
     Result<usize> seek(Fd fd, i64 offset, SeekWhence whence);
     Status mkdir(std::string_view path, u32 mode = 0755);
+    Status mkfifoat(Fd dirfd, std::string_view path, u32 mode);
     Status mkdirat(Fd dirfd, std::string_view path, u32 mode = 0755);
     Status symlinkat(std::string_view target, Fd dirfd, std::string_view path);
     Result<usize> readlinkat(Fd dirfd, std::string_view path, std::span<std::byte> out);
@@ -510,12 +518,12 @@ public:
         const sched::TerminalSubject& subject,
         const sched::TerminalRequest& request
     );
-    [[nodiscard]] Result<std::string_view> current_directory();
+    [[nodiscard]] Result<PathString> current_directory();
 
-    [[nodiscard]] std::string_view getcwd()
+    [[nodiscard]] PathString getcwd()
     {
         auto path = current_directory();
-        return path ? path.value() : std::string_view{};
+        return path ? std::move(path.value()) : PathString{};
     }
 
     Result<FileStatus> stat(std::string_view path);
@@ -535,6 +543,21 @@ public:
     [[nodiscard]] ClockTime clock_getres() const;
     Status nanosleep(ClockTime requested, ClockTime* remaining = nullptr);
     [[nodiscard]] UnameInfo uname() const;
+
+    [[nodiscard]] std::string_view hostname() const
+    {
+        return hostname_.view();
+    }
+
+    Status sethostname(std::string_view name)
+    {
+        if (euid() != 0)
+        {
+            return Status::permission("hostname requires root");
+        }
+        return hostname_.assign(name);
+    }
+
     [[nodiscard]] ResourceLimit resource_limit(u32 resource) const;
     [[nodiscard]] SystemInfo system_info() const;
     Result<uptr> brk(uptr address);
@@ -554,6 +577,10 @@ public:
     void set_entropy_source(driver::EntropySource* source)
     {
         entropy_source_ = source;
+        if (scheduler_)
+        {
+            scheduler_->terminal_namespace().entropy = source;
+        }
     }
 
     Result<usize> getrandom(std::span<std::byte> out, u32 flags = 0);
@@ -600,6 +627,7 @@ private:
     [[nodiscard]] Result<HeldResolveContext> path_context(Fd dirfd, std::string_view path);
     // The cwd as a retained start (none for a process without one).
     [[nodiscard]] Result<HeldResolveContext> cwd_context(fs::ResolveContext context = {});
+    [[nodiscard]] bool working_path(fs::PathHandle start, FixedString<96>& output);
     [[nodiscard]] Status copy_descriptor(Fd source, Fd target, u32 flags);
     [[nodiscard]] static bool file_backed(const FileDescriptor& entry, bool writing);
     // Reads preview the current offset. Writes also commit the new offset.
@@ -623,6 +651,7 @@ private:
     sched::Scheduler* scheduler_{nullptr};
     sched::ProcessResources unbound_resources_{};
     sched::ThreadLocalState boot_tls_{};
+    FixedString<65> hostname_{"obfuscationos"};
     user::Credentials boot_credentials_{user::kernel_credentials()};
     bool initialized_{false};
     u64 monotonic_ticks_{0};

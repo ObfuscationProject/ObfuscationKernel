@@ -16,7 +16,7 @@ namespace ok::fs
 inline constexpr u32 simplefs_magic = 0x53464b4fu;
 inline constexpr u16 simplefs_version = 1;
 inline constexpr usize simplefs_label_capacity = 17;
-inline constexpr usize simplefs_name_capacity = max_path_segment;
+inline constexpr usize simplefs_name_capacity = 32; // On-disk entry format.
 inline constexpr usize simplefs_max_entries = 32;
 inline constexpr usize simplefs_max_file_data = 64 * 1024;
 inline constexpr usize simplefs_entry_size = 64;

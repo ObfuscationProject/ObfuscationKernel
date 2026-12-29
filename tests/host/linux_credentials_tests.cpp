@@ -335,12 +335,16 @@ void profile(
         put(1, 65535);
         CHECK(call(set, {2, address}) == 0);
         CHECK(groups().count == 2 && groups().contains(42) && groups().contains(65535) && !groups().contains(0));
-        // Only root replaces the list, and only while no sibling can read it.
+        // Only root replaces the shared list.
         process->set_credentials({.uid = 17, .gid = 27, .euid = 18, .egid = 28});
         CHECK(call(set, {0, 0}) == -1 && groups().count == 2);
         process->set_credentials(user::root_credentials());
         const auto peer = kernel.scheduler().create_thread(pid, process->leader().context);
-        CHECK(peer && call(set, {0, 0}) == -95 && groups().count == 2);
+        CHECK(peer && call(set, {0, 0}) == 0 && !groups().count);
+        CHECK(kernel.scheduler().activate_thread(pid, peer.value()));
+        CHECK(call(get, {0, 0}) == 0 && call(set, {2, address}) == 0);
+        CHECK(kernel.scheduler().activate_thread(pid, process->leader().tid));
+        CHECK(groups().count == 2 && groups().contains(42));
         CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
         CHECK(call(set, {33, address}) == -22 && call(set, {~u64{}, address}) == -22);
         CHECK(call(set, {1, 0}) == -14 && groups().count == 2);
@@ -449,8 +453,11 @@ void profile(
                 const auto context = process->leader().context;
                 const auto peer = kernel.scheduler().create_thread(pid, context);
                 CHECK(peer);
-                const auto shared = process->credentials();
-                CHECK(call(operation, {42, 43, 44}) == -95 && same(process->credentials(), shared));
+                process->set_credentials(user::root_credentials());
+                CHECK(call(operation, {42, 43, 44}) == 0);
+                CHECK(kernel.scheduler().activate_thread(pid, peer.value()));
+                CHECK((group ? kernel.posix().gid() : kernel.posix().uid()) == 42);
+                CHECK(kernel.scheduler().activate_thread(pid, process->leader().tid));
                 CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
                 process->set_credentials(user::root_credentials());
                 CHECK(call(operation, {71, 72, 73}) == 0);

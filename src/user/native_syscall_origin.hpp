@@ -1286,7 +1286,9 @@ public:
             {
                 const auto number = Adapter::Codec::syscall_number(abi::linux_user::Operation::waitid);
                 if (!number || call.value().number != *number || static_cast<u32>(a[0]) != operation.idtype
-                    || (operation.idtype && static_cast<u32>(a[1]) != static_cast<u32>(operation.selector))
+                    || (operation.idtype
+                        && static_cast<u32>(a[1])
+                               != static_cast<u32>(operation.idtype == 3 ? operation.pidfd : operation.selector))
                     || a[2] != operation.output || static_cast<u32>(a[3]) != operation.raw_options
                     || (!stacked && a[4] != operation.usage))
                 {
@@ -2973,7 +2975,9 @@ private:
     [[nodiscard]] static bool valid_binding(const Identity& identity, const ModuleCallBinding& binding)
     {
         return binding.ticket.generation && binding.ticket.owner == identity.pid
-               && binding.ticket.thread == identity.tid && binding.fd >= 0
+               && binding.ticket.thread == identity.tid
+               && (binding.fd >= 0 || binding.reason == sched::ThreadWaitReason::pipe_read
+                   || binding.reason == sched::ThreadWaitReason::pipe_write)
                && (binding.key || binding.reason == sched::ThreadWaitReason::pipe_read
                    || binding.reason == sched::ThreadWaitReason::pipe_write);
     }
@@ -3107,6 +3111,10 @@ private:
     {
         if (o.siginfo)
         {
+            if (o.idtype == 3)
+            {
+                return o.selector > 0 && o.pidfd >= 0 && !o.group && !o.nonblock;
+            }
             return o.idtype == 0   ? o.selector == -1 && !o.group
                    : o.idtype == 1 ? o.selector > 0 && !o.group
                                    : o.idtype == 2 && o.group && o.selector >= 0

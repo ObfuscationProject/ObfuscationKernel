@@ -1,3 +1,4 @@
+#include "../installed_leaves.hpp"
 #include "../riscv_common/clint.hpp"
 #include "../riscv_common/plic.hpp"
 #include "../tlb_tags.hpp"
@@ -30,7 +31,7 @@ struct Space
     Table* root{};
     Table* middle{};
     MappingView mappings{};
-    usize leaves{};
+    InstalledLeaves<> leaves{};
     detail::TlbSpaceTag tlb{};
 };
 
@@ -116,19 +117,19 @@ Status release_tables(Space& space)
         }
         table = nullptr;
     };
-    constexpr usize first = (user_begin >> 21) & 511u, last = ((user_end - 1) >> 21) & 511u;
     if (space.middle)
     {
-        for (usize index = first; index <= last; ++index)
-        {
-            if (auto& entry = space.middle->entries[index]; entry & pte_valid)
+        space.leaves.visit(
+            [&](usize index)
             {
-                auto* leaf = reinterpret_cast<Table*>((entry >> 10) << 12);
-                release(leaf);
-                entry = 0;
-                --space.leaves;
+                if (auto& entry = space.middle->entries[index]; entry & pte_valid)
+                {
+                    auto* leaf = reinterpret_cast<Table*>((entry >> 10) << 12);
+                    release(leaf);
+                    entry = 0;
+                }
             }
-        }
+        );
     }
     release(space.middle);
     release(space.root);
@@ -280,7 +281,7 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& space, uptr root)
         {
             ++report.address_spaces;
-            report.table_pages += 2 + space.leaves;
+            report.table_pages += 2 + space.leaves.size();
             if (!space.root || !space.middle || root != reinterpret_cast<uptr>(space.root) || space.mappings.empty()
                 || !space.mappings.valid())
             {
@@ -383,7 +384,7 @@ Result<AddressSpace> create_space(MappingView mappings)
                 return fail(table.status());
             }
             directory_entry = table_entry(*table.value());
-            ++space.leaves;
+            space.leaves.add((page.virtual_address >> 21) & 511);
         }
         auto* leaf = reinterpret_cast<Table*>((directory_entry >> 10) << 12);
         leaf->entries[(page.virtual_address >> 12) & 511u] = leaf_entry(page);
@@ -518,7 +519,7 @@ static void install_table(Space& value, usize index, Table* table)
     asm volatile("fence rw,rw" ::: "memory");
     const SpacesGuard guard(spaces_lock);
     std::atomic_ref<u64>{value.middle->entries[index]}.store(table_entry(*table), std::memory_order_release);
-    ++value.leaves;
+    value.leaves.add(index);
 }
 
 // Pages that appear, go or change (execution.hpp), in update_tables' order.

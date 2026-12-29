@@ -3,6 +3,7 @@
 #include "ext4/dirent.hpp"
 #include "ext4/latch.hpp"
 #include "ext4/metadata_cache.hpp"
+#include "lookup_caller.hpp"
 #include "mapped_file.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
@@ -10,6 +11,8 @@
 #include "ok/smp/lock.hpp"
 #include "path_metrics.hpp"
 #include "split_sync.hpp"
+
+#include <new>
 
 namespace ok::fs
 {
@@ -52,7 +55,11 @@ constexpr usize fast_symlink_capacity = 60;
 
 u8 directory_type(NodeType type)
 {
-    return type == NodeType::directory ? 2 : type == NodeType::symlink ? 7 : type == NodeType::socket ? 6 : 1;
+    return type == NodeType::directory ? 2
+           : type == NodeType::symlink ? 7
+           : type == NodeType::socket  ? 6
+           : type == NodeType::fifo    ? 5
+                                       : 1;
 }
 
 u16 aligned_entry(usize length)
@@ -226,17 +233,13 @@ Status Ext4FileSystem::drain_detached()
             {
                 return {};
             }
-            for (const auto& node : nodes_)
-            {
-                OK_PATH_COUNT(detached_slots);
+            OK_PATH_COUNT(detached_slots);
 #ifdef OK_EXT4_GATE_MODEL
-                ++detached_visits_;
+            ++detached_visits_;
 #endif
-                if (node.phase_ == Ext4Node::Phase::detached && !node.references_)
-                {
-                    number = node.ino_;
-                    break;
-                }
+            if (ready_)
+            {
+                number = ready_->ino_;
             }
         }
         if (!number)
@@ -362,7 +365,12 @@ void Ext4FileSystem::detach(Ext4Node& node)
     smp::ScopedSpinLock guard(identity_lock_);
     node.phase_ = Ext4Node::Phase::detached;
     ++detached_;
-    ready_detached_ += !node.references_;
+    node.dequeue();
+    if (!node.references_)
+    {
+        node.enqueue(ready_);
+        ++ready_detached_;
+    }
 }
 
 bool Ext4FileSystem::owns(const Node& target) const
@@ -370,12 +378,13 @@ bool Ext4FileSystem::owns(const Node& target) const
     // Node owner is fixed before publication. Identity state is checked under
     // the same memory lock, so a forged filesystem_identity cannot justify a cast.
     smp::ScopedSpinLock guard(identity_lock_);
-    for (const auto& node : nodes_)
+    const auto bucket = (reinterpret_cast<uptr>(&target) >> 4) % owners_.size();
+    for (auto* node = owners_[bucket]; node; node = node->owner_next_)
     {
-        if (&node == &target)
+        if (node == &target)
         {
-            return node.phase_ == Ext4Node::Phase::linked
-                   || (node.phase_ == Ext4Node::Phase::detached && node.references_);
+            return node->phase_ == Ext4Node::Phase::linked
+                   || (node->phase_ == Ext4Node::Phase::detached && node->references_);
         }
     }
     return false;
@@ -416,6 +425,34 @@ Result<Metadata> Ext4Node::query_metadata() const
         return Status::not_found("ext4 node has no owner");
     }
     return fs_->operation(this, [&] { return query_metadata_active(); });
+}
+
+Result<usize> Ext4Node::read_link(std::span<std::byte> out) const
+{
+    if (!fs_ || !ino_)
+    {
+        return Status::not_found("ext4 node was removed");
+    }
+    return fs_->operation(
+        this,
+        [&]() -> Result<usize>
+        {
+            auto data = fs_->inode(ino_);
+            if (!data)
+            {
+                return data.status();
+            }
+            auto result = fs_->read_symlink(data.value(), 0, out);
+            if (result && !out.empty())
+            {
+                if (auto status = fs_->access_event(ino_, data.value()); !status)
+                {
+                    return status;
+                }
+            }
+            return result;
+        }
+    );
 }
 
 Result<FileBuffer> Ext4Node::read(usize offset, usize count) const
@@ -685,7 +722,7 @@ Result<bool> Ext4Node::rename_checked(
     return name_operation([&] { return rename_active(old_name, target, new_name, &check); });
 }
 
-Result<FixedString<96>> Ext4Node::directory_path(const Node& root) const
+Result<PathString> Ext4Node::directory_path(const Node& root) const
 {
     if (!fs_)
     {
@@ -745,8 +782,7 @@ Result<FilesystemStatistics> Ext4Node::filesystem_statistics() const
     return fs_->operation(this, [&] { return fs_->statistics(); });
 }
 
-// From the superblock counters, which every allocation keeps current. Names
-// are bounded by the VFS path component, not ext4's 255 bytes.
+// Every allocation keeps the superblock counters current.
 Result<FilesystemStatistics> Ext4FileSystem::statistics() const
 {
     Block super{};
@@ -1185,15 +1221,21 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
     report_.journal_checksum_v3 = journal_.csum_v3 || journal_.upgrade;
     report_.journal_blocks = journal_.last;
     report_.next_sequence = journal_.sequence;
+    nodes_.memory = options.page_memory ? options.page_memory : storage_page_memory();
+    if (nodes_.memory)
+    {
+        const auto frames = nodes_.memory->frames().total_frames();
+        static_cast<void>(nodes_.bytes.set_limit((1 + frames / 64) * NodeTable::page_bytes));
+    }
     {
         smp::ScopedSpinLock guard(identity_lock_);
-        for (auto& node : nodes_)
+        for (usize i = nodes_.local.size(); i; --i)
         {
-            node.fs_ = this;
+            add_slot(nodes_[i - 1], i > NodeTable::ordinary);
         }
-        nodes_[0].ino_ = 2;
-        nodes_[0].phase_ = Ext4Node::Phase::linked;
         static_cast<void>(nodes_[0].name_.assign("/"));
+        publish_locked(nodes_[0], 2);
+        nodes_[0].borrowed_identity_exposed_ = true;
         mounted_ = true;
     }
     if (durable())
@@ -1231,8 +1273,9 @@ Status Ext4FileSystem::seal_admission()
     u32 references{};
     {
         smp::ScopedSpinLock guard(identity_lock_);
-        for (const auto& node : nodes_)
+        for (usize i = 0; detached_ && i < nodes_.size(); ++i)
         {
+            const auto& node = nodes_[i];
             if (node.phase_ == Ext4Node::Phase::detached && node.references_)
             {
                 held = &node;
@@ -2194,22 +2237,27 @@ Result<u32> Ext4FileSystem::symlink_block(const Inode& node) const
     return physical;
 }
 
-Result<FileBuffer> Ext4FileSystem::read_symlink(const Inode& node, usize offset, usize count) const
+Result<usize> Ext4FileSystem::read_symlink(const Inode& node, usize offset, std::span<std::byte> out) const
 {
     auto physical = symlink_block(node);
     if (!physical)
     {
         return physical.status();
     }
-    Block block{};
+    PathString scratch;
     const std::byte* target = node.data() + 40;
     if (physical.value())
     {
-        if (auto status = read_block(physical.value(), block); !status.ok())
+        auto block = scratch.scratch_page();
+        if (!block)
+        {
+            return block.status();
+        }
+        if (auto status = read_block(physical.value(), *block.value()); !status.ok())
         {
             return status;
         }
-        target = block.data();
+        target = block.value()->data();
     }
     const auto size = file_size(node.data());
     if (target[size] != std::byte{0})
@@ -2223,31 +2271,19 @@ Result<FileBuffer> Ext4FileSystem::read_symlink(const Inode& node, usize offset,
             return io_status(corrupt());
         }
     }
-    FileBuffer result{};
-    if (offset >= size)
-    {
-        return result;
-    }
-    if (count > size - offset)
-    {
-        count = size - offset;
-    }
-    if (count > result.data.size())
-    {
-        count = result.data.size();
-    }
+    const usize count = offset >= size ? 0 : (out.size() < size - offset ? out.size() : size - offset);
     for (usize i = 0; i < count; ++i)
     {
-        result.data[i] = target[offset + i];
+        out[i] = target[offset + i];
     }
-    result.size = count;
-    return result;
+    return count;
 }
 
-bool Ext4FileSystem::socket_inode(const Inode& node)
+bool Ext4FileSystem::blockless_inode(const Inode& node)
 {
     const auto* p = node.data();
-    if ((r16(p) & mode_type_mask) != mode_socket || r32(p + 4) || r32(p + 28) || r32(p + 32) || r32(p + 108))
+    const auto type = r16(p) & mode_type_mask;
+    if ((type != mode_socket && type != mode_fifo) || r32(p + 4) || r32(p + 28) || r32(p + 32) || r32(p + 108))
     {
         return false;
     }
@@ -2275,9 +2311,10 @@ Status Ext4FileSystem::writable(const Inode& node, bool recovering) const
     {
         return symlink_block(node).status();
     }
-    if ((r16(node.data()) & mode_type_mask) == mode_socket)
+    if (const auto type = r16(node.data()) & mode_type_mask; type == mode_socket || type == mode_fifo)
     {
-        return socket_inode(node) ? Status::success() : Status::unsupported("ext4 socket inode owns blocks or flags");
+        return blockless_inode(node) ? Status::success()
+                                     : Status::unsupported("ext4 special inode owns blocks or flags");
     }
     if (durable())
     {
@@ -3283,15 +3320,8 @@ Status Ext4FileSystem::destroy(u32 ino)
         {
             return Status::busy("ext4 destruction requires admission and a nonreserved inode");
         }
-        for (auto& node : nodes_)
-        {
-            if (node.ino_ == ino && node.phase_ == Ext4Node::Phase::detached)
-            {
-                victim = &node;
-                break;
-            }
-        }
-        if (!victim)
+        victim = find_locked(ino);
+        if (!victim || victim->phase_ != Ext4Node::Phase::detached)
         {
             return Status::not_found("ext4 detached identity is absent");
         }
@@ -3299,6 +3329,7 @@ Status Ext4FileSystem::destroy(u32 ino)
         {
             return Status::busy("ext4 detached inode remains held");
         }
+        victim->dequeue();
         victim->phase_ = Ext4Node::Phase::retiring;
         --ready_detached_;
         --detached_;
@@ -3322,16 +3353,7 @@ Status Ext4FileSystem::destroy(u32 ino)
             return status;
         }
         smp::ScopedSpinLock guard(identity_lock_);
-        if (victim->borrowed_identity_exposed_)
-        {
-            victim->phase_ = Ext4Node::Phase::tombstone;
-        }
-        else
-        {
-            victim->ino_ = 0;
-            victim->name_ = {};
-            victim->phase_ = Ext4Node::Phase::vacant;
-        }
+        retire_locked(*victim);
         return Status::success();
     }
     NamespaceMutation mutation(*this, maintained());
@@ -3355,7 +3377,7 @@ Status Ext4FileSystem::destroy(u32 ino)
             }
         }
     }
-    else if ((r16(data.value().data()) & mode_type_mask) != mode_socket)
+    else if (const auto type = r16(data.value().data()) & mode_type_mask; type != mode_socket && type != mode_fifo)
     {
         if (auto status = resize(*victim, data.value(), 0); !status.ok())
         {
@@ -3373,92 +3395,255 @@ Status Ext4FileSystem::destroy(u32 ino)
     }
     {
         smp::ScopedSpinLock guard(identity_lock_);
-        if (victim->borrowed_identity_exposed_)
-        {
-            victim->phase_ = Ext4Node::Phase::tombstone;
-        }
-        else
-        {
-            victim->ino_ = 0;
-            victim->name_ = {};
-            victim->phase_ = Ext4Node::Phase::vacant;
-        }
+        retire_locked(*victim);
     }
     mutation.committed = true;
     return Status::success();
 }
 
-// Identity lock held. Returns the slot of a linked identity nothing can reach
-// (no references, never handed out raw, not the root) to the vacant state.
-Ext4Node* Ext4FileSystem::evict_locked()
+void Ext4Node::enqueue(Ext4Node*& head)
 {
-    for (usize index = 1; index < nodes_.size(); ++index)
+    next_ = head;
+    previous_ = &head;
+    if (next_)
     {
-        auto& node = nodes_[index];
-        if (node.phase_ != Ext4Node::Phase::linked || node.references_ || node.borrowed_identity_exposed_
-            || node.cache_dirty_)
+        next_->previous_ = &next_;
+    }
+    head = this;
+}
+
+void Ext4Node::dequeue()
+{
+    if (previous_)
+    {
+        *previous_ = next_;
+        if (next_)
         {
-            continue;
+            next_->previous_ = previous_;
         }
-        // Clean cached pages leave with the identity; a pinned page keeps it.
-        if (!node.cache_.clear())
+        previous_ = nullptr;
+        next_ = nullptr;
+    }
+}
+
+Ext4FileSystem::NodeTable::~NodeTable()
+{
+    while (count)
+    {
+        auto* page = pages[--count];
+        page->~Page();
+        static_cast<void>(memory->objects().release(page, page_bytes, bytes));
+    }
+}
+
+void Ext4FileSystem::add_slot(Ext4Node& slot, bool reserved)
+{
+    slot.fs_ = this;
+    slot.reserved_ = reserved;
+    slot.enqueue(vacant_[reserved]);
+    auto& bucket = owners_[(reinterpret_cast<uptr>(static_cast<Node*>(&slot)) >> 4) % owners_.size()];
+    slot.owner_next_ = bucket;
+    bucket = &slot;
+}
+
+// The provider gate serializes growth. Publish only fully bound pages.
+bool Ext4FileSystem::grow_nodes()
+{
+    if (!nodes_.memory || nodes_.count == nodes_.pages.size()
+        || nodes_.memory->frames().page_size() != NodeTable::page_bytes)
+    {
+        return false;
+    }
+    auto& allocator = nodes_.memory->objects();
+    auto storage = allocator.allocate(NodeTable::page_bytes, nodes_.bytes);
+    if (!storage)
+    {
+        return false;
+    }
+    using Page = NodeTable::Page;
+    auto* page = ::new (storage.value()) Page{};
+    if (cache_memory_)
+    {
+        for (auto& slot : *page)
         {
-            continue;
+            if (!slot.cache_.bind(*cache_memory_, cache_account_))
+            {
+                page->~Page();
+                static_cast<void>(allocator.release(page, NodeTable::page_bytes, nodes_.bytes));
+                return false;
+            }
         }
-        node.ino_ = 0;
-        node.name_ = {};
-        node.phase_ = Ext4Node::Phase::vacant;
-        return &node;
+    }
+    smp::ScopedSpinLock guard(identity_lock_);
+    nodes_.pages[nodes_.count++] = page;
+    for (auto& slot : *page)
+    {
+        add_slot(slot, false);
+    }
+    return true;
+}
+
+Ext4Node* Ext4FileSystem::find_locked(u32 ino)
+{
+    for (auto* node = identities_[ino % identities_.size()]; node; node = node->hash_next_)
+    {
+        if (node->ino_ == ino)
+        {
+            return node;
+        }
     }
     return nullptr;
 }
 
-Ext4Node* Ext4FileSystem::node(u32 ino, std::string_view name)
+void Ext4FileSystem::publish_locked(Ext4Node& node, u32 ino)
 {
-    OK_PATH_COUNT(node_locks);
-    smp::ScopedSpinLock guard(identity_lock_);
-    return node_locked(ino, name);
+    node.dequeue();
+    node.ino_ = ino;
+    node.phase_ = Ext4Node::Phase::linked;
+    auto& head = identities_[ino % identities_.size()];
+    node.hash_next_ = head;
+    head = &node;
 }
 
-Ext4Node* Ext4FileSystem::node_locked(u32 ino, std::string_view name)
+void Ext4FileSystem::retire_locked(Ext4Node& node)
 {
-    if (!ino || ino > inodes_)
+    auto** link = &identities_[node.ino_ % identities_.size()];
+    while (*link != &node)
     {
-        if (!failed_)
-        {
-            ext4_detail::latch_record.note(ext4_detail::latch_site::node, "ext4 inode number out of range");
-        }
-        failed_ = true;
-        return nullptr;
+        link = &(*link)->hash_next_;
     }
-    for (auto& node : nodes_)
+    *link = node.hash_next_;
+    node.hash_next_ = nullptr;
+    if (node.borrowed_identity_exposed_)
     {
-        if (node.ino_ == ino && node.phase_ == Ext4Node::Phase::linked)
-        {
-            return &node;
-        }
+        node.phase_ = Ext4Node::Phase::tombstone;
+        return;
     }
-    Ext4Node* slot{};
-    for (auto& node : nodes_)
+    node.ino_ = 0;
+    node.name_ = {};
+    node.phase_ = Ext4Node::Phase::vacant;
+    node.enqueue(vacant_[node.reserved_]);
+}
+
+// Only the provider holder can publish a vacant slot. Leave it on the
+// free list until publication so every failed create rolls back for free.
+Ext4Node* Ext4FileSystem::reserve_node(bool system)
+{
+    for (unsigned pool = 0; pool <= unsigned(system); ++pool)
     {
-        if (node.phase_ == Ext4Node::Phase::vacant && !node.borrowed_identity_exposed_ && !node.references_)
+        Ext4Node* candidate;
         {
-            slot = &node;
-            break;
+            smp::ScopedSpinLock guard(identity_lock_);
+            if (vacant_[pool])
+            {
+                return vacant_[pool];
+            }
+            candidate = idle_[pool];
+        }
+        while (candidate)
+        {
+            Ext4Node* next;
+            {
+                smp::ScopedSpinLock guard(identity_lock_);
+                next = candidate->next_;
+                if (candidate->cache_dirty_)
+                {
+                    candidate = next;
+                    continue;
+                }
+                candidate->phase_ = Ext4Node::Phase::retiring;
+            }
+            // Slab and frame locks must stay outside identity_lock_.
+            const auto cleared = candidate->cache_.clear();
+            smp::ScopedSpinLock guard(identity_lock_);
+            if (cleared)
+            {
+                candidate->dequeue();
+                retire_locked(*candidate);
+                return candidate;
+            }
+            candidate->phase_ = Ext4Node::Phase::linked;
+            candidate = next;
+        }
+        if (!pool && grow_nodes())
+        {
+            return vacant_[0];
         }
     }
+    return nullptr;
+}
+
+Result<Ext4Node*> Ext4FileSystem::node(u32 ino, std::string_view name, bool system, bool retained, bool exposed)
+{
+    const auto acquire = [&](Ext4Node& node) -> Result<Ext4Node*>
+    {
+        if (node.phase_ != Ext4Node::Phase::linked)
+        {
+            return Status::not_found("ext4 node is no longer linked");
+        }
+        if (retained)
+        {
+            if (auto status = node.retain_locked(); !status)
+            {
+                return status;
+            }
+        }
+        if (exposed)
+        {
+            if (auto status = node.expose_locked(); !status)
+            {
+                return status;
+            }
+        }
+        return &node;
+    };
+    OK_PATH_COUNT(node_locks);
+    Ext4Node* existing;
+    {
+        smp::ScopedSpinLock guard(identity_lock_);
+        if (!ino || ino > inodes_)
+        {
+            if (!failed_)
+            {
+                ext4_detail::latch_record.note(ext4_detail::latch_site::node, "ext4 inode number out of range");
+            }
+            failed_ = true;
+            return corrupt();
+        }
+        existing = find_locked(ino);
+        if (existing && (existing->phase_ != Ext4Node::Phase::linked || system || !existing->reserved_))
+        {
+            return acquire(*existing);
+        }
+    }
+    auto* slot = reserve_node(system);
     if (!slot)
     {
-        slot = evict_locked();
+        return Status::no_memory("ext4 node cache capacity exceeded");
     }
-    if (!slot || !slot->name_.assign(name).ok())
+    smp::ScopedSpinLock guard(identity_lock_);
+    if (existing)
     {
-        return nullptr;
+        // Sharing a service's identity must not pin a reserve slot for an
+        // ordinary caller. Transfer the reserve without moving the node.
+        slot->dequeue();
+        slot->reserved_ = true;
+        slot->enqueue(vacant_[1]);
+        existing->reserved_ = false;
+        if (existing->previous_)
+        {
+            existing->dequeue();
+            existing->enqueue(idle_[0]);
+        }
+        return acquire(*existing);
     }
-    slot->ino_ = ino;
-    slot->references_ = 0;
-    slot->phase_ = Ext4Node::Phase::linked;
-    return slot;
+    if (auto status = slot->name_.assign(name); !status)
+    {
+        return status;
+    }
+    publish_locked(*slot, ino);
+    slot->enqueue(idle_[slot->reserved_]);
+    return acquire(*slot);
 }
 
 Metadata Ext4FileSystem::metadata(const Inode& node) const
@@ -3468,6 +3653,7 @@ Metadata Ext4FileSystem::metadata(const Inode& node) const
     return Metadata{
         .type = (mode & mode_type_mask) == mode_directory ? NodeType::directory
                 : (mode & mode_type_mask) == mode_symlink ? NodeType::symlink
+                : (mode & mode_type_mask) == mode_fifo    ? NodeType::fifo
                 : (mode & mode_type_mask) == mode_socket  ? NodeType::socket
                                                           : NodeType::regular,
         .size = file_size(p),
@@ -3545,7 +3731,12 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
     }
     if ((r16(data.value().data()) & mode_type_mask) == mode_symlink)
     {
-        auto output = fs_->read_symlink(data.value(), offset, count);
+        FileBuffer buffer{};
+        auto output = fs_->read_symlink(
+            data.value(),
+            offset,
+            std::span{buffer.data}.first(count < buffer.data.size() ? count : buffer.data.size())
+        );
         if (!output)
         {
             return output.status();
@@ -3557,7 +3748,8 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
                 return status;
             }
         }
-        return output;
+        buffer.size = output.value();
+        return buffer;
     }
     if ((r16(data.value().data()) & mode_type_mask) != mode_regular)
     {
@@ -4018,6 +4210,7 @@ Status Ext4Node::retain_locked()
     {
         return Status::overflow("ext4 node reference count exceeded");
     }
+    dequeue();
     ++references_;
     return Status::success();
 }
@@ -4038,6 +4231,7 @@ Status Ext4Node::expose_locked()
     {
         return Status::not_found("ext4 node identity cannot be exposed");
     }
+    dequeue();
     borrowed_identity_exposed_ = true;
     return {};
 }
@@ -4127,10 +4321,15 @@ Status Ext4Node::release()
         // An active gate, here or on another CPU, drains this node when it
         // finishes: its holder checks for detached nodes under this lock
         // before it opens the gate.
+        if (!references_ && phase_ == Phase::linked && !borrowed_identity_exposed_)
+        {
+            enqueue(fs_->idle_[reserved_]);
+        }
         if (references_ || phase_ != Phase::detached)
         {
             return {};
         }
+        enqueue(fs_->ready_);
         ++fs_->ready_detached_;
         if (!fs_->gate_.try_enter())
         {
@@ -4178,28 +4377,12 @@ Result<Node*> Ext4Node::lookup_active(std::string_view name, bool retained, bool
     {
         return fs_->io_status(corrupt());
     }
-    OK_PATH_COUNT(node_locks);
-    smp::ScopedSpinLock guard(fs_->identity_lock_);
-    auto* node = fs_->node_locked(found.value(), name);
+    auto node = fs_->node(found.value(), name, LookupCaller::system(), retained, exposed);
     if (!node)
     {
-        return Status::no_memory("ext4 node cache capacity exceeded");
+        return node.status();
     }
-    if (retained)
-    {
-        if (auto status = node->retain_locked(); !status)
-        {
-            return status;
-        }
-    }
-    if (exposed)
-    {
-        if (auto status = node->expose_locked(); !status)
-        {
-            return status;
-        }
-    }
-    return static_cast<Node*>(node);
+    return static_cast<Node*>(node.value());
 }
 
 Status Ext4Node::create(std::string_view name, NodeType type)
@@ -4225,15 +4408,14 @@ Result<Node*> Ext4Node::create_active(
     {
         return status;
     }
-    // Socket inodes (AF_UNIX pathname bindings) are created by the durable
-    // writer only: a blockless special inode with no extent tree.
-    const bool socket = type == NodeType::socket;
-    if ((type != NodeType::regular && type != NodeType::directory && !socket)
+    // These inodes have no extent tree.
+    const bool special = type == NodeType::socket || type == NodeType::fifo;
+    if ((type != NodeType::regular && type != NodeType::directory && !special)
         || (attributes.mode & ~mode_permission_mask))
     {
         return Status::invalid_argument("unsupported ext4 node");
     }
-    if (socket && !fs_->durable())
+    if (type == NodeType::socket && !fs_->durable())
     {
         return Status::unsupported("ext4 socket inodes need the durable writer");
     }
@@ -4275,29 +4457,14 @@ Result<Node*> Ext4Node::create_active(
 
     // Namespace calls are serialized. Reserve the stable result before any
     // allocation; a successful publication must not need another lookup.
-    Ext4Node* result = nullptr;
+    auto* result = fs_->reserve_node(user::is_system_uid(context.credentials.uid));
+    if (!result)
     {
-        smp::ScopedSpinLock guard(fs_->identity_lock_);
-        for (auto& candidate : fs_->nodes_)
-        {
-            if (candidate.phase_ == Phase::vacant && !candidate.borrowed_identity_exposed_ && !candidate.references_)
-            {
-                result = &candidate;
-                break;
-            }
-        }
-        if (!result)
-        {
-            result = fs_->evict_locked();
-        }
-        if (!result)
-        {
-            return Status::no_memory("ext4 node cache capacity exceeded");
-        }
-        if (auto status = result->name_.assign(name); !status)
-        {
-            return status;
-        }
+        return Status::no_memory("ext4 node cache capacity exceeded");
+    }
+    if (auto status = result->name_.assign(name); !status)
+    {
+        return status;
     }
 
     // Read-only insertion planning distinguishes logical capacity failures
@@ -4361,7 +4528,7 @@ Result<Node*> Ext4Node::create_active(
     w16(data.data() + 120, static_cast<u16>(attributes.uid >> 16));
     w16(data.data() + 122, static_cast<u16>(attributes.gid >> 16));
     w16(data.data() + 26, directory ? 2 : 1);
-    if (!socket)
+    if (!special)
     {
         w32(data.data() + 32, extents_flag);
         w16(data.data() + 40, extent_magic);
@@ -4471,8 +4638,7 @@ Result<Node*> Ext4Node::create_active(
             return storage_status(status);
         }
         smp::ScopedSpinLock guard(fs_->identity_lock_);
-        result->ino_ = ino;
-        result->phase_ = Phase::linked;
+        fs_->publish_locked(*result, ino);
         if (retained)
         {
             if (auto status = result->retain_locked(); !status)
@@ -4613,8 +4779,7 @@ Result<Node*> Ext4Node::create_active(
     }
     {
         smp::ScopedSpinLock guard(fs_->identity_lock_);
-        result->ino_ = ino;
-        result->phase_ = Phase::linked;
+        fs_->publish_locked(*result, ino);
         if (retained)
         {
             if (auto status = result->retain_locked(); !status)
@@ -4656,7 +4821,7 @@ Status Ext4Node::create_symlink_active(
     }
     if (target.size() >= fs_->block_size_)
     {
-        return Status::overflow("ext4 symbolic link target exceeds one block");
+        return Status::name_too_long("ext4 symbolic link target exceeds one block");
     }
     auto parent = fs_->inode(ino_);
     if (!parent)
@@ -4687,6 +4852,22 @@ Status Ext4Node::create_symlink_active(
     if (existing.status().code() != StatusCode::not_found)
     {
         return existing.status();
+    }
+    PathString scratch;
+    Ext4FileSystem::Block* contents{};
+    if (target.size() >= fast_symlink_capacity)
+    {
+        auto page = scratch.scratch_page();
+        if (!page)
+        {
+            return page.status();
+        }
+        contents = page.value();
+        contents->fill(std::byte{});
+        for (usize i = 0; i < target.size(); ++i)
+        {
+            (*contents)[i] = std::byte(target[i]);
+        }
     }
     Ext4FileSystem::Inode data{};
     w16(data.data(), static_cast<u16>(mode_symlink | 0777));
@@ -4799,12 +4980,7 @@ Status Ext4Node::create_symlink_active(
         w16(data.data() + 44, 4);
         w16(data.data() + 56, 1);
         w32(data.data() + 60, physical);
-        Ext4FileSystem::Block contents{};
-        for (usize i = 0; i < target.size(); ++i)
-        {
-            contents[i] = std::byte(target[i]);
-        }
-        if (auto status = fs_->write_block(physical, contents); !status.ok())
+        if (auto status = fs_->write_block(physical, *contents); !status.ok())
         {
             return status;
         }
@@ -4998,17 +5174,17 @@ Result<FixedString<name_capacity>> Ext4FileSystem::child_name(u32 dir, const Ino
     return Status::not_found("directory has no live parent entry");
 }
 
-Result<FixedString<96>> Ext4Node::directory_path_active(const Node& root) const
+Result<PathString> Ext4Node::directory_path_active(const Node& root) const
 {
     if (!fs_ || !ino_ || !fs_->owns(root))
     {
         return Status::not_found("directory belongs to another filesystem");
     }
     const auto root_ino = static_cast<const Ext4Node&>(root).ino_;
-    FixedString<96> suffix;
+    PathString suffix;
     u32 current = ino_;
     // Each non-root component consumes at least two bytes of the bounded path.
-    for (usize depth = 0; depth < 48; ++depth)
+    for (usize depth = 0; depth < path_capacity / 2; ++depth)
     {
         auto data = fs_->inode(current);
         if (!data)
@@ -5050,15 +5226,13 @@ Result<FixedString<96>> Ext4Node::directory_path_active(const Node& root) const
         {
             return name.status();
         }
-        FixedString<96> path;
-        if (!path.append('/').ok() || !path.append(name.value().view()).ok() || !path.append(suffix.view()).ok())
+        if (auto status = suffix.prepend_component(name.value().view()); !status)
         {
-            return Status::overflow("directory path exceeds capacity");
+            return status;
         }
-        suffix = path;
         current = parent_number.value();
     }
-    return Status::overflow("directory ancestry exceeds path capacity");
+    return Status::name_too_long("directory ancestry exceeds path capacity");
 }
 
 Status Ext4FileSystem::validate_move(u32 source, u32 destination_parent) const
@@ -5298,7 +5472,7 @@ Result<bool> Ext4Node::rename_active(
     }
     const auto type = r16(source.value().data()) & mode_type_mask;
     const bool directory = type == mode_directory;
-    if (!directory && type != mode_regular && type != mode_symlink)
+    if (!directory && type != mode_regular && type != mode_symlink && type != mode_socket && type != mode_fifo)
     {
         return Status::unsupported("rename source type unsupported");
     }
@@ -5386,11 +5560,13 @@ Result<bool> Ext4Node::rename_active(
                 return fs_->io_status(corrupt());
             }
         }
-        victim = fs_->node(target_number.value(), new_name);
-        if (!victim)
+        auto replacement =
+            fs_->node(target_number.value(), new_name, !check || user::is_system_uid(check->to.credentials.uid));
+        if (!replacement)
         {
-            return Status::no_memory("ext4 node cache full");
+            return replacement.status();
         }
+        victim = replacement.value();
     }
     if (directory)
     {
@@ -5597,11 +5773,12 @@ Status Ext4Node::remove_active(
     {
         return fs_->io_status(corrupt());
     }
-    auto* victim = fs_->node(number, name);
-    if (!victim)
+    auto identity = fs_->node(number, name, user::is_system_uid(context.credentials.uid));
+    if (!identity)
     {
-        return Status::no_memory("ext4 node cache capacity exceeded");
+        return identity.status();
     }
+    auto* victim = identity.value();
     if (check && &check->victim != victim)
     {
         return check->conflict();
@@ -5773,7 +5950,7 @@ ModeChangeResult Ext4Node::change_mode_active(u32 mode, user::Credentials caller
                                                                : ModeChangeResult::failure(data.status());
     }
     const auto type = r16(data.value().data()) & mode_type_mask;
-    if (type != mode_regular && type != mode_directory && type != mode_socket)
+    if (type != mode_regular && type != mode_directory && type != mode_socket && type != mode_fifo)
     {
         return ModeChangeResult::unavailable();
     }

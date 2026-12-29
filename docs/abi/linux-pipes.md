@@ -13,6 +13,24 @@ pair through the checked user boundary. Copy failure closes both endpoints
 before returning. There is no intervening scheduling point or userspace observer.
 Linux int flags are normalized to 32 bits.
 
+## Named FIFOs
+
+Linux `mknod` and `mknodat` create `S_IFIFO` entries on RAM filesystems and
+writable ext4. The caller supplies the permissions, subject to umask. The
+device argument is ignored. Path status and descriptor status describe
+the same filesystem inode. Unlinking the last name drops its link count
+to zero. Existing opens keep the inode and its buffered data, and recreating
+the name starts a different FIFO.
+
+A FIFO has one pipe buffer per open inode. Blocking readers and writers
+count towards the rendezvous before their descriptors become visible.
+An arrival satisfies an opposite open even if the arriving peer closes
+before the sleeper runs. A nonblocking reader can open alone and reads
+EOF until a writer arrives. Its poll reports no hangup until a writer has
+connected and gone. A nonblocking writer without readers gets `ENXIO`.
+An `O_RDWR` open counts on both sides immediately. Last close releases
+the buffer. No bytes are stored in the filesystem.
+
 ## Capacity and metadata
 
 Ordinary pipes have a 4096-byte inline page. With the native page pool
@@ -34,7 +52,7 @@ Every open file takes it, sockets and terminals included, as in Linux.
 It updates only that bit in the shared atomic status word. F_GETFL decodes
 one snapshot, and pipe I/O checks the same word before parking.
 
-Both ends report the same FIFO inode, mode 0600 and creator UID/GID.
+Both ends of an anonymous pipe report the same FIFO inode, mode 0600 and creator UID/GID.
 The Linux adapter encodes this metadata through statx and the existing
 kernel-stat layouts. Hosted tests cover the ten codecs and mock user
 copies. Guest probes must check signal delivery and actual musl calls.

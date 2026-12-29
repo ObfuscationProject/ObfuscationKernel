@@ -13,6 +13,11 @@ its address-space handle and page ownership list belong to the same process.
 The native runtime must release physical backing and destroy the hardware space
 before reaping. Reaping a process that still owns native pages returns `busy`.
 
+Fork copies the ordered memory areas with the scheduler snapshot. The native
+copy takes the parent's `mm` gate and refreshes that snapshot if the translation
+sequence changed, for example during sibling stack growth. The areas describe
+intended permissions even while copy-on-write withholds write access.
+
 The scheduler allocates one process block before publishing the PID.
 The kernel binds native signal actions, owed signals, timers, file requests
 and record lock waits to this run. The last pin returns it after reap.
@@ -57,9 +62,11 @@ bitmaps together. `F_SETFD` changes only the descriptor flag. The exec
 bitmap also selects every [child event descriptor](#native-child-events)
 and [job control descriptor](process-jobs.md) regardless of that flag.
 
-Fork prepares leaves in the hidden child, allocating outside the locks and
-rechecking under the parent's files lock. A leaf containing only reservations
-or these process-local descriptors needs no allocation. With the files and
+Fork uses the parent's open-slot bitmap to locate descriptor leaves for the
+hidden child. It skips inline slots and jumps past each leaf the child already
+has. It allocates outside the locks and rechecks under the parent's files
+lock. A leaf containing only reservations or these process-local descriptors
+needs no allocation. With the files and
 open-description locks held together, fork walks installed slots in order,
 checks each ID against its pointer and takes one reference per inherited
 slot. It skips process-local descriptors and leaves unpublished numbers free

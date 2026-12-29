@@ -561,7 +561,7 @@ Result<u32> FatFileSystem::lookup(const FatNode& directory, std::string_view nam
     }
     if (name.size() >= max_path_segment)
     {
-        return Status::name_too_long("FAT name exceeds 31 bytes");
+        return Status::name_too_long("FAT name exceeds 255 bytes");
     }
     const u32 parent = static_cast<u32>(&directory - nodes_.data());
     if (name == ".")
@@ -713,7 +713,7 @@ Status FatFileSystem::scan_fat(FatNode& dir)
         {
             return alias.status();
         }
-        std::array<char, 32> name{};
+        std::array<char, name_capacity> name{};
         usize count = 0;
         u32 slots = 1, firstslot = slot;
         if (lfn_count)
@@ -827,7 +827,7 @@ Status FatFileSystem::scan_exfat(FatNode& dir)
         }
         const auto* stream = set.data() + 32;
         const u8 flags = std::to_integer<u8>(stream[1]), len = std::to_integer<u8>(stream[3]);
-        if ((flags & ~3u) || !(flags & 1) || !len || len >= max_path_segment || secondaries != 1 + (len + 14) / 15)
+        if ((flags & ~3u) || !(flags & 1) || !len || secondaries != 1 + (len + 14) / 15)
         {
             return Status::unsupported("exFAT stream or name exceeds supported profile");
         }
@@ -1378,11 +1378,11 @@ Status FatFileSystem::publish(FatNode& node)
         w32(e.data() + 28, node.directory_ ? 0 : static_cast<u32>(node.size_));
         return put_entry(parent, node.slot_ + node.slots_ - 1, e);
     }
-    if (node.slots_ > 5)
+    if (node.slots_ > 19)
     {
         return corrupt();
     }
-    std::array<std::byte, 160> set{};
+    std::array<std::byte, 608> set{};
     for (u32 i = 0; i < node.slots_; ++i)
     {
         Entry e{};
@@ -1742,7 +1742,7 @@ Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, cons
     }
     if (name.size() >= max_path_segment)
     {
-        return Status::name_too_long("FAT name exceeds 31 bytes");
+        return Status::name_too_long("FAT name exceeds 255 bytes");
     }
     if (!name_valid(name))
     {
@@ -1928,7 +1928,7 @@ Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, cons
     }
     else
     {
-        std::array<std::byte, 160> set{};
+        std::array<std::byte, 608> set{};
         set[0] = std::byte{0x85};
         set[1] = std::byte(slots - 1);
         w16(set.data() + 4, directory ? 16 : 32);
@@ -2402,7 +2402,7 @@ Result<DirectoryListing> FatNode::list_entries(usize start, bool paged) const
     return checked;
 }
 
-Result<FixedString<96>> FatNode::directory_path(const Node& root) const
+Result<PathString> FatNode::directory_path(const Node& root) const
 {
     if (!fs_)
     {
@@ -2417,40 +2417,19 @@ Result<FixedString<96>> FatNode::directory_path(const Node& root) const
     {
         return Status::invalid_argument();
     }
-    std::array<usize, FatFileSystem::max_nodes> path{};
-    usize count = 0, index = static_cast<usize>(this - fs_->nodes_.data());
-    while (index)
+    PathString out;
+    auto index = static_cast<usize>(this - fs_->nodes_.data());
+    for (usize depth = 0; index; ++depth)
     {
-        if (count == path.size())
+        if (depth == FatFileSystem::max_nodes)
         {
             return corrupt();
         }
-        path[count++] = index;
+        if (auto status = out.prepend_component(fs_->nodes_[index].name_.view()); !status)
+        {
+            return status;
+        }
         index = fs_->nodes_[index].parent_;
-    }
-    std::array<char, 96> bytes{};
-    usize length = 0;
-    bytes[length++] = '/';
-    while (count)
-    {
-        const auto name = fs_->nodes_[path[--count]].name_.view();
-        if (name.size() + length + (count ? 1 : 0) >= bytes.size())
-        {
-            return Status::overflow();
-        }
-        for (char c : name)
-        {
-            bytes[length++] = c;
-        }
-        if (count)
-        {
-            bytes[length++] = '/';
-        }
-    }
-    FixedString<96> out;
-    if (auto st = out.assign({bytes.data(), length}); !st)
-    {
-        return st;
     }
     return out;
 }

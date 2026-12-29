@@ -1,3 +1,4 @@
+#include "../installed_leaves.hpp"
 #include "ok/arch/arm32/fp_state.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
@@ -27,11 +28,13 @@ constexpr usize leaves_per_page = page_size / sizeof(LeafTable);
 // first-level table maps.
 constexpr uptr table_begin = uptr{1024} << 20, table_end = uptr{1280} << 20;
 
+using LeafPages = InstalledLeaves<(user_begin >> 22), ((user_end - user_begin) >> 22)>;
+
 struct Space
 {
     RootTable* root{};
     MappingView mappings{};
-    usize leaf_pages{};
+    LeafPages leaf_pages{};
 };
 
 constinit SpaceTable<Space> spaces;
@@ -174,23 +177,25 @@ Status release_tables(Space& space)
     };
     if (space.root)
     {
-        for (usize group = user_begin >> 20; group < user_end >> 20; group += leaves_per_page)
-        {
-            uptr page = 0;
-            for (usize index = group; index < group + leaves_per_page; ++index)
+        space.leaf_pages.visit(
+            [&](usize index)
             {
-                if ((space.root->entries[index] & 3u) == 1u)
+                const usize group = index * leaves_per_page;
+                uptr page = 0;
+                for (usize section = group; section < group + leaves_per_page; ++section)
                 {
-                    page = space.root->entries[index] & ~uptr{page_size - 1};
-                    space.root->entries[index] = 0;
+                    if ((space.root->entries[section] & 3u) == 1u)
+                    {
+                        page = space.root->entries[section] & ~uptr{page_size - 1};
+                        space.root->entries[section] = 0;
+                    }
+                }
+                if (page)
+                {
+                    release(page, 1);
                 }
             }
-            if (page)
-            {
-                release(page, 1);
-                --space.leaf_pages;
-            }
-        }
+        );
         release(reinterpret_cast<uptr>(space.root), root_pages);
         space.root = nullptr;
     }
@@ -251,7 +256,7 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& space, uptr root)
         {
             ++report.address_spaces;
-            report.table_pages += root_pages + space.leaf_pages;
+            report.table_pages += root_pages + space.leaf_pages.size();
             if (!space.root || root != reinterpret_cast<uptr>(space.root) || space.mappings.empty()
                 || !space.mappings.valid())
             {
@@ -355,7 +360,7 @@ Result<AddressSpace> create_space(MappingView mappings)
                     return fail(allocated.status());
                 }
                 leaf_page = allocated.value();
-                ++space.leaf_pages;
+                space.leaf_pages.add(group / leaves_per_page);
             }
             root_entry = static_cast<u32>(leaf_page + (section - group) * sizeof(LeafTable)) | 1u;
         }
@@ -434,7 +439,7 @@ static uptr coarse_page(const RootTable& root, usize group)
 
 // The leaf entry of a user page in `root`, allocating its coarse table (as
 // create_space groups them) when `allocate`; nullptr if it has none.
-static u32* leaf_slot(RootTable& root, uptr address, usize* leaf_pages)
+static u32* leaf_slot(RootTable& root, uptr address, LeafPages* leaf_pages)
 {
     const usize section = address >> 20;
     auto& root_entry = root.entries[section];
@@ -454,7 +459,7 @@ static u32* leaf_slot(RootTable& root, uptr address, usize* leaf_pages)
                 return nullptr;
             }
             leaf_page = allocated.value();
-            ++*leaf_pages;
+            leaf_pages->add(group / leaves_per_page);
         }
         root_entry = static_cast<u32>(leaf_page + (section - group) * sizeof(LeafTable)) | 1u;
     }
@@ -490,7 +495,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 value.root->entries[group + index] = reinterpret_cast<uptr>(page + index) | 1u;
             }
-            ++value.leaf_pages;
+            value.leaf_pages.add(group / leaves_per_page);
         }
 
         Status prepare(const PageMapping& page, bool described)

@@ -39,6 +39,8 @@ u8 dirent_type(fs::NodeType type)
             return 8;
         case fs::NodeType::device:
             return 2;
+        case fs::NodeType::fifo:
+            return 1;
         case fs::NodeType::socket:
             return 12;
         case fs::NodeType::symlink:
@@ -62,6 +64,16 @@ void write_native(std::span<std::byte> out, usize offset, T value)
 Status PosixService::mkdir(std::string_view path, u32 mode)
 {
     return mkdirat(at_FDCWD, path, mode);
+}
+
+Status PosixService::mkfifoat(Fd dirfd, std::string_view path, u32 mode)
+{
+    auto context = path_context(dirfd, path);
+    if (!context)
+    {
+        return context.status();
+    }
+    return vfs_->create(context.value(), path, fs::NodeType::fifo, mode & ~resources().file_mode_mask, euid(), egid());
 }
 
 Status PosixService::mkdirat(Fd dirfd, std::string_view path, u32 mode)
@@ -91,7 +103,23 @@ Result<usize> PosixService::readlinkat(Fd dirfd, std::string_view path, std::spa
     {
         return Status::invalid_argument("empty readlink buffer");
     }
-    auto resolved = resolve_node(dirfd, path, fs::FinalComponent::no_follow);
+    auto resolved = [&]() -> Result<fs::PathReference>
+    {
+        if (!path.empty() || dirfd == at_FDCWD)
+        {
+            return resolve_node(dirfd, path, fs::FinalComponent::no_follow);
+        }
+        const auto file = pin(dirfd);
+        if (!file)
+        {
+            return Status::bad_descriptor("readlink descriptor closed");
+        }
+        if (!file->node)
+        {
+            return Status::not_found("no symlink");
+        }
+        return fs::PathReference::retain({file->node, file->mount_id});
+    }();
     if (!resolved)
     {
         return resolved.status();
@@ -105,24 +133,30 @@ Result<usize> PosixService::readlinkat(Fd dirfd, std::string_view path, std::spa
     {
         return Status::invalid_argument("path is not a symlink");
     }
-    auto data = resolved.value().node()->read(0, out.size());
-    if (!data)
+    PathString target;
+    auto bytes = target.resize_for_write(out.size() < path_capacity ? out.size() : path_capacity - 1);
+    if (!bytes)
     {
-        return data.status();
+        return bytes.status();
     }
-    if (data.value().size > out.size())
+    auto read = resolved.value().node()->read_link(bytes.value());
+    if (!read)
+    {
+        return read.status();
+    }
+    if (read.value() > bytes.value().size())
     {
         return Status::io_error("readlink provider exceeded output capacity");
     }
-    if (auto status = resolved.value().release(); !status.ok())
+    if (auto status = resolved.value().release(); !status)
     {
         return status;
     }
-    for (usize i = 0; i < data.value().size; ++i)
+    for (usize i = 0; i < read.value(); ++i)
     {
-        out[i] = data.value().data[i];
+        out[i] = bytes.value()[i];
     }
-    return data.value().size;
+    return read.value();
 }
 
 Status PosixService::link(std::string_view oldpath, std::string_view newpath)
@@ -238,30 +272,26 @@ Status PosixService::chdir(std::string_view path)
         previous = owned.cwd_node;
         owned.cwd_node = node;
         owned.cwd_mount_id = mount;
-        owned.cwd.clear();
+        owned.cwd_path.clear();
     }
     // Old cleanup consumes its pin even on failure; the new cwd already owns
     // its independent pin and cannot retain a dangling previous reference.
     return previous ? previous->release() : Status::success();
 }
 
-Result<std::string_view> PosixService::current_directory()
+Result<PathString> PosixService::current_directory()
 {
-    auto& owned = resources();
-    if (!owned.cwd_node)
+    auto held = cwd_context({});
+    if (!held)
     {
-        return owned.cwd.view();
+        return held.status();
     }
-    auto path = vfs_->directory_path(*owned.cwd_node, owned.cwd_mount_id);
-    if (!path)
+    const auto start = held.value().start;
+    if (!start.node)
     {
-        return path.status();
+        return PathString{"/"};
     }
-    if (auto status = owned.cwd.assign(path.value().view()); !status.ok())
-    {
-        return status;
-    }
-    return owned.cwd.view();
+    return vfs_->directory_path(*start.node, start.mount_id);
 }
 
 Status PosixService::fchdir(Fd fd)
@@ -296,8 +326,8 @@ Status PosixService::fchdir(Fd fd)
         previous = owned.cwd_node;
         owned.cwd_node = entry->node;
         owned.cwd_mount_id = entry->mount_id;
+        owned.cwd_path.clear();
         // A detached directory remains an object reference; getcwd may fail.
-        owned.cwd.clear();
     }
     return previous ? previous->release() : Status::success();
 }

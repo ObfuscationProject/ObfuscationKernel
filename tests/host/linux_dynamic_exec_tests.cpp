@@ -275,6 +275,23 @@ void check_profile(std::string_view name)
     reject(Shape{.stack_flags = 7}, "executable stack is rejected");
     reject(Shape{.phdr = false}, "main without PT_PHDR is rejected");
     reject(Shape{.osabi = 9}, "unknown OSABI is rejected");
+    {
+        B image{Shape{}};
+        // Give the path a whole mapped page of its own.
+        image.program_field(3, 8, 4, 0x1000);
+        image.program_field(3, 16, 8, 0x1000);
+        image.program_field(3, 32, 16, 4096);
+        image.program_field(3, 40, 20, 4096);
+        const std::string path(4095, '/');
+        for (usize i = 0; i < path.size(); ++i)
+        {
+            image.bytes[0x1000 + i] = std::byte{'/'};
+        }
+        auto result = image.inspect(DynamicRole::main);
+        require(result && Exec::interpreter_path(image.bytes, result.value()) == path, name, "4095-byte PT_INTERP");
+        image.program_field(3, 32, 16, 4097);
+        require(image.inspect(DynamicRole::main).status().code() == StatusCode::name_too_long, name, "PT_INTERP limit");
+    }
     reject(Shape{.path = "lib/ld-musl-test.so.1"}, "relative interpreter path is rejected");
     reject(Shape{.path = std::string("/lib/a\0b", 8)}, "interpreter path with an embedded NUL is rejected");
     reject(Shape{.extra_type = 0x6fffffff}, "unknown OS-specific program type is rejected");

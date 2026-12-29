@@ -5,6 +5,7 @@
 
 namespace ok::abi::linux_user
 {
+// clang-format off
 struct SocketPairNumbers { u32 direct; u32 legacy_socketcall; };
 inline constexpr std::array<SocketPairNumbers, static_cast<usize>(Profile::count)> socketpair_numbers{{
     {360u, 102u}, // musl source SHA-256 ca07aaf8e249ae47d65bcb41999035fc3d0543b8304649ddff5fef7e490a315a
@@ -24,13 +25,16 @@ class SocketPairCodec final
   public:
     static constexpr SocketPairNumbers numbers = socketpair_numbers[static_cast<usize>(Selected)];
     static constexpr u32 stream = Selected == Profile::mips || Selected == Profile::mips64 ? 2u : 1u;
+    static constexpr u32 datagram = stream == 1 ? 2 : 1;
     static Result<u32> decode_type(u32 type)
     {
         using Flags = OpenCodec<Selected>;
-        if ((type & 0xfu) != stream || (type & ~(0xfu | Flags::nonblock | Flags::cloexec)))
+        if (((type & 0xfu) != stream && (type & 0xfu) != datagram) || (type & ~(0xfu | Flags::nonblock | Flags::cloexec)))
             return Status::invalid_argument("unsupported Linux AF_UNIX socket type");
         return ((type & Flags::nonblock) ? posix::o_NONBLOCK : 0u) |
                ((type & Flags::cloexec) ? posix::o_CLOEXEC : 0u);
     }
 };
+
+// clang-format on
 } // namespace ok::abi::linux_user

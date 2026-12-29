@@ -426,7 +426,7 @@ int main(int argc, char** argv)
         CHECK(dir->remove("reuse", false));
         CHECK(n->release());
     }
-    // The node cache holds 128 identities. Unreferenced identities that were
+    // Without an allocator, unreferenced identities that were
     // never handed out raw are evicted, so one mount reaches more inodes; a
     // retained node stays resident throughout.
     {

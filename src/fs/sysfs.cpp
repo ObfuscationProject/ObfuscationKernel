@@ -229,7 +229,7 @@ FixedString<96> CpuSysFileSystem::Directory::path() const
 }
 
 // Relative to `root` when it is this directory or one of its ancestors here.
-Result<FixedString<96>> CpuSysFileSystem::Directory::directory_path(const Node& root) const
+Result<PathString> CpuSysFileSystem::Directory::directory_path(const Node& root) const
 {
     const Directory* base = nullptr;
     for (const auto* candidate : {&owner_.root_, &owner_.devices_, &owner_.system_, &owner_.cpu_})
@@ -253,7 +253,7 @@ Result<FixedString<96>> CpuSysFileSystem::Directory::directory_path(const Node& 
     {
         return Status::not_found("directory is outside this root");
     }
-    FixedString<96> relative;
+    PathString relative;
     if (auto status = relative.assign(full.view().substr(prefix.view().size())); !status)
     {
         return status;
@@ -973,7 +973,7 @@ Result<DirectoryListing> CpuSysFileSystem::DevicePart::list(DirectoryReadIntent)
     return result;
 }
 
-Result<FixedString<96>> CpuSysFileSystem::DevicePart::directory_path(const Node& root) const
+Result<PathString> CpuSysFileSystem::DevicePart::directory_path(const Node& root) const
 {
     if (!directory())
     {
@@ -983,7 +983,7 @@ Result<FixedString<96>> CpuSysFileSystem::DevicePart::directory_path(const Node&
     FixedString<128> prefix;
     if (&root == this)
     {
-        return FixedString<96>{};
+        return PathString{};
     }
     if (&root != &owner_->root_)
     {
@@ -1009,7 +1009,7 @@ Result<FixedString<96>> CpuSysFileSystem::DevicePart::directory_path(const Node&
     {
         return Status::not_found("directory is outside this root");
     }
-    FixedString<96> relative;
+    PathString relative;
     if (auto status = relative.assign(full.view().substr(prefix.view().size())); !status)
     {
         return status;

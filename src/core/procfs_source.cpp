@@ -117,6 +117,7 @@ bool describe(void* context, u64 pid, fs::ProcProcess& out)
     };
     static_cast<void>(out.name.assign(process->shown_name()));
     out.threads = static_cast<u32>(process->live_count());
+    out.nice = process->leader().nice;
     out.processor = static_cast<u32>(process->last_cpu());
     out.cpu_ns = scheduler.process_cpu_ns(*process);
     out.start_ns = process->start_ns();
@@ -191,6 +192,83 @@ fs::ProcSystem describe_system(void* context)
     return out;
 }
 
+Result<i32> descriptor(void* context, u64 pid, i32 start, FixedString<96>& target)
+{
+    auto& kernel = kernel_of(context);
+    auto& scheduler = kernel.scheduler();
+    auto pin = scheduler.pin(pid);
+    if (!pin)
+    {
+        return Status::no_process("process ended");
+    }
+    const auto reader = kernel.posix().user_credentials();
+    const auto self = scheduler.current_pid();
+    auto& resources = pin->resources();
+    const sched::FilesLock::Lock::Guard files(resources.files_lock.lock());
+    {
+        const sched::TaskGuard task{*pin.slot()};
+        const auto ids = pin->credentials();
+        if (self != pid && reader.euid
+            && (reader.euid != ids.uid || ids.euid != ids.uid || ids.suid != ids.uid || reader.egid != ids.gid
+                || ids.egid != ids.gid || ids.sgid != ids.gid))
+        {
+            return Status::denied("private descriptor table");
+        }
+    }
+    const auto fd = resources.files.next_open(start);
+    if (fd < 0)
+    {
+        return i32{-1};
+    }
+    const auto* file = scheduler.referenced_description(resources.files.entry(fd)->description);
+    if (!file)
+    {
+        return Status::not_found("description retired");
+    }
+    if (!file->path.empty())
+    {
+        target = file->path;
+    }
+    else if (file->node)
+    {
+        static_cast<void>(target.assign("(path too long)"));
+    }
+    else if (file->pid_target)
+    {
+        static_cast<void>(target.assign("anon_inode:[pidfd]"));
+    }
+    else if (file->console)
+    {
+        static_cast<void>(target.assign("/dev/console"));
+    }
+    else if (
+        file->pipe != sched::invalid_description || file->unix_endpoint || file->native_udp_handle
+        || file->native_tcp_handle
+    )
+    {
+        const bool pipe = file->pipe != sched::invalid_description
+                          && file->unix_write_pipe == sched::invalid_description && !file->unix_endpoint;
+        static_cast<void>(target.assign(pipe ? "pipe:[" : "socket:["));
+        u32 id = pipe ? file->pipe : file->slot_id;
+        char digits[10];
+        usize n = 0;
+        do
+        {
+            digits[n++] = static_cast<char>('0' + id % 10);
+        } while ((id /= 10));
+        while (n)
+        {
+            static_cast<void>(target.append(digits[--n]));
+        }
+        static_cast<void>(target.append(']'));
+    }
+    else
+    {
+        static_cast<void>(target.assign("anon_inode:[file]"));
+    }
+    return fd;
+}
+
 u64 current(void* context)
 {
     return kernel_of(context).scheduler().current_pid();
@@ -201,6 +279,13 @@ constinit fs::ProcFileSystem kernel_procfs;
 
 fs::ProcSource kernel_proc_source(Kernel& kernel)
 {
-    return {.context = &kernel, .pids = list_pids, .process = describe, .system = describe_system, .self = current};
+    return {
+        .context = &kernel,
+        .pids = list_pids,
+        .process = describe,
+        .system = describe_system,
+        .self = current,
+        .descriptor = descriptor
+    };
 }
 } // namespace ok

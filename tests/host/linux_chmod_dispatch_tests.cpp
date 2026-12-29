@@ -495,8 +495,13 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     const auto requests = file.requests;
     CHECK(raw(O::fchmodat2, basic) == -14 && file.requests == requests);
     mock::forbidden = 0;
-    std::memset(mock::memory.data() + 128, 'x', 256);
-    CHECK(raw(O::fchmodat2, basic) == -36 && file.requests == requests);
+    auto* full = reinterpret_cast<char*>(mock::memory.data() + 128);
+    constexpr char target[] = "/mode-provider/file";
+    std::memset(full, '/', 4096);
+    std::memcpy(full + 4096 - sizeof(target), target, sizeof(target));
+    CHECK(raw(O::fchmodat2, basic) == 0 && file.requests == requests + 1);
+    full[4095] = 'x';
+    CHECK(raw(O::fchmodat2, basic) == -36 && file.requests == requests + 1);
     CHECK(file.legacy_requests == 0 && provider.legacy_requests == 0);
     CHECK(file.references == refs && provider.references == dirrefs);
     CHECK(kernel.posix().close(directory.value()));

@@ -4,6 +4,7 @@
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/memory/physical_map.hpp"
 
+#include <chrono>
 #include <cstring>
 #include <string>
 
@@ -270,6 +271,11 @@ int main(int argc, char** argv)
         options.batch_operations = 1;
         options.submission = &device;
     }
+    if (argc == 3 && std::string_view(argv[2]) == "load")
+    {
+        options.batch_operations = 1;
+        options.cache_pages = 300;
+    }
     CHECK(volume.mount(device, options));
     static fs::VirtualFileSystem vfs;
     auto root_reference = volume.retain_root();
@@ -278,6 +284,258 @@ int main(int argc, char** argv)
     CHECK(mount);
     auto* root = volume.root();
     const std::string_view mode = argc == 3 ? argv[2] : "";
+    if (mode == "nodes")
+    {
+        const fs::ResolveContext ordinary{.credentials = {1000, 1000}, .check_search = true};
+        const fs::ResolveContext service{.credentials = {42, 42}, .check_search = true};
+        CHECK(root->chmod(0777));
+        std::array<std::optional<fs::PathReference>, 320> held{};
+        const auto path = [](usize i) { return "/tmp/n" + std::to_string(i); };
+        for (usize i = 0; i < held.size(); ++i)
+        {
+            CHECK(vfs.create(ordinary, path(i), fs::NodeType::regular, 0644, 1000, 1000));
+        }
+        CHECK(volume.sync());
+        memory::ChargeAccount pressure;
+        std::array<void*, 512> objects{};
+        usize used{};
+        while (auto allocation = manager.objects().allocate(size, pressure))
+        {
+            CHECK(used < objects.size());
+            objects[used++] = allocation.value();
+        }
+        const auto fill_slots = [&](usize start)
+        {
+            for (usize i = start; i < held.size(); ++i)
+            {
+                auto found = vfs.resolve(ordinary, path(i));
+                if (!found)
+                {
+                    CHECK(found.status().code() == StatusCode::no_memory);
+                    return i;
+                }
+                held[i].emplace(std::move(found.value()));
+            }
+            return held.size();
+        };
+        const auto base = fill_slots(0);
+        CHECK(base == 127);
+        CHECK(
+            vfs.create(ordinary, "/tmp/refused", fs::NodeType::regular, 0600, 1000, 1000).code()
+            == StatusCode::no_memory
+        );
+        CHECK(vfs.resolve(service, "/tmp/refused").status().code() == StatusCode::not_found);
+        auto rescue = vfs.resolve(service, path(319));
+        CHECK(rescue && vfs.resolve(ordinary, path(0)).value().node() == held[0]->node());
+        CHECK(vfs.resolve(ordinary, path(319)).status().code() == StatusCode::no_memory);
+        CHECK(held[0]->release());
+        auto replacement = vfs.resolve(ordinary, path(base));
+        CHECK(replacement && vfs.resolve(ordinary, path(0)).status().code() == StatusCode::no_memory);
+        while (used)
+        {
+            CHECK(manager.objects().release(objects[--used], size, pressure));
+        }
+        CHECK(vfs.resolve(ordinary, path(319)).value().node() == rescue.value().node());
+        held[base].emplace(std::move(replacement.value()));
+        const auto limit = fill_slots(base + 1);
+        CHECK(limit > 160 && limit < held.size());
+        auto* grown = held[limit - 1]->node();
+        const std::byte marker{91};
+        CHECK(grown->page_cache() && grown->write(0, {&marker, 1}));
+        CHECK(held[limit - 1]->release());
+        CHECK(vfs.resolve(ordinary, path(0)).status().code() == StatusCode::no_memory);
+        CHECK(volume.sync() && grown->page_cache()->pin(0));
+        CHECK(vfs.resolve(ordinary, path(0)).status().code() == StatusCode::no_memory);
+        CHECK(grown->page_cache()->unpin(0));
+        CHECK(vfs.resolve(ordinary, path(0)).value().node() == grown);
+        CHECK(vfs.resolve(ordinary, path(limit - 1)).value().node()->read(0, 1).value().data[0] == marker);
+        CHECK(rescue.value().release() && vfs.remove(ordinary, path(limit - 2), false));
+        CHECK(held[limit - 2]->node()->query_metadata().value().link_count == 0);
+        for (auto& file : held)
+        {
+            CHECK(!file || file->release());
+        }
+        CHECK(vfs.detach(mount.value()) && volume.freeze_clean());
+        CHECK(!smp::lock_violation_count(smp::current_cpu()) && !std::fclose(device.image));
+        std::printf(
+            "PASS ext4 node cache: %zu held under pressure, %zu after growth, reserve and eviction\n",
+            base,
+            limit
+        );
+        return 0;
+    }
+    if (mode == "sockets")
+    {
+        auto listener = vfs.create_socket({}, "/tmp/live", 0777);
+        auto other = vfs.create_socket({}, "/tmp/old", 0777);
+        CHECK(listener && other && root->create("dir", fs::NodeType::directory));
+        CHECK(vfs.rename("/tmp/live", "/tmp/new"));
+        CHECK(!vfs.resolve_socket({}, "/tmp/live"));
+        CHECK(vfs.resolve_socket({}, "/tmp/new").value().same_identity(listener.value()));
+        CHECK(vfs.rename("/tmp/new", "/tmp/old"));
+        CHECK(other.value().get()->query_metadata().value().link_count == 0);
+        CHECK(other.value().release() && vfs.rename("/tmp/old", "/tmp/dir/socket"));
+        CHECK(vfs.resolve_socket({}, "/tmp/dir/socket").value().same_identity(listener.value()));
+        CHECK(root->create("file", fs::NodeType::regular));
+        CHECK(vfs.rename("/tmp/dir/socket", "/tmp/file"));
+        CHECK(vfs.rename("/tmp/file", "/tmp/dir").code() == StatusCode::is_directory);
+        CHECK(vfs.resolve_socket({}, "/tmp/file").value().same_identity(listener.value()));
+        CHECK(listener.value().release() && vfs.detach(mount.value()) && volume.freeze_clean());
+        static fs::Ext4FileSystem reopened;
+        CHECK(reopened.mount(device, false));
+        CHECK(reopened.root()->lookup("file")->metadata().type == fs::NodeType::socket);
+        CHECK(!smp::lock_violation_count(smp::current_cpu()) && !std::fclose(device.image));
+        std::puts("PASS ext4 socket rename, replacement, retained identity and restart");
+        return 0;
+    }
+    if (mode == "load")
+    {
+        using Clock = std::chrono::steady_clock;
+        constexpr usize pages = 256, total = 4096;
+        auto* file = root->create_child_retained("load", {}).value();
+        CHECK(file && file->truncate(total * size - 17) && file->sync());
+        const auto before = volume.durable_report().commits;
+        Clock::duration longest_exit{}, longest_pass{};
+        usize max_pages{}, locked_pages{};
+        for (usize start = 0; start < total; start += pages)
+        {
+            Fixture fixture;
+            auto& r = fixture.resources;
+            const auto mapped =
+                native::native_mmap(r, 0, pages * size, 3, posix::map_SHARED, 3, start * size, file, 0, {}, true);
+            CHECK(mapped);
+            for (usize i = 0; i < pages; ++i)
+            {
+                hw::Trap trap{};
+                trap.kind = hw::TrapKind::page_fault;
+                trap.fault_address = mapped.value() + i * size;
+                CHECK(native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
+                auto* page = mock::page(r.native_space, trap.fault_address);
+                CHECK(page && (page->flags & hw::page_write));
+                *reinterpret_cast<std::byte*>(page->physical_address) = std::byte((start + i) % 251 + 1);
+            }
+            {
+                const smp::BklGuard kernel;
+                const native::SignalHold signals;
+                const auto at = Clock::now();
+                native::release_address_space(r);
+                longest_exit = std::max(longest_exit, Clock::now() - at);
+            }
+            locked_pages += pages - mock::used_frames();
+            for (usize pass = 0; native::mapped_files_pending(); ++pass)
+            {
+                CHECK(pass < pages);
+                const auto left = mock::used_frames();
+                const auto at = Clock::now();
+                native::drain_mapped_files();
+                longest_pass = std::max(longest_pass, Clock::now() - at);
+                max_pages = std::max(max_pages, left - mock::used_frames());
+            }
+            CHECK(!mock::used_frames());
+        }
+        CHECK(file->sync());
+        const auto commits = volume.durable_report().commits - before;
+        std::printf(
+            "load pages=%zu commits=%llu locked_pages=%zu max_drain_pages=%zu longest_exit_us=%lld "
+            "longest_drain_us=%lld\n",
+            total,
+            static_cast<unsigned long long>(commits),
+            locked_pages,
+            max_pages,
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(longest_exit).count()),
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(longest_pass).count())
+        );
+        std::fflush(stdout);
+        CHECK(!locked_pages && max_pages && max_pages <= 32 && commits <= total / 4);
+        CHECK(file->query_metadata().value().size == total * size - 17);
+        for (usize i = 0; i < total; ++i)
+        {
+            CHECK(file->read(i * size, 1).value().data[0] == std::byte(i % 251 + 1));
+        }
+        CHECK(file->release() && vfs.detach(mount.value()) && volume.freeze_clean());
+        CHECK(!smp::lock_violation_count(smp::current_cpu()) && !std::fclose(device.image));
+        return 0;
+    }
+    if (mode == "partial")
+    {
+        constexpr usize pages = 96;
+        auto* file = root->create_child_retained("partial", {}).value();
+        CHECK(file && file->truncate(pages * size) && file->sync());
+        for (unsigned round = 0; round < 4; ++round)
+        {
+            Fixture fixture;
+            auto& r = fixture.resources;
+            const auto mapped = native::native_mmap(r, 0, pages * size, 3, posix::map_SHARED, 3, 0, file, 0, {}, true);
+            CHECK(mapped);
+            for (usize i = pages; i; --i)
+            {
+                hw::Trap trap{};
+                trap.kind = hw::TrapKind::page_fault;
+                trap.fault_address = mapped.value() + (i - 1) * size;
+                CHECK(native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
+                auto* page = mock::page(r.native_space, trap.fault_address);
+                *reinterpret_cast<std::byte*>(page->physical_address) = std::byte(round + i);
+            }
+            if (!round)
+            {
+                mock::fail_remap = true;
+                CHECK(volume.commit_due(1));
+                mock::fail_remap = false;
+                CHECK(native::mapped_files_pending());
+                // Store into the last frame of the first run during provider I/O.
+                device.owner = &r;
+                device.node = file;
+                device.address = mapped.value() + 7 * size;
+                CHECK(native::native_msync(r, mapped.value(), size, 4).code() == StatusCode::busy);
+                auto* dirty = native::disk::find(*file)->dirty;
+                CHECK(!device.owner && dirty && dirty->offset == 7 * size && !dirty->dirty_next);
+                CHECK(file->sync() && !native::disk::find(*file)->dirty);
+                CHECK(file->read(7 * size + 3, 1).value().data[0] == std::byte{53});
+                native::release_address_space(r);
+                native::drain_mapped_files();
+            }
+            else
+            {
+                native::release_address_space(r);
+                {
+                    const smp::BklGuard kernel;
+                    native::drain_mapped_files();
+                }
+                {
+                    const native::SignalHold signals;
+                    native::drain_mapped_files();
+                }
+                CHECK(mock::used_frames() == pages && native::mapped_files_pending());
+                if (round == 1)
+                {
+                    CHECK(volume.commit_due(2));
+                }
+                else
+                {
+                    native::drain_mapped_files();
+                }
+                CHECK(mock::used_frames() == pages - 32 && native::mapped_files_pending());
+                if (round == 3)
+                {
+                    bool lost{};
+                    CHECK(native::shutdown_mapped_files(lost) && !lost && !native::mapped_files_pending());
+                }
+                else
+                {
+                    CHECK(round == 1 ? file->sync() : volume.sync());
+                }
+            }
+            CHECK(!mock::used_frames() && !volume.durable_report().dirty_pages);
+            for (usize i = 0; i < pages; ++i)
+            {
+                CHECK(file->read(i * size, 1).value().data[0] == std::byte(round + i + 1));
+            }
+        }
+        CHECK(file->release() && vfs.detach(mount.value()) && volume.freeze_clean());
+        CHECK(!smp::lock_violation_count(smp::current_cpu()) && !std::fclose(device.image));
+        std::puts("PASS partial mapped drains, one-shot error, msync, fsync, sync and shutdown");
+        return 0;
+    }
     if (mode == "short" || mode == "fits")
     {
         Fixture fixture;
@@ -900,6 +1158,8 @@ int main(int argc, char** argv)
         put(base, 81);
         CHECK(native::native_munmap(r, good, size));
         native::release_address_space(r);
+        CHECK(native::mapped_files_pending());
+        native::drain_mapped_files();
         CHECK(native::disk::find(*node)->dirty && mock::used_frames() == 1);
         before = device.flushes;
         full(volume.freeze_clean());
@@ -1104,6 +1364,8 @@ int main(int argc, char** argv)
     put(fresh + 20, 103);
     CHECK(kept->release());
     native::release_address_space(r);
+    CHECK(native::mapped_files_pending() && native::disk::find(*kept)->dirty);
+    native::drain_mapped_files();
     for (auto& file : native::disk::files)
     {
         CHECK(!file.node);

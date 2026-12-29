@@ -56,7 +56,7 @@ routed to it for `read`/`write` (the console rule of `route_linux`).
 
 ## Timers and signals
 
-A timerfd keeps its next expiration and interval in monotonic nanoseconds
+A timerfd keeps its next expiration and interval in nanoseconds
 and accounts expirations when it is read, polled or set (Linux counts them
 in its hrtimer). It has no interrupt of its own: a parked read arms its
 wait's deadline at the next expiration (`DeadlineAction::retry`), and a poll
@@ -66,8 +66,10 @@ collects the earliest expiration after linking all channels, including
 nested epoll targets. A setting whose wake preceded the link is visible then.
 Readability, the expiration stamp and the next deadline come from one
 locked observation, so a one-shot expiry either reports or leaves a retry.
-A CLOCK_REALTIME timer runs on the monotonic clock and takes relative
-times only.
+Relative CLOCK_REALTIME timers use monotonic time. Absolute settings use
+the sampled wall clock. Poll and blocking reads project remaining time onto
+the monotonic clock and recheck after a successful clock setting. Periodic
+timers count elapsed intervals from the supplied deadline.
 
 A signalfd stores its mask; reads and readiness consult the reading or
 polling thread's pending signals under the signal gate. No wake channel
@@ -159,7 +161,7 @@ uses the temporary mask of `epoll_pwait` where supported.
 - Regular files, directories and memfds cannot be registered (`EPERM`, as
   Linux refuses files without poll).
 - `EPOLLEXCLUSIVE` wakes every waiter (each re-evaluates); Linux wakes one.
-- timerfd: absolute `CLOCK_REALTIME` times and `TFD_TIMER_CANCEL_ON_SET`
+- timerfd: `TFD_TIMER_CANCEL_ON_SET`
   (`EINVAL`), the alarm clocks (`EPERM`), and `TFD_IOC_SET_TICKS`.
 - signalfd: readiness and parked reads re-check every 10 ms; the
   `ssi_utime`, `ssi_stime`, `ssi_addr` and fault fields stay zero.

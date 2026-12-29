@@ -122,7 +122,7 @@ int main()
         CHECK(!C::setup_handler(current, valid, {at}, info, lo, lo + 8, lo, hi, out));
         CHECK(same(out, f));
     }
-    for (i32 code : {-1, 1, 128})
+    for (i32 code : {1, 128})
     {
         auto bad = info;
         bad.code = code;

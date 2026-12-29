@@ -617,7 +617,7 @@ Status remember_shm(sched::ProcessResources& resources)
 
 void release_address_space(sched::ProcessResources& resources)
 {
-    const MappedRetirement retired_files{resources};
+    // Exit only queues dirty pages. The step drains them outside the kernel lock.
     const ShmGate::Guard mappings(shm_gate);
     if (!mappings.status())
     {
@@ -646,8 +646,12 @@ namespace
 Status release_page_reference(const memory::PhysicalFrame& frame, bool& consumed)
 {
     consumed = false;
-    if (shared_files.owns(frame))
+    // Only frames marked as file pages have an alias in the file table.
+    if (page_pool.file_location(frame))
     {
+#ifdef OK_PROCESS_COST_MODEL
+        ++process_cost.aliases;
+#endif
         return shared_files.release_alias(frame, consumed);
     }
     const auto status = page_pool.release_reference(frame);
@@ -663,7 +667,7 @@ Status release_page_reference(const memory::PhysicalFrame& frame)
 
 Status retain_page_reference(const memory::PhysicalFrame& frame)
 {
-    return shared_files.owns(frame) ? shared_files.retain_alias(frame) : page_pool.retain_shared(frame);
+    return page_pool.file_location(frame) ? shared_files.retain_alias(frame) : page_pool.retain_shared(frame);
 }
 
 const memory::PhysicalFrame* saved_frame(const Pages& pages, const hw::PageMapping& page)
@@ -675,8 +679,11 @@ const memory::PhysicalFrame* saved_frame(const Pages& pages, const hw::PageMappi
 
 const memory::PhysicalFrame* owned_frame(const Pages& pages, const hw::PageMapping& page)
 {
-    const auto* frame = saved_frame(pages, page);
-    return frame && page_pool.reference_count(frame->address) ? frame : nullptr;
+#ifdef OK_PROCESS_COST_MODEL
+    ++process_cost.owners;
+#endif
+    const auto* frame = pages.frame(page);
+    return frame && frame->address == page.physical_address && page_pool.referenced(*frame) ? frame : nullptr;
 }
 
 namespace
@@ -699,13 +706,93 @@ usize record_at(const Pages& pages, uptr address)
     }
     return low;
 }
-} // namespace
 
-Status discharge_quarantine(QuarantinedSpace& saved, bool all, uptr begin, usize size)
+Status clear_quarantine(QuarantinedSpace& saved)
+{
+    if (auto status = saved.pages.clear(); !status)
+    {
+        return status;
+    }
+    // The emptied slot goes back free once its claimant unclaims it.
+    const RetireGuard guard(mm_retire_lock);
+    if (saved.used)
+    {
+        count_live(false);
+    }
+    saved.space = {};
+    saved.used = false;
+    saved.reserved = false;
+    saved.table_retired = false;
+    saved.pin_complete = false;
+    return {};
+}
+
+Status discharge_owners(QuarantinedSpace& saved, bool whole)
 {
     using Ownership = QuarantinedSpace::Ownership;
     Status result{};
     for (usize index = 0; index < saved.pages.size(); ++index)
+    {
+        smp::rcu_checkpoint();
+        const auto& page = saved.pages[index];
+        if (!whole && saved.ownership(index) != Ownership::pending)
+        {
+            continue;
+        }
+        // Whole-space teardown validated every exact token before destroying the table.
+        const auto* frame = whole ? saved.pages.frame(index) : owned_frame(saved.pages, page);
+        if (!frame)
+        {
+            if (result)
+            {
+                result = Status::fault("quarantine lost exact owner discharge authority");
+            }
+            continue;
+        }
+        bool consumed{};
+        const auto status = release_page_reference(*frame, consumed);
+        // Alias discharge can succeed before a fallible canonical-file
+        // retirement. Such a failure must never retry the consumed alias.
+        if (whole)
+        {
+            saved.state(index) = u8(consumed ? Ownership::discharged : Ownership::pending);
+        }
+        else if (consumed)
+        {
+            saved.ownership(index) = Ownership::discharged;
+        }
+        if (consumed && page.shm)
+        {
+            if (auto dropped = drop_mapping(page); !dropped && result)
+            {
+                result = dropped;
+            }
+        }
+        if (!status && result)
+        {
+            result = status;
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+// The caller owns every record, with a retired table and no quarantine pins.
+Status retire_validated_pages(QuarantinedSpace& saved)
+{
+    if (auto status = discharge_owners(saved, true); !status)
+    {
+        static_cast<void>(finish_quarantine(saved, false));
+        return status;
+    }
+    return clear_quarantine(saved);
+}
+
+Status discharge_quarantine(QuarantinedSpace& saved, bool all, uptr begin, usize size)
+{
+    using Ownership = QuarantinedSpace::Ownership;
+    for (usize index = 0; (all || size) && index < saved.pages.size(); ++index)
     {
         smp::rcu_checkpoint();
         const auto& page = saved.pages[index];
@@ -719,45 +806,7 @@ Status discharge_quarantine(QuarantinedSpace& saved, bool all, uptr begin, usize
     {
         return Status::busy("quarantine cannot discharge an incompletely pinned native table");
     }
-    for (usize index = 0; index < saved.pages.size(); ++index)
-    {
-        smp::rcu_checkpoint();
-        const auto& page = saved.pages[index];
-        auto ownership = saved.ownership(index);
-        if (ownership != Ownership::pending)
-        {
-            continue;
-        }
-        const auto* frame = owned_frame(saved.pages, page);
-        if (!frame)
-        {
-            if (result)
-            {
-                result = Status::fault("quarantine lost exact owner discharge authority");
-            }
-            continue;
-        }
-        bool consumed{};
-        const auto status = release_page_reference(*frame, consumed);
-        // Alias discharge can succeed before a fallible canonical-file
-        // retirement. Such a failure must never retry the consumed alias.
-        if (consumed)
-        {
-            ownership = Ownership::discharged;
-            if (page.shm)
-            {
-                if (auto dropped = drop_mapping(page); !dropped && result)
-                {
-                    result = dropped;
-                }
-            }
-        }
-        if (!status && result)
-        {
-            result = status;
-        }
-    }
-    return result;
+    return discharge_owners(saved, false);
 }
 
 Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners)
@@ -767,7 +816,7 @@ Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners)
         return Status::busy("quarantined native table still borrows mapping metadata");
     }
     Status result = retry_owners ? discharge_quarantine(saved) : Status{};
-    for (usize index = 0; index < saved.pages.size(); ++index)
+    for (usize index = 0; saved.pinned_count && index < saved.pages.size(); ++index)
     {
         smp::rcu_checkpoint();
         if (saved.ownership(index) == QuarantinedSpace::Ownership::pending)
@@ -806,22 +855,8 @@ Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners)
             return result ? Status::busy("quarantine still owns failed frame retirement") : result;
         }
     }
-    if (auto status = saved.pages.clear(); !status)
-    {
-        return status;
-    }
-    // The emptied slot goes back free once its claimant unclaims it.
-    const RetireGuard guard(mm_retire_lock);
-    if (saved.used)
-    {
-        count_live(false);
-    }
-    saved.space = {};
-    saved.used = false;
-    saved.reserved = false;
-    saved.table_retired = false;
-    saved.pin_complete = false;
-    return result;
+    const auto cleared = clear_quarantine(saved);
+    return !cleared ? cleared : result;
 }
 
 Status retry_quarantined_retirement()
@@ -1081,16 +1116,10 @@ void release(hw::AddressSpace& space, Pages& pages)
         auto& saved = *reserved;
         saved.pages = std::move(pages);
         saved.pinned_count = 0;
-        saved.reset(QuarantinedSpace::Ownership::borrowed);
         publish_quarantine(saved, space, true, true);
-        const auto discharged = discharge_quarantine(saved, true);
-        const auto retired = finish_quarantine(saved, false);
+        const auto retired = retire_validated_pages(saved);
         unclaim_quarantine(saved);
-        if (!discharged)
-        {
-            runtime_failure = discharged;
-        }
-        else if (!retired)
+        if (!retired)
         {
             runtime_failure = retired;
         }
@@ -1142,6 +1171,10 @@ Status allocate(Pages& pages, uptr address, u8 flags, bool shared, std::span<std
     std::span bytes{reinterpret_cast<std::byte*>(frame.value().address), hw::page_size};
     if (!unpublished || shared)
     {
+#ifdef OK_PROCESS_COST_MODEL
+        process_cost.zero_bytes += bytes.size();
+#endif
+
         for (auto& byte : bytes)
         {
             byte = std::byte{};
@@ -1171,7 +1204,7 @@ Status allocate(Pages& pages, uptr address, u8 flags, bool shared, std::span<std
     return status;
 }
 
-Result<hw::AddressSpace> create_page_space(const Pages& pages)
+Result<hw::AddressSpace> create_page_space(const Pages& pages, ImageFrames* range)
 {
     if (!pages.exact_frames())
     {
@@ -1183,6 +1216,17 @@ Result<hw::AddressSpace> create_page_space(const Pages& pages)
         if (!owned_frame(pages, page))
         {
             return Status::fault("user mapping requires a retained user-purpose frame");
+        }
+        if (range)
+        {
+            if (page.physical_address < range->first)
+            {
+                range->first = page.physical_address;
+            }
+            if (page.physical_address > range->last)
+            {
+                range->last = page.physical_address;
+            }
         }
         accessible |= page.flags != 0;
     }
@@ -1341,6 +1385,9 @@ bool meets_stack(const sched::ProcessResources& resources, uptr address, usize s
 
 usize area_permissions(const Pages& pages, const hw::PageMapping& page)
 {
+#ifdef OK_PROCESS_COST_MODEL
+    ++process_cost.areas;
+#endif
     return memory::page_user | ((page.shm & shm_revoked) ? page.shm & shm_access : intended_access(page))
            | ((page.shm ? (page.shm & shm_shared) != 0 : shared_pool_page(pages, page))
                   ? static_cast<usize>(memory::page_shared)
@@ -1462,6 +1509,23 @@ public:
         }
     }
 
+    Status discard_private(const Pages& pages, usize first, usize count)
+    {
+        if (auto status = pages_.reserve(page_pool, count, true); !status)
+        {
+            return status;
+        }
+        for (usize i = 0; i < count; ++i)
+        {
+            if (auto status = allocate(pages_, i * hw::page_size, intended_access(pages[first + i])); !status)
+            {
+                return status;
+            }
+            pages_[i].private_anonymous = true;
+        }
+        return {};
+    }
+
     Status stage(
         usize size,
         u8 flags,
@@ -1516,6 +1580,10 @@ public:
                 // Private file pages wholly beyond EOF stay inaccessible.
                 const bool beyond_eof = source && mapping_offset >= file_size - offset;
                 status = allocate(pages_, mapping_offset, beyond_eof ? u8{0} : flags, shared);
+                if (status && !source && !shared_file && !shared)
+                {
+                    pages_[pages_.size() - 1].private_anonymous = true;
+                }
             }
             if (!status)
             {
@@ -2642,6 +2710,57 @@ Status protect_native_pages(
 }
 } // namespace
 
+Status native_madvise(sched::ProcessResources& resources, uptr address, usize length, u32 advice)
+{
+    if (address % hw::page_size || advice > 4 || length > ~usize{0} - (hw::page_size - 1))
+    {
+        return Status::invalid_argument("invalid memory advice");
+    }
+    if (!length)
+    {
+        return {};
+    }
+    const usize size = (length + hw::page_size - 1) & ~(hw::page_size - 1);
+    if (!valid_native_range(address, size))
+    {
+        return Status::no_memory("unmapped advice range");
+    }
+    const sched::AddressSpaceGate::Hold hold(resources.mm);
+    if (resources.mm.dead)
+    {
+        return Status::no_process("address space retired");
+    }
+    const auto& pages = resources.native_pages;
+    const usize first = record_at(pages, address), count = size / hw::page_size;
+    if (record_at(pages, address + size) - first != count)
+    {
+        return Status::no_memory("unmapped advice range");
+    }
+    // All pages are resident. DONTNEED must also discard private contents.
+    if (advice != 4)
+    {
+        return {};
+    }
+    for (usize i = 0; i < count; ++i)
+    {
+        if (!pages[first + i].private_anonymous)
+        {
+            return Status::unsupported("mapping cannot be discarded");
+        }
+    }
+    auto retirement = PageRetirementReservation::reserve();
+    if (!retirement)
+    {
+        return retirement.status();
+    }
+    StagedRange fresh;
+    if (auto status = fresh.discard_private(pages, first, count); !status)
+    {
+        return status;
+    }
+    return install_range(resources, fresh, retirement.value(), address, size, first, count);
+}
+
 Status native_mprotect(sched::ProcessResources& resources, uptr address, usize length, uptr protection)
 {
     const sched::AddressSpaceGate::Hold hold(resources.mm);
@@ -2699,7 +2818,7 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
         {
             return Status::denied("read-only shared mapping cannot gain write access");
         }
-        const bool shared_file = shared_files.owns(*frame);
+        const bool shared_file = page_pool.file_location(*frame).has_value();
         if (protection == posix::prot_WRITE && !shared_file && !(page.shm & shm_shared))
         {
             return Status::unsupported("write-only requests require the sealed shared-file adapter");
@@ -3313,6 +3432,7 @@ i64 fork_process(
         }
     }
 #endif
+    const auto sequence = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
     auto result = kernel.posix().fork(pid, false);
     if (!result)
     {
@@ -3355,6 +3475,12 @@ i64 fork_process(
         rollback();
         return error(status);
     }
+#ifdef OK_PROCESS_COST_MODEL
+    if (process_cost.after_snapshot)
+    {
+        process_cost.after_snapshot(process->resources());
+    }
+#endif
     // The copy runs under the parent's mm (its records and translations); a
     // failure leaves it before rollback takes the child's mm.
     bool fatal = false;
@@ -3367,7 +3493,14 @@ i64 fork_process(
         }
         auto& parent = process->resources();
         const sched::AddressSpaceGate::Hold hold(parent.mm);
-        // A sibling's fault may have grown the stack since the record was made.
+        // Fork already cloned intended access. Refresh it if a sibling changed the map meanwhile.
+        if (sequence != parent.mm.translation_sequence.load(std::memory_order_relaxed))
+        {
+            if (auto status = child->resources().memory.clone_from(parent.memory); !status)
+            {
+                return status;
+            }
+        }
         child->resources().stack_begin = parent.stack_begin;
         child->resources().stack_end = parent.stack_end;
         auto& pages = child->resources().native_pages;
@@ -3384,6 +3517,7 @@ i64 fork_process(
             {
                 return Status::fault("fork page lost exact frame authority");
             }
+            std::span<std::byte> destination;
             if (ordinary(page))
             {
                 if (auto status = disk::inherit(child->resources(), page, *source_frame); !status)
@@ -3392,7 +3526,7 @@ i64 fork_process(
                 }
                 continue;
             }
-            if (shared_pool_page(parent.native_pages, page))
+            if (page_pool.is_shared(source_frame->address))
             {
                 const auto owner = *source_frame;
                 if (auto status = retain_page_reference(owner); !status)
@@ -3406,8 +3540,9 @@ i64 fork_process(
                 }
             }
             else if (
-                auto status = copy_on_write_fork ? share_private_page(pages, page, *source_frame, page_pool)
-                                                 : allocate(pages, page.virtual_address, page.flags);
+                auto status = copy_on_write_fork
+                                  ? share_private_page(pages, page, *source_frame, page_pool)
+                                  : allocate(pages, page.virtual_address, page.flags, false, &destination);
                 !status.ok()
             )
             {
@@ -3415,12 +3550,9 @@ i64 fork_process(
             }
             else if (!copy_on_write_fork)
             {
-                copy_bytes(
-                    reinterpret_cast<void*>(pages[pages.size() - 1].physical_address),
-                    reinterpret_cast<const void*>(source_frame->address),
-                    hw::page_size
-                );
+                copy_bytes(destination.data(), reinterpret_cast<const void*>(source_frame->address), hw::page_size);
             }
+            pages[pages.size() - 1].private_anonymous = page.private_anonymous;
             if (page.shm)
             {
                 auto& copy = pages[pages.size() - 1];
@@ -3442,10 +3574,15 @@ i64 fork_process(
                 return status;
             }
         }
-        sched::MemoryMap child_memory{&page_pool};
-        if (auto status = page_memory_map(pages, child_memory); !status)
+        if (!child->resources().memory.area_count())
         {
-            return status;
+            // A boot or model space may have records but no area directory yet.
+            sched::MemoryMap initial{&page_pool};
+            if (auto status = page_memory_map(pages, initial); !status)
+            {
+                return status;
+            }
+            child->resources().memory = std::move(initial);
         }
         auto child_space = create_page_space(pages);
         if (!child_space)
@@ -3455,7 +3592,6 @@ i64 fork_process(
         // The child is not runnable yet and no other CPU can name it: its
         // handle is stored without its own mm (one mm per CPU).
         child->resources().native_space = child_space.value();
-        child->resources().memory = std::move(child_memory);
 #ifdef OK_NATIVE_COW_FORK
         // One protect over the parent's records: one quiesce.
         check_translation_writer(parent, "fork withholds the parent's writes");

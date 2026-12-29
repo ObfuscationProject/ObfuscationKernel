@@ -22,6 +22,8 @@ words and signals. Each path has its own locks ([locking](locking.md)):
 | Path | Locks | Without the kernel lock since |
 | --- | --- | --- |
 | Pipes | `files` and `ofd_table` for the descriptors, then the pipe's own `pipe` lock (34) for its ring, counts and revision; readers and writers wait on `wait_hash` channels | WP7a for entry, now also blocking transfers by single-threaded callers |
+| [Named FIFOs](../abi/linux-pipes.md) | `ofd_table` for inode association, pipe lock for peer arrivals and buffered data | Linux blocking and nonblocking opens |
+| [AF_UNIX datagrams](../abi/linux-unix-pathname.md) | `ofd_table` for addresses and rights, receiver pipe lock for the message queue | Linux direct calls and socket pairs |
 | AF_UNIX stream sockets, pathname and abstract bindings | `ofd_table` (32) for the endpoints, rights records and the rights collection; the pipe lock for the stream ring | WP7a for entry, now also blocking stream transfers by single-threaded callers |
 | PTYs and terminals | `tty` (36), with prepare, copy, commit around user copies | WP7a |
 | UDP and TCP | the network service gate (`net_service`, 13), then `net_stack` (38) | WP7a |
@@ -71,7 +73,7 @@ the committed count. Pruning leaves that result for the owner to publish.
 A replacement frame or image receives no result from the old call.
 
 The [pipe adapter](../abi/linux-pipes.md) describes resizing and atomic
-writes. The [UNIX stream adapter](../abi/linux-unix-pathname.md) describes
+writes. The [UNIX socket adapter](../abi/linux-unix-pathname.md) describes
 names, half-close, credentials and the fixed transport limits.
 
 Linux getsockopt at SOL_SOCKET returns the socket family for SO_DOMAIN

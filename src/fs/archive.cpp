@@ -16,7 +16,7 @@ u32 read32(std::span<const std::byte> bytes, usize offset)
 
 bool valid_path(std::string_view path)
 {
-    if (path.size() < 2 || path.size() >= 128 || path.front() != '/' || path.back() == '/')
+    if (path.size() < 2 || path.size() >= path_capacity || path.front() != '/' || path.back() == '/')
     {
         return false;
     }

@@ -45,6 +45,21 @@ SchedulerState::OpenTablesUsage SchedulerState::open_tables_usage() const
     };
 }
 
+Result<i32> SchedulerState::create_pidfd(ProcessId pid, u32 target, u32 flags)
+{
+    auto owner = pin(target);
+    if (!owner)
+    {
+        return Status::no_process("unknown pidfd target");
+    }
+    auto slot = prepare_descriptor(pid);
+    if (!slot)
+    {
+        return slot.status();
+    }
+    return slot.value().publish_checked({.pid_target = target, .flags = flags}, true);
+}
+
 Result<i32> SchedulerState::create_child_events(ProcessId pid)
 {
     auto slot = prepare_descriptor(pid);
@@ -1252,10 +1267,14 @@ Result<PipeReadiness> SchedulerState::pipe_readiness(u16 pipe) const
         return Status::bad_descriptor("invalid pipe");
     }
     return PipeReadiness{
-        .buffered = pipes_[pipe].size,
+        .buffered = pipes_[pipe].datagram && pipes_[pipe].rights_count
+                        ? pipes_[pipe].rights[pipes_[pipe].packet_head].end
+                        : pipes_[pipe].size,
         .available = pipes_[pipe].available(),
         .readers = !pipes_[pipe].shut && pipe_has_endpoint(pipe, false),
         .writers = !pipes_[pipe].shut && pipe_has_endpoint(pipe, true),
+        .reader_generation = pipes_[pipe].reader_generation,
+        .writer_generation = pipes_[pipe].writer_generation,
         .inode = pipes_[pipe].inode,
         .uid = pipes_[pipe].uid,
         .gid = pipes_[pipe].gid
@@ -1265,6 +1284,11 @@ Result<PipeReadiness> SchedulerState::pipe_readiness(u16 pipe) const
 Status SchedulerState::claim_pipes(std::span<u16> claimed)
 {
     const OfdGuard table(ofd_table_);
+    return claim_pipes_locked(claimed);
+}
+
+Status SchedulerState::claim_pipes_locked(std::span<u16> claimed)
+{
     usize found{};
     const auto limit = claimable(pipes_.size(), system_process_pipes);
     for (usize i = 0; i < limit && found != claimed.size(); ++i)
@@ -1321,6 +1345,76 @@ void SchedulerState::unclaim_pipe(u16 pipe)
     {
         pipes_[pipe] = {};
     }
+}
+
+// A pending open counts as an endpoint. An arrival still matches if the
+// peer closes before this opener next runs.
+Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
+{
+    u16 pipe = invalid_description;
+    OwedWakeBatch owed{owed_wakes_};
+    {
+        const OfdGuard table(ofd_table_);
+        auto* open = open_description(id);
+        if (!open || !open->references || !open->node || open->pipe != invalid_description)
+        {
+            return Status::bad_descriptor("invalid FIFO open");
+        }
+        for (usize i = 0; i < pipes_.size(); ++i)
+        {
+            if (pipes_[i].fifo == open->node && (pipes_[i].readers || pipes_[i].writers))
+            {
+                pipe = static_cast<u16>(i);
+                break;
+            }
+        }
+        if (nonblocking && !open->readable && (pipe == invalid_description || !pipes_[pipe].readers))
+        {
+            return Status::no_device("FIFO has no reader");
+        }
+        if (pipe == invalid_description)
+        {
+            if (auto status = claim_pipes_locked({&pipe, 1}); !status)
+            {
+                return status;
+            }
+            auto& buffer = pipes_[pipe];
+            buffer.fifo = open->node;
+            buffer.uid = uid;
+            buffer.gid = gid;
+            buffer.paged = pipe_pages_ != nullptr;
+            if (buffer.paged && pipe_charge(uid) + max_pipe_capacity - pipe_capacity <= pipe_extra_budget)
+            {
+                buffer.capacity = max_pipe_capacity;
+            }
+        }
+        open->pipe = pipe;
+        const PipeGuard guard(pipe_locks_[pipe]);
+        auto& buffer = pipes_[pipe];
+        if (open->readable)
+        {
+            ++buffer.readers;
+            ++buffer.reader_generation;
+        }
+        if (open->writable)
+        {
+            ++buffer.writers;
+            ++buffer.writer_generation;
+        }
+        if (!buffer.writers)
+        {
+            open->fifo_peer_generation = buffer.writer_generation;
+        }
+        if (!buffer.readers)
+        {
+            open->fifo_peer_generation = buffer.reader_generation;
+        }
+        owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
+        owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
+    }
+    wake_waiters(ThreadWaitReason::pipe_read, pipe);
+    wake_waiters(ThreadWaitReason::pipe_write, pipe);
+    return {};
 }
 
 Status SchedulerState::finish_file_description(u16 id, const OpenFileDescription& file)
@@ -1386,7 +1480,7 @@ Result<usize> SchedulerState::pipe_size(u16 pipe, std::optional<u32> requested)
         const OfdGuard table(ofd_table_);
         const PipeGuard guard(pipe_locks_[pipe]);
         auto& buffer = pipes_[pipe];
-        if (!buffer.used || !buffer.inode)
+        if (!buffer.used || (!buffer.inode && !buffer.fifo))
         {
             return Status::bad_descriptor("not an ordinary pipe");
         }
@@ -1626,7 +1720,8 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
     ProcessResources& resources,
     bool close_on_exec,
     u32 status_flags,
-    UnixPeerCredentials credentials
+    UnixPeerCredentials credentials,
+    bool datagram
 )
 {
     if (status_flags & 0x3u)
@@ -1645,11 +1740,39 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
     {
         return Status::system_file_limit("socket pair needs two stream buffers");
     }
+    std::array<UnixEndpointHandle, 2> handles{};
     const auto unclaim = [&]
     {
+        for (auto handle : handles)
+        {
+            if (handle)
+            {
+                static_cast<void>(release_unix_endpoint(handle));
+            }
+        }
         unclaim_pipe(buffers[0]);
         unclaim_pipe(buffers[1]);
     };
+    if (datagram)
+    {
+        for (auto& handle : handles)
+        {
+            auto claimed = reserve_unix_endpoint();
+            if (!claimed)
+            {
+                unclaim();
+                return claimed.status();
+            }
+            handle = claimed.value();
+        }
+        const OfdGuard table(ofd_table_);
+        for (usize i = 0; i < 2; ++i)
+        {
+            unix_endpoints_[handles[i].slot].destination = handles[1 - i];
+            const PipeGuard guard(pipe_locks_[buffers[i]]);
+            pipes_[buffers[i]].datagram = true;
+        }
+    }
     std::array<DescriptorSlot, 2> slots{};
     for (auto& slot : slots)
     {
@@ -1675,8 +1798,10 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
             .writable = true,
             .flags = 2u | status_flags,
             .pipe = buffers[0],
-            .unix_write_pipe = buffers[1],
-            .pair_credentials = credentials
+            .unix_write_pipe = datagram ? invalid_description : buffers[1],
+            .unix_datagram = datagram,
+            .pair_credentials = credentials,
+            .unix_endpoint = handles[0]
         }
     );
     auto second = allocate_description(
@@ -1686,8 +1811,10 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
             .writable = true,
             .flags = 2u | status_flags,
             .pipe = buffers[1],
-            .unix_write_pipe = buffers[0],
-            .pair_credentials = credentials
+            .unix_write_pipe = datagram ? invalid_description : buffers[0],
+            .unix_datagram = datagram,
+            .pair_credentials = credentials,
+            .unix_endpoint = handles[1]
         }
     );
     if (!first || !second)
@@ -1736,7 +1863,7 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
     {
         const PipeGuard guard(pipe_locks_[pipe]);
         auto& buffer = pipes_[pipe];
-        if (!buffer.used)
+        if (!buffer.used || buffer.datagram)
         {
             return Status::invalid_argument("invalid pipe");
         }
@@ -1811,7 +1938,7 @@ Result<usize> SchedulerState::write_pipe_fragment(
     {
         const PipeGuard guard(pipe_locks_[pipe]);
         auto& buffer = pipes_[pipe];
-        if (!buffer.used)
+        if (!buffer.used || buffer.datagram)
         {
             return Status::invalid_argument("invalid pipe");
         }

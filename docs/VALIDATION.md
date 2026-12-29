@@ -117,7 +117,7 @@ applications without claiming modeled CPU slots are executing hardware cores.
   failure can prevent even a dirty-marker recovery write.
 - Mount points and their ancestors cannot be renamed. Retained directories that
   are removed/replaced/covered are unreachable by pathname; relative operations
-  and getcwd return ENOENT. Reconstructed paths have a 95-byte limit.
+  and getcwd return ENOENT. Reconstructed paths have a 4095-byte limit.
 - x86_64, aarch64 and rv64 run native threads on two to four QEMU vCPUs;
   the step and the syscalls whose `bkl_required` row is unlocked run without
   the big kernel lock, and the process lifetime calls, the timer family and

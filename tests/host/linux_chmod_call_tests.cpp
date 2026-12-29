@@ -31,7 +31,7 @@ bool profile()
     std::string_view text = "target";
     Status read_status;
     auto result = Result::applied();
-    auto read = [&](u64 pointer, FixedString<256>& path)
+    auto read = [&](u64 pointer, PathString& path)
     {
         ++reads;
         address = pointer;

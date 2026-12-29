@@ -4,8 +4,17 @@
 #include "ok/sched/scheduler.hpp"
 #include "ok/user/credential_change.hpp"
 
+namespace ok
+{
+class Kernel;
+} // namespace ok
+
 namespace ok::user::linux_credentials
 {
+
+// The process owns both the IDs and the supplementary groups. Freeze its
+// other threads while replacing either, including readers outside the BKL.
+bool freeze(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid, bool& complete);
 
 struct Call
 {
@@ -88,12 +97,6 @@ i64 dispatch(sched::ProcessControlBlock& process, Call call, const std::array<u6
             }
         }
         return 0;
-    }
-    // PCB credentials are shared. Per-thread Linux changes and libc setxid
-    // synchronization need a separate mechanism before admitting this case.
-    if (process.live_count() != 1)
-    {
-        return -95;
     }
     auto decode = [&](u64 argument)
     {
@@ -179,11 +182,6 @@ std::optional<i64> groups(
     if (size < 0 || static_cast<usize>(size) > user::GroupList::capacity)
     {
         return -22;
-    }
-    // The list is the process's, as its IDs are (dispatch above).
-    if (process.live_count() != 1)
-    {
-        return -95;
     }
     user::GroupList next{.count = static_cast<usize>(size)};
     if (size && !copy_in(arguments[1], std::span<u8>{bytes}.first(next.count * width)))

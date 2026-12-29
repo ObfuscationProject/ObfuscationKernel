@@ -559,9 +559,77 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
         CHECK(call(operation, {out, in, place, 1}) == -22);
         CHECK(call(operation, {static_cast<u64>(tail.value()), in, 0, 1}) == -22);
         CHECK(call(operation, {out, 63, 0, 1}) == -9);
-        const auto pipe = posix.pipe();
-        CHECK(pipe && call(operation, {static_cast<u64>(pipe.value()[1]), in, 0, 1}) == -22);
-        CHECK(posix.close(pipe.value()[0]) && posix.close(pipe.value()[1]));
+        for (bool stream : {false, true})
+        {
+            const auto pipe = stream ? posix.unix_socketpair(posix::o_NONBLOCK) : posix.pipe(posix::o_NONBLOCK);
+            CHECK(pipe);
+            const auto sink = static_cast<u64>(pipe.value()[1]);
+            const auto channel = description(pipe.value()[0])->pipe;
+            const auto capacity = model.kernel.scheduler().pipe_readiness(channel).value().available;
+            put(place, width, 5);
+            CHECK(call(operation, {sink, in, place, capacity + 9}) == static_cast<i64>(capacity));
+            CHECK(get(place, width) == capacity + 5 && description(from.value())->offset == 3000);
+            CHECK(call(operation, {sink, in, place, 1}) == -11 && get(place, width) == capacity + 5);
+            std::array<std::byte, 7> data{};
+            CHECK(
+                posix.read(pipe.value()[0], data).value() == 7
+                && std::equal(data.begin(), data.end(), bytes.begin() + 5)
+            );
+            CHECK(call(O::copy_file_range, {in, 0, sink, 0, 10}) == 7 && description(from.value())->offset == 3007);
+            CHECK(call(O::copy_file_range, {in, 0, sink, place, 10}) == -29);
+            CHECK(posix.close(pipe.value()[0]));
+            CHECK(call(operation, {sink, in, 0, 1}) == -32 && description(from.value())->offset == 3007);
+            CHECK(posix.close(pipe.value()[1]));
+            CHECK(posix.seek(from.value(), 3000, posix::SeekWhence::set));
+        }
+    }
+    {
+        constexpr usize width = Codec::profile.word_bytes;
+        const auto vectors = [&](uptr address)
+        {
+            put(record, width, address);
+            put(record + width, width, 4095);
+            put(record + width * 2, width, address + 4100);
+            put(record + width * 3, width, 5);
+        };
+        vectors(input);
+        CHECK(restart());
+        CHECK(call(O::pwritev, {out, record, 2, 0, 0}) == 4100 && !description(to.value())->offset);
+        CHECK(posix.fcntl(to.value(), posix::f_SETFL, posix::o_APPEND));
+        CHECK(call(O::pwritev2, {out, record, 2, 0, 0, 32}) == 4100 && target.size == 4100);
+        CHECK(posix.fcntl(to.value(), posix::f_SETFL, 0));
+        CHECK(
+            call(O::pwritev2, {out, record, 2, 1, 0, 16}) == 4100 && target.size == 8200
+            && !description(to.value())->offset
+        );
+        CHECK(call(O::pwritev2, {out, record, 2, 0, 0, 48}) == -22);
+        CHECK(call(O::pwritev2, {out, record, 2, 0, 0, 0x80}) == -95);
+        CHECK(call(O::preadv2, {out, record, 2, 0, 0, 8}) == -95);
+        CHECK(
+            call(O::pwritev2, {out, record, 2, ~u64{0}, ~u64{0}, 4}) == 4100 && description(to.value())->offset == 4100
+        );
+        CHECK(call(O::pwritev, {out, record, 2, ~u64{0}, ~u64{0}}) == -22);
+        if constexpr (width == 4)
+        {
+            CHECK(call(O::preadv, {out, record, 2, 0, 1}) == -75);
+        }
+        vectors(output);
+        CHECK(call(O::preadv, {out, record, 2, 0, 0}) == 4100 && description(to.value())->offset == 4100);
+        CHECK(!std::memcmp(
+            mock::memory.data() + (output - hw::user_begin),
+            mock::memory.data() + (input - hw::user_begin),
+            4095
+        ));
+        CHECK(!std::memcmp(
+            mock::memory.data() + (output - hw::user_begin) + 4100,
+            mock::memory.data() + (input - hw::user_begin) + 4100,
+            5
+        ));
+        CHECK(
+            call(O::preadv2, {out, record, 2, ~u64{0}, ~u64{0}, 0}) == 4100 && description(to.value())->offset == 8200
+        );
+        CHECK(call(O::preadv, {out, record, 17, 0, 0}) == -22);
+        CHECK(call(O::preadv, {out, 8, 1, 0, 0}) == -14);
     }
     // One descriptor at both ends, with ranges that do not meet; the count is cut to the file.
     put(place, 8, size - 10);
@@ -1224,7 +1292,91 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     description(b.value())->node = rb;
     CHECK(kernel.posix().close(a.value()) && kernel.posix().close(b.value()));
     CHECK(kernel.posix().unlink("/file-io-a") && kernel.posix().unlink("/file-io-b"));
+    {
+        using Unix = lu::UnixPathCodec<P>;
+        auto frame = model.frame(O::read, {1, Unix::datagram | Unix::nonblock, 0, record});
+        frame.registers[number_slot] = lu::SocketPairCodec<P>::numbers.direct;
+        CHECK(model.locked(frame) == 0);
+        const auto fd = [&](usize offset)
+        {
+            return Unix::load({reinterpret_cast<const u8*>(mock::memory.data() + record - hw::user_begin + offset), 4});
+        };
+        const auto left = fd(0), right = fd(4);
+        CHECK(left != right);
+        CHECK(model.locked(model.frame(O::write, {left, input, 12})) == 12);
+        CHECK(model.locked(model.frame(O::write, {left, input + 20, 5})) == 5);
+        CHECK(model.locked(model.frame(O::read, {right, output, 2})) == 2);
+        CHECK(model.locked(model.frame(O::read, {right, output, 20})) == 5);
+        CHECK(!std::memcmp(
+            mock::memory.data() + (output - hw::user_begin),
+            mock::memory.data() + (input - hw::user_begin + 20),
+            5
+        ));
+        CHECK(model.locked(model.frame(O::read, {right, output, 1})) == -11);
+        CHECK(kernel.posix().close(right));
+        CHECK(model.locked(model.frame(O::write, {left, input, 1})) == -111);
+        CHECK(kernel.posix().close(left));
+    }
     file_copies(model, kernel.posix());
+    {
+        using E = posix::ReadyEvents;
+        using Open = lu::OpenCodec<P>;
+        auto& service = kernel.posix();
+        const auto call = [&](O op, std::array<u64, 6> args) { return model.locked(model.frame(op, args)); };
+        constexpr u64 cwd = static_cast<u64>(posix::at_FDCWD);
+        constexpr char path[] = "/fifo-io";
+        std::memcpy(mock::memory.data() + (record - hw::user_begin), path, sizeof(path));
+        const auto mask = service.umask(0027);
+        CHECK(call(O::mknodat, {cwd, record, fs::mode_fifo | 0666, 123}) == 0);
+        CHECK(service.stat(path).value().mode == (fs::mode_fifo | 0640));
+        CHECK(call(O::statx, {cwd, record, 0, 0x7ff, output}) == 0);
+        CHECK(
+            lu::UnixPathCodec<P>::load(
+                {reinterpret_cast<const u8*>(mock::memory.data() + (output - hw::user_begin) + 28), 2}
+            )
+            == (fs::mode_fifo | 0640)
+        );
+        CHECK(call(O::mknodat, {cwd, record, fs::mode_fifo | 0666}) == -17);
+        CHECK(call(O::openat, {cwd, record, 1 | Open::nonblock}) == -6);
+        const auto reader = call(O::openat, {cwd, record, Open::nonblock});
+        CHECK(reader >= 0);
+        const auto poll = [&]()
+        {
+            return service
+                .poll_description<posix::ReadinessPolicy::linux>(
+                    process.fd_table().entry(reader)->description,
+                    E::readable
+                )
+                .value()
+                .events;
+        };
+        CHECK(poll() == E::none);
+        const auto writer = call(O::openat, {cwd, record, 1});
+        CHECK(writer >= 0);
+        CHECK(service.unlink(path));
+        CHECK(
+            !service.fstat(reader).value().link_count && service.fstat(reader).value().mode == (fs::mode_fifo | 0640)
+        );
+        const auto old = service.fstat(reader).value().attributes.inode;
+        if (lu::Codec<P>::syscall_number(O::mknod))
+        {
+            CHECK(call(O::mknod, {record, fs::mode_fifo | 0600}) == 0);
+        }
+        else
+        {
+            CHECK(call(O::mknodat, {cwd, record, fs::mode_fifo | 0600}) == 0);
+        }
+        const auto both = call(O::openat, {cwd, record, 2});
+        CHECK(both >= 0 && service.fstat(both).value().attributes.inode != old);
+        std::array<std::byte, 1> data{std::byte{3}};
+        CHECK(service.write(writer, data).value() == 1 && poll() == E::readable);
+        CHECK(service.close(writer) && poll() == (E::readable | E::hangup));
+        CHECK(
+            service.read(reader, data).value() == 1 && poll() == E::hangup && service.read(reader, data).value() == 0
+        );
+        CHECK(service.close(reader) && service.close(both) && service.unlink(path));
+        static_cast<void>(service.umask(mask));
+    }
     t.state = saved_state;
     t.native_active = saved_active;
     process.resources().personality = saved_personality;

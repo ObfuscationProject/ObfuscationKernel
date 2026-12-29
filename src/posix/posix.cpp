@@ -17,6 +17,7 @@ Status PosixService::initialize(fs::VirtualFileSystem& vfs, driver::ConsoleDrive
     vfs_ = &vfs;
     console_ = &console;
     scheduler_ = &scheduler;
+    scheduler.terminal_namespace().entropy = entropy_source_;
     initialized_ = true;
     monotonic_ticks_ = 0;
     clock_resolution_ = 1000000;
@@ -402,6 +403,32 @@ Result<HeldResolveContext> PosixService::cwd_context(fs::ResolveContext context)
         }
     }
     return Status::busy("current directory kept changing during the path walk setup");
+}
+
+// The walk to the root happens once after a chdir, not at every open.
+bool PosixService::working_path(fs::PathHandle start, FixedString<96>& output)
+{
+    auto& owned = resources();
+    const auto same = [&] { return owned.cwd_node == start.node && owned.cwd_mount_id == start.mount_id; };
+    {
+        const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
+        if (same() && !owned.cwd_path.empty())
+        {
+            output = owned.cwd_path;
+            return true;
+        }
+    }
+    const auto path = vfs_->directory_path(*start.node, start.mount_id);
+    if (!path || !output.assign(path.value().view()))
+    {
+        return false;
+    }
+    const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
+    if (same())
+    {
+        owned.cwd_path = output;
+    }
+    return true;
 }
 
 // The walk's start is retained for the walk (spec 3.7). A dirfd's node is

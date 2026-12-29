@@ -204,12 +204,20 @@ void test_malformed_archive()
              "/bin/../payload",
              "/./payload",
              "/bin//app",
-             "/" + std::string(32, 'a')
+             "/" + std::string(256, 'a')
          })
     {
         auto invalid = header(1);
         record(invalid, path, {}, fs::mode_regular | 0555);
         check_rejected_without_files(invalid);
+    }
+    {
+        auto tree = std::make_unique<fs::VirtualFileSystem>();
+        auto valid = header(2);
+        const auto directory = "/" + std::string(255, 'd');
+        record(valid, directory, {}, fs::mode_directory | 0755);
+        record(valid, directory + "/file", {}, fs::mode_regular | 0444);
+        CHECK(fs::mount_archive(*tree, valid) && tree->stat(directory + "/file"));
     }
     auto nul = header(1);
     record(nul, std::string_view("/bin\0/app", 9), {}, fs::mode_regular | 0555);
@@ -439,7 +447,7 @@ void test_archive_mode_validation_precedes_import()
              "/../child",
              "/./child",
              "/bin//child",
-             "/" + std::string(32, 'a'),
+             "/" + std::string(256, 'a'),
              std::string("/bin\0/child", 11)
          })
     {

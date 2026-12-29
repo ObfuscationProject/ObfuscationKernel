@@ -283,11 +283,12 @@ public:
         {
             return terminal(*record, -95);
         }
-        if (auto status = read_path(request.operation.path, request.path); !status)
+        PathString path;
+        if (auto status = read_path(request.operation.path, path); !status)
         {
             return terminal(*record, error(status));
         }
-        if (request.path.empty() || request.path.view().front() != '/')
+        if (path.empty() || path.view().front() != '/')
         {
             return terminal(*record, -95);
         }
@@ -299,6 +300,7 @@ public:
         }
         request.sequence = requests_.next();
         request.vfs = &vfs;
+        request.path = path.take();
         record->pending.emplace(std::move(request));
         return attempt(scheduler, *record, admit, copy, complete);
     }
@@ -395,6 +397,7 @@ public:
         {
             return Status::fault("VFS cancellation lost its exact native wait");
         }
+        record->pending->path.clear();
         record->pending.reset();
         record->captured = false;
         return cleanup;
@@ -500,7 +503,7 @@ private:
     struct Pending
     {
         abi::linux_user::StatRequest operation{};
-        FixedString<256> path{};
+        SavedPath path{};
         fs::Credentials credentials{};
         fs::VirtualFileSystem* vfs{};
         sched::WaitTicket ticket{};

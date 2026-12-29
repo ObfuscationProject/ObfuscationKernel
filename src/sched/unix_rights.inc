@@ -30,6 +30,8 @@ UnixReceive::UnixReceive(UnixReceive&& other) noexcept
     , token_(other.token_)
     , bytes_(other.bytes_)
     , held_count_(other.held_count_)
+    , message_size_(other.message_size_)
+    , sender_(other.sender_)
     , peek_(other.peek_)
     , close_on_exec_(other.close_on_exec_)
     , truncated_(other.truncated_)
@@ -62,6 +64,10 @@ void UnixReceive::cancel()
 bool SchedulerState::canonical_unix_description(u16 id) const
 {
     const auto* open = open_description(id);
+    if (open && open->unix_datagram)
+    {
+        return open->references && unix_endpoint(id) && open->pipe < pipes_.size() && pipes_[open->pipe].datagram;
+    }
     return open && open->references && open->readable && open->writable && open->pipe < pipes_.size()
            && open->unix_write_pipe < pipes_.size() && open->pipe != open->unix_write_pipe && pipes_[open->pipe].used
            && pipes_[open->unix_write_pipe].used && !open->node && !open->native_udp_handle && !open->native_tcp_handle
@@ -74,6 +80,16 @@ usize SchedulerState::unix_read_count(u16 pipe, usize requested, u16& record) co
 {
     record = invalid_description;
     const auto& buffer = pipes_[pipe];
+    if (buffer.datagram)
+    {
+        if (!buffer.rights_count)
+        {
+            return 0;
+        }
+        record = static_cast<u16>(buffer.packet_head);
+        const auto length = buffer.rights[record].end;
+        return length < requested ? length : requested;
+    }
     usize count = requested < buffer.size ? requested : buffer.size;
     usize first = pipe_capacity;
     for (usize index = 0; index < buffer.rights.size(); ++index)
@@ -161,11 +177,17 @@ UnixRightsRecord SchedulerState::consume_unix_bytes_locked(u16 pipe, usize count
 {
     smp::check_held(pipe_locks_[pipe], "SchedulerState::consume_unix_bytes_locked");
     UnixRightsRecord detached{};
-    if (!count)
+    auto& buffer = pipes_[pipe];
+    if (buffer.datagram && record < buffer.rights.size())
+    {
+        // A short receive discards the tail, including on a zero-byte read.
+        count = buffer.rights[record].end;
+        buffer.packet_head = (buffer.packet_head + 1) % max_unix_records;
+    }
+    else if (!count)
     {
         return detached;
     }
-    auto& buffer = pipes_[pipe];
     if (record < buffer.rights.size() && buffer.rights[record].used)
     {
         detached = buffer.rights[record];
@@ -219,7 +241,11 @@ Result<usize> SchedulerState::send_unix_rights(
     std::span<const std::byte> payload,
     std::span<const i32> descriptors,
     bool nonblocking,
-    UnixPeerCredentials sender
+    UnixPeerCredentials sender,
+    const fs::SocketPathReference* target,
+    std::string_view abstract,
+    u64* wait_key,
+    const OpenFileDescription* expected
 )
 {
     static_cast<void>(nonblocking); // This immediate slice never arms an unresumable wait.
@@ -239,7 +265,7 @@ Result<usize> SchedulerState::send_unix_rights(
     {
         const FilesGuard files(resources.files_lock.lock());
         const auto* slot = resources.files.entry(fd);
-        if (!slot || !slot->used)
+        if (!slot || !slot->used || (expected && slot->open != expected))
         {
             return Status::bad_descriptor("UNIX send needs an open descriptor");
         }
@@ -276,11 +302,72 @@ Result<usize> SchedulerState::send_unix_rights(
                 return Status::overflow("open description reference limit exceeded");
             }
         }
-        if (payload.empty())
+        const auto* source = open_description(description);
+        UnixEndpoint* receiver{};
+        if (source->unix_datagram)
         {
-            return usize{0};
+            auto& local = *unix_endpoint(description);
+            if (payload.size() > pipe_capacity)
+            {
+                return Status::message_size("UNIX datagram exceeds ring");
+            }
+            if (source->shutdown_mask & 2)
+            {
+                return Status::broken_pipe("UNIX sender shut down");
+            }
+            if (source->unix_options.pass_credentials && local.state == UnixEndpointState::unbound)
+            {
+                if (auto status = autobind_locked(local); !status)
+                {
+                    return status;
+                }
+            }
+            auto handle = local.destination;
+            if (target || !abstract.empty())
+            {
+                auto lookup = datagram_target(target, abstract);
+                if (!lookup)
+                {
+                    return lookup.status();
+                }
+                handle = lookup.value();
+            }
+            if (!handle)
+            {
+                return Status::not_initialized("UNIX datagram needs a destination");
+            }
+            const auto* peer = datagram_peer(handle);
+            if (!peer)
+            {
+                if (handle == local.destination)
+                {
+                    local.destination = {};
+                }
+                return Status::connection_refused("UNIX datagram receiver closed");
+            }
+            receiver = &unix_endpoints_[handle.slot];
+            if (receiver->destination && receiver->destination != source->unix_endpoint)
+            {
+                return Status::permission("UNIX receiver has another peer");
+            }
+            pipe = peer->pipe;
+            if (wait_key)
+            {
+                *wait_key = u64{pipe} + 1;
+            }
         }
-        pipe = open_description(description)->unix_write_pipe;
+        else
+        {
+            if (target || !abstract.empty())
+            {
+                return Status::busy("stream is connected");
+            }
+            if (payload.empty())
+            {
+                return usize{0};
+            }
+            pipe = source->unix_write_pipe;
+        }
         const PipeGuard guard(pipe_locks_[pipe]);
         if (pipes_[pipe].shut || !pipe_has_endpoint(pipe, false))
         {
@@ -292,12 +379,18 @@ Result<usize> SchedulerState::send_unix_rights(
             return Status::overflow("stream revision cannot wrap");
         }
         const auto available = buffer.available();
-        if (!available)
+        if (receiver ? payload.size() > available || buffer.rights_count == max_unix_records : !available)
         {
             return Status::would_block("UNIX stream is full");
         }
         u16 record = invalid_description;
-        if (!descriptors.empty())
+        if (receiver)
+        {
+            record = static_cast<u16>((buffer.packet_head + buffer.rights_count) % max_unix_records);
+            receiver->senders[record] = unix_endpoint(description)->local_name;
+            receiver->identities[record] = sender;
+        }
+        else if (!descriptors.empty())
         {
             for (usize index = 0; index < buffer.rights.size(); ++index)
             {
@@ -313,7 +406,7 @@ Result<usize> SchedulerState::send_unix_rights(
             }
         }
         count = payload.size() < available ? payload.size() : available;
-        if (!buffer.mark_writer(sender, count))
+        if (!receiver && !buffer.mark_writer(sender, count))
         {
             return Status::would_block("UNIX sender table full");
         }
@@ -358,7 +451,8 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
     bool peek,
     bool close_on_exec,
     bool nonblocking,
-    usize credential_capacity
+    usize credential_capacity,
+    const OpenFileDescription* expected
 )
 {
     static_cast<void>(nonblocking);
@@ -379,7 +473,7 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         preview = destination;
         const FilesGuard files(resources.files_lock.lock());
         const auto* slot = resources.files.entry(fd);
-        if (!slot || !slot->used)
+        if (!slot || !slot->used || (expected && slot->open != expected))
         {
             return Status::bad_descriptor("UNIX receive needs an open descriptor");
         }
@@ -393,7 +487,9 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         const auto pipe = open->pipe;
         const PipeGuard guard(pipe_locks_[pipe]);
         const auto& buffer = pipes_[pipe];
-        if (!preview.empty() && !buffer.size && !buffer.shut && pipe_has_endpoint(pipe, true))
+        if (!buffer.shut
+            && (buffer.datagram ? !buffer.rights_count
+                                : !preview.empty() && !buffer.size && pipe_has_endpoint(pipe, true)))
         {
             return Status::would_block("UNIX stream has no buffered data");
         }
@@ -465,12 +561,23 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         auto& operation = *prepared;
         ++active_unix_receives_;
         ++resources.unix_receive_operations;
-        if (pass && buffer.size)
+        if (!buffer.datagram && pass && buffer.size)
         {
             operation.credentials_ =
                 buffer.ranges ? buffer.writers_by_range[0].identity : UnixPeerCredentials{0, 65534, 65534};
         }
         operation.bytes_ = unix_read_count(pipe, preview.size(), operation.record_);
+        operation.message_size_ = operation.bytes_;
+        if (buffer.datagram && operation.record_ != invalid_description)
+        {
+            const auto& endpoint = *unix_endpoint(description);
+            operation.sender_ = endpoint.senders[operation.record_];
+            operation.message_size_ = buffer.rights[operation.record_].end;
+            if (pass)
+            {
+                operation.credentials_ = endpoint.identities[operation.record_];
+            }
+        }
         for (usize index = 0; index < operation.bytes_; ++index)
         {
             preview[index] = buffer.data[(buffer.head + index) % pipe_capacity];
@@ -595,7 +702,7 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive& operation)
                 {
                     detached = consume_unix_bytes_locked(pipe, count, record);
                 }
-                if (!peek && count)
+                if (!peek && (count || record != invalid_description))
                 {
                     owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
                 }
@@ -609,7 +716,7 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive& operation)
     }
     operation.owner_ = nullptr;
     operation.resources_ = nullptr;
-    if (!peek && count)
+    if (!peek && (count || record != invalid_description))
     {
         wake_waiters(ThreadWaitReason::pipe_write, pipe);
     }

@@ -179,6 +179,7 @@ struct OpenFileDescription
     bool large_file{false};   // Size policy admitted when opening the description.
     bool child_events{false}; // Process-local poll of waitable exits.
     u16 process_job{};
+    u32 pid_target{}; // Process IDs are never recycled.
     DescriptionFlags flags{};
     usize offset{0};
     usize references{0};
@@ -186,6 +187,8 @@ struct OpenFileDescription
     u16 pipe{invalid_description};
     // AF_UNIX stream endpoints receive from pipe and transmit to unix_write_pipe.
     u16 unix_write_pipe{invalid_description};
+    bool unix_datagram{};
+    u64 fifo_peer_generation{};
     UnixPeerCredentials pair_credentials{};
     UnixOptions unix_options{};
     u8 shutdown_mask{};
@@ -205,7 +208,7 @@ struct OpenFileDescription
     ModuleFileHandle module_file{}; // A module's file (module-files.md): its last release drops the file's reference.
     fs::Node* node{nullptr};
     usize mount_id{0};
-    FixedString<96> path{};
+    FixedString<96> path{}; // For /proc/PID/fd only; empty when it was longer.
 
     [[nodiscard]] bool process_local() const
     {
@@ -430,20 +433,20 @@ public:
 
     [[nodiscard]] i32 missing_leaf(const FileDescriptorTable& source) const
     {
-        for (usize start = local; start < max_process_fds; start += width)
+        for (auto fd = source.next_open(local); fd >= 0;)
         {
-            if (!entry(start))
+            if (entry(fd))
             {
-                for (auto fd = source.next_open(start); fd >= 0 && static_cast<usize>(fd) < start + width;
-                     fd = source.next_open(fd + 1))
-                {
-                    const auto* open = source.entry(fd)->open;
-                    if (!open || !open->process_local())
-                    {
-                        return fd;
-                    }
-                }
+                const auto next_page = (static_cast<usize>(fd) - local) / width + 1;
+                fd = source.next_open(local + next_page * width);
+                continue;
             }
+            const auto* open = source.entry(fd)->open;
+            if (!open || !open->process_local())
+            {
+                return fd;
+            }
+            fd = source.next_open(fd + 1);
         }
         return -1;
     }
@@ -507,6 +510,7 @@ public:
     }
 
     Status add_area(memory::VmArea area);
+    void merge_neighbours();
     Status clone_from(const MemoryMap& source);
     Status replace_with(memory::VmArea area);
     [[nodiscard]] bool contains(uptr address, usize length) const;
@@ -726,7 +730,7 @@ private:
 };
 
 // One process's `files` lock (class A, rank files): the descriptor table
-// (slots, reservations), cwd_node/cwd_mount_id/cwd and file_mode_mask. Held
+// (slots, reservations), cwd_node/cwd_mount_id and file_mode_mask. Held
 // for memory work only: a slot is read or written under it, and a provider
 // call, a description release or a user copy happens after it is dropped. A
 // spin lock on every profile, like the task locks (task_table.hpp), because
@@ -775,8 +779,8 @@ struct ProcessResources
     FileDescriptorTable files{};
     MemoryMap memory{};
     std::array<MemoryMapping, 32> mappings{};
-    FixedString<96> cwd{"/"};
     fs::Node* cwd_node{nullptr};
+    FixedString<96> cwd_path{}; // For the saved paths of open files; empty until needed.
     usize cwd_mount_id{0};
     uptr program_break_base{0x1000'0000};
     uptr program_break{0x1000'0000};
@@ -886,6 +890,10 @@ struct PipeBuffer
     u16 writers{0};
     u16 closing{}; // Keep the channel reserved until all endpoint wakes finish.
     bool shut{};
+    fs::Node* fifo{};
+    u64 reader_generation{1}, writer_generation{1};
+    bool datagram{};
+    usize packet_head{};
 
     struct Writer
     {

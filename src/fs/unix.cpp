@@ -7,6 +7,19 @@ namespace ok::fs
 
 Status MountNamespace::mount(std::string_view mount_path, SuperBlock superblock)
 {
+    if (mount_path.size() >= path_capacity)
+    {
+        return Status::name_too_long("mount path exceeds capacity");
+    }
+    usize length{};
+    for (char byte : mount_path)
+    {
+        length = byte == '/' ? 0 : length + 1;
+        if (length > max_name_length)
+        {
+            return Status::name_too_long("mount component exceeds capacity");
+        }
+    }
     if (mount_path.empty() || mount_path[0] != '/')
     {
         return Status::invalid_argument("mount path must be absolute");
@@ -21,7 +34,13 @@ Status MountNamespace::mount(std::string_view mount_path, SuperBlock superblock)
         return status;
     }
     mount.superblock = superblock;
-    return mounts_.push_back(mount);
+    auto slot = mounts_.push_back_slot();
+    if (!slot)
+    {
+        return slot.status();
+    }
+    *slot.value() = std::move(mount);
+    return {};
 }
 
 const Mount* MountNamespace::lookup_mount(std::string_view mount_path) const

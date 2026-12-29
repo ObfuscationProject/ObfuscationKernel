@@ -79,6 +79,7 @@ struct PipeReadiness
     usize available{0};
     bool readers{false};
     bool writers{false};
+    u64 reader_generation{}, writer_generation{};
     u64 inode{};
     u32 uid{}, gid{};
 };
@@ -233,6 +234,7 @@ struct ThreadControlBlock
     ThreadWaitReason wait_reason{ThreadWaitReason::none};
     u64 wait_key{0};
     u8 priority{scheduler_default_priority};
+    i8 nice{};
     u64 dispatch_count{0};
     u64 cpu_time_ticks{0};
     u64 cpu_ns{}, user_ns{}, user_since_ns{};
@@ -535,7 +537,7 @@ public:
         return credentials_;
     }
 
-    // Read by the process's own calls; replaced while it has one thread.
+    // Read by the process's own calls; replaced while siblings are quiescent.
     [[nodiscard]] const user::GroupList& groups() const
     {
         return groups_;
@@ -1375,6 +1377,7 @@ public:
 
     Result<u16> allocate_description(OpenFileDescription description, bool window_service = false);
     // Finish an open after the pending description has acquired its node.
+    Status attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid);
     Status finish_file_description(u16 id, const OpenFileDescription& file);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
@@ -1399,8 +1402,8 @@ public:
     // EPOLLET keeps the stamp of the reported readiness sample.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp);
 
-    // timerfd (Linux timerfd_settime/gettime/read): times are monotonic
-    // nanoseconds, `next` absolute (0 disarms). settime returns the previous
+    // timerfd (Linux timerfd_settime/gettime/read): times are sampled
+    // in nanoseconds, `next` absolute (0 disarms). settime returns the previous
     // setting as (remaining, interval). read takes the expirations, would_block
     // with none; with `park` the caller's wait is registered on the timer's
     // channel and `wake_at` is the deadline its owner arms.
@@ -1409,9 +1412,16 @@ public:
         u64 remaining{}, interval{};
     };
 
-    Result<TimerSetting> timerfd_settime(u16 description, u64 now, u64 next, u64 interval);
-    [[nodiscard]] Result<TimerSetting> timerfd_gettime(u16 description, u64 now);
-    Result<u64> timerfd_read(u16 description, u64 now, bool park, u64& wake_at, WaitTicket& ticket);
+    Result<TimerSetting> timerfd_settime(
+        u16 description,
+        TimerfdTime sample,
+        u64 next,
+        u64 interval,
+        bool realtime = false
+    );
+    void timerfd_clock_changed();
+    [[nodiscard]] Result<TimerSetting> timerfd_gettime(u16 description, TimerfdTime sample);
+    Result<u64> timerfd_read(u16 description, TimerfdTime sample, bool park, u64& wake_at, WaitTicket& ticket);
 
     struct TimerfdReadiness
     {
@@ -1420,7 +1430,7 @@ public:
         u64 stamp{};
     };
 
-    [[nodiscard]] Result<TimerfdReadiness> timerfd_readiness(u16 description, u64 now);
+    [[nodiscard]] Result<TimerfdReadiness> timerfd_readiness(u16 description, TimerfdTime sample);
     // signalfd: the mask a signalfd description selects (SIGKILL and SIGSTOP
     // never; the caller sanitizes).
     Status signalfd_set_mask(u16 description, SignalMask mask);
@@ -1453,6 +1463,7 @@ public:
     [[nodiscard]] usize desktop_live_objects() const;
     [[nodiscard]] usize flock_count() const;
     Result<DescriptorReservation> prepare_descriptor(u64 pid);
+    Result<i32> create_pidfd(ProcessId pid, u32 target, u32 flags);
     Result<i32> create_child_events(ProcessId pid);
     Result<i32> create_job(ProcessId pid, bool kill_on_close);
     Status signal_job(ProcessId pid, i32 fd, u32 signal);
@@ -1747,11 +1758,17 @@ public:
         ProcessResources& resources,
         bool close_on_exec = false,
         u32 status_flags = 0,
-        UnixPeerCredentials credentials = {}
+        UnixPeerCredentials credentials = {},
+        bool datagram = false
     );
     // Serialized immediate pathname stream operations; credentials are snapshots
     // supplied by the checked POSIX service, never inferred from a later accept.
-    Result<i32> create_unix_socket(ProcessResources& resources, bool close_on_exec = false, u32 status_flags = 0);
+    Result<i32> create_unix_socket(
+        ProcessResources& resources,
+        bool close_on_exec = false,
+        u32 status_flags = 0,
+        bool datagram = false
+    );
     enum class SocketProvider : u8
     {
         other,
@@ -1800,7 +1817,11 @@ public:
         std::span<const std::byte> payload,
         std::span<const i32> descriptors,
         bool nonblocking = false,
-        UnixPeerCredentials sender = {}
+        UnixPeerCredentials sender = {},
+        const fs::SocketPathReference* target = nullptr,
+        std::string_view abstract = {},
+        u64* wait_key = nullptr,
+        const OpenFileDescription* expected = nullptr
     );
     Result<UnixReceive> prepare_unix_receive(
         ProcessResources& resources,
@@ -1810,7 +1831,8 @@ public:
         bool peek = false,
         bool close_on_exec = false,
         bool nonblocking = false,
-        usize credential_capacity = ~usize{0}
+        usize credential_capacity = ~usize{0},
+        const OpenFileDescription* expected = nullptr
     );
     // Diagnostic collection has the same serialized ownership boundary as fd close.
     Status collect_unix_rights();
@@ -2807,6 +2829,7 @@ private:
     UnixRightsRecord consume_unix_bytes_locked(u16 pipe, usize count, u16 record);
     // Claims unused pipe buffers (under ofd_table, each reset under its lock).
     Status claim_pipes(std::span<u16> claimed);
+    Status claim_pipes_locked(std::span<u16> claimed);
     Status install_endpoints(
         ProcessResources& resources,
         std::span<DescriptorSlot> slots,
@@ -2836,6 +2859,9 @@ private:
         UnixPeerCredentials listen_credentials{}, peer_credentials{};
         UnixName local_name{}, peer_name{};
         bool owns_abstract{};
+        UnixEndpointHandle destination{};
+        std::array<UnixName, max_unix_records> senders{};
+        std::array<UnixPeerCredentials, max_unix_records> identities{};
         usize backlog{}, pending_count{};
         std::array<u16, max_unix_backlog> pending{};
         u64 accept_token{};
@@ -2847,6 +2873,8 @@ private:
     [[nodiscard]] Status validate_unix_bind(u16 description) const;
     [[nodiscard]] const OpenFileDescription* listener_description_locked(const UnixEndpoint& queue) const;
     Result<UnixEndpointHandle> reserve_unix_endpoint();
+    Result<UnixEndpointHandle> datagram_target(const fs::SocketPathReference* target, std::string_view abstract) const;
+    const OpenFileDescription* datagram_peer(UnixEndpointHandle handle) const;
     Status release_unix_endpoint(UnixEndpointHandle handle);
     Status release_unix_pending(u16 child);
     Result<i32> commit_unix_accept(UnixAccept& operation);

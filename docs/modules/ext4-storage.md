@@ -21,6 +21,28 @@ protocol, slice plan and evidence are in
 [EXT4_DURABLE_WRITER](../qualification/EXT4_DURABLE_WRITER.md). A volume
 without a journal keeps the **legacy** profile described below.
 
+## Node identities
+
+Both profiles start with 128 ordinary slots including the root and 32
+backed slots for system accounts (UIDs below 1000). The VFS passes the
+lookup UID for the duration of the synchronous walk. Creation uses the
+parent access context. System callers try ordinary capacity first. An
+ordinary lookup of a reserved identity must replace its reserve slot
+before sharing the same node.
+
+The mount hashes inode numbers and node addresses separately. A miss
+takes a vacant slot or evicts an idle identity. References, borrowed
+pointers, dirty data and pins prevent reuse. A released borrowed identity
+whose inode was freed remains a tombstone outside the inode hash.
+When no ordinary slot is reusable, the mount asks the kernel object
+allocator for one 4 KiB page. The mount uses its supplied page memory or
+the registered storage allocator. Without either, only the backed slots
+are available. Growth is charged separately from file data and limited to
+one page plus one per 64 managed frames, up to 512 pages. The pages
+stay at stable addresses until the filesystem object is destroyed.
+Allocation failure leaves existing identities intact. Creation reserves
+its slot before changing the namespace.
+
 ## Clean metadata cache
 
 Maintained mounts decode timestamps while validating the inode. Metadata
@@ -109,7 +131,7 @@ whose contents are themselves journalled.
 | Write-through write or append | 18 for the first block or a new mapping, 1 for a later overwrite |
 | Write-back write or append | 60, 32 or 18 per page on 1, 2 or 4 KiB blocks |
 | First write to an inline file | Add 2 for the conversion allocation |
-| Create file, socket, directory or symlink | 59 including the child inode and optional block |
+| Create file, FIFO, socket, directory or symlink | 59 including the child inode and optional block |
 | Hard link | 54 |
 | Rename including replacement or cross-parent directory move | 62 including two possible inline conversions and the victim |
 | Unlink or rmdir | 8 before detached-inode cleanup |
@@ -226,8 +248,15 @@ after a successful block read on descent.
 The separate bounded writer selected by `--journal_root=mounted-metadata`
 accepts wall-clock seconds from 0 through 2147483647 (2038-01-19 03:14:07 UTC).
 Outside that range it refuses timestamped data writes and mode or owner changes.
-Its 31-byte component limit applies to lookups and namespace changes.
+Its 255-byte component limit applies to lookups and namespace changes.
 Longer components return ENAMETOOLONG before a directory search or update.
+The bounded writer emits version 2 recovery witnesses when either name
+exceeds 31 bytes. The name slots grow as needed. Patches can represent
+zero-filled directory slack by length, and a move can reuse the source
+name stored in the witness. Replay checks bounds and the full reconstructed
+blocks' checksums. A transaction whose complete preimage still cannot fit
+the descriptor is refused before writing. Short names keep version 1.
+Drain a journal with a version 2 reader before returning to an older kernel.
 
 ## Supported on-disk format (legacy profile)
 
@@ -240,7 +269,7 @@ The initial writer deliberately supports a bounded, non-journalled ext4 subset:
   at most four physical runs. Sparse holes read as zeros. Initialized extents
   beyond EOF and unwritten-extent mutation are explicitly unsupported.
 - Regular files, symbolic links and ordinary linear directories; Linux-layout 32-bit uid/gid updates; other creator OS layouts are rejected.
-- 128 cached nodes, 255-byte component names, 32-entry directory listing pages.
+- 255-byte component names and 32-entry directory listing pages.
 
 In this profile journal replay, metadata checksums, indexed directories,
 64-bit group descriptors, bigalloc and inline data are not implemented (the
@@ -270,7 +299,7 @@ link only after its last name and retained reference are released.
 
 Targets must be nonempty, contain no embedded NUL, and fit in one filesystem
 block including their terminator. The public pathname resolver independently
-limits expanded pathnames to 255 bytes and 40 link traversals. Encrypted,
+limits expanded pathnames to 4095 bytes and 40 link traversals. Encrypted,
 EA-backed and inline-data symlinks, malformed block accounting, holes, unwritten
 extents and pointers into filesystem metadata are rejected. This does not add
 support for arbitrary modern ext4 feature combinations.
@@ -282,8 +311,9 @@ name immediately; an open inode remains available until its last description
 closes, then its blocks and inode are returned to the allocator. Directory
 creation/removal updates link counts and group directory counters. Hard links
 share the same inode and retain it until the last name and open reference are
-released. Rename handles files, directories, replacement, same-inode no-ops and
-cross-parent `..` updates. VFS rejects cross-mount moves and mount-point changes;
+released. Rename handles files, directories, symlinks and blockless socket
+inodes, including replacement and same-inode no-ops. A directory move
+updates `..` across parents. VFS rejects cross-mount moves and mount-point changes;
 directory moves reject cycles and non-empty replacement targets.
 
 Truncate invalidates the admitted node’s cache, including after unlink. A
@@ -302,7 +332,7 @@ finisher drains it.
 The identity lock protects the total number of detached nodes and the subset
 ready for destruction. A node becomes ready at detach if unreferenced,
 otherwise on last release. Retirement removes it from both counts once.
-An empty ready set skips the node walk. The holder rechecks readiness under
+The drain takes ready nodes directly from their list. The holder rechecks it under
 the lock before opening the gate. Legacy sync keeps the volume dirty while
 any detached node remains, even when none is ready.
 `durable_report()` reads the last published snapshot under the identity
@@ -326,8 +356,9 @@ gate before admitting any name change, including direct calls. The fifth
 attempt holds it exclusively from lookup through commit. Admission and
 cleanup failures remain errors.
 
-The block writer finds the canonical node and retains or exposes it under
-one identity lock. Removal uses the inode number from the initial search.
+The block writer finds and retains or exposes an ordinary cache hit
+under one identity lock. The provider gate protects a new reservation
+until publication. Removal uses the inode number from the initial search.
 Durable erase locates the record again after possible inline expansion.
 Only the legacy writer reads the original block for an in-place edit.
 
@@ -335,7 +366,7 @@ For VFS removal both providers compare the current entry with the retained
 victim before preparing a write. A replacement makes the VFS restart the
 walk, including type and mount protection checks.
 At commit the writer checks write and search access on the parent for
-creation (including symlinks and sockets), hard links and removal. Removal
+creation (including FIFOs, symlinks and sockets), hard links and removal. Removal
 uses the current directory and victim owners for sticky directories. The
 mounted metadata provider makes the same checks for the creation and
 unlink operations it supports, before preparing the transaction.
@@ -413,17 +444,24 @@ the aliases again. A refusal before admission leaves the old size intact.
 Calls without a ticket, including msync, detach and shutdown, drain
 outstanding work synchronously before the provider copies page data.
 
-The VM writes dirty pages through Ext4Node::write, clipped to the current
-size. This uses the ordinary allocation, undo, journal and ordered data
-paths. The provider skips copying this write back over a concurrent mapped
-store. The node remains retained through close, unlink and replacement.
+The VM gathers up to eight adjacent dirty pages in file offset order
+and clips the last run to EOF. Each run makes one `Ext4Node::write` call
+through the ordinary allocation, undo, journal and ordered data paths.
+The provider reports completed chunks without copying them back over
+newer mapped stores. On a short write, the VM keeps the failed page
+dirty and attempts the rest of the run. The node remains retained through
+close, unlink and replacement.
 
-munmap, MAP_FIXED replacement, exec and exit transfer dirty data to the
-writer after retiring translations. These operations do not force a
-device flush. When `commit_due` joins an older checkpoint, housekeeping
-retries it as soon as that ticket finishes. Once admitted it transfers
-mapped changes before checking batch age and pressure. Clean frames leave the index once
-their aliases and pins are gone. A failed transfer stays queued for retry
+Exit queues work as translations retire. An unlocked munmap, MAP_FIXED
+replacement or exec can help after dropping mm. Each background call
+takes at most 32 dirty pages across files, rotates the starting file
+and leaves unfinished work pending. A pass ends at its original queue
+tail so failed pages wait for another retry. Explicit barriers and
+shutdown bypass the budget. When `commit_due` joins an older checkpoint,
+housekeeping retries it as soon as that ticket finishes. Once admitted
+it runs a bounded transfer before checking batch age and pressure.
+Clean frames leave the index once their aliases and pins are gone.
+A failed transfer stays queued for retry
 while the file has a link, a mapping or an open description. With no
 aliases, the VM checks for zero links before checking that it holds the
 last reference. This counts an open that raced the last unlink. Once all

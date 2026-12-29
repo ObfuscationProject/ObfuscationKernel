@@ -20,7 +20,7 @@ namespace ok::fs
 //   PID/{stat, statm, status, cmdline, comm}  0444, likewise
 //
 // Everyone may list every process and read these files, as on Linux without
-// hidepid. Nothing here needs Linux's ptrace check: environ, maps, mem, fd,
+// hidepid. The source restricts PID/fd to matching credentials or root. environ, maps, mem,
 // cwd, root and exe do not exist, and the addresses in stat are zero.
 
 struct ProcProcess
@@ -33,6 +33,7 @@ struct ProcProcess
     std::array<char, 128> command_line{};
     usize command_line_size{};
     u32 threads{}, processor{};
+    i8 nice{};
     u64 cpu_ns{}, start_ns{};
     u64 virtual_pages{}, resident_pages{};
 };
@@ -64,6 +65,8 @@ struct ProcSource
     bool (*process)(void* context, u64 pid, ProcProcess& out){};
     ProcSystem (*system)(void* context){};
     u64 (*self)(void* context){};
+    // First open descriptor at or above start, or -1 at the end.
+    Result<i32> (*descriptor)(void*, u64 pid, i32 start, FixedString<96>& target){};
 };
 
 class ProcFileSystem final
@@ -83,9 +86,11 @@ public:
         pid_statm,
         pid_status,
         pid_cmdline,
-        pid_comm
+        pid_comm,
+        fd,
+        link
     };
-    static constexpr usize system_file_count = 5, pid_file_count = 5;
+    static constexpr usize system_file_count = 5, pid_file_count = 6;
     // Directory pagination is independent of the node cache. PIDs are not
     // reused, so such a descriptor reads ESRCH, never another process.
     static constexpr usize entry_count = 80;
@@ -127,6 +132,7 @@ private:
         Metadata metadata() const override;
         Result<Metadata> query_metadata() const override;
         Result<FileBuffer> read(usize offset, usize count) const override;
+        Result<usize> read_link(std::span<std::byte> out) const override;
 
         Status write(usize, std::span<const std::byte>) override
         {
@@ -152,7 +158,7 @@ private:
             return owner_;
         }
 
-        Result<FixedString<96>> directory_path(const Node& root) const override;
+        Result<PathString> directory_path(const Node& root) const override;
         ControlNode control_node() const override;
         Node* lookup(std::string_view child) override;
         Result<Node*> lookup_child_retained(std::string_view child) override;
@@ -192,12 +198,22 @@ private:
 
         [[nodiscard]] bool directory() const
         {
-            return kind_ == Kind::root || kind_ == Kind::pid;
+            return kind_ == Kind::root || kind_ == Kind::pid || kind_ == Kind::fd;
         }
 
         ProcFileSystem* owner_{};
         Kind kind_{Kind::root};
         u16 entry_{};
+        friend class ProcFileSystem;
+        u16 link_{};
+    };
+
+    struct Link
+    {
+        ProcNode node{};
+        FixedString<21> name{};
+        i32 fd{};
+        u32 references{};
     };
 
     struct Entry
@@ -228,7 +244,8 @@ private:
                 ProcNode{*this, Kind::pid_statm, index},
                 ProcNode{*this, Kind::pid_status, index},
                 ProcNode{*this, Kind::pid_cmdline, index},
-                ProcNode{*this, Kind::pid_comm, index}
+                ProcNode{*this, Kind::pid_comm, index},
+                ProcNode{*this, Kind::fd, index}
             }
         };
     }
@@ -238,6 +255,8 @@ private:
     [[nodiscard]] Entry* entry_of(u64 pid);
     [[nodiscard]] Metadata metadata_of(Kind kind, u64 pid, const ProcProcess* process) const;
 
+    Result<FixedString<96>> target(u16 entry, i32 fd) const;
+    std::array<Link, entry_count> links_{};
     ProcSource source_{};
     // Which PID an entry names, and its references. A retained entry keeps its PID.
     smp::ServingGate<smp::LockRank::fs_provider> gate_{};

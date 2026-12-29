@@ -1,3 +1,4 @@
+#include "../installed_leaves.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -16,13 +17,15 @@ struct alignas(page_size) Table
     std::array<u32, 1024> entries{};
 };
 
+using LeafPages = InstalledLeaves<(user_begin >> 22), ((user_end - user_begin) >> 22)>;
+
 // Each space owns a root table and one leaf table per 4 MiB of user window it
 // maps, all from table storage the M-mode kernel reaches untranslated.
 struct Space
 {
     Table* root{};
     MappingView mappings{};
-    usize leaves{};
+    LeafPages leaves{};
 };
 
 constinit SpaceTable<Space> spaces;
@@ -81,16 +84,17 @@ Status release_tables(Space& space)
     };
     if (space.root)
     {
-        for (usize index = user_begin >> 22; index <= (user_end - 1) >> 22; ++index)
-        {
-            if (auto& entry = space.root->entries[index]; entry & pte_valid)
+        space.leaves.visit(
+            [&](usize index)
             {
-                auto* leaf = reinterpret_cast<Table*>((entry >> 10) << 12);
-                release(leaf);
-                entry = 0;
-                --space.leaves;
+                if (auto& entry = space.root->entries[index]; entry & pte_valid)
+                {
+                    auto* leaf = reinterpret_cast<Table*>((entry >> 10) << 12);
+                    release(leaf);
+                    entry = 0;
+                }
             }
-        }
+        );
     }
     release(space.root);
     return result;
@@ -160,7 +164,7 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& space, uptr root)
         {
             ++report.address_spaces;
-            report.table_pages += 1 + space.leaves;
+            report.table_pages += 1 + space.leaves.size();
             if (!space.root || root != reinterpret_cast<uptr>(space.root) || space.mappings.empty()
                 || !space.mappings.valid())
             {
@@ -250,7 +254,7 @@ Result<AddressSpace> create_space(MappingView mappings)
                 return fail(table.status());
             }
             directory_entry = table_entry(*table.value());
-            ++space.leaves;
+            space.leaves.add(page.virtual_address >> 22);
         }
         auto* leaf = reinterpret_cast<Table*>((directory_entry >> 10) << 12);
         leaf->entries[(page.virtual_address >> 12) & 1023u] = leaf_entry(page);
@@ -310,7 +314,7 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
 
 // The leaf entry of a user page under `root`, allocating its leaf table when
 // `leaves` is given; nullptr if it has none.
-static u32* leaf_slot(Table& root, uptr address, usize* leaves)
+static u32* leaf_slot(Table& root, uptr address, LeafPages* leaves)
 {
     auto& directory_entry = root.entries[address >> 22];
     if ((directory_entry & pte_valid) == 0)
@@ -325,7 +329,7 @@ static u32* leaf_slot(Table& root, uptr address, usize* leaves)
             return nullptr;
         }
         directory_entry = table_entry(*table.value());
-        ++*leaves;
+        leaves->add(address >> 22);
     }
     return &reinterpret_cast<Table*>((directory_entry >> 10) << 12)->entries[(address >> 12) & 1023u];
 }
@@ -352,7 +356,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         void install(usize index, Table* table)
         {
             value.root->entries[index] = table_entry(*table);
-            ++value.leaves;
+            value.leaves.add(index);
         }
 
         Status prepare(const PageMapping& page, bool described)

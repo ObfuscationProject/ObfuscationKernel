@@ -51,9 +51,10 @@ struct PageDescriptor
     u16 pins{0};
     u8 kind{0};
     u8 flags{0};
+    u64 file_location{0};
 };
 
-static_assert(sizeof(PageDescriptor) == 16);
+static_assert(sizeof(PageDescriptor) == 24);
 
 // PageDescriptor::kind values of the owners that share one allocator. An owner
 // only interprets descriptors of its own kind.

@@ -121,6 +121,14 @@ struct RestartAdapter
             return Family::module_call;
         }
         using Operation = abi::linux_user::Operation;
+        if (Codec::syscall_number(Operation::sendfile) == number
+            || Codec::syscall_number(Operation::sendfile64) == number
+            || Codec::syscall_number(Operation::copy_file_range) == number
+            || Codec::syscall_number(Operation::open) == number || Codec::syscall_number(Operation::openat) == number
+            || Codec::syscall_number(Operation::creat) == number)
+        {
+            return Family::module_call;
+        }
         if (Codec::syscall_number(Operation::fork) == number || Codec::syscall_number(Operation::vfork) == number
             || Codec::syscall_number(Operation::clone) == number)
         {

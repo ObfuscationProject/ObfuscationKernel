@@ -1,5 +1,8 @@
 #pragma once
 // Actual Linux adapter/common native copy boundary with hosted mappings only.
+#ifndef OK_MODEL_REALTIME_SAMPLE
+#define OK_CLOCK_MODEL_SAMPLE
+#endif
 #include "native_runtime_units.hpp"
 
 #include <cstdio>

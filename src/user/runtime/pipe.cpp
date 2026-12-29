@@ -1,4 +1,5 @@
 // Blocking pipe read/write continuations, including vectored I/O.
+#include "ok/user/unix_pathname_wait.hpp"
 #include "private.hpp"
 #include "wait_scan.hpp"
 
@@ -483,6 +484,40 @@ i64 begin_pipe_read(
         return -9;
     }
     std::array<std::byte, sched::pipe_capacity> buffer{};
+    if (description->unix_datagram)
+    {
+        return run_unix_path_call(
+            kernel.scheduler(),
+            process,
+            lu::UnixPathCall::recvfrom,
+            fd,
+            false,
+            complete,
+            [&](u64&) -> i64
+            {
+                auto packet = kernel.posix().prepare_unix_receive(
+                    fd,
+                    {buffer.data(), count},
+                    0,
+                    false,
+                    false,
+                    true,
+                    ~usize{0},
+                    description
+                );
+                if (!packet)
+                {
+                    return error(packet.status());
+                }
+                if (!pipe_scatter(space, output, {buffer.data(), packet.value().bytes()}, vectors))
+                {
+                    return -14;
+                }
+                const auto received = packet.value().commit();
+                return received ? static_cast<i64>(received.value()) : error(received.status());
+            }
+        );
+    }
     auto read = kernel.scheduler().read_pipe(description->pipe, {buffer.data(), count}, true);
     if (read)
     {
@@ -1231,6 +1266,36 @@ i64 begin_pipe_write(
     if (!description || !description->writable)
     {
         return -9;
+    }
+    if (description->unix_datagram)
+    {
+        if (count > sched::pipe_capacity)
+        {
+            return -90;
+        }
+        std::array<std::byte, sched::pipe_capacity> buffer{};
+        const auto payload = std::span<std::byte>{buffer}.first(count);
+        if (count && !pipe_gather(process.resources().native_space, payload, input, vectors))
+        {
+            return -14;
+        }
+        return run_unix_path_call(
+            kernel.scheduler(),
+            process,
+            lu::UnixPathCall::sendto,
+            fd,
+            false,
+            complete,
+            [&](u64& key) -> i64
+            {
+                auto sent = kernel.posix().send_unix_rights(fd, payload, {}, true, {}, &key, description);
+                if (!sent && sent.status().code() == StatusCode::not_initialized)
+                {
+                    return -107;
+                }
+                return sent ? static_cast<i64>(sent.value()) : error(sent.status());
+            }
+        );
     }
     if (!count)
     {
