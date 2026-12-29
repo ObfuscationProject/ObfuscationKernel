@@ -49,40 +49,16 @@ namespace
 {
 using Mapping = hw::PageMapping;
 
-// The linked archive outlives every address space. Cache entries are weak:
-// a generation check and retain under the pool lock precede every reuse.
-struct ImagePage
-{
-    const std::byte* bytes{};
-    u16 start{}, size{};
-    memory::PhysicalFrame frame{};
-};
-
-constinit std::array<ImagePage, 512> image_pages{};
-constinit smp::FineLock<smp::LockRank::page_cache> image_lock{};
-
-ImagePage& cache_slot(const Mapping& page)
-{
-    return image_pages[reinterpret_cast<uptr>(page.image) / hw::page_size % image_pages.size()];
-}
-
-void cache_image(const Mapping& page, const memory::PhysicalFrame& frame)
-{
-    const decltype(image_lock)::Guard guard(image_lock);
-    cache_slot(page) = {page.image, page.image_start, page.image_size, frame};
-}
+constinit ImageCache image_pages{};
 
 Result<memory::PhysicalFrame> supply(const Mapping& page, bool& hit, bool cache_only = false)
 {
     if (page.image)
     {
-        const decltype(image_lock)::Guard guard(image_lock);
-        const auto& slot = cache_slot(page);
-        if (slot.bytes == page.image && slot.start == page.image_start && slot.size == page.image_size
-            && page_pool.retain_copy(slot.frame))
+        if (auto frame = image_pages.retain(page, page_pool))
         {
             hit = true;
-            return slot.frame;
+            return *frame;
         }
         if (cache_only)
         {
@@ -189,7 +165,7 @@ Status prepare_image_range(Pages& pages, uptr address, usize bytes)
         }
         else if (page.image)
         {
-            cache_image(page, frame.value());
+            image_pages.remember(page, frame.value());
         }
     }
     return {};
@@ -281,32 +257,33 @@ Result<usize> populate_image(sched::ProcessResources& resources, usize first, us
     // A warm fault can validate and retain the entire window in one visit.
     const auto warm = [&]
     {
-        const decltype(image_lock)::Guard guard(image_lock);
-        const auto hit = [&](usize slot)
-        {
-            const auto& page = pages[first + slot - center];
-            const auto& cached = cache_slot(page);
-            if (page.deferred != mode || cached.bytes != page.image || cached.start != page.image_start
-                || cached.size != page.image_size)
-            {
-                return false;
-            }
-            frames[slot] = cached.frame;
-            return true;
-        };
-        if (!hit(center))
+        if (!image_pages.window(
+                [&](auto lookup)
+                {
+                    const auto hit = [&](usize slot)
+                    {
+                        const auto& page = pages[first + slot - center];
+                        return page.deferred == mode && lookup(page, frames[slot]);
+                    };
+                    if (!hit(center))
+                    {
+                        return false;
+                    }
+                    while (left && first + left > center && adjacent(first + left - center - 1, first + left - center)
+                           && hit(left - 1))
+                    {
+                        --left;
+                    }
+                    while (right - left < batch && first + right - center < limit
+                           && adjacent(first + right - center - 1, first + right - center) && hit(right))
+                    {
+                        ++right;
+                    }
+                    return true;
+                }
+            ))
         {
             return false;
-        }
-        while (left && first + left > center && adjacent(first + left - center - 1, first + left - center)
-               && hit(left - 1))
-        {
-            --left;
-        }
-        while (right - left < batch && first + right - center < limit
-               && adjacent(first + right - center - 1, first + right - center) && hit(right))
-        {
-            ++right;
         }
         const auto tokens = std::span{frames}.subspan(left, right - left);
         auto retained = page_pool.fork_private(tokens);
@@ -405,7 +382,7 @@ Result<usize> populate_image(sched::ProcessResources& resources, usize first, us
             }
             else
             {
-                cache_image(saved[i], frames[i]);
+                image_pages.remember(saved[i], frames[i]);
             }
         }
         if (retained)
@@ -423,6 +400,12 @@ Result<usize> populate_image(sched::ProcessResources& resources, usize first, us
 
 Result<usize> populate_batch(sched::ProcessResources& resources, usize first, usize limit)
 {
+#ifdef OK_MEMORY_PRESSURE
+    if (resources.native_pages[first].packed())
+    {
+        return restore_block(resources, first);
+    }
+#endif
     const bool image = resources.native_pages[first].image != nullptr;
     auto attempt = [&](bool single)
     {
@@ -467,6 +450,17 @@ Result<usize> populate_access(sched::ProcessResources& resources, uptr address, 
             break;
         }
         usize step = 1;
+#ifdef OK_MEMORY_PRESSURE
+        if (page.sampled_access)
+        {
+            if (auto status = restore_sample(resources, i); !status)
+            {
+                return status;
+            }
+            pages[i].recent = true;
+            ++resolved;
+        }
+#endif
         if (page.deferred)
         {
             // Only hardware faults may read ahead. A kernel copy may have
@@ -478,6 +472,9 @@ Result<usize> populate_access(sched::ProcessResources& resources, uptr address, 
             {
                 return populated.status();
             }
+#ifdef OK_MEMORY_PRESSURE
+            pages[i].recent = true;
+#endif
             step = populated.value();
             resolved += step;
         }

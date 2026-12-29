@@ -41,11 +41,12 @@ public:
         const auto since = since_.load();
         if (now >= since)
         {
-            auto totals = accumulated();
-            charge(totals, mode_.load(std::memory_order_relaxed), now - since);
-            user_.store(totals.user);
-            system_.store(totals.system);
-            idle_.store(totals.idle);
+            const auto mode = mode_.load(std::memory_order_relaxed);
+            if (mode != Mode::offline)
+            {
+                auto& counter = mode == Mode::user ? user_ : mode == Mode::system ? system_ : idle_;
+                counter.store(counter.load() + (now - since));
+            }
             since_.store(now);
         }
         mode_.store(next, std::memory_order_relaxed);
@@ -107,6 +108,9 @@ private:
 
         void store(u64 value)
         {
+#ifdef OK_CPU_TIME_STORE
+            OK_CPU_TIME_STORE();
+#endif
             low.store(static_cast<u32>(value), std::memory_order_relaxed);
             high.store(static_cast<u32>(value >> 32), std::memory_order_relaxed);
         }

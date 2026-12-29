@@ -13,7 +13,7 @@ template <abi::linux_user::Profile P>
 struct RouteReply
 {
     using L = abi::linux_user::InterfaceIoctlLayout<P>;
-    std::array<u8, 512> bytes{};
+    std::array<u8, 16 * 92 + 20> bytes{};
     usize start{}, size{};
 
     void begin(u16 type, u32 sequence, usize payload)
@@ -68,7 +68,74 @@ struct RouteReply
             L::store(bytes, start + 20, 4, index);
             attribute(1, ip);
         };
-        if (request.type == 18)
+        const auto seconds = [&](u64 until) -> u32
+        {
+            return until == ~u64{0} ? ~u32{0} : until <= nic.now() ? 0 : static_cast<u32>((until - nic.now()) / 1000);
+        };
+        if (request.type == 26)
+        {
+            if (!request.family || request.family == 10)
+            {
+                nic.routes6().each(
+                    [&](const auto& r)
+                    {
+                        begin(24, request.sequence, 12);
+                        bytes[start + 16] = 10;
+                        bytes[start + 17] = r.length;
+                        bytes[start + 20] = 254;
+                        bytes[start + 21] = r.origin == net::RouteOrigin::router_advertisement ? 9 : 2;
+                        bytes[start + 22] = r.gateway ? 0 : 253;
+                        bytes[start + 23] = 1;
+                        if (r.length)
+                        {
+                            attribute(1, r.prefix);
+                        }
+                        if (r.gateway)
+                        {
+                            attribute(5, *r.gateway);
+                        }
+                        std::array<u8, 4> word{};
+                        L::store(word, 0, 4, nic.index);
+                        attribute(4, word);
+                        L::store(word, 0, 4, r.metric);
+                        attribute(6, word);
+                        if (r.expires != ~u64{0})
+                        {
+                            L::store(word, 0, 4, seconds(r.expires));
+                            attribute(23, word);
+                        }
+                        finish();
+                    }
+                );
+            }
+        }
+        else if (request.type == 68)
+        {
+            // Replay the current RTM_NEWNDUSEROPT records on demand.
+            nic.each_server(
+                [&](const auto& server)
+                {
+                    begin(68, request.sequence, 40);
+                    bytes[start + 16] = 10;
+                    L::store16(bytes, start + 18, 24);
+                    L::store(bytes, start + 20, 4, nic.index);
+                    bytes[start + 24] = 134;
+                    bytes[start + 32] = 25;
+                    bytes[start + 33] = 3;
+                    for (usize i = 0; i < 4; ++i)
+                    {
+                        bytes[start + 36 + i] = static_cast<u8>(seconds(server.expires) >> (24 - 8 * i));
+                    }
+                    for (usize i = 0; i < 16; ++i)
+                    {
+                        bytes[start + 40 + i] = server.address[i];
+                    }
+                    attribute(1, server.router);
+                    finish();
+                }
+            );
+        }
+        else if (request.type == 18)
         {
             if (nic.configured())
             {
@@ -102,7 +169,7 @@ struct RouteReply
             }
             if (nic.configured() && nic.config().ipv6 && (!request.family || request.family == 10))
             {
-                static_assert(net::EthernetInterface::max_ipv6_addresses <= 3);
+                static_assert(net::EthernetInterface::max_ipv6_addresses * 64 + 128 <= 16 * 92 + 20);
                 nic.each_ipv6(
                     [&](const auto& v6)
                     {
@@ -115,6 +182,12 @@ struct RouteReply
                                 v6.address,
                                 v6.address[0] == 0xfe && (v6.address[1] & 0xc0) == 0x80 ? 253 : 0
                             );
+                            bytes[start + 18] =
+                                (v6.temporary ? 1 : 0) | (v6.state == net::Ipv6AddressState::deprecated ? 32 : 0);
+                            std::array<u8, 16> cache{};
+                            L::store(cache, 0, 4, seconds(v6.preferred_until));
+                            L::store(cache, 4, 4, seconds(v6.valid_until));
+                            attribute(6, cache);
                             finish();
                         }
                     }
@@ -206,7 +279,7 @@ i64 route_dump(
         {
             return -22;
         }
-        if ((type != 18 && type != 22) || L::load16(request, 6) != 0x301)
+        if ((type != 18 && type != 22 && type != 26 && type != 68) || L::load16(request, 6) != 0x301)
         {
             return -95;
         }

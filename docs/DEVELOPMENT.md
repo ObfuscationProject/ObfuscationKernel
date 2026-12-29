@@ -50,9 +50,10 @@ Boot RAM and reservations are discovered on every profile and the frame
 metadata is carved from them. `SlabAllocator` is the kernel object allocator
 under this contract: owned by the `MemoryManager`, charged per page and per
 owner, with `boot`/`kernel`/`atomic` contexts and an atomic frame reserve, and
-returning empty pages to the frame allocator. Further work includes blocking
-reclaim, an OOM policy beyond fallible failure, and synchronized
-reference/TLB/DMA retirement for IRQ and SMP callers.
+returning empty pages to the frame allocator. Keep device work out of direct reclaim.
+The optional [pressure policy](modules/memory-pressure.md) handles
+unfunded user faults at housekeeping boundaries. IRQ and SMP callers
+remain responsible for synchronized reference, TLB and DMA retirement.
 
 ## Architecture Work
 

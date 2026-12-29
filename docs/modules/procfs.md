@@ -1,59 +1,124 @@
 # Process information (procfs)
 
-`fs::ProcFileSystem` (`ok/fs/procfs.hpp`) serves the part of Linux `/proc`
-that ordinary tools read: `ps`, `top`, `pidof`, `uptime` and a task manager.
-Like the CPU sysfs provider (`sysfs.md`) it is a constant-initialized object
-whose root the distribution mounts: `kernel_procfs`, attached before
-`ok_boot_filesystem` runs. ObfuscationOS mounts it at `/proc`. The
-facts come from a table of functions (`fs::ProcSource`):
-`kernel_proc_source(kernel)` in the kernel (`src/core/procfs_source.cpp`), a
-model in the hosted tests.
+ObfuscationOS mounts `kernel_procfs` at `/proc`. Before
+`ok_boot_filesystem`, the kernel attaches the callbacks in
+`src/core/procfs_source.cpp`. The hosted model can supply the same
+`fs::ProcSource` to `fs::ProcFileSystem`. Both native and Linux callers
+use regular VFS operations. The formats follow the
+[Linux procfs documentation](https://docs.kernel.org/filesystems/proc.html)
+and the [proc manual](https://man7.org/linux/man-pages/man5/proc.5.html).
 
-| Path below the mount | Content |
+## Coverage and limits
+
+| Path | Source and units |
 |---|---|
-| `stat` | `cpu` and `cpuN` lines of the online CPUs, `ctxt`, `btime`, `processes`, `procs_running`, `procs_blocked` |
-| `meminfo` | total and free memory; buffers, cache and swap are 0 |
-| `uptime` | uptime, then all CPUs' idle time, in seconds |
-| `loadavg` | load averages 0.00 (not kept), running/total processes, the newest PID |
+| `stat` | Aggregate and per-online-CPU time, dispatch count, boot epoch when known, processes created, runnable threads and handled interrupt total |
+| `meminfo` | Managed, free and unpromised memory, file cache and dirty bytes, compressed store size and original size in KiB, zero disk swap |
+| `vmstat` | Free, cached, dirty and zero pages, clean evictions, anonymous scans, compressed restores and OOM kills |
+| `pressure/memory` | Measured `some` stalls in the cache handoff path, with time in microseconds and percentages |
+| `PID/oom_score_adj` | Signed victim adjustment in -1000..1000, inherited on fork |
+| `uptime` | Monotonic time and sum of online CPU idle time, in seconds with two decimals |
+| `loadavg` | One, five and fifteen minute averages, runnable/live thread counts and last published task ID |
+| `interrupts` | Successful dispatches by registered vector and online CPU, with handler names |
+| `net/dev` | The configured Ethernet interface, counted at the distribution frame boundary |
+| `net/tcp`, `net/tcp6`, `net/udp` | Open native TCP endpoints and bound IPv4 UDP sockets, addresses in native 32-bit words, ports in hex, Linux state codes, queues, UID and inode |
+| `net/unix` | Open UNIX descriptions, references, type, state, listening flag, socket inode and available local name |
+| `mounts` | Attached VFS slots, escaped targets, provider types and access mode from root metadata. A covering root hides the underlying RAM root |
+| `filesystems` | Built-in file and pseudo-filesystem types |
+| `version`, `sys/kernel/{hostname,ostype,osrelease,version,domainname}` | Linux personality and hostname used by uname |
+| `self` | Link to the reader's decimal PID |
+| `PID/stat`, `PID/status` | The 52 positional fields, and named state, IDs, thread count and process memory |
+| `PID/statm` | Virtual, resident, shared file, executable and writable pages. Legacy library and dirty slots are zero |
+| `PID/smaps_rollup` | User mapping bounds, resident KiB and zero swap, empty without user mappings |
+| `PID/comm`, `PID/cmdline` | Leader name up to 15 bytes and NUL-separated arguments captured at exec, capped at 128 bytes |
+| `PID/task/TID/` | Live threads, with stat, status, comm, statm and cmdline. Pid is the TID and Tgid is the PID |
+| `PID/io` | Character and call counts, observed block bytes and cancelled dirty bytes |
+| `PID/cwd`, `PID/exe`, `PID/root` | Recorded working directory, executed file and the single namespace root |
+| `PID/fd/N`, `PID/fdinfo/N` | Descriptor link and description details. The devfs link `/dev/fd` uses `/proc/self/fd` |
+| `PID/wchan` | The single character 0 |
 | `cpuinfo` | Online processor numbers and the architecture name |
 | `sys/kernel/pid_max` | Exclusive task number limit |
 | `sys/kernel/random/boot_id`, `sys/kernel/random/uuid` | Version 4 UUID from trusted random bytes, cached for the boot or fresh per read. EAGAIN without entropy |
 | `sys/vm/overcommit_memory` | Read-only 0 for ordinary admission. Quotas and backing availability still apply |
-| `version` | the kernel's name and release |
-| `self` | a symlink to the reading process's PID |
-| `PID/fd/N` | Descriptor links, also under `self/fd` and through the devfs link `/dev/fd` |
-| `PID/stat` | Linux's 52 fields |
-| `PID/statm`, `PID/status` | sizes in pages; name, state, IDs, memory, threads |
-| `PID/cmdline` | the arguments of the last exec with their NULs |
-| `PID/comm` | The leader's current name, initially the last component of the executed path, up to 15 bytes |
 | `PID/maps` | User area ranges, permissions, private/shared mode and stack or heap markers. File offsets, devices and inode numbers are placeholders |
 | `PID/limits` | Linux resource names, current and maximum values and units |
 | `PID/environ`, `PID/auxv` | Initial environment range and saved binary auxiliary vector in target word order |
 | `PID/mountinfo` | Mount slots with escaped paths, parent links and inferred types. Per-mount options and propagation are incomplete |
-| `PID/exe` | Symlink to the recorded absolute exec path, where available |
-| `PID/task/TID/` | Live threads, with `stat`, `statm`, `status`, `comm` and `cmdline` |
 
-The usual 4095-byte pathname limit includes the mount prefix. Reading
-`self` copies the caller's decimal PID directly into the link buffer,
-without a terminating NUL. Following it preserves the remaining path.
+Housekeeping samples runnable user threads at five-second intervals.
+The load averages use exponential decay, applying the current sample over
+missed intervals. The scheduler has no separate count of tasks in disk
+wait. Kernel records for idle, drivers and modules appear as I and do not
+inflate the runnable count. The live denominator includes kernel tasks.
+There is no `procs_blocked` estimate or softirq classification.
 
-The kernel's own records (idle, drivers, modules) are listed in state I,
-as idle kernel threads without memory; `ps` shows their names in brackets.
-Fields the kernel has no value for are zero (page faults, the
-controlling terminal). `VmSize` includes deferred pages and unbacked Linux
-address reservations. `VmRSS` counts
-resident mappings, including a shared page in each process that maps it.
-For a vfork borrower the reader releases the child's mm gate before
-checking the lender's root, slot and generation. If the loan ends between
-holds, that read keeps the child's identity and reports zero page counts.
+`btime` subtracts monotonic time from the same realtime sample before
+rounding down to seconds. A clock change can move the boot epoch.
+Without a usable epoch the line is omitted. Field 22 in stat uses
+monotonic creation time in 1/100 s ticks. Worker creation time is
+independent of the leader's.
 
-`/proc/stat` reports `btime` in whole Unix seconds. The kernel samples
-realtime and uptime together and subtracts uptime before rounding down.
-`btime` stays constant between clock settings and can change once per setting.
-It is zero if boot predates the Unix epoch or realtime is unavailable.
-`/proc/uptime` still reports monotonic time without a realtime clock.
-Field 22 of `PID/stat` records uptime at process creation in 1/100 s ticks
-and is independent of wall-clock settings.
+The memory scan counts virtual reservations. Deferred, compressed and revoked pages
+are excluded from RSS. Each mapped resident frame counts in each process
+that maps it. The shared column uses resident file mapping records. Text
+and data use intended execute and write access, including copy-on-write
+and temporarily withheld access during reference sampling.
+For vfork, the reader releases the child's mm gate and checks the lender's
+address-space root, slot and generation. If the loan ends between holds,
+the child snapshot has zero counts. No mapping reference census is
+available for PSS. No private/shared dirty split is inferred.
+
+`net/dev` counts frames received and submissions accepted by the extension,
+plus transmit errors and executor or backlog drops. These are software
+counters. Driver-only losses and physical link errors are unavailable.
+TCP listeners report the accept queue and UDP reports queued payload
+bytes. Sockets without a live open description are outside these tables.
+Fixed positional columns without separate accounting use zero, including
+socket timer columns and the masked UNIX address. The interrupt and link
+counters use native words and can wrap on 32-bit targets.
+
+A mount read checks the topology generation across slots. The native
+mount-info wire format is unchanged. No device source is available, so
+the source column is `none`. Unclassified providers use `none defaults`.
+The VFS snapshot rejects mount paths beyond its 255-byte limit.
+
+There is no Linux block major/minor or partition registry, driver timing
+snapshot, OOM selection score, audit session or cgroup hierarchy here.
+The files `diskstats`, `partitions`, `softirqs`, `oom_score`, `sessionid`
+and `cgroup` are absent.
+
+## I/O and descriptors
+
+The [seven I/O fields](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html)
+sum the thread records, retired slots and waited-for children. Each
+thread publishes call counts and positive return bytes through a sequence
+over 32-bit words. Scalar, positioned, vectored and file-copy operations
+are charged at completion. Copies charge both directions. A failed
+call adds no bytes. Pinned pread, pipe and TCP reads and
+writes publish once at commit, including when pending work forces a return
+to the scheduler. Socket sendto and recvfrom do not count as reads or writes.
+
+Successful synchronous RAM and virtio block transfers accumulate on the
+issuing CPU. Truncating dirty cache pages contributes their page size to
+cancelled writes. The scheduler charges the occupied interval on
+switch-out. The latest stretch can therefore lag. Cache hits and pipe
+traffic do not imply disk traffic. Independent distribution drivers and
+deferred writeback on another task cannot be attributed to the original
+caller through this interface.
+
+[fdinfo](https://man7.org/linux/man-pages/man5/proc_pid_fdinfo.5.html)
+shows decimal position, octal target-ABI status flags including CLOEXEC,
+the mount slot plus one for mounted objects and the inode where known.
+There is no synthetic mount number for an anonymous object. Pipes and
+sockets use their fstat inodes. Anonymous links distinguish eventfd,
+epoll, signalfd, timerfd, inotify, pidfd, process jobs, child events,
+module files and named memfds. Terminals use device paths.
+
+The extra lines describe event counters and semaphore mode, signal masks,
+timer clocks, unread expirations and intervals, pidfd targets, epoll
+registrations and inotify watches. Inotify prints an inode only when one
+came from the provider. Internal fallback keys are never rendered.
+Device IDs, file handles and timer flags that are not retained are absent.
 
 ## Who may read what
 
@@ -63,64 +128,58 @@ environ uses the current bytes at those original addresses under the
 address-space gate. Changing the libc environment pointer does not move
 that range. Fork copies the vector information with the image.
 
-The executable link uses the descriptor access check. Exec saves the
-selected file's path under the address-space gate. A script names its
-interpreter. The path is independent of the arguments and of PR_SET_NAME.
-Fork inherits it. A relative exec uses the available cwd or directory fd
-path. An unrecorded path or ended process gives ENOENT. Like a descriptor
-path this is a snapshot. Symlinks and dot components can remain in it,
-and following it after rename or unlink can fail or reach a different file.
+The process list and ordinary process files are public. Owner IDs follow
+effective credentials. The private check for links, fd, fdinfo, io and
+smaps_rollup admits the same process and root. Otherwise the target must
+be dumpable, and the caller's effective user and group must match all
+three corresponding real, effective and saved IDs. This kernel has no
+independent filesystem IDs or ptrace capabilities. Effective ID changes
+clear dumpability. Fork inherits it and ordinary exec resets it.
+Descriptor directories are 0500. The io and fdinfo files are 0400.
+A read checks access again even for a descriptor opened earlier.
+Opening a read-only attribute for writing fails with EACCES even for root.
+The owner or root may write a signed decimal value to `oom_score_adj`
+at offset zero. The kernel rechecks the executable image under the task
+lock before changing the value. Only root can lower the inherited floor.
+A killed task's status includes its exit reason, page count and score.
+Kernel addresses, register contents and wait sites are hidden. Control
+characters and backslashes in task names are escaped.
 
-Descriptor directories are 0500. The source checks the reader against the
-target IDs for other processes unless the reader is root. Listings resume
-at the next descriptor number. Links show the recorded open path or a
-synthetic name for anonymous files. Path strings do not track later renames
-or implement Linux magic-link reopening.
-
-Every user may list processes and read public entries such as `status`
-and `cmdline`. Ending a process uses `kill` with its own permission checks.
-`mem`, `cwd` and `root` are absent. The
-code, stack and register addresses, signal masks and `wchan` in `stat` are 0.
-Opening a file for writing is EACCES, for root too. A name's control
-characters and backslashes are escaped, so a process cannot forge a line of
-`status` through its name.
-
-The command line is a copy the kernel makes at exec, cut at 128 bytes. A
-program that changes its arguments in place does not change this copy.
+Exec records the selected file independently of argv and PR_SET_NAME.
+Scripts name the interpreter. Relative names use the available cwd or
+directory descriptor path. The working directory is recorded at chdir
+or fchdir. Open paths up to 95 bytes fit inline. Longer names can use
+one object page through the last description reference. An unavailable
+path can yield ENOENT or the descriptor label `(path too long)`.
+These strings do not follow later renames and unlinks. Following a link
+performs ordinary path resolution and cannot reopen anonymous objects.
 
 ## Nodes and ended processes
 
-Thread directories share the 80-entry cache with process directories.
-Task listings advance by TID within one group. Each read checks both IDs
-again. An exited worker's open status file cannot turn into the next
-worker's. Thread stat reports the scheduler's accumulated CPU nanoseconds
-in USER_HZ ticks, the last CPU, nice value and state. Status distinguishes
-Pid and Tgid. Memory, command line and start time come from the group.
+The provider caches 80 PID or TID entries and 80 descriptor entries.
+A retained node binds the IDs, executable image and live or zombie
+state. Descriptor nodes bind the installation token as well. A fresh
+lookup can see a replacement. The frozen image remains visible during
+an unpublished exec load and until exit tears down its address space.
+An older descriptor fails the identity check, including between offset
+reads. Exec hides the image during the
+interval from replacement to command publication. The reader pins the
+slot, takes the address-space gate, checks visibility under the task
+table and samples thread state under the task lock. Separate reads
+can observe changes in counters or scheduling state.
 
-The scheduler admits up to 1,024 processes. Directory cookies page through
-their PIDs independently of the 80 cached process nodes. A lookup can
-reuse an unreferenced node. A descriptor keeps its original PID even
-after that process ends. A held descriptor then reads ESRCH,
-and its `fstat` is ENOENT; it never shows another process. Scalar and
-vectored reads pin the description and check the node even when a sibling
-is retiring. They run under the kernel lock (`concurrent_io()` is false).
-Path walks, `stat` and directory listings run without it. The provider's
-gate (rank `fs_provider`) protects the PID a node names.
+The provider gate protects lookup and retention. PID lookups skip the
+mapping scan and system statistics. Reads can proceed outside the big
+kernel lock except for the hostname, which shares its writer's lock.
+A socket-table read orders the network service before the file position
+and visits at most 32 description slots per table-lock hold. Reading a
+position through fdinfo never takes a second position lock. The page
+cache keeps per-CPU deltas so memory reports need no cache walk.
 
-A process description pins the slot before taking `mm` for the page count,
-command name and argument bytes. Exec publishes the command under the same
-gate as the new image. The reader rechecks visibility under the task
-table, which protects lineage.
-The process's task lock protects the thread count, scheduling state and
-CPU accounting. The system counts sample process creation under the
-task table and take each process's task lock in turn for the running count.
-Separate reads may see different values.
-
-Native and Linux `getdents64` list the fixed names first, then PIDs in
-ascending order. Each provider page holds up to 32 entries. After a PID,
-the next page or call resumes strictly above the last PID returned, even
-if it has since been reaped. Removing an earlier entry cannot hide a live
-process. Treat the directory offset as an opaque continuation cookie.
+Native and Linux getdents64 return fixed names followed by ascending
+PIDs. Each page holds at most 32 entries. Cookies resume above the last
+returned PID, TID or fd even after removal. A sweep can cover all 1,024
+process slots without pinning the whole table.
 
 ## Native shutdown enumeration
 
@@ -154,8 +213,8 @@ samples the running stretch inside that sequence and retries on change.
 A slice without a start timestamp contributes no time.
 
 - `ctxt` includes dispatches on every configured CPU, even while offline.
-- `PID/stat` still reports the combined slot time in `utime`. The process
-  counters exclude the intervals between slots. `cutime` and `cstime` are zero.
+- `PID/stat` separates user and system ticks and includes accumulated
+  child times. Thread stat uses the selected thread's own counters.
 - `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
   a backend invocation through its final trap or refusal, including any
   intermediate immediate returns. The process and thread count through
@@ -180,7 +239,13 @@ A slice without a start timestamp contributes no time.
 
 ## Tests
 
-- `scripts/test_procfs.py --output DIR [--sanitize]`: the hosted model.
+- `scripts/test_procfs.py` exercises the tree, I/O decoding and descriptor
+  flags for all ten Linux profiles on the hosted scheduler model.
+- `scripts/test_linux_process.py` exercises the kernel provider, including
+  a CPU-time sample of six files each for 100 modeled processes.
+- `scripts/test_page_cache.py` checks cache deltas and truncation.
+- `tests/linux/proc_watch.c` cross-checks process, descriptor and system
+  files and holds files over exec and reap in a Linux ABI guest.
 - `scripts/test_linux_clock_set.py` checks the kernel procfs source with a
   fractional boot anchor, epoch zero, a clock setting and unavailable realtime.
 - `scripts/test_native_job_control.py` exercises the kernel source with

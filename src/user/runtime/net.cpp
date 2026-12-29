@@ -1,5 +1,6 @@
 // Native and Linux UDP receive owners, TCP immediate operations and UDP socket calls.
 #include "batch.hpp"
+#include "ok/net/socket_io.hpp"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -825,6 +826,258 @@ static Status settle_local_udp(Kernel& kernel, net::ServiceScope& service, bool*
     return {};
 }
 
+// No wait, recovery or provider callback may outlive this backend frame.
+// A miss before moving data leaves the full captured call in charge.
+static std::optional<i64> local_tcp(
+    Kernel& kernel,
+    const hw::AddressSpace& space,
+    net::TcpStreamHandle handle,
+    bool send,
+    uptr address,
+    usize size
+)
+{
+    auto& tcp = kernel.native_tcp();
+    auto& table = tcp.endpoints();
+    const auto stream = tcp.transfer_endpoint(handle);
+    if (!stream || !stream.value() || stream.value()->kind != net::tcp::HandleKind::connection || tcp.pending_closes()
+        || table.prepared() || table.next_deadline() != ~u64{0})
+    {
+        return {};
+    }
+    const auto endpoint = *stream.value();
+    const auto state = table.transfer_state(endpoint);
+    if (!state)
+    {
+        return {};
+    }
+    const auto& t = state.value();
+    if (!t.local || t.terminal || t.error_pending || t.state != net::tcp::State::established
+        || (send ? t.write_shutdown || size > t.send_capacity - t.send_buffered : size > t.receive_buffered))
+    {
+        return {};
+    }
+    const auto moved =
+        send ? table.transfer<true>(
+                   endpoint,
+                   size,
+                   0,
+                   false,
+                   [&](std::span<std::byte> first, std::span<std::byte> tail)
+                   {
+                       auto result = hw::copy_from_user(space, first.data(), address, first.size());
+                       return result && !tail.empty()
+                                  ? hw::copy_from_user(space, tail.data(), address + first.size(), tail.size())
+                                  : result;
+                   }
+               )
+             : table.transfer<false>(
+                   endpoint,
+                   size,
+                   0,
+                   false,
+                   [&](net::wire::Bytes first, net::wire::Bytes tail)
+                   {
+                       auto result = hw::copy_to_user(space, address, first.data(), first.size());
+                       return result && !tail.empty()
+                                  ? hw::copy_to_user(space, address + first.size(), tail.data(), tail.size())
+                                  : result;
+                   }
+               );
+    if (!moved || !moved.value())
+    {
+        return {};
+    }
+    auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer) { return kernel.native_tcp_iss(local, peer); };
+    const auto pumped = table.loopback(tcp.now(), iss);
+    if (auto status = kernel.native_tcp_waits().notify_changed(); !status)
+    {
+        fail_runtime(status);
+    }
+    if (!pumped || table.next_deadline() != ~u64{0} || tcp.pending_closes())
+    {
+        const net::ServiceScope changed{net::ServiceScope::Access::update};
+    }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(local_tcp, 1);
+#endif
+    return static_cast<i64>(moved.value());
+}
+
+static std::optional<i64> local_udp(
+    Kernel& kernel,
+    const hw::AddressSpace& space,
+    u32 endpoint,
+    bool send,
+    uptr address,
+    usize size,
+    uptr name,
+    u64 length
+)
+{
+    constexpr auto profile = lu::configured_native_profile();
+    auto& udp = kernel.native_udp();
+    const auto ready = udp.readiness(endpoint);
+    if (!ready || ready.value().terminal || ready.value().error || !kernel.native_udp_executor().status())
+    {
+        return {};
+    }
+    i64 result{};
+    if (send)
+    {
+        const auto binding = udp.binding(endpoint);
+        if (!binding || !binding.value().bound || !binding.value().address.v4())
+        {
+            return {};
+        }
+        net::IpAddress destination;
+        u16 port;
+        if (name)
+        {
+            std::array<u8, 16> bytes;
+            if (length != bytes.size() || !hw::copy_from_user(space, bytes.data(), name, bytes.size()))
+            {
+                return {};
+            }
+            const auto peer = lu::UdpWire<profile>::decode_address(bytes);
+            if (!peer || peer.value().family != lu::UdpConstants<profile>::af_inet)
+            {
+                return {};
+            }
+            destination = peer.value().address;
+            port = peer.value().port;
+        }
+        else
+        {
+            const auto peer = udp.peer(endpoint);
+            if (!peer || !peer.value().associated)
+            {
+                return {};
+            }
+            destination = peer.value().address;
+            port = peer.value().port;
+        }
+        if (!port || !destination.loopback())
+        {
+            return {};
+        }
+        net::NativeUdpService::Transfer::Buffer fallback;
+        net::NativeUdpService::Transfer transfer{udp, fallback};
+        if (!hw::copy_from_user(space, transfer.send_buffer().data(), address, size))
+        {
+            return {};
+        }
+        const auto built = transfer.send(endpoint, destination, port, size, {});
+        result = built                                         ? static_cast<i64>(size)
+                 : built.status().code() == StatusCode::denied ? linux_udp_receive_errno<profile>(lu::UdpErrno::e_acces)
+                                                               : linux_udp_receive_status<profile>(built.status());
+    }
+    else
+    {
+        const auto packet = udp.peek(endpoint);
+        if (!packet || !packet.value().destination.loopback() || !hw::user_range(space, address, size, true))
+        {
+            return {};
+        }
+        const auto data = packet.value().payload;
+        const auto count = data.size() < size ? data.size() : size;
+        if (count && !hw::copy_to_user(space, address, data.data(), count))
+        {
+            return {};
+        }
+        if (auto status = udp.consume(endpoint); !status)
+        {
+            fail_runtime(status);
+        }
+        result = static_cast<i64>(count);
+    }
+    net::ServiceScope changed{net::ServiceScope::Access::update};
+    if (auto status = settle_local_udp(kernel, changed); !status)
+    {
+        fail_runtime(status);
+    }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(local_udp, 1);
+#endif
+    return result;
+}
+
+std::optional<i64> RepeatContext::repeat_socket(lu::TcpCall operation, u16 description)
+{
+    using Call = lu::TcpCall;
+    constexpr auto profile = lu::configured_native_profile();
+    using Bridge = lu::NativeBridge<profile>;
+#if !defined(OK_KERNEL_FREESTANDING)
+#ifdef OK_NET_COPY_CALLBACK
+    if (OK_NET_COPY_CALLBACK())
+#endif
+    {
+        return {};
+    }
+#endif
+    auto& process = *slot.process;
+    const auto fd = Bridge::argument<0>(frame);
+    const auto address = static_cast<uptr>(Bridge::argument<1>(frame));
+    const auto size = static_cast<usize>(Bridge::argument<2>(frame));
+    const bool send = operation == Call::write || operation == Call::sendto;
+    const bool addressed = operation == Call::sendto || operation == Call::recvfrom;
+    uptr name{};
+    u64 length{};
+    if (addressed)
+    {
+        if (Bridge::argument<3>(frame))
+        {
+            return {};
+        }
+        if constexpr (profile != lu::Profile::mips)
+        {
+            name = static_cast<uptr>(Bridge::argument<4>(frame));
+            length = Bridge::argument<5>(frame);
+        }
+        else
+        {
+            return {};
+        }
+    }
+    auto& scheduler = kernel.scheduler();
+    if (fd > __INT32_MAX__ || !size || size > net::NativeUdpService::datagram_capacity || address > hw::user_end - size
+        || address < hw::user_begin || (!send && name) || process.departed() || scheduler.shutdown_admission_closed()
+        || scheduler.find(process.pid()) != &process || kernel.posix().getpid() != process.pid()
+        || !smp::check_class_wait("local socket under a spin lock"))
+    {
+        return {};
+    }
+    // The sole caller owns the installation until this nonblocking transfer returns.
+    if (description == sched::invalid_description)
+    {
+        description = scheduler.pin_descriptor(process.resources(), static_cast<i32>(fd), false).id();
+    }
+    const net::ServiceScope service;
+    if (!owns_image())
+    {
+        return {};
+    }
+    const auto* pin = scheduler.referenced_description(description);
+    if (!pin || !pin->used || pin->reservation || pin->pipe != sched::invalid_description || pin->unix_endpoint
+        || pin->unix_write_pipe != sched::invalid_description || pin->native_shared_file || pin->node || pin->console
+        || pin->input_console || pin->module_file || pin->desktop || pin->pty_endpoint || !pin->readable
+        || !pin->writable)
+    {
+        return {};
+    }
+    auto& space = process.resources().native_space;
+    if (pin->native_tcp_handle && !pin->native_udp_handle && !name
+        && scheduler.native_tcp_service() == &kernel.native_tcp())
+    {
+        return local_tcp(kernel, space, pin->native_tcp_handle, send, address, size);
+    }
+    if (addressed && pin->native_udp_handle && !pin->native_tcp_handle)
+    {
+        return local_udp(kernel, space, pin->native_udp_handle, send, address, size, name, length);
+    }
+    return {};
+}
+
 // OperationScratch exposes no arbitrary callback injection seam for handoff.
 class LinuxUdpOperationRuntimeAuthority final
 {
@@ -878,6 +1131,253 @@ public:
         return result && delivered ? settle_local_udp(kernel, service, local) : result;
     }
 };
+
+// Only single-threaded, captured calls reach here. The installed descriptor
+// and CPU slot pin the provider and image until publication. Do not claim
+// capture authority until the socket has accepted the operation.
+std::optional<Status> direct_socket(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& published
+)
+{
+    constexpr auto profile = lu::configured_native_profile();
+    using Bridge = lu::NativeBridge<profile>;
+    using Call = lu::TcpCall;
+    using Op = LinuxUdpImmediateOperation;
+    const bool tcp = syscall_origins.has_tcp_immediate(thread);
+    if (!smp::concurrent_locks || process.resources().personality != Personality::linux
+        || kernel.scheduler().shutdown_admission_closed())
+    {
+        return {};
+    }
+    const auto number = Bridge::syscall_number(thread.native_frame);
+    const auto call = lu::tcp_call<profile>(static_cast<u32>(number));
+    const bool scalar = tcp && (call == Call::read || call == Call::write);
+    const auto decoded = Bridge::decode_call(thread.native_frame, scalar ? 3 : 6);
+    if (!decoded)
+    {
+        return {};
+    }
+    const auto& args = decoded.value().arguments;
+    const auto op = linux_udp_immediate_operation<profile>(number);
+    const bool send = tcp ? call == Call::write || call == Call::sendto : op == Op::sendto;
+    if ((!send && (tcp ? call != Call::read && call != Call::recvfrom : op != Op::recvfrom))
+        || (!scalar && (args[3] || args[4] || args[5])) || !args[2] || args[2] > (lu::Codec<profile>::word_mask >> 1))
+    {
+        return {};
+    }
+    const auto fd = static_cast<i32>(static_cast<u32>(args[0]));
+    auto pin = kernel.scheduler().pin_descriptor(process.resources(), fd, false);
+    if (!pin || (send ? !pin->writable : !pin->readable))
+    {
+        return {};
+    }
+    const auto count = static_cast<usize>(args[2]);
+    const auto address = static_cast<uptr>(args[1]);
+    std::optional<Result<usize>> result;
+    bool claimed{}, service_needed{};
+    Status capture{};
+    std::optional<TcpImmediateAccess<profile>> stream;
+    std::optional<LinuxUdpImmediateAccess<profile>> datagram;
+    {
+        const net::SocketAdmission admission(net::service_gate);
+        if (tcp)
+        {
+            if (!pin->native_tcp_handle)
+            {
+                return {};
+            }
+            auto& service = kernel.native_tcp();
+            const auto endpoint = service.transfer_endpoint(pin->native_tcp_handle);
+            if (!endpoint || !endpoint.value())
+            {
+                return {};
+            }
+            auto begin = [&]() -> Status
+            {
+                claimed = true;
+                auto access = TcpImmediateAccess<profile>::acquire(syscall_origins, process, thread);
+                if (!access)
+                {
+                    return capture = access.status();
+                }
+                stream.emplace(std::move(access.value()));
+                if (stream->operation() != call || stream->raw_syscall() != number || !stream->linux_personality()
+                    || !stream->live())
+                {
+                    return capture = Status::denied("TCP transfer lost captured call");
+                }
+                return {};
+            };
+            auto& table = service.endpoints();
+            auto wake = [&](net::tcp::Handle handle, bool changed)
+            {
+                const bool delivered = kernel.native_tcp_waits().notify_local(admission, handle);
+                service_needed |= !delivered || changed;
+                return delivered;
+            };
+            if (send)
+            {
+                result = net::SocketIo::transfer<true>(
+                    admission,
+                    table,
+                    *endpoint.value(),
+                    count,
+                    [&](auto first, auto tail) -> Status
+                    {
+                        if (auto status = begin(); !status)
+                        {
+                            return status;
+                        }
+                        if (auto status = stream->read(address, first); !status)
+                        {
+                            return status;
+                        }
+                        return tail.empty() ? Status{} : stream->read(address + first.size(), tail);
+                    },
+                    wake
+                );
+            }
+            else
+            {
+                result = net::SocketIo::transfer<false>(
+                    admission,
+                    table,
+                    *endpoint.value(),
+                    count,
+                    [&](auto first, auto tail) -> Status
+                    {
+                        if (auto status = begin(); !status)
+                        {
+                            return status;
+                        }
+                        if (auto status = stream->write(address, first); !status)
+                        {
+                            return status;
+                        }
+                        return tail.empty() ? Status{} : stream->write(address + first.size(), tail);
+                    },
+                    wake
+                );
+            }
+        }
+        else
+        {
+            auto& service = kernel.native_udp();
+            const auto endpoint = pin->native_udp_handle;
+            if (!endpoint || !kernel.native_udp_executor().status())
+            {
+                return {};
+            }
+            auto begin = [&]() -> Status
+            {
+                claimed = true;
+                auto access = LinuxUdpImmediateAccess<profile>::acquire(syscall_origins, process, thread);
+                if (!access)
+                {
+                    return capture = access.status();
+                }
+                datagram.emplace(std::move(access.value()));
+                if (datagram->operation() != op || datagram->raw_syscall() != number || !datagram->live())
+                {
+                    return capture = Status::denied("UDP transfer lost captured call");
+                }
+                return {};
+            };
+            service_needed = native_receivers || linux_receivers || udp_receive_rescan;
+            if (send)
+            {
+                u32 notice{};
+                const auto peer = service.peer(endpoint);
+                if (!peer || !peer.value().associated || count > net::NativeUdpService::datagram_capacity)
+                {
+                    return {};
+                }
+                net::NativeUdpService::Transfer::Buffer buffer;
+                result = net::SocketIo::send(
+                    admission,
+                    service,
+                    endpoint,
+                    peer.value().address,
+                    peer.value().port,
+                    std::span{buffer}.first(count),
+                    [&](auto bytes) -> Status
+                    {
+                        if (auto status = begin(); !status)
+                        {
+                            return status;
+                        }
+                        return datagram->read(address, bytes);
+                    },
+                    service_needed ? nullptr : &notice
+                );
+                if (notice)
+                {
+                    kernel.scheduler().wake_waiters(
+                        sched::ThreadWaitReason::udp_receive,
+                        udp_poll_channel(notice),
+                        interrupt::event_wake_source(interrupt::EventSource::network)
+                    );
+                }
+            }
+            else
+            {
+                result = net::SocketIo::receive(
+                    admission,
+                    service,
+                    endpoint,
+                    count,
+                    [&](auto bytes) -> Status
+                    {
+                        if (auto status = begin(); !status)
+                        {
+                            return status;
+                        }
+                        return bytes.empty() ? Status{} : datagram->write(address, bytes);
+                    }
+                );
+            }
+        }
+    }
+    if (!claimed)
+    {
+        return {};
+    }
+    if (!capture)
+    {
+        return capture;
+    }
+    if (!result || (tcp ? !stream->live() : !datagram->live()))
+    {
+        return Status::denied("socket transfer lost its image");
+    }
+    if (service_needed)
+    {
+        const net::ServiceScope service{net::ServiceScope::Access::update};
+        // A read can reopen a full window. Deliver credit before waking
+        // the blocked writer, even when the link poller is asleep.
+        if (tcp)
+        {
+            auto& streams = kernel.native_tcp();
+            auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer)
+            { return kernel.native_tcp_iss(local, peer); };
+            if (auto status = streams.endpoints().loopback(streams.now(), iss); !status && *result)
+            {
+                result.emplace(status);
+            }
+        }
+        if (auto status = tcp ? kernel.native_tcp_waits().notify_changed() : notify_udp_receives(kernel); !status)
+        {
+            return status;
+        }
+    }
+    published = !service_needed;
+    thread.syscall_pending = false;
+    const i64 value = *result ? static_cast<i64>(result->value()) : linux_udp_receive_status<profile>(result->status());
+    return set_linux_udp_result(process, thread.native_frame, value);
+}
 
 Status dispatch_linux_udp(
     Kernel& kernel,

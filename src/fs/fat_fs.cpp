@@ -3,6 +3,7 @@
 #include "inotify.hpp"
 #include "media_detail.hpp"
 #include "ok/block/submission.hpp"
+#include "ok/core/lowest_bit.hpp"
 #include "path_metrics.hpp"
 
 namespace ok::fs
@@ -490,7 +491,7 @@ Status FatFileSystem::set_label(std::string_view label)
             {
                 label_slot_ = 0xffffffff;
             }
-            for (u32 s : {0u, static_cast<u32>(backup_boot_)})
+            for (u32 s : {u32{0}, static_cast<u32>(backup_boot_)})
             {
                 if (s == 0xffff)
                 {
@@ -1101,7 +1102,7 @@ Status FatFileSystem::put_entry(const FatNode& directory, u32 slot, const Entry&
     return write_sector(sector.value(), s);
 }
 
-Result<u32> FatFileSystem::lookup(const FatNode& directory, std::string_view name) const
+Result<u32> FatFileSystem::lookup(const FatNode& directory, std::string_view name, const Node* expected) const
 {
     if (!directory.live_ || !directory.directory_)
     {
@@ -1120,11 +1121,24 @@ Result<u32> FatFileSystem::lookup(const FatNode& directory, std::string_view nam
     {
         return directory.parent_;
     }
+    const auto matches = [&](u32 i)
+    {
+        return nodes_[i].live_ && nodes_[i].parent_ == parent
+               && (same(name, nodes_[i].name_.view())
+                   || (!nodes_[i].alias_.empty() && same(name, nodes_[i].alias_.view())));
+    };
+    if (expected)
+    {
+        const auto index = (reinterpret_cast<uptr>(expected) - reinterpret_cast<uptr>(nodes_.data())) / sizeof(FatNode);
+        if (index && index < used_ && &nodes_[index] == expected && matches(index))
+        {
+            return static_cast<u32>(index);
+        }
+    }
+    OK_PATH_COUNT(fat_searches);
     for (u32 i = 1; i < used_; ++i)
     {
-        if (nodes_[i].live_ && nodes_[i].parent_ == parent
-            && (same(name, nodes_[i].name_.view())
-                || (!nodes_[i].alias_.empty() && same(name, nodes_[i].alias_.view()))))
+        if (matches(i))
         {
             return i;
         }
@@ -1970,6 +1984,15 @@ Status FatFileSystem::persist_fat_hints()
     return {};
 }
 
+Status FatFileSystem::unlink_node(FatNode& node)
+{
+    node.live_ = false;
+    // An empty retained file can grow after unlink.
+    const auto index = &node - nodes_.data();
+    orphans_[index / 32] |= 1u << (index % 32);
+    return node.references_ ? Status{} : reclaim_orphan(node);
+}
+
 Status FatFileSystem::reclaim_orphan(FatNode& node)
 {
     if (node.references_)
@@ -1984,7 +2007,8 @@ Status FatFileSystem::reclaim_orphan(FatNode& node)
     auto status = shrink(node, 0);
     if (status)
     {
-        node.first_ = 0;
+        const auto index = &node - nodes_.data();
+        orphans_[index / 32] &= ~(1u << (index % 32));
     }
     else if (write_sequence_ != before)
     {
@@ -2019,24 +2043,30 @@ Status FatFileSystem::sync()
         return st;
     }
     cached_node_ = nullptr;
-    // Refuse before the first write: an open deleted file keeps the volume dirty anyway.
-    for (usize i = 1; i < used_; ++i)
+    // Check every retained chain before the first reclamation write.
+    for (bool reclaim : {false, true})
     {
-        const auto& node = nodes_[i];
-        if (!node.live_ && node.first_ && node.references_)
+        for (usize word = 0; word < orphans_.size(); ++word)
         {
-            return Status::busy("FAT retained unlinked data prevents clean publication");
-        }
-    }
-    for (usize i = 1; i < used_; ++i)
-    {
-        // An allocated orphan keeps its slot until reclamation succeeds.
-        auto& node = nodes_[i];
-        if (!node.live_ && node.first_)
-        {
-            if (auto status = reclaim_orphan(node); !status)
+            for (auto bits = orphans_[word]; bits; bits &= bits - 1)
             {
-                return status;
+                OK_PATH_COUNT(orphan_checks);
+                auto& node = nodes_[word * 32 + lowest_bit(bits)];
+                if (!node.first_)
+                {
+                    continue;
+                }
+                if (node.references_)
+                {
+                    return Status::busy("FAT retained unlinked data prevents clean publication");
+                }
+                if (reclaim)
+                {
+                    if (auto status = reclaim_orphan(node); !status)
+                    {
+                        return status;
+                    }
+                }
             }
         }
     }
@@ -2921,7 +2951,7 @@ Status FatFileSystem::remove(
     {
         return Status::invalid_argument();
     }
-    auto found = lookup(parent, name);
+    auto found = lookup(parent, name, check ? &check->victim : nullptr);
     if (!found)
     {
         return found.status();
@@ -2964,8 +2994,7 @@ Status FatFileSystem::remove(
     change.directory = directory;
     change.dead = !node.references_;
     change.nameless = true;
-    node.live_ = false;
-    return node.references_ ? Status{} : shrink(node, 0);
+    return unlink_node(node);
 }
 
 Status FatFileSystem::move(FatNode& node, FatNode& parent, std::string_view name, FatNode* victim)
@@ -3021,13 +3050,9 @@ Status FatFileSystem::move(FatNode& node, FatNode& parent, std::string_view name
         {
             return st;
         }
-        victim->live_ = false;
-        if (!victim->references_)
+        if (auto st = unlink_node(*victim); !st)
         {
-            if (auto st = shrink(*victim, 0); !st)
-            {
-                return st;
-            }
+            return st;
         }
     }
     // Withdraw the source before another name can reference its allocation.
@@ -3070,6 +3095,7 @@ Metadata FatNode::metadata_active() const
 {
     Metadata m;
     m.type = directory_ ? NodeType::directory : NodeType::regular;
+    m.provider = {ProviderType::vfat, fs_ && !fs_->writable_};
     m.mode = mode_for(m.type, fs_->options_.permissions(directory_, readonly_ || !fs_->writable_ || fs_->failed_));
     m.uid = fs_->options_.uid;
     m.gid = fs_->options_.gid;
@@ -3398,7 +3424,8 @@ Result<bool> FatNode::move(
     {
         return Status::not_directory();
     }
-    auto src = fs_->lookup(*this, old_name), dst = fs_->lookup(*parent, new_name);
+    auto src = fs_->lookup(*this, old_name, check ? &check->source : nullptr);
+    auto dst = fs_->lookup(*parent, new_name, check ? check->target : nullptr);
     auto* target = dst ? &fs_->nodes_[dst.value()] : nullptr;
     if (check && (!src || &fs_->nodes_[src.value()] != &check->source || target != check->target))
     {
@@ -3501,9 +3528,14 @@ Status FatNode::release()
         const notify::Lock::Guard hold(notify::lock);
         batch.emplace().emit(notify::identify(*this, metadata_active()), notify::delete_self);
     }
-    if (!references_ && !live_ && first_)
+    if (!references_ && !live_)
     {
-        return fs_->reclaim_orphan(*this);
+        if (first_)
+        {
+            return fs_->reclaim_orphan(*this);
+        }
+        const auto index = this - fs_->nodes_.data();
+        fs_->orphans_[index / 32] &= ~(1u << (index % 32));
     }
     return {};
 }

@@ -6,6 +6,7 @@ namespace net_cost
 struct Counts
 {
     unsigned long validations{}, comparisons{}, scans{}, cleared{}, arms{}, pairs{};
+    unsigned long rights_scans{}, page_scans{}, owner_checks{}, local_udp{}, local_tcp{}, signal_frames{};
 };
 
 inline Counts counts;

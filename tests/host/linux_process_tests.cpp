@@ -1,3 +1,4 @@
+#include "../../src/fs/inotify.hpp"
 #include "../../src/smp/cpu_time.hpp"
 #include "unavailable_realtime.hpp"
 // Actual Linux adapter/common native copy boundary with hosted mappings only.
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <tuple>
 using namespace ok;
@@ -634,7 +636,7 @@ void procfs_idle(Kernel& kernel)
     auto file = service.open("/dev/null", posix::o_RDONLY);
     CHECK(file);
     const auto name = std::to_string(file.value());
-    std::array<std::byte, 96> link{};
+    std::array<std::byte, 256> link{};
     for (const auto& path :
          {"/proc/self/fd/" + name, "/proc/" + std::to_string(service.getpid()) + "/fd/" + name, "/dev/fd/" + name})
     {
@@ -670,7 +672,7 @@ void procfs_idle(Kernel& kernel)
     CHECK(file);
     const auto read = service.readlinkat(posix::at_FDCWD, "/proc/self/fd/" + std::to_string(file.value()), link);
     CHECK(
-        read && std::string_view(reinterpret_cast<const char*>(link.data()), read.value()) == "(path too long)"
+        read && std::string_view(reinterpret_cast<const char*>(link.data()), read.value()) == deep + "/file"
         && service.close(file.value()) && service.close(dir.value())
     );
     const auto check = [](std::string_view name, std::string_view prefix)
@@ -697,6 +699,253 @@ void procfs_idle(Kernel& kernel)
     kernel.scheduler().set_accounting_clock(nullptr);
 }
 
+void proc_exit(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    auto& service = kernel.posix();
+    const auto parent = service.getpid();
+    const auto child = service.fork(parent);
+    CHECK(child);
+    auto* target = scheduler.find(child.value());
+    auto* process = scheduler.find(parent);
+    const auto bytes = process->io_totals().wchar;
+    target->leader().io.complete(true, 29);
+    const auto base = "/proc/" + std::to_string(child.value());
+    auto old = service.open(base + "/status", 0);
+    auto handle = scheduler.create_pidfd(parent, child.value(), 0);
+    CHECK(old && handle);
+    const auto claim =
+        scheduler.claim_transition(child.value(), scheduler.kernel_claimer(0), sched::GroupTransition::exit);
+    CHECK(claim.outcome == sched::SchedulerState::ClaimOutcome::claimed);
+    std::array<std::byte, 512> data{};
+    CHECK(!service.read(old.value(), data));
+    CHECK(scheduler.exit_process(child.value(), 0));
+    CHECK(!service.read(old.value(), data) && service.close(old.value()));
+    auto zombie = service.open(base + "/status", 0);
+    CHECK(zombie);
+    auto n = service.read(zombie.value(), data);
+    CHECK(
+        n
+        && std::string_view(reinterpret_cast<const char*>(data.data()), n.value()).find("Z (zombie)")
+               != std::string_view::npos
+    );
+    CHECK(scheduler.wait_process(parent, child.value()));
+    CHECK(process->io_totals().wchar == bytes + 29);
+    CHECK(!service.read(zombie.value(), data) && service.close(zombie.value()));
+    auto info = service.open("/proc/self/fdinfo/" + std::to_string(handle.value()), 0);
+    CHECK(info);
+    n = service.read(info.value(), data);
+    CHECK(
+        n
+        && std::string_view(reinterpret_cast<const char*>(data.data()), n.value()).find("Pid:\t-1\n")
+               != std::string_view::npos
+    );
+    CHECK(service.close(info.value()) && service.close(handle.value()));
+}
+
+void proc_watch(Kernel& kernel, const arch::CpuContext& context)
+{
+    auto& service = kernel.posix();
+    auto& scheduler = kernel.scheduler();
+    const auto pid = service.getpid();
+    auto* process = scheduler.find(pid);
+    CHECK(process);
+    auto* dir = kernel_procfs.root().lookup(std::to_string(pid));
+    CHECK(dir && dir->retain());
+    const auto read = [](fs::Node* file)
+    {
+        CHECK(file);
+        const auto data = file->read(0, 4096);
+        CHECK(data);
+        return std::string(reinterpret_cast<const char*>(data.value().data.data()), data.value().size);
+    };
+    const auto info = [&](i32 fd) { return read(dir->lookup("fdinfo")->lookup(std::to_string(fd))); };
+    const auto link = [&](i32 fd) { return read(dir->lookup("fd")->lookup(std::to_string(fd))); };
+    CHECK(read(dir->lookup("root")) == "/" && read(dir->lookup("cwd")) == "/");
+    CHECK(service.chdir("/dev") && read(dir->lookup("cwd")) == "/dev" && service.chdir("/"));
+    auto* adjustment = dir->lookup("oom_score_adj");
+    CHECK(adjustment && adjustment->retain());
+    const auto image = process->address_space_id();
+    process->set_address_space_id(image + 1);
+    CHECK(!adjustment->write(0, std::as_bytes(std::span{"1", 1})));
+    process->set_address_space_id(image);
+    CHECK(read(adjustment) == "0\n");
+    adjustment->release();
+    process->set_command("/bin/report", "report");
+    CHECK(read(dir->lookup("exe")) == "/bin/report");
+    const auto pipe = service.pipe(posix::o_CLOEXEC);
+    CHECK(pipe);
+    const auto ends = pipe.value();
+    const auto file = service.fstat(ends[0]);
+    CHECK(file);
+    auto inode = std::to_string(file.value().attributes.inode);
+    CHECK(link(ends[0]) == "pipe:[" + inode + "]" && link(ends[1]) == link(ends[0]));
+    CHECK(info(ends[0]).find("ino:\t" + inode + "\n") != std::string::npos);
+    CHECK(info(ends[1]).find("flags:\t02000001\n") != std::string::npos);
+    CHECK(service.close(ends[0]) && service.close(ends[1]));
+    const auto event = scheduler.create_desktop_object(sched::DesktopKind::eventfd, 17, true);
+    CHECK(event);
+    const auto counter = service.install_desktop(event.value(), false, false);
+    CHECK(counter && link(counter.value()) == "anon_inode:[eventfd]");
+    CHECK(info(counter.value()).find("eventfd-count: 11\n") != std::string::npos);
+    const auto make = [&](sched::DesktopKind kind)
+    {
+        const auto object = scheduler.create_desktop_object(kind);
+        CHECK(object);
+        auto installed = service.install_desktop(object.value(), true, false);
+        CHECK(installed);
+        return installed.value();
+    };
+    const auto epoll = make(sched::DesktopKind::epoll);
+    CHECK(
+        scheduler
+            .epoll_control(service.pin(epoll).id(), 1, service.pin(counter.value()).id(), counter.value(), 1, 0x1234)
+    );
+    CHECK(link(epoll) == "anon_inode:[eventpoll]" && info(epoll).find(" data: 1234  pos:0 ino:") != std::string::npos);
+    CHECK(service.close(epoll) && service.close(counter.value()));
+    const auto signalfd = make(sched::DesktopKind::signalfd);
+    CHECK(scheduler.signalfd_set_mask(service.pin(signalfd).id(), {{4, 0}}));
+    CHECK(info(signalfd).find("sigmask:\t0000000000000004\n") != std::string::npos);
+    CHECK(service.close(signalfd));
+    const auto timer = make(sched::DesktopKind::timerfd);
+    CHECK(scheduler.timerfd_settime(service.pin(timer).id(), {0}, 1, 1'000'000'000));
+    CHECK(info(timer).find("it_interval: (1, 0)") != std::string::npos);
+    CHECK(info(timer).find("ticks: 0\n") == std::string::npos);
+    CHECK(service.close(timer));
+
+    namespace n = fs::notify;
+    auto notify = n::create(nullptr, {}, 0, false);
+    CHECK(notify);
+    auto observer = service.install_desktop(notify.value(), true, false);
+    CHECK(observer);
+    CHECK(n::add(notify.value(), {&kernel, 99}, &kernel.vfs(), 0, n::access, n::detach_sequence, true));
+    CHECK(
+        n::add(
+            notify.value(),
+            {&kernel, reinterpret_cast<uptr>(&kernel)},
+            &kernel.vfs(),
+            0,
+            n::modify,
+            n::detach_sequence
+        )
+    );
+    const auto watches = info(observer.value());
+    CHECK(watches.find("inotify wd:1 ino:63 mask:1") != std::string::npos);
+    CHECK(watches.find("inotify wd:2 mask:2") != std::string::npos);
+    CHECK(service.close(observer.value()));
+    const auto pidfd = scheduler.create_pidfd(pid, pid, 0);
+    CHECK(pidfd && link(pidfd.value()) == "anon_inode:[pidfd]");
+    CHECK(info(pidfd.value()).find("Pid:\t" + std::to_string(pid) + "\n") != std::string::npos);
+    CHECK(service.close(pidfd.value()));
+    const auto pair = service.unix_socketpair(0);
+    CHECK(pair);
+    const auto socket = pair.value()[0];
+    const auto socket_status = service.fstat(socket);
+    CHECK(socket_status);
+    inode = std::to_string(socket_status.value().attributes.inode);
+    CHECK(link(socket) == "socket:[" + inode + "]");
+    auto* net = kernel_procfs.root().lookup("net");
+    CHECK(net && read(net->lookup("unix")).find(" 03 " + inode + "\n") != std::string::npos);
+    CHECK(service.close(socket) && service.close(pair.value()[1]));
+    auto tcp = service.open("/proc/net/tcp", 0);
+    std::array<std::byte, 96> line{};
+    CHECK(tcp && service.read(tcp.value(), line) && service.close(tcp.value()));
+    const auto mounted = read(kernel_procfs.root().lookup("mounts"));
+    CHECK(mounted.find(" /proc proc ro ") != std::string::npos && mounted.find(" /dev devfs rw ") != std::string::npos);
+    auto mounts = service.open("/proc/mounts", 0);
+    CHECK(mounts && service.read(mounts.value(), line) && service.close(mounts.value()));
+
+    const auto other = scheduler.create_user_process("probe", context);
+    CHECK(other);
+    auto* target = scheduler.find(other.value());
+    target->set_credentials({.uid = 33, .gid = 33, .euid = 33, .egid = 33});
+    auto* peer = kernel_procfs.root().lookup(std::to_string(other.value()));
+    CHECK(peer && peer->retain());
+    CHECK(read(peer->lookup("status")).find("Uid:\t33") != std::string::npos);
+    CHECK(!peer->lookup("io")->read(0, 32) && !peer->lookup("cwd")->read_link(line));
+    CHECK(!peer->lookup("fdinfo")->list() && !peer->lookup("smaps_rollup")->read(0, 32));
+    auto* old = peer->lookup("stat");
+    CHECK(old->retain() && old->read(0, 16));
+    target->resources().replacing_image = true;
+    CHECK(!old->read(16, 128));
+    target->set_address_space_id(target->address_space_id() + 10000);
+    target->resources().replacing_image = false;
+    CHECK(!old->read(16, 128) && !old->query_metadata() && old->release());
+    CHECK(peer->release() && dir->release());
+
+    // Time just the provider, including PID and file lookup. A shared host
+    // cannot supply a pass/fail deadline for a guest.
+    alignas(4096) static std::array<std::byte, 512 * 4096> backing{};
+    static memory::FrameAllocator frames;
+    static memory::FrameMetadataStorage<512> metadata;
+    static native::NativePagePool pool;
+    const memory::MemoryRegion region{
+        reinterpret_cast<uptr>(backing.data()),
+        backing.size(),
+        memory::RegionType::usable
+    };
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, native::NativePagePool::Source::linker_reserved, 512));
+    std::array<std::string, 100> names;
+    for (auto& name : names)
+    {
+        auto made = scheduler.create_user_process("sample", context);
+        CHECK(made);
+        auto* task = scheduler.find(made.value());
+        task->set_credentials(service.user_credentials());
+        auto& pages = task->resources().native_pages;
+        CHECK(pages.reserve(pool, 256));
+        for (usize i = 0; i < 256; ++i)
+        {
+            hw::PageMapping page{.virtual_address = hw::user_begin + i * hw::page_size, .flags = hw::page_read};
+            if (i == 0)
+            {
+                page.shm = hw::PageMapping::shm_revoked | hw::page_read;
+                page.flags = 0;
+            }
+            else if (i == 1)
+            {
+                page.flags = 0;
+                page.deferred = hw::PageMapping::demand_zero | hw::page_write;
+            }
+            else if (i == 2)
+            {
+                page.flags |= hw::page_execute;
+            }
+            CHECK(pages.push_back(page));
+        }
+        name = std::to_string(made.value());
+    }
+    auto* mapped = kernel_procfs.root().lookup(names.front());
+    CHECK(mapped && read(mapped->lookup("statm")) == "256 254 0 1 0 1 0\n");
+    CHECK(read(mapped->lookup("smaps_rollup")).find("1016 kB") != std::string::npos);
+    const auto start = std::clock();
+    usize bytes = 0;
+    for (const auto& name : names)
+    {
+        auto group = kernel_procfs.root().lookup_child_retained(name);
+        CHECK(group);
+        for (auto path : {"stat", "status", "statm", "comm", "cmdline", "io"})
+        {
+            auto node = group.value()->lookup_child_retained(path);
+            CHECK(node);
+            auto data = node.value()->read(0, 4096);
+            CHECK(data && node.value()->release());
+            bytes += data.value().size;
+        }
+        CHECK(group.value()->release());
+    }
+    std::printf(
+        "PROC_WATCH_MODEL processes=100 pages_each=256 files=600 bytes=%zu cpu_us=%.1f\n",
+        bytes,
+        1e6 * (std::clock() - start) / CLOCKS_PER_SEC
+    );
+    for (const auto& name : names)
+    {
+        CHECK(scheduler.find(std::stoul(name))->resources().native_pages.clear());
+    }
+}
+
 int main()
 {
     static Kernel kernel;
@@ -712,6 +961,7 @@ int main()
     kernel.scheduler().set_accounting_clock([]() noexcept { return mock::uptime; });
     CHECK(made && kernel.posix().activate(made.value()));
     procfs_idle(kernel);
+    proc_exit(kernel);
     CHECK(kernel.posix().set_identity(0x12345678, 0x76543210));
     auto pid = made.value();
     CHECK(kernel.scheduler().reparent_children(first.value(), pid));
@@ -797,4 +1047,5 @@ int main()
     const auto settled = scheduler.cpu_usage(process, 0);
     CHECK(observed.user == start.user && observed.system == start.system);
     CHECK(settled.user == start.user + 5'000'000 && settled.system == start.system + 20'000'000);
+    proc_watch(kernel, context);
 }

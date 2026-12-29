@@ -394,7 +394,16 @@ void itimer_real(Kernel& kernel)
     expect(call(kernel, g, g.pid, Op::getitimer, {0, scratch + 64}) == 0 && get(scratch + 88) == 20000);
     service(kernel, 1029 * ms);
     expect(!pending(kernel, g, 14));
-    service(kernel, 1030 * ms);
+    mock::now = 1030 * ms;
+    {
+        const smp::ScopedHostedCpu remote{1};
+        auto* owner = kernel.scheduler().find(g.pid);
+        const auto before = smp::kernel_cpus[1].bkl_asserts.load();
+        const bool armed = smp::bkl_checks_armed.exchange(true);
+        native::private_timer_selected(kernel, *owner, mock::now);
+        smp::bkl_checks_armed.store(armed);
+        expect(smp::kernel_cpus[1].bkl_asserts.load() == before);
+    }
     expect(pending(kernel, g, 14));
     expect(take(kernel, g) == sched::PendingSignalInfo{14, 128, 0, 0});
     expect(call(kernel, g, g.pid, Op::getitimer, {0, scratch + 64}) == 0 && get(scratch + 88) == 0);
@@ -534,7 +543,11 @@ void posix_timers(Kernel& kernel)
     expect(call(kernel, g, g.pid, Op::timer_settime, {6, 0, spec, 0}) == 0);
     service(kernel, 10019 * ms);
     expect(!pending(kernel, g, 40));
-    service(kernel, 10020 * ms);
+    mock::now = 10020 * ms;
+    {
+        const smp::ScopedHostedCpu remote{1};
+        native::private_timer_selected(kernel, *kernel.scheduler().find(g.pid), mock::now);
+    }
     expect(pending(kernel, g, 40));
     expect(kernel.scheduler().earliest_deadline() == ~u64{0});
     expect(call(kernel, g, g.pid, Op::alarm, {1}) == 0);
@@ -571,6 +584,9 @@ void posix_timers(Kernel& kernel)
         && get(info + 24) == 0x55
     );
     leader.native_signal_mask = {};
+    // Once the queue lets go, reads can stay under local admission.
+    const auto* delivered = native::find_posix(native::find_timers(g.pid), 6);
+    expect(delivered && !delivered->delivered);
     // timer_getoverrun reports the delivered overrun; the timer rearmed past the dequeue.
     mock::now = 10056 * ms;
     expect(call(kernel, g, g.pid, Op::timer_getoverrun, {6}) == 3);

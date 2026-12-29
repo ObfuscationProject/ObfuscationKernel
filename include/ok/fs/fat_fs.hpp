@@ -182,6 +182,7 @@ private:
     Result<u32> find_free();
     Status set_allocated(u32 cluster, bool allocated);
     Result<u32> allocate_cluster(FatChain& chain, bool clear);
+    Status unlink_node(FatNode& node);
     Status reclaim_orphan(FatNode& node);
     Status shrink(FatNode& node, u32 keep);
     Status barrier();
@@ -233,7 +234,7 @@ private:
     Status write_data(FatNode& node, u64 offset, std::span<const std::byte> bytes);
     Result<usize> read_range(const FatNode& node, u64 offset, std::span<std::byte> out);
     Status read(const FatNode& node, u64 offset, std::span<std::byte> out) const;
-    Result<u32> lookup(const FatNode& directory, std::string_view name) const;
+    Result<u32> lookup(const FatNode& directory, std::string_view name, const Node* expected = nullptr) const;
     Result<u32> add(
         FatNode& directory,
         std::string_view name,
@@ -279,6 +280,7 @@ private:
     FatMountInfo info_{};
     driver::BlockDevice* device_{};
     std::array<FatNode, max_nodes> nodes_{};
+    std::array<u32, (max_nodes + 31) / 32> orphans_{};
     usize used_{1};
     u64 write_sequence_{};
     u32 bitmap_{}, upcase_{}, bitmap_bytes_{}, upcase_bytes_{}, upcase_checksum_{};

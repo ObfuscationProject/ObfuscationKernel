@@ -11,6 +11,8 @@ struct PathMetrics
     unsigned page_lookups{}, page_probes{}, read_locks{}, staged_inodes{};
     unsigned walks{}, searches{}, crossings{}, sweeps{}, parents{}, operations{};
     unsigned clears{}, nodes{}, buffers{};
+    unsigned ram_probes{}, ram_candidates{}, entry_copies{}, leaf_copies{}, directory_skips{}, directory_entries{};
+    unsigned notify_slots{}, notify_keys{}, notify_names{}, fat_searches{}, orphan_checks{}, file_requests{};
     unsigned duplicate_slots{}, description_slots{}, detached_slots{};
     unsigned metadata{}, hits{}, evictions{}, crc_bytes{};
     unsigned ram_retains{}, ram_releases{}, ram_searches{};

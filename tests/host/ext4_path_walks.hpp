@@ -94,8 +94,8 @@ void cache_contract(Disk& disk, fs::Ext4FileSystem& volume, memory::MemoryManage
     CHECK(volume.durable_report().aborted_operations && root->create("bad", fs::NodeType::directory));
     fs::path_metrics = {};
     CHECK(root->remove("bad", true) && volume.sync());
-    // The durable erase locates the entry again after possible inline expansion.
-    CHECK(fs::path_metrics.directory_searches == 2);
+    // This block-backed parent cannot move the record during erase.
+    CHECK(fs::path_metrics.directory_searches == 1);
 
     CHECK(vfs.create("/sparse", fs::NodeType::regular));
     auto sparse = vfs.resolve({}, "/sparse");
@@ -408,6 +408,10 @@ void path_walks(const Bytes& image, bool mounted)
             CHECK(!m.detached_slots); // An empty ready set needs no walk of the node table.
             CHECK(m.clears == 1 && m.nodes == 1 && !m.buffers);
             const bool prefix = mounted && !relative;
+            // Three walks, four leaves. Only rename needs a separate spelling.
+            CHECK(m.ram_probes == (relative ? 4 : prefix ? 10 : 13));
+            CHECK(!m.leaf_copies && m.entry_copies == 1);
+            CHECK(!m.notify_keys && !m.notify_names && !m.notify_slots);
             std::printf(
                 "metadata=%u hits=%u evictions=%u crc=%u pages=%u\n",
                 m.metadata,

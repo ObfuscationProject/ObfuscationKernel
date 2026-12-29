@@ -1551,8 +1551,11 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
                 batch_clock_ = true;
                 batch_started_ns_ = now_ns;
             }
-            const bool pressure = write_back() && report_.dirty_pages
-                                  && (report_.dirty_pages * 4 >= cache_account_.limit() || cache_pressure());
+            const bool pressure =
+                write_back() && report_.dirty_pages
+                && (report_.dirty_pages * 4 >= cache_account_.limit() || cache_pressure()
+                    || (memory::pressure_enabled && cache_memory_
+                        && cache_memory_->frames().counters.writeback.load(std::memory_order_acquire)));
             if (!batch_due() && !pressure && !expired)
             {
                 return Status::success();
@@ -3901,6 +3904,7 @@ Result<Metadata> Ext4Node::query_metadata_active() const
         return data.status();
     }
     auto metadata = fs_->metadata(data.value());
+    metadata.provider = {ProviderType::ext4, !fs_->writable_};
     if (fs_->maintained())
     {
         metadata.attributes = times;
@@ -5248,17 +5252,29 @@ Status Ext4Node::create_symlink_active(
     return Status::success();
 }
 
-Status Ext4FileSystem::replace_entry(u32 dir, Inode& directory, std::string_view name, u32 ino, NodeType type)
+Status Ext4FileSystem::replace_entry(
+    u32 dir,
+    Inode& directory,
+    std::string_view name,
+    u32 ino,
+    NodeType type,
+    const Location* known
+)
 {
+    if (durable() && !ino)
+    {
+        return erase_entry(dir, directory, name, known);
+    }
+    // Expansion moves records out of the inode.
+    if (is_inline(directory))
+    {
+        known = nullptr;
+    }
     if (auto status = inline_expand(dir, directory); !status)
     {
         return status;
     }
-    if (durable() && !ino)
-    {
-        return erase_entry(dir, directory, name);
-    }
-    auto location = find(dir, directory, name);
+    auto location = known ? Result<Location>{*known} : find(dir, directory, name);
     if (!location)
     {
         return location.status();
@@ -5283,13 +5299,17 @@ Status Ext4FileSystem::replace_entry(u32 dir, Inode& directory, std::string_view
 
 // Durable removal merges the record into its predecessor, as Linux does; the
 // legacy writer clears the inode number in place.
-Status Ext4FileSystem::erase_entry(u32 dir, Inode& directory, std::string_view name)
+Status Ext4FileSystem::erase_entry(u32 dir, Inode& directory, std::string_view name, const Location* known)
 {
+    if (is_inline(directory))
+    {
+        known = nullptr;
+    }
     if (auto status = inline_expand(dir, directory); !status)
     {
         return status;
     }
-    auto location = find(dir, directory, name);
+    auto location = known ? Result<Location>{*known} : find(dir, directory, name);
     if (!location)
     {
         return location.status();
@@ -5660,7 +5680,7 @@ Result<bool> Ext4Node::rename_active(
     {
         return from.status();
     }
-    auto to = fs_->inode(new_parent.ino_);
+    auto to = ino_ == new_parent.ino_ ? from : fs_->inode(new_parent.ino_);
     if (!to)
     {
         return to.status();
@@ -5682,38 +5702,39 @@ Result<bool> Ext4Node::rename_active(
     {
         return Status::not_found("rename parent is unlinked");
     }
-    auto source_number = fs_->child(ino_, from.value(), old_name);
-    if (!source_number)
+    auto source_location = fs_->find(ino_, from.value(), old_name);
+    if (!source_location)
     {
-        if (check && source_number.status().code() == StatusCode::not_found)
+        if (check && source_location.status().code() == StatusCode::not_found)
         {
             return false;
         }
-        return source_number.status();
+        return source_location.status();
     }
-    auto target_number = fs_->child(new_parent.ino_, to.value(), new_name);
-    if (!target_number && target_number.status().code() != StatusCode::not_found)
+    auto target_location = fs_->find(new_parent.ino_, to.value(), new_name);
+    if (!target_location && target_location.status().code() != StatusCode::not_found)
     {
-        return target_number.status();
+        return target_location.status();
     }
-    const bool same = target_number && target_number.value() == source_number.value();
+    const auto source_number = source_location.value().inode;
+    const auto target_number = target_location ? target_location.value().inode : 0u;
+    const bool same = target_number && target_number == source_number;
     Ext4FileSystem::Inode target{};
     if (check)
     {
         const auto matches = [&](const Node& node, u32 number)
         { return fs_->owns(node) && static_cast<const Ext4Node&>(node).ino_ == number; };
-        if (!matches(check->source, source_number.value())
-            || (target_number ? !check->target || !matches(*check->target, target_number.value())
-                              : check->target != nullptr))
+        if (!matches(check->source, source_number)
+            || (target_number ? !check->target || !matches(*check->target, target_number) : check->target != nullptr))
         {
             return false;
         }
     }
-    if (source_number.value() == 2)
+    if (source_number == 2)
     {
         return Status::busy("cannot rename the root directory");
     }
-    auto source = fs_->inode(source_number.value());
+    auto source = fs_->inode(source_number);
     if (!source)
     {
         return source.status();
@@ -5742,7 +5763,7 @@ Result<bool> Ext4Node::rename_active(
     }
     if (target_number && !same)
     {
-        auto found = fs_->inode(target_number.value());
+        auto found = fs_->inode(target_number);
         if (!found)
         {
             return found.status();
@@ -5784,7 +5805,7 @@ Result<bool> Ext4Node::rename_active(
         }
         if (directory)
         {
-            auto empty = fs_->empty_directory(target_number.value(), target);
+            auto empty = fs_->empty_directory(target_number, target);
             if (!empty)
             {
                 return empty.status();
@@ -5793,16 +5814,16 @@ Result<bool> Ext4Node::rename_active(
             {
                 return Status::not_empty("replacement directory is not empty");
             }
-            auto dot = fs_->child(target_number.value(), target, ".");
+            auto dot = fs_->child(target_number, target, ".");
             if (!dot)
             {
                 return dot.status().code() == StatusCode::not_found ? fs_->io_status(corrupt()) : dot.status();
             }
-            if (dot.value() != target_number.value())
+            if (dot.value() != target_number)
             {
                 return fs_->io_status(corrupt());
             }
-            auto dotdot = fs_->child(target_number.value(), target, "..");
+            auto dotdot = fs_->child(target_number, target, "..");
             if (!dotdot)
             {
                 return dotdot.status().code() == StatusCode::not_found ? fs_->io_status(corrupt()) : dotdot.status();
@@ -5812,8 +5833,7 @@ Result<bool> Ext4Node::rename_active(
                 return fs_->io_status(corrupt());
             }
         }
-        auto replacement =
-            fs_->node(target_number.value(), new_name, !check || user::is_system_uid(check->to.credentials.uid));
+        auto replacement = fs_->node(target_number, new_name, !check || user::is_system_uid(check->to.credentials.uid));
         if (!replacement)
         {
             return replacement.status();
@@ -5822,16 +5842,16 @@ Result<bool> Ext4Node::rename_active(
     }
     if (directory)
     {
-        auto dot = fs_->child(source_number.value(), source.value(), ".");
+        auto dot = fs_->child(source_number, source.value(), ".");
         if (!dot)
         {
             return dot.status().code() == StatusCode::not_found ? fs_->io_status(corrupt()) : dot.status();
         }
-        if (dot.value() != source_number.value())
+        if (dot.value() != source_number)
         {
             return fs_->io_status(corrupt());
         }
-        auto dotdot = fs_->child(source_number.value(), source.value(), "..");
+        auto dotdot = fs_->child(source_number, source.value(), "..");
         if (!dotdot)
         {
             return dotdot.status().code() == StatusCode::not_found ? fs_->io_status(corrupt()) : dotdot.status();
@@ -5840,7 +5860,7 @@ Result<bool> Ext4Node::rename_active(
         {
             return fs_->io_status(corrupt());
         }
-        if (auto status = fs_->validate_move(source_number.value(), new_parent.ino_); !status.ok())
+        if (auto status = fs_->validate_move(source_number, new_parent.ino_); !status.ok())
         {
             return status;
         }
@@ -5889,8 +5909,9 @@ Result<bool> Ext4Node::rename_active(
                 new_parent.ino_,
                 to.value(),
                 new_name,
-                source_number.value(),
-                fs_->metadata(source.value()).type
+                source_number,
+                fs_->metadata(source.value()).type,
+                &target_location.value()
             );
             !status.ok())
         {
@@ -5898,24 +5919,23 @@ Result<bool> Ext4Node::rename_active(
         }
     }
     else if (
-        auto status = fs_->insert(
-            new_parent.ino_,
-            to.value(),
-            new_name,
-            source_number.value(),
-            fs_->metadata(source.value()).type
-        );
+        auto status =
+            fs_->insert(new_parent.ino_, to.value(), new_name, source_number, fs_->metadata(source.value()).type);
         !status.ok()
     )
     {
         return status;
     }
-    // Inserting into the same directory may split the old source record or
-    // grow its extent map. Reload it before erasing the source and link count.
-    from = fs_->inode(ino_);
-    if (!from)
+    // Insertion or inline expansion in the same directory can move the source.
+    const auto* known = &source_location.value();
+    if (ino_ == new_parent.ino_ && (!target_number || fs_->is_inline(from.value())))
     {
-        return from.status();
+        known = nullptr;
+        from = fs_->inode(ino_);
+        if (!from)
+        {
+            return from.status();
+        }
     }
     if (auto status =
             fs_->apply_event(event, from.value(), Ext4TimestampFields::modification | Ext4TimestampFields::change);
@@ -5923,7 +5943,7 @@ Result<bool> Ext4Node::rename_active(
     {
         return status;
     }
-    if (auto status = fs_->replace_entry(ino_, from.value(), old_name, 0, NodeType::regular); !status.ok())
+    if (auto status = fs_->replace_entry(ino_, from.value(), old_name, 0, NodeType::regular, known); !status.ok())
     {
         return status;
     }
@@ -5931,13 +5951,8 @@ Result<bool> Ext4Node::rename_active(
     {
         if (ino_ != new_parent.ino_)
         {
-            if (auto status = fs_->replace_entry(
-                    source_number.value(),
-                    source.value(),
-                    "..",
-                    new_parent.ino_,
-                    NodeType::directory
-                );
+            if (auto status =
+                    fs_->replace_entry(source_number, source.value(), "..", new_parent.ino_, NodeType::directory);
                 !status.ok())
             {
                 return status;
@@ -5963,7 +5978,7 @@ Result<bool> Ext4Node::rename_active(
                 return status;
             }
         }
-        if (auto status = fs_->save_inode(source_number.value(), source.value()); !status)
+        if (auto status = fs_->save_inode(source_number, source.value()); !status)
         {
             return status;
         }
@@ -5972,7 +5987,7 @@ Result<bool> Ext4Node::rename_active(
     change.parent = {fs_, ino_};
     change.name = old_name;
     change.directory = directory;
-    change.source = {fs_, source_number.value()};
+    change.source = {fs_, source_number};
     change.destination = {fs_, new_parent.ino_};
     change.replacement = new_name;
     if (victim)
@@ -6064,12 +6079,12 @@ Status Ext4Node::remove_active(
     }
     if (directory)
     {
-        auto listing = victim->list_active(DirectoryReadIntent::inspection, 0, true);
-        if (!listing)
+        auto empty = fs_->empty_directory(victim->ino_, data.value());
+        if (!empty)
         {
-            return listing.status();
+            return empty.status().code() == StatusCode::io_error ? fs_->io_status(empty.status()) : empty.status();
         }
-        if (listing.value().count)
+        if (!empty.value())
         {
             return Status::not_empty("directory not empty");
         }
@@ -6103,7 +6118,7 @@ Status Ext4Node::remove_active(
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
     if (fs_->durable())
     {
-        if (auto status = fs_->erase_entry(ino_, parent.value(), name); !status.ok())
+        if (auto status = fs_->erase_entry(ino_, parent.value(), name, &location.value()); !status.ok())
         {
             return status;
         }

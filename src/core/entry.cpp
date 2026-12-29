@@ -549,6 +549,11 @@ bool ok_step_userland()
     return user::native::step_from_kernel_loop(kernel_instance());
 }
 
+void ok_flush_oom_log()
+{
+    kernel_instance().flush_oom_log();
+}
+
 Status ok_poll_network()
 {
     return kernel_instance().poll_network();

@@ -271,7 +271,9 @@ Metadata DeviceFileSystem::Directory::metadata() const
     {
         subdirectories += !directory.name().empty();
     }
-    return directory_metadata(directory_inode, subdirectories);
+    auto result = directory_metadata(directory_inode, subdirectories);
+    result.provider.type = ProviderType::devfs;
+    return result;
 }
 
 // Every /dev directory fits one listing page.

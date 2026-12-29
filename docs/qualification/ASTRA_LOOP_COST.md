@@ -79,7 +79,7 @@ the hosted resume check. The clock handler itself runs unlocked.
 | 8 completed clock_gettime calls | 8 → 1 | 8 → 1 | 32 → 4 | 56 → 14 |
 | 8 getpid or gettid calls, either personality | 8 → 1 | 8 → 1 | 32 → 4 | 48 → 14 |
 | 8 resident Linux mask changes | 1 bounded | 1 | 4 | 14 |
-| 4 self-signals with handler and sigreturn | 1 bounded | 1 | 4 | 20 |
+| 4 x86_64 self-signals with handler and sigreturn | 1 bounded | 1 | 4 | 14 |
 | Blocking nanosleep | 1 → 1 | 1 → 1 | 4 → 4 | 7 → 7 |
 | Computing thread, timer trap | 1 → 1 | 1 → 1 | 4 → 4 | 6 → 6 |
 | Empty queue, idle decision | 1 → 1 | 0 → 0 | 3 → 3 | 3 → 3 |
@@ -94,8 +94,9 @@ one activation. They use 20 reads, including both edges of each user
 interval for separate system and user accounting. The mask cases use one
 capture, including with a blocked pending signal. At 1 µs per entry, 256
 Linux getpid calls used one pass, one activation, one capture and 261
-clock reads. Handler entry and return each use a fresh activation and
-capture. The [entry cost follow-up](ASTRA_ENTRY_COST.md)
+clock reads. The [IPC follow-up](astra-ipccost.md) keeps one activation
+and one terminal capture for four x86_64 handler and return pairs.
+The [entry cost follow-up](ASTRA_ENTRY_COST.md)
 describes the longer turn and the stalled-clock bound.
 These are selected operation counts. The control shares the split CPU accounting.
 The bounded step also resets a work word per pass, checks old work once

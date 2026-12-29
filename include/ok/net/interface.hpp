@@ -1,6 +1,8 @@
 #pragma once
 
+#include <ok/net/fragments.hpp>
 #include <ok/net/icmp.hpp>
+#include <ok/net/multicast.hpp>
 #include <ok/net/neighbour.hpp>
 #include <ok/net/route.hpp>
 #include "ok/arch/bytes.hpp"
@@ -25,6 +27,8 @@ struct InterfaceConfig
     std::optional<Ipv4Configuration> ipv4{};
     // Link-local address, duplicate address detection and SLAAC.
     bool ipv6{true};
+    // Optional platform entropy source. An empty result defers rotation.
+    std::optional<u64> (*temporary_iid)(){};
 };
 
 enum class Ipv6AddressState : u8
@@ -41,6 +45,13 @@ struct Ipv6AddressSnapshot
     u8 prefix{};
     Ipv6AddressState state{};
     u64 valid_until{}, preferred_until{};
+    bool temporary{};
+};
+
+struct AdvertisedServer
+{
+    wire::Ipv6 address{}, router{};
+    u64 expires{};
 };
 
 // `none`: filtered or dropped; `control`: answered or learned by the
@@ -54,7 +65,7 @@ enum class Delivery : u8
 };
 
 // A packet for an upper layer: `packet` is the complete network-layer packet
-// borrowed from the received frame. `multicast` records a link-layer or IP
+// borrowed until the next receive (input frame or reassembly slot). `multicast` records a link-layer or IP
 // group/broadcast destination, which never elicits an ICMP error.
 struct Received
 {
@@ -111,7 +122,7 @@ public:
     static constexpr std::string_view name{"eth0"};
     static constexpr u32 index = 1;
     static constexpr usize frame_capacity = 1514, minimum_frame = 60, control_capacity = 4;
-    static constexpr usize max_ipv6_addresses = 3;
+    static constexpr usize max_ipv6_addresses = 13;
     static constexpr u64 dad_retransmit_ms = 1000, router_solicitation_interval_ms = 4000;
     static constexpr u8 router_solicitations = 3, default_hop_limit = 64;
     static constexpr u64 icmp_token_ms = 100;
@@ -154,6 +165,11 @@ public:
         return arp_;
     }
 
+    Multicast& multicast()
+    {
+        return multicast_;
+    }
+
     [[nodiscard]] const Nd& neighbours() const
     {
         return nd_;
@@ -187,11 +203,23 @@ public:
     template <class Visit>
     void each_ipv6(Visit&& visit) const
     {
-        for (const auto& a : addresses_)
+        for (const auto& a : std::span{addresses_}.first(address_end_))
         {
             if (a.used)
             {
-                visit(Ipv6AddressSnapshot{a.address, a.prefix, a.state, a.valid_until, a.preferred_until});
+                visit(Ipv6AddressSnapshot{a.address, a.prefix, a.state, a.valid_until, a.preferred_until, a.temporary});
+            }
+        }
+    }
+
+    template <class Visit>
+    void each_server(Visit&& visit) const
+    {
+        for (const auto& s : servers_)
+        {
+            if (s.expires > now_)
+            {
+                visit(s);
             }
         }
     }
@@ -256,6 +284,33 @@ public:
         return Status::success();
     }
 
+    enum class LeaseState : u8
+    {
+        idle,
+        probing,
+        available,
+        conflict
+    };
+
+    // DHCP may check an offer before publishing the address through the usual ioctl.
+    LeaseState probe_lease(wire::Ipv4 candidate)
+    {
+        if (!up() || !unicast(candidate) || candidate[0] == 127)
+        {
+            return LeaseState::idle;
+        }
+        if (local(candidate))
+        {
+            return LeaseState::available;
+        }
+        if (lease_.candidate != candidate || lease_.state == LeaseState::idle
+            || (lease_.state != LeaseState::probing && lease_.due <= now_))
+        {
+            lease_ = {candidate, LeaseState::probing, now_};
+        }
+        return lease_.state;
+    }
+
     // Assigns (or replaces) the IPv4 address. Any prefix 0-32 is valid as on
     // Linux; /31 and /32 have no directed broadcast. Flushes the IPv4 routes
     // unless nothing changes, then adds the connected route while up.
@@ -273,6 +328,8 @@ public:
         {
             return Status::success();
         }
+        fragments_.clear();
+        lease_ = {};
         flush_routes4();
         config_.ipv4 = Ipv4Configuration{address, prefix, {}, {}};
         return connect_ipv4();
@@ -285,6 +342,8 @@ public:
         {
             return Status::not_initialized("network interface is not configured");
         }
+        fragments_.clear();
+        lease_ = {};
         flush_routes4();
         config_.ipv4.reset();
         return Status::success();
@@ -391,12 +450,14 @@ public:
         if (!up)
         {
             flush_routes4();
+            fragments_.clear();
+            lease_ = {};
             arp_.discard_pending();
             nd_.discard_pending();
             // A conflict could go unheard during the administrative outage.
             control_head_ = control_count_ = 0;
             dad_needs_rx_ = false;
-            for (auto& a : addresses_)
+            for (auto& a : std::span{addresses_}.first(address_end_))
             {
                 a.dad_slot = control_capacity;
                 if (a.used && a.state == Ipv6AddressState::tentative)
@@ -455,7 +516,7 @@ public:
         const bool link =
             wire::link_local(destination) || (wire::multicast(destination) && (destination[1] & 15u) <= 2);
         const Address* best = nullptr;
-        for (const auto& a : addresses_)
+        for (const auto& a : std::span{addresses_}.first(address_end_))
         {
             if (!a.used || a.state == Ipv6AddressState::tentative || a.state == Ipv6AddressState::duplicated)
             {
@@ -465,7 +526,11 @@ public:
             {
                 continue;
             }
-            if (!best || (best->state == Ipv6AddressState::deprecated && a.state == Ipv6AddressState::preferred))
+            if (!best || (best->state == Ipv6AddressState::deprecated && a.state == Ipv6AddressState::preferred)
+                || (a.state == best->state && a.temporary && !best->temporary)
+                || (a.state == best->state && a.temporary == best->temporary
+                    && wire::prefix_match(a.address, destination, 64)
+                    && !wire::prefix_match(best->address, destination, 64)))
             {
                 best = &a;
             }
@@ -513,10 +578,38 @@ public:
         }
         if (eth.type == wire::ethertype_ipv4)
         {
+            if (group && eth.destination != wire::broadcast_mac
+                && (eth.payload.size() < 20
+                    || eth.destination
+                           != wire::
+                               Mac{1,
+                                   0,
+                                   0x5e,
+                                   static_cast<u8>(wire::byte(eth.payload, 17) & 127),
+                                   wire::byte(eth.payload, 18),
+                                   wire::byte(eth.payload, 19)}
+                    || (wire::byte(eth.payload, 16) & 240) != 224))
+            {
+                return filtered();
+            }
             return receive_ipv4(eth.payload, group);
         }
         if (eth.type == wire::ethertype_ipv6)
         {
+            if (group
+                && (eth.payload.size() < 40 || wire::byte(eth.payload, 24) != 255
+                    || eth.destination
+                           != wire::Mac{
+                               0x33,
+                               0x33,
+                               wire::byte(eth.payload, 36),
+                               wire::byte(eth.payload, 37),
+                               wire::byte(eth.payload, 38),
+                               wire::byte(eth.payload, 39)
+                           }))
+            {
+                return filtered();
+            }
             return receive_ipv6(eth.payload, group);
         }
         return filtered();
@@ -655,6 +748,47 @@ public:
         return Status::invalid_argument("packet is not IPv4 or IPv6");
     }
 
+    Result<usize> fragment(wire::Bytes packet, u16 mtu)
+    {
+        if (mtu < 576 || mtu > config_.mtu || packet.size() > 4096 + 28 || packet.size() <= mtu
+            || wire::byte(packet, 0) != 0x45 || wire::be16(packet, 6))
+        {
+            return Status::message_size("invalid IPv4 fragmentation request");
+        }
+        const auto body = packet.subspan(20);
+        const usize stride = (mtu - 20) & ~usize{7};
+        const usize pieces = (body.size() + stride - 1) / stride;
+        if (pieces > Arp::per_neighbour_pending)
+        {
+            return Status::message_size("too many IPv4 fragments");
+        }
+        if (pieces > control_capacity - control_count_)
+        {
+            return Status::no_space("fragment queue full");
+        }
+        for (usize offset = 0; offset < body.size(); offset += stride)
+        {
+            auto ip = std::span{scratch_}.subspan(14);
+            const usize n = std::min(stride, body.size() - offset);
+            bulk::copy(ip.data(), packet.data(), 20);
+            bulk::copy(ip.data() + 20, body.data() + offset, n);
+            wire::be16(ip, 2, static_cast<u16>(n + 20));
+            wire::be16(ip, 6, static_cast<u16>((offset / 8) | (offset + n < body.size() ? 0x2000 : 0)));
+            wire::be16(ip, 10, 0);
+            wire::be16(ip, 10, wire::checksum(ip.first(20)));
+            auto result = output(scratch_, 20 + n, true);
+            if (!result)
+            {
+                return result.status();
+            }
+            if (result.value())
+            {
+                push(result);
+            }
+        }
+        return usize{0};
+    }
+
     // Diagnostic echo request; the reply is recorded in last_echo_reply().
     template <wire::AddressFamily Family>
     Status ping(const typename Family::Address& destination, u16 identifier, u16 sequence, wire::Bytes payload)
@@ -692,9 +826,13 @@ public:
             return Status::success();
         }
         dad_needs_rx_ = false;
+        if (config_.temporary_iid)
+        {
+            rotate_addresses();
+        }
         if (address_count_)
         {
-            for (auto& a : addresses_)
+            for (auto& a : std::span{addresses_}.first(address_end_))
             {
                 if (!a.used)
                 {
@@ -729,11 +867,45 @@ public:
                 }
             }
         }
+
+        if (lease_.state == LeaseState::probing && lease_.slot == control_capacity && now_ >= lease_.due
+            && control_count_ < control_capacity)
+        {
+            if (lease_.sample)
+            {
+                lease_.sample = false;
+                lease_.due = deadline(now_, lease_.sent == 3 ? 2000 : 1000);
+            }
+            else if (lease_.sent < 3)
+            {
+                auto built = wire::build_arp(std::span{scratch_}.subspan(14), 1, config_.mac, {}, {}, lease_.candidate);
+                if (built)
+                {
+                    lease_.slot = (control_head_ + control_count_) % control_capacity;
+                    push(finish(scratch_, built.value(), wire::broadcast_mac, wire::ethertype_arp));
+                }
+            }
+        }
+        if (lease_.state == LeaseState::probing && lease_.sent == 3 && !lease_.sample && now_ >= lease_.due)
+        {
+            dad_needs_rx_ = true;
+        }
         if (receive_drained)
         {
             finish_receive();
         }
         solicit_router();
+        if (control_count_ < control_capacity && multicast_.due(now_))
+        {
+            auto link = source(wire::all_nodes);
+            multicast_.report(
+                now_,
+                std::span{scratch_}.subspan(14),
+                config_.ipv4 ? config_.ipv4->address : wire::Ipv4{},
+                link ? link.value() : wire::Ipv6{},
+                [&](usize n) { return control_count_ < control_capacity && send(n); }
+            );
+        }
         std::array<Solicitation<wire::Ipv4>, control_capacity> arp{};
         auto due4 = arp_.tick(now_, std::span{arp}.first(control_capacity - control_count_));
         if (!due4)
@@ -745,10 +917,21 @@ public:
             solicit(arp[i]);
         }
         std::array<Solicitation<wire::Ipv6>, control_capacity> nd{};
+        const auto failed = nd_.stats().failed;
         auto due6 = nd_.tick(now_, std::span{nd}.first(control_capacity - control_count_));
         if (!due6)
         {
             return due6.status();
+        }
+        if (failed != nd_.stats().failed)
+        {
+            routes6_.remove_if(
+                [&](const auto& r)
+                { return r.gateway && r.origin == RouteOrigin::router_advertisement && !nd_.find(*r.gateway); }
+            );
+            router_seen_ = false;
+            solicitations_ = 0;
+            solicit_deadline_ = now_;
         }
         for (usize i = 0; i < due6.value(); ++i)
         {
@@ -764,8 +947,13 @@ public:
         {
             return;
         }
+        if (lease_.state == LeaseState::probing && lease_.sent == 3 && !lease_.sample && now_ >= lease_.due)
+        {
+            lease_.state = LeaseState::available;
+            lease_.due = deadline(now_, 10000);
+        }
         dad_needs_rx_ = false;
-        for (auto& a : addresses_)
+        for (auto& a : std::span{addresses_}.first(address_end_))
         {
             if (!a.used || a.state != Ipv6AddressState::tentative || !a.dad_sent || a.dad_clock_pending
                 || now_ < a.dad_deadline)
@@ -794,12 +982,21 @@ public:
         const bool space = control_count_ < control_capacity;
         if (up())
         {
+            if (space && lease_.state == LeaseState::probing && lease_.slot == control_capacity)
+            {
+                take(lease_.due);
+            }
+            if (space)
+            {
+                take(multicast_.deadline());
+            }
             take(arp_.next_deadline(space));
             take(nd_.next_deadline(space));
         }
+        each_server([&](const auto& s) { take(s.expires); });
         take(routes4_.next_expiry());
         take(routes6_.next_expiry());
-        for (const auto& a : addresses_)
+        for (const auto& a : std::span{addresses_}.first(address_end_))
         {
             if (a.used)
             {
@@ -807,6 +1004,10 @@ public:
                     && a.dad_slot == control_capacity)
                 {
                     take(a.dad_deadline);
+                }
+                if (up() && a.rotate != ~u64{0})
+                {
+                    take(a.rotate);
                 }
                 if (a.valid_until != ~u64{0})
                 {
@@ -853,8 +1054,15 @@ public:
         {
             return;
         }
+        if (lease_.slot == control_head_)
+        {
+            lease_.slot = control_capacity;
+            ++lease_.sent;
+            lease_.sample = sample_next_tick;
+            lease_.due = sample_next_tick ? now_ : deadline(now_, lease_.sent == 3 ? 2000 : 1000);
+        }
         // Only driver acceptance starts the conflict response interval.
-        for (auto& a : addresses_)
+        for (auto& a : std::span{addresses_}.first(address_end_))
         {
             if (a.dad_slot == control_head_)
             {
@@ -911,7 +1119,8 @@ private:
         Ipv6AddressState state{};
         u64 valid_until{}, preferred_until{}, dad_deadline{};
         u8 dad_slot{control_capacity};
-        bool dad_sent{}, dad_clock_pending{};
+        bool dad_sent{}, dad_clock_pending{}, temporary{};
+        u64 created{}, rotate{~u64{0}};
     };
 
     struct Frame
@@ -950,7 +1159,7 @@ private:
         routes6_.expire(now_);
         if (address_count_)
         {
-            for (auto& a : addresses_)
+            for (auto& a : std::span{addresses_}.first(address_end_))
             {
                 if (!a.used)
                 {
@@ -1018,28 +1227,20 @@ private:
         {
             return true;
         }
-        if (!config_.ipv6 || mac[0] != 0x33 || mac[1] != 0x33)
-        {
-            return false;
-        }
-        if (mac == wire::multicast_mac(wire::all_nodes))
+        if (mac[0] == 1 && mac[1] == 0 && mac[2] == 0x5e && mac[3] < 128)
         {
             return true;
         }
-        for (const auto& a : addresses_)
+        if (config_.ipv6 && mac[0] == 0x33 && mac[1] == 0x33)
         {
-            if (a.used && a.state != Ipv6AddressState::duplicated
-                && mac == wire::multicast_mac(wire::solicited_node(a.address)))
-            {
-                return true;
-            }
+            return true;
         }
         return false;
     }
 
     const Address* find_address(const wire::Ipv6& address) const
     {
-        for (const auto& a : addresses_)
+        for (const auto& a : std::span{addresses_}.first(address_end_))
         {
             if (a.used && a.address == address)
             {
@@ -1051,7 +1252,7 @@ private:
 
     Address* find_address(const wire::Ipv6& address)
     {
-        for (auto& a : addresses_)
+        for (auto& a : std::span{addresses_}.first(address_end_))
         {
             if (a.used && a.address == address)
             {
@@ -1063,11 +1264,11 @@ private:
 
     bool joined(const wire::Ipv6& group) const
     {
-        if (group == wire::all_nodes)
+        if (group == wire::all_nodes || multicast_.joined(group))
         {
             return true;
         }
-        for (const auto& a : addresses_)
+        for (const auto& a : std::span{addresses_}.first(address_end_))
         {
             if (a.used && a.state != Ipv6AddressState::duplicated && group == wire::solicited_node(a.address))
             {
@@ -1077,12 +1278,33 @@ private:
         return false;
     }
 
-    void add_address(const wire::Ipv6& address, u8 prefix, u64 valid, u64 preferred)
+    void add_address(const wire::Ipv6& address, u8 prefix, u64 valid, u64 preferred, bool temporary = false)
     {
         if (auto* existing = find_address(address))
         {
-            existing->valid_until = valid;
+            // Unauthenticated advertisements cannot cut a long lease below two hours.
+            const u64 floor = deadline(now_, 7200000);
+            if (valid > floor || valid > existing->valid_until)
+            {
+                existing->valid_until = valid;
+            }
+            else if (existing->valid_until > floor)
+            {
+                existing->valid_until = floor;
+            }
             existing->preferred_until = preferred;
+            if (existing->state == Ipv6AddressState::preferred || existing->state == Ipv6AddressState::deprecated)
+            {
+                existing->state = preferred > now_ ? Ipv6AddressState::preferred : Ipv6AddressState::deprecated;
+            }
+            if (config_.temporary_iid && !temporary && preferred > now_)
+            {
+                existing->rotate = now_;
+            }
+            return;
+        }
+        if (valid <= now_)
+        {
             return;
         }
         for (auto& a : addresses_)
@@ -1090,9 +1312,87 @@ private:
             if (!a.used)
             {
                 ++address_count_;
+                address_end_ = std::max(address_end_, static_cast<usize>(&a - addresses_.data()) + 1);
                 a = {true, address, prefix, Ipv6AddressState::tentative, valid, preferred, now_};
+                a.temporary = temporary;
+                a.created = now_;
+                if (config_.temporary_iid && !temporary && !wire::link_local(address))
+                {
+                    a.rotate = now_;
+                }
                 return;
             }
+        }
+    }
+
+    void rotate_addresses()
+    {
+        for (auto& a : std::span{addresses_}.first(address_end_))
+        {
+            if (!a.used || a.temporary || a.rotate > now_)
+            {
+                continue;
+            }
+            a.rotate = ~u64{0};
+            if (a.preferred_until <= now_ || a.state == Ipv6AddressState::duplicated || wire::link_local(a.address))
+            {
+                continue;
+            }
+            for (const auto& t : std::span{addresses_}.first(address_end_))
+            {
+                if (t.used && t.temporary && wire::prefix_match(a.address, t.address, 64)
+                    && t.state != Ipv6AddressState::duplicated && t.preferred_until > now_)
+                {
+                    a.rotate = t.preferred_until;
+                }
+            }
+            if (a.rotate != ~u64{0})
+            {
+                continue;
+            }
+            a.rotate = deadline(now_, 60000);
+            if (address_count_ == addresses_.size())
+            {
+                continue;
+            }
+            const auto iid = config_.temporary_iid();
+            if (!iid || !*iid)
+            {
+                continue;
+            }
+            auto next = a.address;
+            for (usize i = 0; i < 8; ++i)
+            {
+                next[15 - i] = static_cast<u8>(*iid >> (8 * i));
+            }
+            next[8] &= 0xfd;
+            if (find_address(next))
+            {
+                continue;
+            }
+            a.rotate = std::min(a.preferred_until, deadline(now_, 86400000));
+            add_address(next, 64, std::min(a.valid_until, deadline(now_, 172800000)), a.rotate, true);
+        }
+    }
+
+    void learn_server(const wire::RecursiveServer& s, const wire::Ipv6& router)
+    {
+        auto* oldest = &servers_[0];
+        for (auto& slot : servers_)
+        {
+            if (slot.address == s.address && slot.router == router)
+            {
+                oldest = &slot;
+                break;
+            }
+            if (slot.expires < oldest->expires)
+            {
+                oldest = &slot;
+            }
+        }
+        if (s.lifetime || (oldest->address == s.address && oldest->router == router))
+        {
+            *oldest = {s.address, router, s.lifetime == ~u32{0} ? ~u64{0} : deadline(now_, u64{s.lifetime} * 1000)};
         }
     }
 
@@ -1100,6 +1400,10 @@ private:
     {
         --address_count_;
         a = {};
+        while (address_end_ && !addresses_[address_end_ - 1].used)
+        {
+            --address_end_;
+        }
     }
 
     void flush_routes4()
@@ -1145,18 +1449,31 @@ private:
     void receive_arp(const wire::Ethernet& eth)
     {
         auto parsed = wire::arp(eth.payload);
-        if (!parsed || !config_.ipv4)
+        if (!parsed)
         {
             add(stats_.dropped);
             return;
         }
         const auto& arp = parsed.value();
-        const auto& self = config_.ipv4->address;
         if (arp.sender_mac != eth.source || wire::multicast(arp.sender_mac))
         {
             add(stats_.dropped);
             return;
         }
+        if ((lease_.state == LeaseState::probing || lease_.state == LeaseState::available)
+            && (arp.sender_ip == lease_.candidate
+                || (arp.operation == 1 && wire::unspecified(arp.sender_ip) && arp.target_ip == lease_.candidate)))
+        {
+            lease_.state = LeaseState::conflict;
+            lease_.slot = control_capacity;
+            lease_.due = deadline(now_, 10000);
+            add(stats_.arp_conflicts);
+        }
+        if (!config_.ipv4)
+        {
+            return;
+        }
+        const auto& self = config_.ipv4->address;
         if (arp.sender_ip == self)
         {
             add(stats_.arp_conflicts);
@@ -1201,14 +1518,19 @@ private:
     // no address yet asks for broadcast replies (RFC 2131 BROADCAST flag).
     Received receive_ipv4(wire::Bytes payload, bool group)
     {
-        auto parsed = wire::ipv4(payload);
+        auto parsed = wire::ipv4(payload, true);
         if (!parsed)
         {
             return dropped();
         }
         const auto& ip = parsed.value();
         const bool broadcast = wire::broadcast(ip.destination) || subnet_broadcast(ip.destination);
-        if (!local(ip.destination) && !broadcast)
+        if (!local(ip.destination) && !broadcast
+            && !(
+                wire::multicast(ip.destination)
+                && (multicast_.joined(ip.destination)
+                    || (ip.protocol == 2 && ip.destination == wire::Ipv4{224, 0, 0, 1}))
+            ))
         {
             return filtered();
         }
@@ -1216,8 +1538,35 @@ private:
         {
             return dropped();
         }
+        if (wire::be16(payload, 6) & 0x3fff)
+        {
+            auto assembled = fragments_.insert(payload, ip, now_);
+            if (!assembled)
+            {
+                return dropped();
+            }
+            if (assembled.value().empty())
+            {
+                return consumed();
+            }
+            return receive_ipv4(assembled.value(), group);
+        }
         const wire::Bytes packet = payload.first(wire::be16(payload, 2));
-        Received received{Delivery::ipv4, ip.protocol, packet, group || broadcast};
+        if (ip.protocol == 2)
+        {
+            if (ip.ttl != 1 || wire::byte(payload, 0) != 0x46 || ip.payload.size() < 12
+                || wire::byte(ip.payload, 0) != 0x11 || wire::checksum(ip.payload)
+                || !multicast_.query(ip.payload, false, ip.destination, now_))
+            {
+                return dropped();
+            }
+            return consumed();
+        }
+        if (wire::multicast(ip.destination) && ip.protocol != wire::protocol_udp)
+        {
+            return filtered();
+        }
+        Received received{Delivery::ipv4, ip.protocol, packet, group || broadcast || wire::multicast(ip.destination)};
         received.v4 = ip;
         if (ip.protocol == wire::protocol_icmp)
         {
@@ -1286,6 +1635,16 @@ private:
             }
             received.message = message.value();
             const auto& m = message.value();
+            if (m.type == 130)
+            {
+                if (ip.hop_limit != 1 || m.code || !wire::link_local(ip.source) || packet.size() < 48
+                    || wire::byte(packet, 6) != 0 || wire::be16(packet, 42) != 0x0502 || wire::be16(packet, 44)
+                    || !multicast_.query(m.message, true, ip.destination, now_))
+                {
+                    return dropped();
+                }
+                return consumed();
+            }
             if (m.type >= wire::icmpv6::router_solicitation && m.type <= wire::icmpv6::neighbor_advertisement)
             {
                 auto nd = wire::neighbor_discovery(ip, m);
@@ -1315,6 +1674,10 @@ private:
                 record_echo(6, ip.source, m);
                 return consumed();
             }
+        }
+        if (multicast && ip.protocol != wire::protocol_udp)
+        {
+            return filtered();
         }
         if (wire::unspecified(ip.source) || (own && own->state == Ipv6AddressState::tentative))
         {
@@ -1390,7 +1753,7 @@ private:
                 now_
             ));
             // A router that stops advertising itself loses its default routes.
-            if (before && before->router && !nd.router)
+            if (before && before->router && !nd.router && nd_.find(nd.target) && !nd_.find(nd.target)->router)
             {
                 routes6_.remove_if([&](const Route<wire::Ipv6>& r) { return r.gateway == nd.target; });
             }
@@ -1402,23 +1765,31 @@ private:
             router_seen_ = true;
             if (nd.source_link)
             {
-                static_cast<void>(nd_.update(ip.source, nd.source_link, NeighbourUpdate::announcement, {}, now_));
+                static_cast<void>(
+                    nd_.update(ip.source, nd.source_link, NeighbourUpdate::announcement, {false, true, true}, now_)
+                );
             }
-            if (nd.router_lifetime)
+            auto learn_route = [&](const wire::RouteInformation& route)
             {
+                if (!route.lifetime)
+                {
+                    static_cast<void>(routes6_.remove(route.prefix, route.length, ip.source, 0));
+                    return;
+                }
+                const u32 metric = route.preference == 1 ? 512 : route.preference == 3 ? 2048 : 1024;
+                const u64 expires = route.lifetime == ~u32{0} ? ~u64{0} : deadline(now_, u64{route.lifetime} * 1000);
                 static_cast<void>(routes6_.add(
-                    {{},
-                     0,
-                     ip.source,
-                     0,
-                     1024,
-                     RouteOrigin::router_advertisement,
-                     deadline(now_, u64{nd.router_lifetime} * 1000)}
+                    {route.prefix, route.length, ip.source, 0, metric, RouteOrigin::router_advertisement, expires}
                 ));
-            }
-            else
+            };
+            learn_route({{}, 0, nd.preference, nd.router_lifetime});
+            for (usize i = 0; i < nd.route_count; ++i)
             {
-                static_cast<void>(routes6_.remove({}, 0, ip.source, 0));
+                learn_route(nd.routes[i]);
+            }
+            for (usize i = 0; i < nd.server_count; ++i)
+            {
+                learn_server(nd.servers[i], ip.source);
             }
             if (nd.reachable_time)
             {
@@ -1451,8 +1822,21 @@ private:
                         static_cast<void>(routes6_.remove(p.prefix, p.length, {}, 0));
                     }
                 }
-                if (p.autonomous && p.length == 64 && p.valid_lifetime)
+                if (p.autonomous && p.length == 64 && !wire::unspecified(mask_prefix(p.prefix, 64)))
                 {
+                    for (auto& a : std::span{addresses_}.first(address_end_))
+                    {
+                        if (a.used && a.temporary && wire::prefix_match(a.address, p.prefix, 64))
+                        {
+                            add_address(
+                                a.address,
+                                64,
+                                std::min(valid, deadline(a.created, 172800000)),
+                                std::min(preferred, deadline(a.created, 86400000)),
+                                true
+                            );
+                        }
+                    }
                     add_address(wire::with_interface_id(mask_prefix(p.prefix, 64), config_.mac), 64, valid, preferred);
                 }
             }
@@ -1685,6 +2069,18 @@ private:
         return usize{0};
     }
 
+    struct Lease
+    {
+        wire::Ipv4 candidate{};
+        LeaseState state{};
+        u64 due{};
+        usize slot{control_capacity};
+        u8 sent{};
+        bool sample{};
+    } lease_{};
+
+    Multicast multicast_{};
+    Ipv4Fragments fragments_{};
     InterfaceConfig config_{};
     bool configured_{}, up_{}, router_seen_{}, dad_needs_rx_{};
     u16 mtu6_{}, identification_{};
@@ -1694,7 +2090,8 @@ private:
     Nd nd_{};
     RouteTable<wire::Ipv4> routes4_{};
     RouteTable<wire::Ipv6> routes6_{};
-    usize address_count_{};
+    std::array<AdvertisedServer, 4> servers_{};
+    usize address_count_{}, address_end_{};
     std::array<Address, max_ipv6_addresses> addresses_{};
     std::array<Frame, control_capacity> control_{};
     usize control_head_{}, control_count_{};

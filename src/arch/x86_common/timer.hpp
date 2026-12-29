@@ -109,15 +109,20 @@ struct alignas(64) PcTimer
         ticks = 0;
     }
 
-    bool arm(Shot shot, bool idle, bool direct = false)
+    bool arm(Shot shot, bool idle, bool direct = false, ok::smp::CpuId cpu = ok::smp::current_cpu())
     {
-        const auto cpu = ok::smp::current_cpu();
-        const bool boot = cpu == 0;
         const bool owned = !idle && !direct;
         if (owned && retained.matches(shot) && !ok::smp::return_work[cpu].pending())
         {
             return true;
         }
+        return program(shot, idle, direct, cpu);
+    }
+
+    [[gnu::noinline]] bool program(Shot shot, bool idle, bool direct, ok::smp::CpuId cpu)
+    {
+        const bool boot = cpu == 0;
+        const bool owned = !idle && !direct;
         if (retained.live || local || pit)
         {
             cancel();
@@ -135,10 +140,10 @@ struct alignas(64) PcTimer
             const auto& current = sampled.emplace(monotonic_nanoseconds());
             if (current)
             {
-                for (ok::smp::CpuId cpu = 1; cpu < ok::smp::max_cpus; ++cpu)
+                for (ok::smp::CpuId peer = 1; peer < ok::smp::max_cpus; ++peer)
                 {
                     shot.earlier(
-                        watches[cpu].review(current.value(), [cpu] { ok::smp::send_ipi(cpu, ok::smp::ipi_kick); })
+                        watches[peer].review(current.value(), [peer] { ok::smp::send_ipi(peer, ok::smp::ipi_kick); })
                     );
                 }
             }
@@ -149,7 +154,7 @@ struct alignas(64) PcTimer
         }
 #endif
         // An earlier kick may have been served while entering the kernel gates.
-        if (!idle && !direct && ok::smp::return_work[ok::smp::current_cpu()].pending() && shot.limit > Shot::slice)
+        if (!idle && !direct && ok::smp::return_work[cpu].pending() && shot.limit > Shot::slice)
         {
             shot.limit = Shot::slice;
         }
@@ -173,7 +178,7 @@ struct alignas(64) PcTimer
             ns = 10000;
         }
 #if defined(OK_ARCH_TARGET_X86_64)
-        if (!boot && now && !direct && watches[ok::smp::current_cpu()].start(now.value()))
+        if (!boot && now && !direct && watches[cpu].start(now.value()))
         {
             ok::smp::return_work[0].post();
         }

@@ -11,8 +11,8 @@ enum class Family : u8
 };
 
 // A transport endpoint address of either family. IPv4 keeps its octets in
-// bytes[0..4) and zeros elsewhere, so a default value is 0.0.0.0. Families
-// never compare equal; IPv4-mapped IPv6 addresses are not translated.
+// bytes[0..4) and zeros elsewhere, so a default value is 0.0.0.0. Translation
+// between mapped names and IPv4 happens at the socket boundary.
 struct IpAddress
 {
     Family family{Family::ipv4};
@@ -72,6 +72,34 @@ struct IpAddress
     [[nodiscard]] constexpr bool unspecified() const
     {
         return v4() ? wire::unspecified(ipv4()) : wire::unspecified(ipv6());
+    }
+
+    [[nodiscard]] constexpr bool multicast() const
+    {
+        return v4() ? wire::multicast(ipv4()) : wire::multicast(ipv6());
+    }
+
+    [[nodiscard]] constexpr IpAddress unmapped() const
+    {
+        if (v6() && wire::ipv4_mapped(bytes))
+        {
+            return {bytes[12], bytes[13], bytes[14], bytes[15]};
+        }
+        return *this;
+    }
+
+    [[nodiscard]] constexpr IpAddress named(Family domain) const
+    {
+        if (domain == Family::ipv6 && v4())
+        {
+            return wire::Ipv6{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, bytes[0], bytes[1], bytes[2], bytes[3]};
+        }
+        return *this;
+    }
+
+    [[nodiscard]] constexpr bool covers(const IpAddress& other, bool dual) const
+    {
+        return overlaps(other) || (dual && v6() && other.v4() && unspecified());
     }
 
     [[nodiscard]] constexpr bool overlaps(const IpAddress& other) const

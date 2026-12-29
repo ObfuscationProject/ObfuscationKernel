@@ -148,9 +148,9 @@ static void prepare_user_timer(Kernel& kernel, smp::CpuId cpu)
 {
     using arch::x86::Shot;
     auto& scheduler = kernel.scheduler();
-    auto& timer = arch::x86::pc_timer();
+    auto& timer = arch::x86::timers[cpu];
     timer.managed = true;
-    if (timer.retained.live && smp::return_work[cpu].try_user())
+    if (timer.retained.live && smp::return_work[cpu].try_user(cpu))
     {
         return;
     }
@@ -169,7 +169,7 @@ static void prepare_user_timer(Kernel& kernel, smp::CpuId cpu)
                    || smp::hotplug::pending() || audio::drain_pending();
     }
     // Last, after any serving waits. A prior post vetoes an unbounded run.
-    if (!smp::return_work[cpu].try_user() || service)
+    if (!smp::return_work[cpu].try_user(cpu) || service)
     {
         shot.limit = Shot::slice;
     }
@@ -218,9 +218,10 @@ Result<hw::Trap> enter_unlocked(
     }
     const auto cpu = smp::current_cpu();
     auto& scheduler = runtime_kernel->scheduler();
-    const auto& slot = scheduler.cpu_slot(cpu);
+    RepeatContext context{*runtime_kernel, scheduler.cpu_slot(cpu), space, frame, view, lease, pid, tid, cpu};
 #ifdef OK_GPR_ENTRY
     hw::EntryFp fp(frame);
+    context.fp = &fp;
 #endif
     // A run of immediate traps is one measured backend interval.
     u64 last_trap{};
@@ -247,7 +248,7 @@ Result<hw::Trap> enter_unlocked(
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(space);
 #endif
-        smp::begin_user(space.root);
+        smp::begin_user(space.root, cpu);
         // SMP trap handlers resume before servicing interrupts. Refusals
         // and the other backends still need the wrapper to close the window.
 #ifdef OK_RETURN_POINT
@@ -258,7 +259,7 @@ Result<hw::Trap> enter_unlocked(
         OK_RETURN_POINT(enter);
 #endif
 #ifdef OK_GPR_ENTRY
-        auto trap = entered ? fp.enter(space, view) : Result<hw::Trap>{Status::denied("nested user entry")};
+        auto trap = entered ? fp.enter(space, view) : fp.refused();
 #else
         auto trap =
             entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
@@ -271,16 +272,21 @@ Result<hw::Trap> enter_unlocked(
         {
             smp::rcu_resume();
         }
-        smp::end_user();
+        smp::end_user(cpu);
 #if defined(OK_PC_USER_TIMER)
         // Before the repeat looks at the word: a post has to stay visible.
-        smp::return_work[cpu].leave_user();
+        smp::return_work[cpu].leave_user(cpu);
 #endif
-        if (!held && trap
-            && repeat_immediate(*runtime_kernel, slot, frame, trap.value(), view, lease, pid, tid, last_trap, cpu))
+        if (!held && trap && context.repeat_immediate(trap.value(), last_trap))
         {
             continue;
         }
+#if defined(OK_GPR_ENTRY) && defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_TARGET_X86_64)
+        if (trap && trap.value().kernel_stack_pointer && !view.contains(trap.value().kernel_stack_pointer))
+        {
+            trap = fp.invalid_capture();
+        }
+#endif
         record_return_time(cpu, scheduler.account_user_mode(trap ? Entry::trapped : Entry::refused, last_trap));
         if (held)
         {
@@ -339,7 +345,21 @@ static void wait_for_progress(u64 timeout_ns, auto pending)
 
 void wait_cache_reclaim()
 {
+    if (!page_pool.reclaim_pending())
+    {
+        return;
+    }
+    const auto begin = arch::monotonic_nanoseconds();
+    if (begin)
+    {
+        memory::memory_stalls.transition(begin.value(), true);
+    }
     wait_for_progress(10'000'000, [] { return page_pool.reclaim_pending(); });
+    if (begin)
+    {
+        const auto end = arch::monotonic_nanoseconds();
+        memory::memory_stalls.transition(end ? end.value() : begin.value(), false);
+    }
 }
 
 sched::SchedulerState::ClaimOutcome freeze_vfork(

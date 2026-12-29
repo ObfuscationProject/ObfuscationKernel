@@ -99,6 +99,10 @@ bool NativeUdpService::reachable(const IpAddress& destination) const
     {
         return destination == link_.peer_ip;
     }
+    if (destination.multicast())
+    {
+        return interface_->up() && (destination.v4() || interface_->config().ipv6);
+    }
     return destination.v4() ? interface_->routable(destination.ipv4()) : interface_->routable(destination.ipv6());
 }
 
@@ -280,6 +284,18 @@ Status NativeUdpService::close(u32 handle)
     {
         dequeue(*socket);
     }
+    if (interface_)
+    {
+        interface_->multicast().close(u32{1} << (socket - sockets_.data()), interface_->now());
+    }
+    if (socket->cached)
+    {
+        free_[returned_++] = socket->queue[socket->head];
+    }
+    if (socket->moves)
+    {
+        static_cast<void>(readiness_sequence_.advance(socket->moves));
+    }
     --owners_[socket->owner].sockets;
     set_port(*socket, 0);
     *socket = {};
@@ -298,7 +314,7 @@ Status NativeUdpService::select_address(Socket& socket, const IpAddress& address
     if (local_writable(socket.address) != local_writable(address))
     {
         mark_changed(socket);
-        if (!readiness_sequence_.advance())
+        if (!advance_readiness())
         {
             return status();
         }
@@ -322,13 +338,20 @@ void NativeUdpService::set_port(Socket& socket, u16 port)
     }
 }
 
-bool NativeUdpService::port_used(const IpAddress& address, u16 port, const Socket* joining) const
+bool NativeUdpService::port_used(const IpAddress& address, u16 port, const Socket* joining, bool automatic) const
 {
     for (u32 mask = ports_[port % ports_.size()]; mask; mask &= mask - 1)
     {
         const auto& socket = sockets_[lowest_bit(mask)];
-        if (socket.used && socket.bound && socket.port == port && socket.bound_address.overlaps(address)
-            && !(joining && joining->options.reuse_port && socket.options.reuse_port && joining->owner == socket.owner))
+        if (socket.used && socket.bound && socket.port == port
+            && (socket.bound_address.covers(address, !socket.options.v6_only)
+                || address.covers(socket.bound_address, !joining->options.v6_only))
+            && !(
+                !automatic
+                && ((joining->options.reuse_port && socket.options.reuse_port && joining->owner == socket.owner)
+                    || (joining->options.reuse_address && socket.options.reuse_address
+                        && !(joining->options.reuse_port && socket.options.reuse_port)))
+            ))
         {
             return true;
         }
@@ -336,7 +359,7 @@ bool NativeUdpService::port_used(const IpAddress& address, u16 port, const Socke
     return false;
 }
 
-Result<u16> NativeUdpService::ephemeral_port(const IpAddress& address)
+Result<u16> NativeUdpService::ephemeral_port(const Socket& socket, const IpAddress& address)
 {
     // There are at most sixteen sockets, so seventeen consecutive candidates
     // guarantee a free port without scanning the entire ephemeral range.
@@ -344,7 +367,7 @@ Result<u16> NativeUdpService::ephemeral_port(const IpAddress& address)
     {
         const u16 port = next_ephemeral_;
         next_ephemeral_ = port == 65535 ? 49152 : static_cast<u16>(port + 1);
-        if (!port_used(address, port))
+        if (!port_used(address, port, &socket, true))
         {
             return port;
         }
@@ -359,7 +382,11 @@ Status NativeUdpService::bind(u32 handle, IpAddress address, u16 port)
     {
         return Status::bad_descriptor("stale UDP socket handle");
     }
-    if (address.family != socket->family)
+    if (socket->family == Family::ipv6 && !socket->options.v6_only)
+    {
+        address = address.unmapped();
+    }
+    if (address.family != socket->family && (socket->options.v6_only || socket->family != Family::ipv6))
     {
         return Status::invalid_argument("UDP address family differs from the socket");
     }
@@ -371,7 +398,7 @@ Status NativeUdpService::bind(u32 handle, IpAddress address, u16 port)
     {
         return Status::not_initialized("UDP link is not configured");
     }
-    if (!port || (!local_address(address) && !address.unspecified()))
+    if (!port || (!local_address(address) && !address.unspecified() && !address.multicast()))
     {
         return Status::invalid_argument("unsupported local UDP address or port");
     }
@@ -396,7 +423,11 @@ Status NativeUdpService::bind_ephemeral(u32 handle, IpAddress address)
     {
         return Status::bad_descriptor("stale UDP socket handle");
     }
-    if (address.family != socket->family)
+    if (socket->family == Family::ipv6 && !socket->options.v6_only)
+    {
+        address = address.unmapped();
+    }
+    if (address.family != socket->family && (socket->options.v6_only || socket->family != Family::ipv6))
     {
         return Status::invalid_argument("UDP address family differs from the socket");
     }
@@ -408,7 +439,7 @@ Status NativeUdpService::bind_ephemeral(u32 handle, IpAddress address)
     {
         return Status::not_initialized("UDP link is not configured");
     }
-    if (!local_address(address) && !address.unspecified())
+    if (!local_address(address) && !address.unspecified() && !address.multicast())
     {
         return Status::invalid_argument("unsupported local UDP address");
     }
@@ -416,7 +447,7 @@ Status NativeUdpService::bind_ephemeral(u32 handle, IpAddress address)
     {
         return Status::already_exists("UDP endpoint is already bound");
     }
-    const auto port = ephemeral_port(address);
+    const auto port = ephemeral_port(*socket, address);
     if (!port)
     {
         return port.status();
@@ -449,7 +480,7 @@ Status NativeUdpService::autobind(u32 handle)
     {
         return Status::success();
     }
-    const auto port = ephemeral_port(socket->bound_address);
+    const auto port = ephemeral_port(*socket, socket->bound_address);
     if (!port)
     {
         return port.status();
@@ -465,7 +496,11 @@ Status NativeUdpService::connect(u32 handle, IpAddress address, u16 port)
     {
         return Status::bad_descriptor("stale UDP socket handle");
     }
-    if (address.family != socket->family)
+    if (socket->family == Family::ipv6 && !socket->options.v6_only)
+    {
+        address = address.unmapped();
+    }
+    if (address.family != socket->family && (socket->options.v6_only || socket->family != Family::ipv6))
     {
         return Status::invalid_argument("UDP address family differs from the socket");
     }
@@ -486,7 +521,12 @@ Status NativeUdpService::connect(u32 handle, IpAddress address, u16 port)
     {
         return Status::denied("UDP broadcast peer needs the broadcast option");
     }
-    auto source = local_source(socket->bound_address, address);
+    if (socket->options.bound_device && socket->options.loop_device != address.loopback())
+    {
+        return Status::not_found("UDP destination outside bound device");
+    }
+    auto source =
+        local_source(socket->bound_address.multicast() ? unspecified(address.family) : socket->bound_address, address);
     if (!source)
     {
         return source.status();
@@ -494,7 +534,7 @@ Status NativeUdpService::connect(u32 handle, IpAddress address, u16 port)
     u16 local_port = socket->port;
     if (!socket->bound)
     {
-        auto available = ephemeral_port(socket->bound_address);
+        auto available = ephemeral_port(*socket, socket->bound_address);
         if (!available)
         {
             return available.status();
@@ -563,7 +603,11 @@ Result<IpAddress> NativeUdpService::local_source(const IpAddress& address, const
     {
         return IpAddress{link_.local_ip};
     }
-    if (address.family == Family::ipv4)
+    if (!address.unspecified() && address.family != destination.family)
+    {
+        return Status::invalid_argument("UDP source family mismatch");
+    }
+    if (destination.v4())
     {
         if (!address.unspecified())
         {
@@ -578,6 +622,10 @@ Result<IpAddress> NativeUdpService::local_source(const IpAddress& address, const
     }
     if (!address.unspecified())
     {
+        if (!interface_->local(address.ipv6()))
+        {
+            return Status::invalid_argument("IPv6 source expired");
+        }
         return address;
     }
     auto source = interface_->source(destination.ipv6());
@@ -586,6 +634,31 @@ Result<IpAddress> NativeUdpService::local_source(const IpAddress& address, const
         return source.status();
     }
     return IpAddress{source.value()};
+}
+
+u16 NativeUdpService::limit(const Socket& socket, const IpAddress& address) const
+{
+    if (!interface_ || address.loopback())
+    {
+        return 1500;
+    }
+    const auto mtu = address.v4() ? interface_->config().mtu : interface_->ipv6_mtu();
+    const auto mode = address.v4() ? socket.options.discover : socket.options.discover6;
+    if (socket.mtu && mode && mode < 3 && socket.path_until > interface_->now() && socket.path == address)
+    {
+        return std::min(mtu, socket.mtu);
+    }
+    return mtu;
+}
+
+Result<u16> NativeUdpService::path_mtu(u32 handle) const
+{
+    const auto* socket = find(handle);
+    if (!socket || !socket->associated)
+    {
+        return Status::invalid_argument("UDP socket is not connected");
+    }
+    return limit(*socket, socket->peer_address);
 }
 
 Result<usize> NativeUdpService::build_datagram(
@@ -606,14 +679,17 @@ Result<usize> NativeUdpService::Transfer::send(
     u16 port,
     usize size,
     std::span<std::byte> frame,
-    IpAddress source
+    IpAddress source,
+    int hops
 )
 {
-    if (size > datagram_capacity)
+    auto staging = send_buffer(handle, destination, size);
+    if (size > staging.size())
     {
         return Status::message_size("UDP transfer exceeds the slot");
     }
-    return service_.build(handle, destination, port, send_buffer().first(size), frame, source, owns_);
+    return service_
+        .build(handle, destination, port, staging.first(size), frame, source, owns_ && size <= datagram_capacity, hops);
 }
 
 Result<usize> NativeUdpService::build(
@@ -623,7 +699,8 @@ Result<usize> NativeUdpService::build(
     wire::Bytes payload,
     std::span<std::byte> frame,
     IpAddress requested_source,
-    bool staged
+    bool staged,
+    int hops
 )
 {
     auto* socket = find(handle);
@@ -639,9 +716,17 @@ Result<usize> NativeUdpService::build(
     {
         return Status::not_initialized("UDP link is not configured");
     }
-    if (destination.family != socket->family)
+    if (socket->family == Family::ipv6 && !socket->options.v6_only)
+    {
+        destination = destination.unmapped();
+    }
+    if (destination.family != socket->family && (socket->options.v6_only || socket->family != Family::ipv6))
     {
         return Status::invalid_argument("UDP address family differs from the socket");
+    }
+    if (socket->options.bound_device && socket->options.loop_device != destination.loopback())
+    {
+        return Status::not_found("UDP destination outside bound device");
     }
     const auto path = route(destination);
     if (path == NativeUdpRoute::unreachable)
@@ -657,13 +742,37 @@ Result<usize> NativeUdpService::build(
     {
         return pending;
     }
-    const bool v6 = socket->family == Family::ipv6;
+    const bool v6 = destination.v6();
     const usize header = v6 ? 48 : 28;
-    if (payload.size() > datagram_capacity || header + payload.size() > 1500)
+    if (payload.size() > fragmented_capacity || (v6 && payload.size() > 1452))
     {
-        return Status::message_size("UDP datagram exceeds the unfragmented MTU");
+        return Status::message_size("UDP datagram exceeds the slot");
+    }
+    if (payload.size() > datagram_capacity)
+    {
+        if (!large_send(socket->options, destination))
+        {
+            return Status::message_size("large IPv4 datagram requires fragmentation");
+        }
+        frame = assembly_;
     }
     const usize packet_size = header + payload.size();
+    const auto mtu = limit(*socket, destination);
+    const auto mode = socket->options.discover;
+    const bool df = mode == 2 || mode == 3 || (mode == 1 && packet_size <= mtu);
+    if ((v6 || df) && packet_size > mtu)
+    {
+        return Status::message_size("UDP packet exceeds path MTU");
+    }
+    const bool multicast = destination.multicast();
+    if (hops < 0)
+    {
+        hops = multicast ? (v6 ? socket->options.multicast_hops : socket->options.multicast_ttl) : 64;
+    }
+    if (hops > 255 || (!hops && !multicast))
+    {
+        return Status::invalid_argument("invalid UDP hop limit");
+    }
     const usize frame_size = 14 + packet_size > 60 ? 14 + packet_size : 60;
     if (!destination.loopback() && frame.size() < frame_size)
     {
@@ -676,14 +785,15 @@ Result<usize> NativeUdpService::build(
     u16 source_port = socket->port;
     if (!socket->bound)
     {
-        auto available = ephemeral_port(socket->bound_address);
+        auto available = ephemeral_port(*socket, socket->bound_address);
         if (!available)
         {
             return available.status();
         }
         source_port = available.value();
     }
-    auto source = local_source(requested_source.unspecified() ? socket->address : requested_source, destination);
+    const auto from = socket->address.multicast() ? unspecified(destination.family) : socket->address;
+    auto source = local_source(requested_source.unspecified() ? from : requested_source, destination);
     if (!source)
     {
         return source.status();
@@ -694,15 +804,28 @@ Result<usize> NativeUdpService::build(
         {
             set_port(*socket, source_port);
         }
-        auto result = queue(source.value(), destination, {source_port, port, true, payload}, staged);
+        auto result =
+            queue(source.value(), destination, {source_port, port, true, payload}, staged, static_cast<u8>(hops));
         if (!result)
         {
             return result.status();
         }
         if (result.value().kind == NativeUdpFrameKind::unbound)
         {
-            auto refused =
-                icmp_error(source.value(), source_port, destination, port, {wire::IcmpErrorKind::refused, true});
+            socket->last_peer = destination;
+            socket->last_source = source.value();
+            socket->last_port = port;
+            auto refused = icmp_error(
+                source.value(),
+                source_port,
+                destination,
+                port,
+                {wire::IcmpErrorKind::refused, true},
+                destination,
+                3,
+                3,
+                payload
+            );
             if (!refused)
             {
                 return refused.status();
@@ -717,7 +840,7 @@ Result<usize> NativeUdpService::build(
                                 source_port,
                                 port,
                                 0,
-                                64,
+                                static_cast<u8>(hops ? hops : 1),
                                 payload
                             )
                           : wire::build_udp(
@@ -727,7 +850,7 @@ Result<usize> NativeUdpService::build(
                                 source_port,
                                 port,
                                 next_identifier_,
-                                64,
+                                static_cast<u8>(hops ? hops : 1),
                                 payload
                             );
     if (!built)
@@ -751,6 +874,44 @@ Result<usize> NativeUdpService::build(
     }
     if (interface_)
     {
+        if (!socket->associated)
+        {
+            socket->last_peer = destination;
+            socket->last_source = source.value();
+            socket->last_port = port;
+        }
+        if (multicast)
+        {
+            if (v6 ? socket->options.multicast_loop6 : socket->options.multicast_loop)
+            {
+                auto delivered = queue(
+                    source.value(),
+                    destination,
+                    {source_port, port, true, payload},
+                    false,
+                    static_cast<u8>(hops)
+                );
+                if (!delivered)
+                {
+                    return delivered.status();
+                }
+            }
+            if (!hops)
+            {
+                return usize{0};
+            }
+        }
+        auto packet = frame.subspan(14, packet_size);
+        if (!v6 && !df)
+        {
+            wire::be16(packet, 6, 0);
+            wire::be16(packet, 10, 0);
+            wire::be16(packet, 10, wire::checksum(packet.first(20)));
+            if (packet_size > mtu)
+            {
+                return interface_->fragment(packet, mtu);
+            }
+        }
         return interface_->output(frame, packet_size);
     }
     put_mac(frame, 0, link_.peer_mac);
@@ -837,7 +998,7 @@ Result<NativeUdpFrame> NativeUdpService::ingest(wire::Bytes frame, std::span<std
     {
         return drop();
     }
-    auto queued = queue(ip.value().source, ip.value().destination, udp.value());
+    auto queued = queue(ip.value().source, ip.value().destination, udp.value(), false, ip.value().ttl);
     if (queued && queued.value().kind == NativeUdpFrameKind::unbound)
     {
         return drop();
@@ -864,12 +1025,23 @@ Result<NativeUdpFrame> NativeUdpService::deliver(wire::Bytes packet)
     return ip ? deliver_ip<wire::Ipv4Family>(ip.value()) : drop();
 }
 
-Result<NativeUdpFrame> NativeUdpService::queue(
+bool NativeUdpService::matches(
+    const Socket& socket,
     const IpAddress& source,
     const IpAddress& destination,
-    const wire::Udp& udp,
-    bool staged
+    const wire::Udp& udp
 )
+{
+    return !(
+        !socket.used || !socket.bound || socket.port != udp.destination_port
+        || (socket.options.bound_device && socket.options.loop_device != destination.loopback())
+        || !socket.address.covers(destination, !socket.options.v6_only)
+        || (socket.associated
+            && (socket.peer_address != source || (socket.peer_port && socket.peer_port != udp.source_port)))
+    );
+}
+
+usize NativeUdpService::recipient(const IpAddress& source, const IpAddress& destination, const wire::Udp& udp) const
 {
     std::array<u8, socket_capacity> candidates;
     usize count{};
@@ -881,10 +1053,7 @@ Result<NativeUdpFrame> NativeUdpService::queue(
 #endif
         const auto index = lowest_bit(mask);
         const auto& socket = sockets_[index];
-        if (!socket.used || !socket.bound || socket.port != udp.destination_port
-            || !socket.address.overlaps(destination)
-            || (socket.associated
-                && (socket.peer_address != source || (socket.peer_port && socket.peer_port != udp.source_port))))
+        if (!matches(socket, source, destination, udp))
         {
             continue;
         }
@@ -898,7 +1067,7 @@ Result<NativeUdpFrame> NativeUdpService::queue(
         {
             candidates[count++] = static_cast<u8>(index);
             // An exclusive reservation covers every matching specific address.
-            if (!socket.options.reuse_port && !destination.unspecified())
+            if (!socket.options.reuse_port && !socket.options.reuse_address && !destination.unspecified())
             {
                 break;
             }
@@ -906,7 +1075,7 @@ Result<NativeUdpFrame> NativeUdpService::queue(
     }
     if (!count)
     {
-        return NativeUdpFrame{NativeUdpFrameKind::unbound};
+        return socket_capacity;
     }
     usize best = candidates[0];
     if (count > 1)
@@ -920,14 +1089,80 @@ Result<NativeUdpFrame> NativeUdpService::queue(
         hash = (hash ^ udp.source_port) * 16777619u;
         best = candidates[(hash ^ (hash >> 16)) % count];
     }
+    return best;
+}
+
+Result<NativeUdpFrame> NativeUdpService::queue(
+    const IpAddress& source,
+    const IpAddress& destination,
+    const wire::Udp& udp,
+    bool staged,
+    u8 hops
+)
+{
+    if (!destination.multicast())
+    {
+        const auto best = recipient(source, destination, udp);
+        if (best == socket_capacity)
+        {
+            return NativeUdpFrame{NativeUdpFrameKind::unbound};
+        }
+        return enqueue(best, source, destination, udp, staged, hops);
+    }
+    NativeUdpFrame delivered{NativeUdpFrameKind::unbound};
+    const auto receivers = interface_ ? interface_->multicast().receivers(destination, source) : 0;
+    for (u32 mask = receivers & ports_[udp.destination_port % ports_.size()]; mask; mask &= mask - 1)
+    {
+#ifdef OK_NET_POINT
+        OK_NET_POINT(scans, 1);
+#endif
+        const auto index = lowest_bit(mask);
+        const auto& socket = sockets_[index];
+        if (matches(socket, source, destination, udp))
+        {
+            auto result = enqueue(index, source, destination, udp, false, hops);
+            if (!result)
+            {
+                return result.status();
+            }
+            if (result.value().kind == NativeUdpFrameKind::udp_queued)
+            {
+                delivered = result.value();
+            }
+        }
+    }
+    return delivered;
+}
+
+Result<NativeUdpFrame> NativeUdpService::enqueue(
+    usize best,
+    const IpAddress& source,
+    const IpAddress& destination,
+    const wire::Udp& udp,
+    bool staged,
+    u8 hops
+)
+{
     auto& socket = sockets_[best];
+    usize large = 0;
+    if (udp.payload.size() > datagram_capacity)
+    {
+        while (large < large_.size() && occupied_[large])
+        {
+            ++large;
+        }
+        if (large == large_.size() || udp.payload.size() > fragmented_capacity)
+        {
+            return drop();
+        }
+    }
     const bool shared = socket.count >= queue_capacity;
     auto& owner = owners_[socket.owner];
     if (socket.count == burst_capacity || (shared && (extra_ == shared_slots || owner.extra == user_slots)))
     {
         return drop();
     }
-    if (!readiness_sequence_.advance())
+    if (!advance_readiness())
     {
         return status();
     }
@@ -936,7 +1171,9 @@ Result<NativeUdpFrame> NativeUdpService::queue(
         ++owner.extra;
         ++extra_;
     }
-    auto index = returned_ ? free_[--returned_] : static_cast<u8>(next_++);
+    auto index = std::exchange(socket.cached, false) ? socket.queue[socket.head]
+                 : returned_                         ? free_[--returned_]
+                                                     : static_cast<u8>(next_++);
     if (staged)
     {
         std::swap(index, spare_);
@@ -946,8 +1183,15 @@ Result<NativeUdpFrame> NativeUdpService::queue(
     queued.source = source;
     queued.destination = destination;
     queued.source_port = udp.source_port;
+    queued.hops = hops;
     queued.size = udp.payload.size();
-    if (!staged)
+    if (queued.size > datagram_capacity)
+    {
+        queued.large = static_cast<u8>(large);
+        occupied_[large] = true;
+        bulk::copy(large_[large].data(), udp.payload.data(), queued.size);
+    }
+    else if (!staged)
     {
         bulk::copy(queued.bytes.data(), udp.payload.data(), queued.size);
     }
@@ -961,33 +1205,91 @@ Result<bool> NativeUdpService::icmp_error(
     u16 local_port,
     const IpAddress& peer,
     u16 peer_port,
-    wire::IcmpErrorClass error
+    wire::IcmpErrorClass error,
+    IpAddress offender,
+    u8 type,
+    u8 code,
+    wire::Bytes quoted
 )
 {
     if (auto state = status(); !state)
     {
         return state;
     }
-    if (!error.hard || error.kind != wire::IcmpErrorKind::refused)
-    {
-        return false;
-    }
     for (auto& socket : sockets_)
     {
-        if (!socket.used || !socket.bound || !socket.associated || socket.port != local_port
-            || !socket.address.overlaps(local) || socket.peer_address != peer || socket.peer_port != peer_port)
+        if (!socket.used || !socket.bound || socket.port != local_port
+            || !socket.address.covers(local, !socket.options.v6_only))
         {
             continue;
         }
-        if (!readiness_sequence_.advance())
+        if (socket.associated
+                ? socket.peer_address != peer || socket.peer_port != peer_port
+                : socket.last_peer != peer || socket.last_source != local || socket.last_port != peer_port)
+        {
+            continue;
+        }
+        const bool refusal = socket.associated && error.hard && error.kind == wire::IcmpErrorKind::refused;
+        const bool extended = peer.v4() ? socket.options.receive_error : socket.options.receive_error6;
+        bool learned = false;
+        if (interface_ && error.kind == wire::IcmpErrorKind::mtu && error.mtu && error.mtu < limit(socket, peer))
+        {
+            const u32 floor = peer.v4() ? 576 : 1280;
+            socket.mtu = static_cast<u16>(std::max(floor, error.mtu));
+            socket.path = peer;
+            socket.path_until = std::min(interface_->now(), ~u64{0} - 600000) + 600000;
+            learned = true;
+        }
+        if (!refusal && !extended)
+        {
+            return learned;
+        }
+        if (!advance_readiness())
         {
             return status();
         }
-        socket.refused = true;
+        if (extended)
+        {
+            if (socket.error_count == socket.errors.size())
+            {
+                socket.error_head = (socket.error_head + 1) % socket.errors.size();
+                --socket.error_count;
+            }
+            auto& e = socket.errors[(socket.error_head + socket.error_count++) % socket.errors.size()];
+            e = {peer, offender, peer_port, error, type, code};
+            e.quoted = static_cast<u8>(std::min(quoted.size(), e.payload.size()));
+            if (e.quoted)
+            {
+                bulk::copy(e.payload.data(), quoted.data(), e.quoted);
+            }
+        }
+        socket.refused |= refusal;
         mark_changed(socket);
         return true;
     }
     return false;
+}
+
+Result<UdpError> NativeUdpService::pop_error(u32 handle)
+{
+    auto* socket = find(handle);
+    if (!socket)
+    {
+        return Status::bad_descriptor("stale UDP socket handle");
+    }
+    if (!socket->error_count)
+    {
+        return Status::would_block("empty UDP error queue");
+    }
+    auto result = socket->errors[socket->error_head];
+    --socket->error_count;
+    socket->error_head = (socket->error_head + 1) % socket->errors.size();
+    if (result.error.kind == wire::IcmpErrorKind::refused)
+    {
+        socket->refused = false;
+    }
+    mark_changed(*socket);
+    return result;
 }
 
 Status NativeUdpService::take_error(u32 handle)
@@ -1009,6 +1311,31 @@ Status NativeUdpService::pending_error(Socket& socket)
     return Status::connection_refused("UDP peer refused an earlier datagram");
 }
 
+u64 NativeUdpService::sequence() const
+{
+    auto value = readiness_sequence_.value();
+    for (const auto& socket : sockets_)
+    {
+        value += socket.moves;
+    }
+    return value;
+}
+
+bool NativeUdpService::advance_readiness()
+{
+    if (readiness_sequence_.remaining() <= u64{~u32{}} * socket_capacity)
+    {
+        for (auto& socket : sockets_)
+        {
+            if (socket.moves)
+            {
+                static_cast<void>(readiness_sequence_.advance(std::exchange(socket.moves, 0)));
+            }
+        }
+    }
+    return readiness_sequence_.advance();
+}
+
 Result<NativeUdpReadiness> NativeUdpService::readiness(u32 handle) const
 {
     const auto* socket = find(handle);
@@ -1018,9 +1345,9 @@ Result<NativeUdpReadiness> NativeUdpService::readiness(u32 handle) const
     }
     return NativeUdpReadiness{
         socket->count,
-        readiness_sequence_.value(),
+        sequence(),
         readiness_sequence_.terminal(),
-        socket->refused,
+        socket->refused || socket->error_count,
         local_writable(socket->address)
     };
 }
@@ -1032,7 +1359,7 @@ Result<NativeUdpBindingSnapshot> NativeUdpService::binding(u32 handle) const
     {
         return Status::bad_descriptor("stale UDP socket handle");
     }
-    return NativeUdpBindingSnapshot{socket->bound, socket->address, socket->port};
+    return NativeUdpBindingSnapshot{socket->bound, socket->address.named(socket->family), socket->port};
 }
 
 Result<NativeUdpPeerSnapshot> NativeUdpService::peer(u32 handle) const
@@ -1042,7 +1369,7 @@ Result<NativeUdpPeerSnapshot> NativeUdpService::peer(u32 handle) const
     {
         return Status::bad_descriptor("stale UDP socket handle");
     }
-    return NativeUdpPeerSnapshot{socket->associated, socket->peer_address, socket->peer_port};
+    return NativeUdpPeerSnapshot{socket->associated, socket->peer_address.named(socket->family), socket->peer_port};
 }
 
 Result<NativeUdpOptions> NativeUdpService::options(u32 handle) const
@@ -1055,6 +1382,25 @@ Result<NativeUdpOptions> NativeUdpService::options(u32 handle) const
     return socket->options;
 }
 
+Status NativeUdpService::membership(u32 handle, Membership action, IpAddress group, std::optional<IpAddress> source)
+{
+    auto* socket = find(handle);
+    if (!socket)
+    {
+        return Status::bad_descriptor();
+    }
+    if (!interface_ || !configured_ || socket->options.loop_device || (group.v6() && !interface_->config().ipv6))
+    {
+        return Status::no_device();
+    }
+    if (group.family != socket->family && (socket->family != Family::ipv6 || socket->options.v6_only))
+    {
+        return Status::invalid_argument();
+    }
+    return interface_->multicast()
+        .update(u32{1} << (socket - sockets_.data()), action, group, source, interface_->now());
+}
+
 Status NativeUdpService::set_options(u32 handle, NativeUdpOptions options)
 {
     auto* socket = find(handle);
@@ -1062,9 +1408,14 @@ Status NativeUdpService::set_options(u32 handle, NativeUdpOptions options)
     {
         return Status::bad_descriptor("stale UDP socket handle");
     }
-    if (socket->bound && socket->options.reuse_port != options.reuse_port)
+    if (socket->bound
+        && (socket->options.reuse_port != options.reuse_port || socket->options.v6_only != options.v6_only))
     {
         return Status::invalid_argument("UDP reuse group is fixed at bind");
+    }
+    if (!options.receive_error && !options.receive_error6)
+    {
+        socket->error_count = socket->error_head = 0;
     }
     socket->options = options;
     return Status::success();
@@ -1088,10 +1439,11 @@ Result<NativeUdpDatagram> NativeUdpService::front(const Socket& socket) const
     }
     const auto& message = messages_[socket.queue[socket.head]];
     return NativeUdpDatagram{
-        message.source,
+        message.source.named(socket.family),
         message.source_port,
-        {message.bytes.data(), message.size},
-        message.destination
+        {message.size > datagram_capacity ? large_[message.large].data() : message.bytes.data(), message.size},
+        message.destination,
+        message.hops
     };
 }
 
@@ -1121,7 +1473,17 @@ Result<NativeUdpDatagram> NativeUdpService::Transfer::receive(u32 handle, bool p
     {
         return result;
     }
-    if (peek || !owns_)
+    if (result.value().payload.size() > datagram_capacity)
+    {
+        if (!owns_)
+        {
+            return Status::busy("large UDP receive scratch is in use");
+        }
+        auto& payload = result.value().payload;
+        bulk::copy(service_.oversized_.data(), payload.data(), payload.size());
+        payload = {service_.oversized_.data(), payload.size()};
+    }
+    else if (peek || !owns_)
     {
         // A copy callback may itself consume a peeked packet.
         auto& payload = result.value().payload;
@@ -1134,7 +1496,7 @@ Result<NativeUdpDatagram> NativeUdpService::Transfer::receive(u32 handle, bool p
     }
     if (!peek)
     {
-        static_cast<void>(service_.readiness_sequence_.advance());
+        static_cast<void>(service_.advance_readiness());
         service_.dequeue(*socket);
     }
     return result;
@@ -1152,7 +1514,7 @@ Status NativeUdpService::consume(u32 handle)
         return status().ok() ? Status::would_block("UDP receive queue is empty") : status();
     }
     // Exhaustion retires admission, but consuming retained data must succeed.
-    static_cast<void>(readiness_sequence_.advance());
+    static_cast<void>(advance_readiness());
     dequeue(*socket);
     return Status::success();
 }
@@ -1163,6 +1525,11 @@ void NativeUdpService::dequeue(Socket& socket)
     {
         --owners_[socket.owner].extra;
         --extra_;
+    }
+    const auto& message = messages_[socket.queue[socket.head]];
+    if (message.size > datagram_capacity)
+    {
+        occupied_[message.large] = false;
     }
     free_[returned_++] = socket.queue[socket.head];
     socket.head = (socket.head + 1) % burst_capacity;

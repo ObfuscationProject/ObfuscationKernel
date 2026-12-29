@@ -297,6 +297,9 @@ public:
         return drivers_;
     }
 
+    std::string_view record_oom(const memory::Victim& victim);
+    void flush_oom_log();
+
     [[nodiscard]] driver::ConsoleDriver& console()
     {
         return console_driver_;
@@ -531,6 +534,8 @@ private:
     KernelTestReport test_report_{};
     KernelConfig config_{};
     arch::ArchOperations* arch_{nullptr};
+    // Only CPU 0 stages and drains this line.
+    FixedString<128> pending_oom_{};
     driver::ConsoleDriver console_driver_{};
     driver::TimerDriver timer_driver_{};
     driver::NullBlockDriver null_block_driver_{};

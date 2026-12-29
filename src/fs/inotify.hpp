@@ -1,5 +1,7 @@
 #pragma once
+#include "ok/core/lowest_bit.hpp"
 #include "ok/fs/notice.hpp"
+#include "ok/fs/vfs.hpp"
 #include "ok/sched/owed_wakes.hpp"
 #include "ok/sched/resources.hpp"
 #include "ok/smp/lock.hpp"
@@ -48,6 +50,7 @@ inline bool valid(u32 mask)
 template <class Node, class Metadata>
 Key identify(const Node& node, const Metadata& metadata)
 {
+    OK_PATH_COUNT(notify_keys);
     const auto number = metadata.attributes.inode;
     const auto* fs = node.filesystem_identity();
     return {fs ? fs : &node, number ? number : reinterpret_cast<uptr>(&node)};
@@ -64,6 +67,7 @@ struct Watch
     Watch* next{};
     u32 mask{};
     i32 wd{};
+    bool numbered{}; // A fallback key contains a node address.
 };
 
 struct WatchPage
@@ -333,6 +337,7 @@ struct Slot
 };
 
 inline constinit std::array<Slot, sched::max_open_descriptions> aliases{};
+inline constinit std::array<std::atomic<u32>, (aliases.size() + 31) / 32> listed{};
 inline constinit std::atomic<u32> filter{};
 inline constinit std::array<u32, 32> references{};
 inline constinit std::array<std::atomic<u32>, buckets.size()> candidates{};
@@ -413,17 +418,38 @@ Alias* borrow(Entry& slot)
     return nullptr;
 }
 
+inline void materialize(Alias& alias)
+{
+    if (const auto* node = std::exchange(alias.original, nullptr))
+    {
+        OK_PATH_COUNT(notify_names);
+        node->complete_alias(alias);
+    }
+}
+
 template <class Action>
 void visit_aliases(Action action)
 {
-    for (auto& slot : aliases)
+    for (usize group = 0; group < listed.size(); ++group)
     {
-        if (auto* alias = borrow(slot))
+        for (u32 mask = listed[group].load(); mask; mask &= mask - 1)
         {
-            action(*alias);
-            slot.slow.store(interested(*alias));
+            OK_PATH_COUNT(notify_slots);
+            auto& slot = aliases[group * 32 + lowest_bit(mask)];
+            if (auto* alias = borrow(slot))
+            {
+                materialize(*alias);
+                action(*alias);
+                slot.slow.store(interested(*alias));
+            }
         }
     }
+}
+
+inline void unlist(Slot& slot, usize id)
+{
+    slot.alias.store(nullptr);
+    listed[id / 32].fetch_and(~(1u << (id % 32)));
 }
 
 // Shows an open file's name to moves and removals, before the open can park.
@@ -434,14 +460,19 @@ inline bool track(Alias& alias)
     // A move can write the alias as soon as it is listed.
     const auto self = alias.self, parent = alias.parent;
     const auto before = alias.changes;
-    const bool named = !alias.name.empty();
+    const bool deferred = alias.original;
+    const bool named = deferred || !alias.name.empty();
     slot.slow.store(false);
     slot.alias.store(&alias);
+    // Publish before sampling interest and rechecking the parent sequence.
+    listed[alias.slot / 32].fetch_or(1u << (alias.slot % 32));
     OK_PATH_COUNT(notify_checks);
-    if ((filter.load() & (bit(self) | bit(parent))) && (possible(self) || possible(parent)))
+    const auto mask = filter.load();
+    if (mask && (deferred || ((mask & (bit(self) | bit(parent))) && (possible(self) || possible(parent)))))
     {
         OK_PATH_COUNT(notify_locks);
         const Lock::Guard hold(lock);
+        materialize(alias);
         slot.slow.store(interested(alias));
     }
     return !named || change_count(parent).load() == before;
@@ -460,7 +491,7 @@ inline void withdraw(const Alias& alias)
     {
         return;
     }
-    slot.alias.store(nullptr);
+    unlist(slot, alias.slot);
     if (slot.slow.load())
     {
         const Lock::Guard hold(lock); // A scanner may still be using it.
@@ -600,7 +631,15 @@ inline void erase(Watch& watch)
     watch = {};
 }
 
-inline Result<i32> add(Handle handle, Key key, const void* vfs, usize mount, u32 mask, u64 sequence)
+inline Result<i32> add(
+    Handle handle,
+    Key key,
+    const void* vfs,
+    usize mount,
+    u32 mask,
+    u64 sequence,
+    bool numbered = false
+)
 {
     const Lock::Guard hold(lock);
     auto* item = lookup(handle);
@@ -661,7 +700,7 @@ inline Result<i32> add(Handle handle, Key key, const void* vfs, usize mount, u32
         free = &page->marks[0];
     }
     auto& chain = bucket(key);
-    *free = {key, vfs, mount, item, chain, mask & ~(mask_add | mask_create), ++item->last};
+    *free = {key, vfs, mount, item, chain, mask & ~(mask_add | mask_create), ++item->last, numbered};
     chain = free;
     ++item->count;
     interest(key, true);
@@ -912,7 +951,7 @@ inline void closed_file(const sched::OpenFileDescription& open, std::optional<Ba
         return;
     }
     auto& slot = aliases[open.slot_id];
-    slot.alias.store(nullptr);
+    unlist(slot, open.slot_id);
     OK_PATH_COUNT(notify_checks);
     if (slot.slow.load())
     {

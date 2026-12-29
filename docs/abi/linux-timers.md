@@ -125,6 +125,11 @@ Otherwise CPU 0 owns the deferred review. The first remote handoff posts
 return work to CPU 0 and interrupts its idle window, kicking it if needed.
 Only CPU 0 checks the deferred queue before idle. A sleeping process
 with only armed CPU timers has no wall deadline and can remain asleep.
+Interval and POSIX calls run without the kernel lock. Local accesses
+share signal admission and lock the process slot. Creation and pending
+queue operations take exclusive signal admission. A selected owner may
+service a due timer before user entry. A concurrent housekeeping pass
+checks the current row again before sending. See [locking](../modules/locking.md).
 
 ## Limits
 

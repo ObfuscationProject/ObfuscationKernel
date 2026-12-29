@@ -46,18 +46,23 @@ public:
         return !terminal_ && observed == value_;
     }
 
-    bool advance()
+    [[nodiscard]] u64 remaining() const
+    {
+        return maximum_ - value_;
+    }
+
+    bool advance(u64 count = 1)
     {
         if (terminal_)
         {
             return false;
         }
-        if (value_ == maximum_)
+        if (count > remaining())
         {
             terminal_ = true;
             return false;
         }
-        ++value_;
+        value_ += count;
         return true;
     }
 

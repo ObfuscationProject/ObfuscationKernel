@@ -7,7 +7,9 @@ protocols and [bounded return](SYSCALL_RETURN.md) for turn admission.
 
 ## Origin and lifetime
 
-The shared observer still issues a capture at each entry. The network
+The shared observer issues a capture at the end of a backend invocation.
+[Resident local transfers](astra-ipccost.md) can complete before that
+boundary without issuing a claim or creating a wait. For captured calls the network
 dispatcher claims it once under the service gate, after the hardware view
 has expired. Admission checks the canonical process and thread, current
 CPU owner, execution state, personality, space, syscall, wait ticket,

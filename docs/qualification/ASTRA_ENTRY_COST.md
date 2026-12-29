@@ -26,8 +26,8 @@ by CPU. Lock contention can still delay a transition.
 | --- | --- |
 | Reading both entire canary pages at activation and deactivation | Four pairs of words cover both inner 32-byte edges at activation, repeat, detach, resume and deactivation. Contiguous overflow crosses an edge. A write skipping the edge may go unnoticed until preflight, a checked lease top read or retirement. Full checks precede reuse, and test-point builds check every transition in full. |
 | Recomputing the full-page pattern at each offset | The low byte of the offset repeats every 256 bytes. Each of 32 expected words is compared with all 16 occurrences on both pages. Scrubbing and generation-specific initialization remain at owner change. |
-| Rechecking an epoch separately for every bound | The owner alone reads an active record. Each backend validates the view and both aligned bounds in one sample. Capture checks the SP against the live view. Immediate completion also matches the cached top, CPU slot, generation and owner. The final observers require a valid capture. |
-| Ending a retained activation after dispatching self-kill | Both self-kill and signal return deactivate before dispatch. A fresh activation issues a new epoch, including on profiles requiring inactive ownership during signal preparation. |
+| Rechecking an epoch separately for every bound | The owner alone reads an active record. Each backend validates the view and aligned bounds at admission. Capture checks the SP against the live view. The [IPC follow-up](astra-ipccost.md) reuses the x86_64 top and the pinned sole caller's identity proof for eligible scalar repeats. Generation, epoch, top, both inner edges and capture bounds remain live checks. The final observers require a valid capture. |
+| Ending a retained activation after dispatching self-kill | Captured self-kill and signal return deactivate before dispatch. A fresh activation issues a new epoch, including on profiles requiring inactive ownership during signal preparation. |
 
 Activation and deactivation still serialize changes under the pool lock.
 An occupied CPU, active or detached lease, foreign owner or generation,
@@ -72,8 +72,9 @@ window and bypasses IRQ completion for the synthetic syscall vector.
   signal, stop, fatal request or work post it can queue SI_USER, encode
   the successful kill and deliver under one hold. Job-control signals,
   other targets, multiple threads and deferred work keep normal routing.
-  A valid sigreturn installs its own result. Either frame may keep the
-  pick only after the normal capture, dispatch and admission checks.
+  A valid sigreturn installs its own result. The [IPC follow-up](astra-ipccost.md)
+  also admits these frames on the pinned x86_64 backend. Other profiles
+  retain the capture and dispatch boundary.
 * The running CPU pin and matching PID identify the signal owner under
   the gate. Production already indexes other live owners by process slot.
   The linear owner search is a fixture or unbound-runtime fallback.

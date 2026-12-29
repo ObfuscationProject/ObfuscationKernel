@@ -801,7 +801,7 @@ struct Executable
             {
                 return Status::bad_descriptor("exec descriptor closed");
             }
-            static_cast<void>(location.assign(pin->path.view()));
+            static_cast<void>(location.assign(pin->open_path()));
             return fs::PathReference::retain({pin->node, pin->mount_id});
         }();
         if (!resolved)
@@ -819,7 +819,7 @@ struct Executable
             }
             else if (auto directory = kernel.posix().pin(dirfd); directory)
             {
-                static_cast<void>(location.assign(directory->path.view()));
+                static_cast<void>(location.assign(directory->open_path()));
             }
             if (!location.view().starts_with('/') || (!(location == "/") && !location.append('/'))
                 || !location.append(path))
@@ -2287,7 +2287,16 @@ i64 exec_image(
     {
         return error(previous_image_retirement.status());
     }
-    auto image = load(kernel, command.view(), arguments, input);
+    auto image = [&]
+    {
+        // The group remains frozen. Only the retained executable and the
+        // unpublished image cross the gap before the exit recheck.
+        const smp::ProcessWork work{
+            smp::ProcessPhase::image,
+            kernel.scheduler().current_pid() == pid && input.reference->node()->concurrent_io()
+        };
+        return load(kernel, command.view(), arguments, input);
+    }();
     input.prefix.release();
     if (!image)
     {
@@ -2405,6 +2414,10 @@ i64 exec_image(
     }
     // The point of no return: replacement releases the siblings' leases.
     thaw.disarm();
+    {
+        const sched::AddressSpaceGate::Hold hold(process->resources().mm);
+        process->resources().replacing_image = true;
+    }
     const auto replaced = commit_entry_stacks(
         entry_stacks,
         *process,
@@ -2483,6 +2496,10 @@ i64 exec_image(
     {
         if (!replaced.committed)
         {
+            {
+                const sched::AddressSpaceGate::Hold hold(process->resources().mm);
+                process->resources().replacing_image = false;
+            }
             // The leases are back in their TCBs: the old image continues,
             // its siblings thawed with their frames.
             kernel.scheduler().unfreeze(pid, calling_tid);
@@ -2523,6 +2540,7 @@ i64 exec_image(
                         input.location.empty() ? path.view() : input.location.view(),
                         arguments.command_line(command_line)
                     );
+                    process->resources().replacing_image = false;
                 }
                 return status;
             }

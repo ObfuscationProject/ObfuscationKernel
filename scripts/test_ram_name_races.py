@@ -19,9 +19,7 @@ SOURCES = (VFS, 'src/memory/memory.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp',
 # The test that covers a fix, and the edits (text, replacement) that take the fix out.
 CONTROLS = (
     ('created', (
-        ('            if (auto status = node->retain(); !status)\n            {\n                node->discard();\n'
-         '                return status;\n            }\n            PathReference held({node, resolved.object.mount_id});\n',
-         '            PathReference held({node, resolved.object.mount_id});\n'),
+        ('            node.references_ = 1;', '            node.references_ = 0;'),
         ('                add_socket_reference(held.handle());\n            }\n            return held;\n        }\n    );\n',
          '                add_socket_reference(held.handle());\n            }\n'
          '            if (auto status = node->retain(); !status) { held.handle_ = {}; return status; }\n'
@@ -49,8 +47,8 @@ CONTROLS = (
         ('if (auto status = entry_access(context, metadata_); !status)\n    {\n        return status;\n    }\n    if (name.empty())',
          'static_cast<void>(context);\n    if (name.empty())'),)),
     ('random', (
-        ('&& (!final || trailing || policy == FinalComponent::follow || policy == FinalComponent::create_target)',
-         '&& (trailing || policy == FinalComponent::follow || policy == FinalComponent::create_target)'),)),
+        ('(!final || trailing || policy == FinalComponent::follow || policy == FinalComponent::create_target)',
+         '(trailing || policy == FinalComponent::follow || policy == FinalComponent::create_target)'),)),
     ('rollback', (
         ('void RamNode::discard()\n{\n    smp::ScopedSpinLock guard(lock_);\n', 'void RamNode::discard()\n{\n'),)),
 )

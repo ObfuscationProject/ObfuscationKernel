@@ -33,7 +33,8 @@ bool copy_callback();
 
 struct
 {
-    unsigned tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
+    unsigned pinned_signals{}, scalar{}, paths{}, path_words{}, ram_reads{}, tty{}, udp{}, display{}, storage{},
+        clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
 } services;
 } // namespace
 
@@ -101,6 +102,7 @@ bool mismatch{};
 uptr mask_how{1}, mask_out{};
 bool bad_return{};
 std::array<i32, 2> sockets{};
+bool benchmark_round{}, stream_write{}, pipe_round{}, mask_round{};
 
 bool copy_callback()
 {
@@ -121,7 +123,7 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         f.pc = site + 2;
         if (number == 44 && calls > 1)
         {
-            CHECK(f.registers[14] == 64);
+            CHECK(f.registers[14] == (benchmark_round && calls == 3 ? 1u : 64u));
         }
         if (number == 257 && calls > 1)
         {
@@ -137,6 +139,31 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
             f.registers[10] = info_address + (calls % 2 ? 0 : 64);
             f.registers[11] = 64;
             f.registers[5] = f.registers[7] = f.registers[6] = 0;
+            if (benchmark_round)
+            {
+                if (calls == 1)
+                {
+                    f.registers[14] = stream_write ? 1 : 44;
+                    f.registers[7] = info_address + 128;
+                    f.registers[6] = 16;
+                }
+                else if (calls == 2)
+                {
+                    f.registers[14] = 7;
+                    f.registers[9] = info_address + 160;
+                    f.registers[10] = 1;
+                    f.registers[11] = 1000;
+                }
+                else if (calls == 3)
+                {
+                    f.registers[14] = 45;
+                    f.registers[10] = info_address + 64;
+                }
+                else
+                {
+                    f.registers[14] = 39;
+                }
+            }
         }
         if (number == 232 || number == 281 || number == 7 || number == 271)
         {
@@ -154,6 +181,18 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
             f.registers[10] = select_mask;
             f.registers[11] = f.registers[5] = f.registers[6] = 0;
             f.registers[7] = info_address + 64;
+        }
+        if (number == 17)
+        {
+            f.registers[9] = 3;
+            f.registers[11] = hw::page_size;
+            f.registers[5] = 0;
+        }
+        if (number == 262)
+        {
+            f.registers[9] = -100;
+            f.registers[11] = info_address + 256;
+            f.registers[5] = 0;
         }
         if (number == 257)
         {
@@ -174,6 +213,12 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
             f.registers[9] = mask_how;
             f.registers[11] = mask_out;
             f.registers[5] = 8;
+            if (mask_round)
+            {
+                f.registers[9] = calls % 2 ? 0 : 2;
+                f.registers[10] = calls % 2 ? info_address : info_address + 16;
+                f.registers[11] = calls % 2 ? info_address + 16 : 0;
+            }
         }
         if (number == 62)
         {
@@ -208,6 +253,12 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         {
             f.registers[9] = pipe_fd;
             f.registers[11] = 1;
+            if (pipe_round)
+            {
+                CHECK(calls == 1 || mock::last_frame.registers[14] == 1);
+                f.registers[14] = calls % 2;
+                f.registers[9] = sockets[calls % 2];
+            }
         }
     }
     if (post)
@@ -283,12 +334,14 @@ void costs(bool direct)
     const auto outputs = mock::outputs;
     const auto queued = t.queue_sequence;
     const auto fast_clocks = services.clock;
+    const auto scalar = services.scalar;
     const auto activations = native::entry_stacks.accounting().activations;
     const auto reads = mock::clock_reads;
     measure("clock", 8, direct);
     CHECK(!direct || mock::clock_reads - reads <= 14);
     CHECK(native::entry_stacks.accounting().activations - activations == (direct ? 1 : 8));
     CHECK(services.clock == fast_clocks + 8);
+    CHECK(services.scalar - scalar == (direct ? 7u : 0u));
     CHECK(t.queue_sequence == queued + (direct ? 1 : 8) && t.queued_cpu == 0);
     CHECK(t.fair_lag_ns == (direct ? 8 : 1) * static_cast<i64>(quantum));
     u64 result[2]{};
@@ -328,7 +381,9 @@ void identities(bool direct)
             const auto time = t.user_ns;
             const auto fp = t.native_frame.fp_state;
             const auto loads = hw::loads;
+            const auto scalar = services.scalar;
             measure(call == 39 ? "getpid" : "gettid", 8, direct);
+            CHECK(services.scalar - scalar == (direct && personality == sched::UserPersonality::linux ? 7u : 0u));
             CHECK(captures == (direct ? 1u : 8u));
             CHECK(hw::loads - loads == (direct ? 2u : 8u));
             CHECK(native::entry_stacks.accounting().activations == before + captures);
@@ -391,13 +446,24 @@ void ordinary()
         CHECK(captures == (n <= 1 || n == 202 || n == 14 ? 1 : 8));
     };
     run(102, "getuid");
+    const auto futex_locks = smp::lock_stat_total(smp::LockStat::futex, false);
+    const auto scalar = services.scalar;
     run(202, "futex-wake");
+    CHECK(services.scalar == scalar + 7);
+    CHECK(smp::lock_stat_total(smp::LockStat::futex, false) == futex_locks + 8);
     mismatch = true;
     std::memset(mock::memory.data() + info_address - hw::user_begin, 0, sizeof(u32));
     run(202, "futex-mismatch");
     mismatch = false;
     const auto clocks = mock::clock_reads;
+    const auto out = mock::outputs;
+    const auto in = mock::copies;
+    mask_round = true;
     run(14, "sigprocmask");
+    CHECK(services.scalar == scalar + 14);
+    mask_round = false;
+    // The terminal staged input is discarded and read again under dispatch.
+    CHECK(mock::outputs == out + 4 && mock::copies == in + 9 && !t.native_signal_mask.words[0]);
     CHECK(mock::clock_reads - clocks <= 14);
     mock::input_hook = [](uptr, usize) { mock::now += 2'000'000; };
     calls = 0;
@@ -415,11 +481,19 @@ void ordinary()
     pipe_fd = pipes.value()[1];
     auto& byte = mock::memory[info_address - hw::user_begin];
     byte = std::byte{67};
+    net_cost::counts = {};
+    const auto buckets = smp::lock_stat_total(smp::LockStat::wait_hash, false);
+    sockets = pipes.value();
+    pipe_round = true;
+    run(1, "pipe1");
+    pipe_round = false;
     run(1, "write");
     pipe_fd = pipes.value()[0];
     byte = std::byte{};
     run(0, "read");
     CHECK(byte == std::byte{67});
+    CHECK(!net_cost::counts.rights_scans && !net_cost::counts.page_scans && net_cost::counts.owner_checks == 3);
+    CHECK(smp::lock_stat_total(smp::LockStat::wait_hash, false) == buckets);
     // A post during a transfer cannot dispatch or defer the same byte again.
     mock::input_hook = [](uptr, usize) { smp::return_work[0].post(); };
     pipe_fd = pipes.value()[1];
@@ -502,13 +576,16 @@ void self_signals()
         action(kernel, pid, handler, native::X86SignalDelivery::restart);
         t.native_frame.fp_state[160] = 0x58;
         bad_return = corrupt;
-        calls = captures = services.signal_scans = 0;
+        calls = captures = services.pinned_signals = services.signal_scans = 0;
         const auto before = native::entry_stacks.accounting().activations;
         const auto outputs = mock::outputs;
         const auto expected = corrupt ? 2u : 8u;
+        net_cost::counts = {};
         measure(corrupt ? "bad-sigreturn" : "signal-self", expected, true);
-        CHECK(captures == expected && !services.signal_scans && mock::outputs - outputs == expected);
-        CHECK(native::entry_stacks.accounting().activations - before == expected);
+        CHECK(captures == 1 && !services.signal_scans && mock::outputs - outputs == expected);
+        CHECK(native::entry_stacks.accounting().activations - before == 1);
+        CHECK(net_cost::counts.signal_frames == expected - 1);
+        CHECK(services.pinned_signals == expected / 2);
         CHECK(kernel.scheduler().exit_pending(pid) == corrupt);
         if (!corrupt)
         {
@@ -520,6 +597,49 @@ void self_signals()
     }
     bad_return = false;
     number = 228;
+}
+
+void socket_admission()
+{
+    const auto pid = create(kernel);
+    CHECK(kernel.posix().activate(pid));
+    const auto& slot = kernel.scheduler().cpu_slot(0);
+    auto& thread = *slot.thread;
+    auto space = slot.process->resources().native_space;
+    hw::UserFrame frame{};
+    const hw::KernelEntryStackView view{};
+    native::RepeatContext context{kernel, slot, space, frame, view, thread.entry_stack, pid, thread.tid, 0};
+    auto& udp = kernel.native_udp();
+    {
+        const net::ServiceScope service;
+        constexpr net::IpAddress host{127, 0, 0, 1};
+        auto endpoint = udp.open();
+        CHECK(endpoint && udp.bind(endpoint.value(), host, 8000) && udp.connect(endpoint.value(), host, 8000));
+        auto file = kernel.posix().install_native_udp(endpoint.value(), false, false);
+        CHECK(file);
+        frame.registers[9] = file.value();
+    }
+    frame.registers[14] = 44;
+    frame.registers[10] = info_address;
+    frame.registers[11] = 1;
+    const auto send = [&]
+    { return context.repeat_socket(abi::linux_user::TcpCall::sendto, sched::invalid_description); };
+    const auto copies = mock::copies;
+    ++space.generation;
+    CHECK(!send());
+    --space.generation;
+    CHECK(thread.wait_registration.arm(pid, thread.tid));
+    CHECK(!send());
+    CHECK(thread.wait_registration.cancel());
+    frame.registers[5] = 1;
+    CHECK(!send());
+    frame.registers[5] = 0;
+    mock::input_hook = [](uptr, usize) { CHECK(false); };
+    CHECK(!send());
+    mock::input_hook = nullptr;
+    CHECK(mock::copies == copies && send() == 1 && mock::copies == copies + 1);
+    CHECK(kernel.posix().activate(0));
+    release(kernel, pid);
 }
 
 void network_turns(bool direct)
@@ -667,12 +787,14 @@ void network_turns(bool direct)
                 stats.pairs
             );
             std::fflush(stdout);
-            CHECK(calls == 4 && captures == 4 && process.leader().native_frame.registers[14] == 64);
+            CHECK(calls == 4 && captures == (direct ? 1u : 4u) && process.leader().native_frame.registers[14] == 64);
             CHECK(!std::memcmp(mock::memory.data() + 512, mock::memory.data() + 576, 64));
             CHECK(native::entry_stacks.accounting().activations - before == (direct ? 1 : 4));
-            CHECK(stats.validations == 4 && stats.comparisons == 4 && stats.scans == (stream ? 0u : 2u));
+            CHECK(stats.validations == captures && stats.comparisons == captures && stats.scans == (stream ? 0u : 2u));
+            CHECK(stats.owner_checks == (direct ? 1u : 0u));
+            CHECK((stream ? stats.local_tcp : stats.local_udp) == (direct ? 3u : 0u));
             CHECK(!stats.cleared && !stats.arms && stats.pairs == (stream ? 2u : 0u));
-            CHECK(network <= (direct ? 14u : 21u) && total <= (watch >= 0 ? 94u : direct ? 88u : 119u));
+            CHECK(network <= (direct ? 12u : 21u) && total <= (watch >= 0 ? 46u : direct ? 41u : 119u));
             if (watch >= 0)
             {
                 const auto id = process.fd_table().entry(watch)->description;
@@ -680,6 +802,26 @@ void network_turns(bool direct)
                 sched::EpollCursor cursor{.delivery = true};
                 CHECK(kernel.scheduler().epoll_registrations(id, entries, &cursor).value() == 1);
                 CHECK(!entries.ticket(0).scan && entries[0].edge);
+                // Match the guest's explicit UDP destination and TCP write, then poll and recvfrom.
+                const u8 destination[16]{2, 0, 0x1f, 0x41, 127, 0, 0, 1};
+                const i32 pollfd[2]{sockets[1], 1};
+                auto* data = mock::memory.data() + (info_address - hw::user_begin);
+                std::memcpy(data + 128, destination, sizeof(destination));
+                std::memcpy(data + 160, pollfd, sizeof(pollfd));
+                std::memset(data + 64, 0, 64);
+                benchmark_round = true;
+                stream_write = stream;
+                calls = captures = 0;
+                net_cost::counts = {};
+                const auto previous = process.leader().io.read();
+                measure(stream ? "write-poll-recv" : "sendto-poll-recv", 4, true);
+                const auto accounted = process.leader().io.read();
+                CHECK(accounted.syscw == previous.syscw + stream && accounted.wchar == previous.wchar + 64 * stream);
+                CHECK(accounted.syscr == previous.syscr);
+                benchmark_round = false;
+                CHECK(captures == 1 && net_cost::counts.owner_checks == 1);
+                CHECK((stream ? net_cost::counts.local_tcp : net_cost::counts.local_udp) == 2);
+                CHECK(data[166] == std::byte{1} && !std::memcmp(data, data + 64, 64));
             }
             CHECK(kernel.network_deadline() == ~u64{0});
             release(kernel, pid);
@@ -717,16 +859,38 @@ void polling_costs()
     auto& p = *s.find(pid);
     auto& t = p.leader();
     CHECK(kernel.posix().activate(pid));
-    const auto held = kernel.posix().open("/cost", posix::o_CREAT | posix::o_RDWR, 0600);
-    CHECK(held && held.value() == 3 && kernel.posix().activate(0));
+    constexpr char path[] = "/cost-file";
+    const auto held = kernel.posix().open(path, posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(held && held.value() == 3);
+    std::array<std::byte, hw::page_size> page{};
+    page.front() = std::byte{42};
+    page.back() = std::byte{99};
+    const auto written = kernel.posix().write(held.value(), page);
+    CHECK(written && written.value() == page.size() && kernel.posix().activate(0));
     auto* bytes = mock::memory.data() + info_address - hw::user_begin;
-    std::memcpy(bytes, "/cost", 6);
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    number = 17;
+    calls = captures = services.ram_reads = 0;
+    const auto requests = native::file_request_count();
+    const auto previous = t.io.read();
+    measure("pread4k", 8, true);
+    const auto accounted = t.io.read();
+    CHECK(accounted.syscr == previous.syscr + 8 && accounted.rchar == previous.rchar + 8 * page.size());
+    CHECK(captures == 1 && services.ram_reads == 7 && t.native_frame.registers[14] == page.size());
+    CHECK(native::file_request_count() == requests && !std::memcmp(bytes, page.data(), page.size()));
+    CHECK(!native::file_io::owners && !native::file_io::requests[p.thread_index(t)].caller.tid);
+    std::memcpy(bytes, path, sizeof(path));
+    number = 262;
+    calls = captures = services.paths = services.path_words = 0;
+    measure("stat", 8, true);
+    CHECK(!t.native_frame.registers[14] && captures == 8 && services.paths == 8 && services.path_words == 8);
     mock::entry_trap = {hw::TrapKind::syscall, 256};
     number = 257;
     calls = captures = 0;
     const auto pages_before = smp::lock_stat_total(smp::LockStat::page_pool, false);
     measure("open-close", 8, true);
     CHECK(!t.native_frame.registers[14] && captures == 5 && !t.syscall_pending);
+    CHECK(services.paths == 12 && services.path_words == 12);
     CHECK(smp::lock_stat_total(smp::LockStat::page_pool, false) == pages_before);
     CHECK(kernel.posix().activate(pid) && kernel.posix().close(held.value()));
     auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);
@@ -1031,10 +1195,12 @@ void bounds()
     captures = 0;
     const auto clocks = mock::clock_reads;
     const auto user = p.leader().user_ns;
+    const auto windows = smp::cpu_record(0).user_entries.load();
     const auto activations = native::entry_stacks.accounting().activations;
     expect_entries(256);
+    CHECK(smp::cpu_record(0).user_entries.load() == windows + 256);
     CHECK(captures == 1 && native::entry_stacks.accounting().activations == activations + 1);
-    CHECK(mock::clock_reads - clocks <= 262 && p.leader().user_ns == user + 256 * cost);
+    CHECK(mock::clock_reads - clocks <= 261 && p.leader().user_ns == user + 256 * cost);
     std::printf("bounded getpid entries=256 captures=%zu clocks=%zu\n", captures, mock::clock_reads - clocks);
     post = []
     {
@@ -1732,6 +1898,7 @@ int main(int argc, char** argv)
         ordinary();
         mask_changes();
         self_signals();
+        socket_admission();
         polling_costs();
         bounds();
         interrupt_return();

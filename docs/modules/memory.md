@@ -55,12 +55,45 @@ mapping references or protect against a malicious kernel caller fabricating a
 complete valid handle. Callers must retire all translations, references and I/O
 pins before releasing a physical frame.
 
-The frame lock protects one count of outstanding user promises. A new
-promise needs both native user quota and an unpromised free frame. Commit
-exchanges one promise for one frame under that lock. Rollback reverses the
-exchange. Both single-frame and contiguous allocations leave promises
-intact, in addition to any reserve requested by the caller. The physical
-free count includes promised frames until commit.
+File cache growth, dirty transitions and eviction update per-CPU totals
+for procfs. Only pressure-enabled builds also update the frame allocator's
+shared counters, including on mapped writes.
+
+Each user promise needs user quota and physical backing. The frame lock
+counts all backing, including unused local credit. On SMP a cancellation
+can leave up to eight backed pages per CPU and allocator for reuse
+(128 pages, 512 KiB at 4 KiB pages and 16 CPUs). The transfer allocates no
+frame. The pool includes this bound in quota admission.
+A local reserve consumes spare credit and a local cancel restores it.
+A hit writes only the local row.
+
+Before a quota refusal, cross-CPU shortage or exact charge query, the
+pool consolidates all its windows in pool, frame, credit order. A physical
+allocation that would fail first sweeps every CPU, offline ones included,
+returning spare backing and retaining active promises as recalled credit.
+A deposit takes the frame lock, so a concurrent cancellation cannot reopen
+a swept window until the decision is complete. Commit exchanges one
+promise for one frame. Undo restores one promise. Neither a user request
+nor a contiguous allocation loses capacity to slack. The physical free
+count includes promised frames until commit. The pressure controller
+collects credits before sampling physical headroom so an idle credit
+cannot trigger reclaim.
+
+On SMP, for pools of at least 128 frames each CPU caches up to eight
+recently freed 32-bit indexes. Under the frame lock, single allocations
+check reserves and promises first, discard occupied hints, then fall back
+to the bitmap. Reuse issues a fresh generation. Contiguous allocations and
+other CPUs can take the same free pages immediately. A successful
+reinitialization clears all hints. Offlining needs no drain.
+
+Anonymous faults commit up to sixteen adjacent reservations under one
+`page_pool` then `frame` acquisition. The returned prefix includes only
+successful exchanges. Tight physical or quota headroom limits the batch
+to the faulting page. Both locks drop before zeroing or publishing the
+slice. A failed update restores one promise per unpublished frame.
+Unmapping releases a prefix under the pool lock, dropping the frame lock
+at least every 64 records. File pages still stop the prefix for separate
+retirement, and pins still defer the last release.
 
 On physical pressure the allocator drops the frame lock, reclaims clean
 unpinned pages from idle file caches and retries once if it freed pages.
@@ -112,7 +145,7 @@ It follows the allocation contract below:
 - Reclamation: a slab page whose last object is released returns to the frame
   allocator unless it is its class's only partially used page; large objects
   return their frames on release. Failure returns `no_memory` and counts in
-  `accounting().failures`; there is no OOM killer.
+  `accounting().failures`. Slab failure never selects a victim.
 
 The node-owned [page cache skeleton](filesystem.md#page-cache-skeleton) draws its
 pages from the same allocator (kind `page_cache`) and its index from this slab.
@@ -205,6 +238,7 @@ the memory layer is safe for callers that do not hold the big kernel lock
 | 72 | `slab` | the slab allocator |
 | 73 | `reclaim` | cache registration, provider exclusion and clean eviction |
 | 74 | `frame` | the frame allocator |
+| 75 | `promise` | one CPU's active, spare and recalled promises |
 
 Each process's address space has a class B gate, `ProcessResources::mm` (rank
 `mm`): VM records, the program break, the memory limits and the publication of
@@ -231,9 +265,12 @@ while reclaim is deferred, it drops its VM locks and staged ownership,
 allows up to 10 ms for a handoff and tries once more against the current
 mappings. The wait also has an iteration bound. Nested heap edits that
 already hold mm cannot wait here. If a copy still cannot be funded, the
-old mapping and the other process's data remain intact. A user fault
-follows the faulting process's SIGSEGV path. A kernel copy reports a fault or the
-prefix transferred. The [hosted pressure checks](../qualification/astra-memfix.md)
+old mapping and the other process's data remain intact. By default an
+unfunded user fault follows the faulting process's SIGSEGV path.
+With [memory pressure](memory-pressure.md) enabled, an unfunded COW or
+compressed fault at zero headroom requests reclaim and retries. Fork
+retains each packed record separately, without buying another promise.
+A kernel copy reports a fault or the prefix transferred. The [hosted pressure checks](../qualification/astra-memfix.md)
 describe the limits of the 64 MiB model.
 
 Read-only segments of immutable linked archive files and their read-only
@@ -246,8 +283,11 @@ the space. Whole BSS pages can stay cold. A fault can install up to 16
 contiguous pages of one area with one table update. The window can extend
 backward by up to eight cache hits. On a miss, the first four pages from the
 fault forward may need a copy. All other neighbours require hits. Each copy
-zeroes padding and each hit acquires a generation-checked reference under
-the cache lock. A warm window validates and retains the matching prefix
+zeroes padding. For single lookups, SMP checks eight direct-mapped weak
+page handles per CPU before consulting a 512-slot [RCU index](rcu.md).
+UP copies the entry under the cache lock. In both cases the pool checks
+the exact generation and acquires a reference after lookup. A warm window
+copies weak handles in one read section and retains the matching prefix
 in one pool visit. A failed update returns each reference or restores its
 reservation before a single-page retry on memory pressure. The cache owns
 no extra frames and a private write always copies away from it. Mutable

@@ -12,6 +12,7 @@
 #include "ok/sched/deadline.hpp"
 #include "ok/sched/description_store.hpp"
 #include "ok/sched/descriptor_reservation.hpp"
+#include "ok/sched/io_accounting.hpp"
 #include "ok/sched/job_control.hpp"
 #include "ok/sched/owed_wakes.hpp"
 #include "ok/sched/process_charges.hpp"
@@ -244,7 +245,8 @@ struct ThreadControlBlock
     i8 nice{};
     u64 dispatch_count{0};
     u64 cpu_time_ticks{0};
-    u64 cpu_ns{}, user_ns{}, user_since_ns{};
+    u64 cpu_ns{}, user_ns{}, user_since_ns{}, start_ns{};
+    ThreadIo io{};
     smp::CpuId last_cpu{0};
     // The CPU executing this thread, mirrored by that CPU's current slot.
     smp::CpuId on_cpu{no_cpu};
@@ -270,6 +272,8 @@ struct ThreadControlBlock
     // admits it so that its resume re-evaluates the wait (spec 4.7). Written
     // under the task lock and consumed when the owner starts its check.
     bool probe{false};
+    // Task lock. Expiry can leave this set until completion or teardown.
+    bool deadline_armed{};
     // Whether a signal can interrupt the active wait (spec 4.7), recorded by
     // the owner when it parks, so that generation decides from it without
     // reading the wait's objects; unknown from the arm until then.
@@ -489,6 +493,17 @@ public:
         return start_ns_;
     }
 
+    // Under task, including retired slots and waited-for children.
+    [[nodiscard]] IoTotals io_totals() const
+    {
+        auto total = folded_io_;
+        for (const auto& thread : thread_records())
+        {
+            total.add(thread.io.read());
+        }
+        return total;
+    }
+
     [[nodiscard]] u64 cpu_ns() const
     {
         return cpu_ns_;
@@ -566,6 +581,30 @@ public:
         groups_ = groups;
     }
 
+    // A procfs check needs one set of IDs, including both saved IDs.
+    [[nodiscard]] user::Credentials proc_credentials(bool& dumpable) const
+    {
+        for (;;)
+        {
+            const auto start = __atomic_load_n(&credentials_sequence_, __ATOMIC_ACQUIRE);
+            const user::Credentials ids{
+                __atomic_load_n(&credentials_.uid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.gid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.euid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.egid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.kernel_space, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.suid, __ATOMIC_RELAXED),
+                __atomic_load_n(&credentials_.sgid, __ATOMIC_RELAXED)
+            };
+            dumpable = __atomic_load_n(&dumpable_, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (!(start & 1) && start == __atomic_load_n(&credentials_sequence_, __ATOMIC_RELAXED))
+            {
+                return ids;
+            }
+        }
+    }
+
     // Word stores: the process's own threads read single ids without the
     // kernel lock (credential_word, WP7b) while a sibling's setuid, under the
     // lock, replaces them.
@@ -579,6 +618,14 @@ public:
         {
             charges_->transfer(credentials_.uid, credentials.uid);
         }
+        const auto start = __atomic_load_n(&credentials_sequence_, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_sequence_, start + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (!credentials_.kernel_space
+            && (credentials.euid != credentials_.euid || credentials.egid != credentials_.egid))
+        {
+            __atomic_store_n(&dumpable_, false, __ATOMIC_RELAXED);
+        }
         __atomic_store_n(&credentials_.uid, credentials.uid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.gid, credentials.gid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.euid, credentials.euid, __ATOMIC_RELAXED);
@@ -586,6 +633,7 @@ public:
         __atomic_store_n(&credentials_.kernel_space, credentials.kernel_space, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.suid, credentials.suid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.sgid, credentials.sgid, __ATOMIC_RELAXED);
+        __atomic_store_n(&credentials_sequence_, start + 2, __ATOMIC_RELEASE);
     }
     enum class CredentialWord : u8
     {
@@ -885,12 +933,15 @@ private:
     u8 command_line_size_{};
     u64 start_ns_{};
     u64 cpu_ns_{};
+    IoTotals folded_io_{};
     ProcessState state_{ProcessState::created};
     bool background_{false};
     ProcessExecution execution_{ProcessExecution::kernel_thread};
     u64 address_space_id_{0};
     ProcessCharges* charges_{};
     user::Credentials credentials_{user::kernel_credentials()};
+    u32 credentials_sequence_{};
+    bool dumpable_{true};
     user::GroupList groups_{};
     u8 priority_{scheduler_default_priority};
     u16 cpu_affinity_mask_{cpu_affinity_any};
@@ -921,6 +972,52 @@ private:
 
 using ProcessSlot = BasicProcessSlot<ProcessControlBlock, true>;
 using ProcessPin = BasicProcessPin<ProcessSlot>;
+
+// A step may collect several children. Keep their last pins until its
+// outer locks are gone. Overflow uses the synchronous final unpin.
+class ReapBatch final
+{
+public:
+    ReapBatch()
+    {
+        if (smp::concurrent_locks && !current_[smp::current_cpu()].batch)
+        {
+            current_[smp::current_cpu()].batch = this;
+        }
+    }
+
+    ~ReapBatch()
+    {
+        auto& active = current_[smp::current_cpu()].batch;
+        if (active == this)
+        {
+            active = nullptr;
+        }
+    }
+
+    ReapBatch(const ReapBatch&) = delete;
+    ReapBatch& operator=(const ReapBatch&) = delete;
+
+    static void retain(ProcessSlot& slot, ProcessId pid)
+    {
+        auto* batch = current_[smp::current_cpu()].batch;
+        if (batch && batch->count_ < batch->pins_.size())
+        {
+            batch->pins_[batch->count_++] = ProcessPin::acquire(slot, pid);
+        }
+    }
+
+private:
+    struct alignas(64) Holder
+    {
+        ReapBatch* batch;
+    };
+
+    static inline constinit std::array<Holder, smp::max_cpus> current_{};
+    std::array<ProcessPin, 4> pins_{};
+    usize count_{};
+};
+
 using ProcessRange = BasicProcessRange<ProcessSlot, ProcessControlBlock>;
 using ConstProcessRange = BasicProcessRange<const ProcessSlot, const ProcessControlBlock>;
 using CpuSlot = BasicCpuSlot<ProcessControlBlock, ThreadControlBlock>;
@@ -1170,6 +1267,7 @@ private:
 // Construction and dispatch are protected for use by BasicScheduler.
 class SchedulerState
 {
+    friend class ProcObserver;
     // Record the status of a last release they run.
     friend class PinnedDescription;
     friend class EpollSnapshot;
@@ -1336,6 +1434,7 @@ public:
     };
     u64 account_user_mode(UserEntry entry, u64 last_trap = 0);
     [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
+    [[nodiscard]] CpuUsage thread_usage(const ProcessControlBlock& process, const ThreadControlBlock& thread);
     // With publish=false only the builder, under the kernel lock, can address the embryo.
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
     [[nodiscard]] bool exceeds_nproc(const ProcessControlBlock& process, bool creating) const;
@@ -1437,7 +1536,8 @@ public:
         fs::notify::Alias* alias{};
         usize mount_id{};
         fs::ControlNode control{};
-        FixedString<96> path{};
+        std::string_view path{};
+        u64 inode{};
         u32 flags{};
         bool readable{}, writable{}, large_file{};
     };
@@ -1844,6 +1944,7 @@ public:
     // Serialized shutdown/exit cleanup. Consume every fd/cwd edge even when a
     // release fails; no memory lock spans provider or endpoint callbacks.
     [[nodiscard]] Status drain_resources(ProcessResources& resources);
+    void drain_exiting_files(ProcessControlBlock& process);
     // Caller stops new workload/resource admission first. External description
     // pins/reservations remain owned and return busy; prior cleanup failure is sticky.
     [[nodiscard]] Status drain_all_resources();
@@ -2079,7 +2180,16 @@ public:
     // The earliest armed deadline, loaded without the lock.
     [[nodiscard]] u64 earliest_deadline() const
     {
-        return earliest_.load(std::memory_order_acquire);
+        auto result = earliest_.load(std::memory_order_acquire);
+        for (const auto& queue : timer_queues_)
+        {
+            const auto at = queue.head.load(std::memory_order_acquire);
+            if (at < result)
+            {
+                result = at;
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] u64 deadline_of(u32 key);
@@ -2736,6 +2846,29 @@ public:
         return cpu_time(cpu).busy_ns;
     }
 
+    struct TaskCounts
+    {
+        u32 live{}, runnable{};
+    };
+
+    [[nodiscard]] TaskCounts task_counts();
+    void sample_load(u64 now);
+
+    [[nodiscard]] std::array<u32, 3> load_average() const
+    {
+        std::array<u32, 3> result{};
+        for (usize i = 0; i < result.size(); ++i)
+        {
+            result[i] = load_average_[i].load(std::memory_order_relaxed);
+        }
+        return result;
+    }
+
+    [[nodiscard]] u64 last_task_id() const
+    {
+        return published_id_.load(std::memory_order_relaxed);
+    }
+
     [[nodiscard]] u64 created_processes() const
     {
         return created_processes_;
@@ -2885,7 +3018,7 @@ private:
     // queued already or may not run; returns the CPU it was pushed to, or
     // no_cpu. Wake that CPU with notify_cpu after the unlock. `requeue`
     // places an entry again (offline, affinity) whatever its process kind.
-    smp::CpuId enqueue_locked(ProcessSlot& slot, ThreadControlBlock& thread, bool requeue = false);
+    smp::CpuId enqueue_locked(ProcessSlot& slot, ThreadControlBlock& thread, bool requeue = false, bool ipc = false);
     [[nodiscard]] smp::CpuId select_from(const ThreadControlBlock& thread, u32 allowed) const;
     // Pops every entry of `cpu`'s queue and places the live ones again.
     void drain_queue(smp::CpuId cpu);
@@ -2905,8 +3038,7 @@ private:
     void release_wait_links(u32 index);
     void publish_earliest_locked();
     [[nodiscard]] static ThreadControlBlock* pending_wait_locked(ProcessSlot& slot, WaitTicket ticket);
-    // The full ticket of the pending wait a compact one names, if still pending.
-    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u32 index, u32 owner, u32 thread, u32 generation);
+    void wake_linked(WaitHashTicket item, WakeSource source, u32& kicks);
     void count_wake(WakeSource source);
     [[nodiscard]] bool steal_eligible(ThreadHandle handle, smp::CpuId victim, smp::CpuId cpu) const;
     // The CPU 0 fallback of select_cpu admits a thread whose affinity names no configured CPU.
@@ -2967,8 +3099,14 @@ private:
     private_pty::RawPtyTable<> pty_transport_{}; // One stable table; handles never cross scheduler domains.
     mutable TtyLock tty_lock_{};
     ConsoleInputLease console_input_{};
+
     // Completed waits by CPU and source, each row written by its CPU.
-    std::array<std::array<std::atomic<uptr>, wake_source_count>, smp::max_cpus> wakes_{};
+    struct alignas(64) WakeCounts
+    {
+        std::array<std::atomic<uptr>, wake_source_count> counts{};
+    };
+
+    std::array<WakeCounts, smp::max_cpus> wakes_{};
     // The idle handshake: a CPU's idle flag, and the wake a pusher owes it.
     std::array<std::atomic<bool>, smp::max_cpus> idle_{};
     std::array<std::atomic<u32>, smp::max_cpus> wake_requests_{};
@@ -3211,6 +3349,10 @@ private:
     usize next_slot_{};
     friend struct SchedulerIdentityTestAccess;
     u64 next_task_id_{2};
+    std::atomic<u32> published_id_{};
+    u64 load_at_{};
+    std::array<u64, 3> load_fixed_{};
+    std::array<std::atomic<u32>, 3> load_average_{};
     u64 next_address_space_id_{1};
     usize cpu_count_{1};
     std::array<CpuSlot, smp::max_cpus> cpu_slots_{};
@@ -3236,15 +3378,36 @@ private:
     // Deadlines (spec 4.6): the heap, the wait each thread key belongs to,
     // and the earliest deadline for lock-free checks.
     DeadlineLock deadline_lock_{};
-    DeadlineTree deadlines_{}, timer_deadlines_{};
+    DeadlineTree deadlines_{};
+    using TimerLock = smp::RankedSpinLock<smp::LockRank::timer_queue>;
+
+    struct alignas(64) TimerQueue
+    {
+        TimerLock lock{};
+        DeadlineTree tree{};
+        DeadlineWord head{~u64{0}};
+
+        bool publish()
+        {
+            const auto previous = head.load(std::memory_order_relaxed);
+            const auto next = tree.root() ? tree.root()->minimum : ~u64{};
+            if (previous != next)
+            {
+                head.store(next, std::memory_order_release);
+            }
+            return next < previous;
+        }
+    };
+
+    // Slot assignment survives both migration and CPU removal.
+    std::array<TimerQueue, smp::shared_smp_state ? smp::max_cpus : 1> timer_queues_{};
+    usize next_timer_queue_{};
     usize expire_batch(u64 now, std::span<u16> processes);
     std::array<DeadlineTree::Node, max_processes> timers_{};
 
     u64 first_deadline() const
     {
-        const auto thread = deadlines_.root() ? deadlines_.root()->minimum : ~u64{};
-        const auto timer = timer_deadlines_.root() ? timer_deadlines_.root()->minimum : ~u64{};
-        return thread < timer ? thread : timer;
+        return deadlines_.root() ? deadlines_.root()->minimum : ~u64{};
     }
 
     ThreadControlBlock& indexed_thread(u32 index)

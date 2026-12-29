@@ -812,6 +812,23 @@ i64 dispatch(
     const bool direct_message = number == Messages::numbers.sendmsg || number == Messages::numbers.recvmsg;
     const bool legacy_socketcall = Sockets::numbers.legacy_socketcall && number == Sockets::numbers.legacy_socketcall;
     const auto is = [&](Operation operation) __attribute__((always_inline)) { return classified.is(operation); };
+#ifdef OK_MEMORY_PRESSURE
+    // munlock immediately follows mlock on each supported ABI.
+    constexpr std::array<u32, static_cast<usize>(lu::Profile::count)>
+        lock_numbers{150, 149, 228, 150, 228, 228, 228, 4154, 5146, 150};
+    constexpr auto lock_number = lock_numbers[static_cast<usize>(Profile)];
+    if (number == lock_number || number == lock_number + 1)
+    {
+        const auto arguments = Bridge::decode_call(frame, 2);
+        if (!arguments)
+        {
+            return -14;
+        }
+        const auto& a = arguments.value().arguments;
+        auto status = native::native_mlock(process->resources(), a[0], a[1], number == lock_number);
+        return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
+    }
+#endif
     if (is(Operation::poll) || is(Operation::ppoll) || is(Operation::ppoll_time64))
     {
         auto decoded = Bridge::decode_call_copying_stack(
@@ -2456,7 +2473,7 @@ i64 dispatch(
                 {
                     return Status::fault("Linux directory output range");
                 }
-                std::array<u8, Directory::capacity> bytes{};
+                std::array<u8, Directory::capacity> bytes;
                 auto encoded = Directory::encode(entry, cookie, bytes);
                 if (!encoded)
                 {
@@ -2468,7 +2485,8 @@ i64 dispatch(
                 }
                 written += size;
                 return size;
-            }
+            },
+            true
         );
         return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status());
     }

@@ -20,6 +20,9 @@ retain the single-trap contract. Every profile shares the same admission.
   including delay slots. The private MIPS and PPC paths check their hardware
   observations too. The pinned slot supplies the process and thread, which
   must still be running with the same IDs, owner, lease, top and generation.
+  A sole caller can reuse identity and lease validation across Linux
+  scalar calls in one backend invocation. The capture address, active
+  epoch, generation, top and both canary edges remain live checks.
   Monotonic time can use the admission sample for a resident output.
   Private WAKE can return zero when its locked bucket is empty. A private
   untimed WAIT can reject an atomic mismatch on a resident word. A plain
@@ -29,6 +32,10 @@ retain the single-trap contract. Every profile shares the same admission.
   commit a post or copy failure settles the result once, even on freeze.
   A resident Linux mask update can complete under a nonblocking signal
   hold when neither mask admits a queued signal.
+  [IPC cost](astra-ipccost.md) extends the pinned path to ready local
+  Linux socket transfers, one-chunk RAM pread and x86_64 self-handler
+  entry and return.
+  These paths spill a resident FP bank before taking serving gates.
 * The final trap reaches the TCB. The restart and VFS observers share a
   single claim over the frame, CPU pin, lease, epoch, sequence and space.
   The space hold covers both when siblings can replace the mapping.
@@ -39,7 +46,9 @@ retain the single-trap contract. Every profile shares the same admission.
   issues a fresh view epoch. A wait arm, deferred trap, yield, outstanding
   delivery, stop, process replacement, interrupt or fault takes the full
   boundary. [Caught self-signals and validated returns](ASTRA_ENTRY_COST.md)
-  can retain a pick across separate activations. No ptrace or seccomp interceptor is enabled.
+  can retain a pick across separate activations when dispatched. The
+  x86_64 backend can also complete them within one activation.
+  No ptrace or seccomp interceptor is enabled.
   Any future interceptor must veto the shortcut before execution.
 * A completed captured loopback transfer can rejoin the ordinary return
   after publication under its original description. The dispatcher skips

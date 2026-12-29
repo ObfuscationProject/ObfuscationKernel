@@ -395,6 +395,10 @@ private:
                 return error<Target>(Error::e_overflow);
             case StatusCode::bad_descriptor:
                 return error<Target>(Error::e_badf);
+            case StatusCode::not_found:
+                return error<Target>(Error::e_netunreach);
+            case StatusCode::no_space:
+                return error<Target>(Error::e_nobufs);
             case StatusCode::connection_refused:
                 return -static_cast<i64>(abi::linux_user::tcp_errno_econnrefused[static_cast<usize>(Target)]);
             default:
@@ -653,7 +657,9 @@ private:
                 return bound.code() == StatusCode::no_space ? error<Target>(Error::e_again)
                                                             : status_error<Target>(bound);
             }
-            if (ipv6(backend, endpoint))
+            if (ipv6(backend, endpoint)
+                && (family.value() != Constants<Target>::af_inet
+                    || backend.service().options(endpoint).value().v6_only))
             {
                 // __ip6_datagram_connect on a v6-only socket: AF_INET, then
                 // the RFC 2133 length, then any other family.
@@ -673,7 +679,9 @@ private:
                     return error<Target>(Error::e_afnosupport);
                 }
                 const net::IpAddress address{peer.value().address};
-                if (net::wire::ipv4_mapped(peer.value().address) || !backend.service().reachable(address))
+                if ((net::wire::ipv4_mapped(peer.value().address)
+                     && backend.service().options(endpoint).value().v6_only)
+                    || !backend.service().reachable(address.unmapped()))
                 {
                     return error<Target>(Error::e_netunreach);
                 }
@@ -808,7 +816,8 @@ private:
         // concrete dispatcher parks a blocking receive before this point.
         const bool blocking = !(selected.value().flags & posix::o_NONBLOCK)
                               && !(request.flags & *Constants<Target>::message(lu::UdpMessage::dontwait));
-        if (request.call == lu::UdpCall::recvfrom && blocking)
+        if (request.call == lu::UdpCall::recvfrom && blocking
+            && !(request.message && (request.flags & ReceiveScratch::errqueue)))
         {
             return error<Target>(Error::e_opnotsupp);
         }
@@ -829,7 +838,8 @@ private:
             {
                 return error<Target>(Error::e_afnosupport);
             }
-            if (!any(value.address) && !backend.service().local_address(value.address))
+            if (!any(value.address) && !net::wire::multicast(value.address)
+                && !backend.service().local_address(value.address))
             {
                 return error<Target>(Error::e_addrnotavail);
             }
@@ -944,7 +954,7 @@ private:
                 destination = peer.value().address;
                 port = peer.value().port;
             }
-            if (request.count > payload_.size())
+            if (request.count > net::NativeUdpService::fragmented_capacity)
             {
                 return error<Target>(Error::e_msgsize);
             }
@@ -954,7 +964,12 @@ private:
             }
             const usize count = static_cast<usize>(request.count);
             net::NativeUdpService::Transfer transfer{backend.service(), payload_};
-            const auto bytes = transfer.send_buffer().first(count);
+            auto staging = transfer.send_buffer(endpoint, destination, count);
+            if (count > staging.size())
+            {
+                return error<Target>(Error::e_msgsize);
+            }
+            const auto bytes = staging.first(count);
             const auto gathered = request.message ? each_vector<Target>(
                                                         access,
                                                         request.vectors,
@@ -977,39 +992,27 @@ private:
                 return error<Target>(Error::e_io);
             }
             net::IpAddress source{};
+            int hops = -1;
             if (request.control_length)
             {
-                using Message = lu::UnixMessageCodec<Target>;
-                constexpr usize data = Message::cmsg_header_bytes, length = data + 12;
-                constexpr usize space = (length + Message::word_bytes - 1) & ~(Message::word_bytes - 1);
-                if (!destination.v4() || request.control_length < length || request.control_length > space)
+                using Control = lu::UdpControl<Target>;
+                if (request.control_length > Control::capacity)
                 {
                     return error<Target>(Error::e_inval);
                 }
-                std::array<u8, length> info{};
-                auto control = std::span{info};
-                if (!Message::range(request.control, length)
+                std::array<u8, Control::capacity> records{};
+                auto control = std::span{records}.first(static_cast<usize>(request.control_length));
+                if (!lu::UnixMessageCodec<Target>::range(request.control, control.size())
                     || !access.read(request.control, std::as_writable_bytes(control)))
                 {
                     return error<Target>(Error::e_fault);
                 }
-                if (Message::load(control.first(Message::word_bytes)) != length
-                    || Message::load(control.subspan(data - 8, 4)) || Message::load(control.subspan(data - 4, 4)) != 8)
+                if (auto code = Control::parse(control, destination, backend.service(), source, hops))
                 {
-                    return error<Target>(Error::e_inval);
-                }
-                const auto index = Message::load(control.subspan(data, 4));
-                if (index && index != (destination.loopback() ? 2 : net::EthernetInterface::index))
-                {
-                    return -19;
-                }
-                source = net::IpAddress{info[data + 4], info[data + 5], info[data + 6], info[data + 7]};
-                if (!source.unspecified() && !backend.service().local_address(source))
-                {
-                    return error<Target>(Error::e_addrnotavail);
+                    return -static_cast<i64>(code);
                 }
             }
-            const auto built = transfer.send(endpoint, destination, port, count, frame_, source);
+            const auto built = transfer.send(endpoint, destination, port, count, frame_, source, hops);
             if (!built)
             {
                 return built.status().code() == StatusCode::denied ? error<Target>(Error::e_acces)
@@ -1024,7 +1027,7 @@ private:
             {
                 if constexpr (std::same_as<Access, LinuxUdpImmediateAccess<Target>>)
                 {
-                    if (destination.loopback())
+                    if (destination.unmapped().loopback())
                     {
                         access.delivered_locally();
                     }
@@ -1053,7 +1056,8 @@ private:
         }
         if (request.call == lu::UdpCall::recvfrom)
         {
-            if (request.flags & ~Constants<Target>::receive_flags_mask())
+            if (request.flags
+                & ~(Constants<Target>::receive_flags_mask() | (request.message ? ReceiveScratch::errqueue : 0)))
             {
                 return error<Target>(Error::e_opnotsupp);
             }
@@ -1085,7 +1089,7 @@ private:
         return error<Target>(Error::e_nosys);
     }
 
-    // inet6_bind_sk/__inet6_bind order for a v6-only socket; scope_id is
+    // The bind checks precede mapped-address conversion. The scope_id is
     // ignored because the kernel has one interface.
     template <abi::linux_user::Profile Target, OperationBackend Backend, OperationAccess Access>
     i64 bind_ipv6(
@@ -1121,12 +1125,14 @@ private:
         {
             return status_error<Target>(state.status());
         }
-        if (state.value().bound || net::wire::ipv4_mapped(local.value().address))
+        if (state.value().bound
+            || (net::wire::ipv4_mapped(local.value().address) && backend.service().options(endpoint).value().v6_only))
         {
             return error<Target>(Error::e_inval);
         }
         const net::IpAddress address{local.value().address};
-        if (!address.unspecified() && !backend.service().local_address(address))
+        if (!address.unmapped().unspecified() && !address.multicast()
+            && !backend.service().local_address(address.unmapped()))
         {
             return error<Target>(Error::e_addrnotavail);
         }
@@ -1149,8 +1155,7 @@ private:
         i64 error{};
     };
 
-    // udpv6_sendmsg on a v6-only socket over the already copied sockaddr:
-    // AF_UNSPEC selects the peer, AF_INET and mapped addresses are unreachable.
+    // AF_UNSPEC selects the connected peer.
     template <abi::linux_user::Profile Target, OperationBackend Backend>
     Destination ipv6_destination(Backend& backend, const abi::linux_user::UdpRequest& request, u32 endpoint)
     {
@@ -1166,6 +1171,19 @@ private:
             }
             if (family.value() == Constants<Target>::af_inet)
             {
+                if (!backend.service().options(endpoint).value().v6_only)
+                {
+                    const auto v4 = lu::UdpWire<Target>::decode_address(copied);
+                    if (!v4 || !v4.value().port)
+                    {
+                        return {.error = error<Target>(Error::e_inval)};
+                    }
+                    return {
+                        v4.value().address,
+                        v4.value().port,
+                        destination_error<Target>(backend, endpoint, v4.value().address)
+                    };
+                }
                 return {.error = error<Target>(Error::e_netunreach)};
             }
             if (family.value() == Constants<Target>::af_unspec)
@@ -1195,7 +1213,7 @@ private:
         {
             return {.error = status_error<Target>(value.status())};
         }
-        if (net::wire::ipv4_mapped(value.value().address))
+        if (net::wire::ipv4_mapped(value.value().address) && backend.service().options(endpoint).value().v6_only)
         {
             return {.error = error<Target>(Error::e_netunreach)};
         }
@@ -1204,7 +1222,7 @@ private:
             return {.error = error<Target>(Error::e_inval)};
         }
         const net::IpAddress address{value.value().address};
-        if (!backend.service().reachable(address))
+        if (!backend.service().reachable(address.unmapped()))
         {
             return {.error = error<Target>(Error::e_netunreach)};
         }

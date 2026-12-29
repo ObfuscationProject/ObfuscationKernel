@@ -626,6 +626,25 @@ void path_truncation(Kernel& kernel, const char* path, i64 expected)
         }
         CHECK(kernel.posix().close(fd) && kernel.posix().close(fresh.value()) && kernel.posix().unlink(path));
     }
+    {
+        const auto fd = kernel.posix().open(path, posix::o_CREAT | posix::o_RDWR).value();
+        const auto pin = kernel.posix().pin(fd);
+        const auto refs = pin->references;
+        bool finished = true;
+        fs::path_metrics = {};
+        CHECK(io::begin(kernel, p, pin, fd, {io::Kind::sequential, true, input, page}, finished) == page);
+        CHECK(io::sync(kernel, p, fd, false, finished) == 0);
+        CHECK(io::sync(kernel, p, fd, true, finished) == -95);
+        CHECK(
+            io::begin(kernel, p, pin, fd, {io::Kind::linux_positioned, true, input, page, 0, page}, finished) == page
+        );
+        CHECK(io::begin(kernel, p, pin, fd, {io::Kind::positioned, true, 0, page, 0, page}, finished) == -14);
+        CHECK(!fs::path_metrics.file_requests && !fs::path_metrics.description_retains);
+        CHECK(
+            finished && !io::owners && !native::file_request_count() && pin->offset == page && pin->references == refs
+        );
+        CHECK(kernel.posix().close(fd) && kernel.posix().unlink(path));
+    }
     // A missing target must stay absent until exec reopens admission.
     const auto count = kernel.posix().open_file_count();
     io::exec_drain[p.process_slot()] = true;

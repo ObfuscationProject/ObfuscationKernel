@@ -121,14 +121,52 @@ ok_x86_syscall_entry:
     swapgs
     mov %rsp, %gs:CPU_USER_RSP
     mov %gs:CPU_STACK_TOP, %rsp
-    pushq $0x1b
-    pushq %gs:CPU_USER_RSP
-    push %r11
-    pushq $0x23
-    push %rcx
-    pushq $0
-    pushq $256
-    jmp ok_x86_trap_user
+    // SYSCALL fixes the vector and selectors. Save once in the backend frame.
+    cld
+    push %rax
+    mov %gs:CPU_ACTIVE_FRAME, %rax
+    mov %r15, 0(%rax)
+    mov %r14, 8(%rax)
+    mov %r13, 16(%rax)
+    mov %r12, 24(%rax)
+    mov %r11, 32(%rax)
+    mov %r10, 40(%rax)
+    mov %r9, 48(%rax)
+    mov %r8, 56(%rax)
+    mov %rbp, 64(%rax)
+    mov %rdi, 72(%rax)
+    mov %rsi, 80(%rax)
+    mov %rdx, 88(%rax)
+    mov %rcx, 96(%rax)
+    mov %rbx, 104(%rax)
+    mov (%rsp), %rdx
+    mov %rdx, 112(%rax)
+    mov %rcx, FRAME_PC(%rax)
+    mov %r11, FRAME_FLAGS(%rax)
+    mov %gs:CPU_USER_RSP, %rdx
+    mov %rdx, FRAME_SP(%rax)
+    mov $0x10, %dx
+    mov %dx, %ds
+    mov %dx, %es
+    mov %gs:CPU_RESUME_RSP, %rdx
+    mov (%rdx), %rdx
+    test %rdx, %rdx
+    jz .Lsyscall_spill
+    movl $1, (%rdx)
+    jmp .Lsyscall_saved
+.Lsyscall_spill:
+    fxsave64 FRAME_FP(%rax)
+    fxrstor64 %gs:CPU_KERNEL_FP
+.Lsyscall_saved:
+    mov $0xc0000100, %ecx
+    mov %gs:CPU_KERNEL_FS, %rax
+    mov %rax, %rdx
+    shr $32, %rdx
+    wrmsr
+    mov %rsp, %rdi
+    and $-16, %rsp
+    call ok_x86_execution_syscall
+    jmp .Lresume_kernel
 .size ok_x86_syscall_entry, . - ok_x86_syscall_entry
 
 .macro TRAP_NO_ERROR vector
@@ -249,16 +287,11 @@ ok_x86_trap_user:
     mov (%rdx), %rdx
     test %rdx, %rdx
     jz .Lspill_fp
-    cmpq $256, 120(%rsp)
-    sete %cl
-    movzbl %cl, %ecx
-    mov %ecx, (%rdx)
-    je .Lfp_saved
+    movl $0, (%rdx)
 .Lspill_fp:
     mov %gs:CPU_ACTIVE_FRAME, %rax
     fxsave64 FRAME_FP(%rax)
     fxrstor64 %gs:CPU_KERNEL_FP
-.Lfp_saved:
     mov $0xc0000100, %ecx
     mov %gs:CPU_KERNEL_FS, %rax
     mov %rax, %rdx
@@ -267,6 +300,7 @@ ok_x86_trap_user:
     mov %rsp, %rdi
     and $-16, %rsp
     call ok_x86_execution_trap
+.Lresume_kernel:
     mov %gs:CPU_RESUME_RSP, %rsp
     add $8, %rsp
     pop %r15

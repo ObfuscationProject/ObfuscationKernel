@@ -74,6 +74,9 @@ i64 desktop_signalfd(
 inline namespace runtime_detail
 {
 inline constexpr uptr linux_map_fixed_noreplace = 0x100000;
+#ifdef OK_MEMORY_PRESSURE
+Status native_mlock(sched::ProcessResources& resources, uptr address, usize length, bool lock);
+#endif
 Status native_madvise(sched::ProcessResources& resources, uptr address, usize length, u32 advice);
 } // namespace runtime_detail
 

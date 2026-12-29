@@ -279,6 +279,42 @@ void check_writer_preference()
     expect(late_in.load() && gate.shared_holders() == 0 && !gate.exclusive_held(), "the late reader never got in");
 }
 
+// A reader queued between two writers must get its turn.
+void queued_order()
+{
+    NamespaceGate gate;
+    expect(gate.enter_shared().ok(), "hold off the first writer");
+    std::array<int, 3> order{};
+    std::atomic<unsigned> next{};
+    std::array<std::thread, 3> threads;
+    for (int i = 0; i < 3; ++i)
+    {
+        threads[i] = std::thread(
+            [&, i]
+            {
+                const smp::ScopedHostedCpu cpu(i + 1);
+                expect((i == 1 ? gate.enter_shared() : gate.enter_exclusive()).ok(), "ticket admission");
+                order[next++] = i;
+                if (i == 1)
+                {
+                    gate.leave_shared();
+                }
+                else
+                {
+                    gate.leave_exclusive();
+                }
+            }
+        );
+        expect(eventually([&] { return (smp::cpu_mode(i + 1) & smp::cpu_mode_spinning) != 0; }), "ticket not queued");
+    }
+    gate.leave_shared();
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+    expect(order == std::array{0, 1, 2}, "a writer overtook a queued reader");
+}
+
 // Mixed race: writers keep two words equal under the exclusive hold, readers
 // must never see them differ; every writer increment is kept.
 void check_shared_race()
@@ -440,6 +476,7 @@ int main()
     check_serving_waiter();
     check_shared_readers();
     check_writer_preference();
+    queued_order();
     check_shared_race();
 #if defined(OK_LOCK_DEBUG)
     check_gate_debug();

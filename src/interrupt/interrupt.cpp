@@ -45,7 +45,7 @@ Status InterruptDispatcher::dispatch(arch::TrapFrame& frame)
     auto status = entry.handler != nullptr ? entry.handler->handle(frame) : entry.callback(entry.context, frame);
     if (status.ok())
     {
-        ++handled_counts_[frame.vector];
+        handled(frame.vector);
     }
     return status;
 }
@@ -64,7 +64,7 @@ Status InterruptDispatcher::dispatch_vector(Vector vector, arch::TrapFrame& fram
     auto status = entry.handler != nullptr ? entry.handler->handle(frame) : entry.callback(entry.context, frame);
     if (status.ok())
     {
-        ++handled_counts_[vector];
+        handled(vector);
     }
     return status;
 }
@@ -75,7 +75,12 @@ usize InterruptDispatcher::handled_count(Vector vector) const
     {
         return 0;
     }
-    return handled_counts_[vector];
+    usize total = 0;
+    for (const auto& cpu : handled_counts_)
+    {
+        total += __atomic_load_n(&cpu[vector], __ATOMIC_RELAXED);
+    }
+    return total;
 }
 
 bool InterruptDispatcher::has_handler(Vector vector) const

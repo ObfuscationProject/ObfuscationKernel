@@ -574,6 +574,34 @@ Status protect(const AddressSpace& space, MappingView mappings)
     return Status::success();
 }
 
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)
+Reference sample_reference(const AddressSpace& space, uptr address)
+{
+    auto* value = storage(space);
+    if (!value)
+    {
+        return Reference::recent;
+    }
+    const auto directory = value->directory->entries[(address >> 21) & 511];
+    if (!(directory & present))
+    {
+        return Reference::recent;
+    }
+    auto* leaf = &reinterpret_cast<Table*>(directory & address_mask)->entries[(address >> 12) & 511];
+    if (!leaf || !(*leaf & 1))
+    {
+        return Reference::recent;
+    }
+    if (!(*leaf & u64{32}))
+    {
+        return Reference::cold;
+    }
+    *leaf &= ~u64{32};
+
+    return Reference::recent;
+}
+#endif
+
 Status remap(const AddressSpace& space, const PageMapping& mapping)
 {
     auto* value = storage(space);

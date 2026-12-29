@@ -136,6 +136,7 @@ public:
         // The shared allocator can lend unused user capacity to kernel objects.
         object_limit_ = share_unused ? frames.total_frames() : kernel_reserve_pages;
         user_limit_ = user_limit_pages;
+        credit_ready_.store(true, std::memory_order_release);
         return Status::success();
     }
 
@@ -151,14 +152,60 @@ public:
         return acquire(memory::PageKind::native_user);
     }
 
+    [[nodiscard]] memory::FrameAllocator* backing() const
+    {
+        return frames_;
+    }
+
+    // After quiescence: exclude a racing pin or retain before touching the bytes.
+    bool isolate(const memory::PhysicalFrame& frame)
+    {
+        const Guard guard(lock_);
+        auto* page = state(frame, memory::PageKind::native_user);
+        if (!page || page->references != 1 || page->pins || page->flags)
+        {
+            return false;
+        }
+        page->kind = static_cast<u8>(memory::PageKind::compressed);
+        return true;
+    }
+
+    Status finish_isolated(const memory::PhysicalFrame& frame, bool release)
+    {
+        const Guard guard(lock_);
+        auto* page = state(frame, memory::PageKind::compressed);
+        if (!page)
+        {
+            return Status::fault("compressed backing lost its owner");
+        }
+        page->kind = static_cast<u8>(memory::PageKind::native_user);
+        if (!release)
+        {
+            return {};
+        }
+        auto status = release_frame(frame, *page);
+        if (!status)
+        {
+            page->kind = static_cast<u8>(memory::PageKind::compressed);
+        }
+        return status;
+    }
+
     Status reserve_user(usize count)
     {
+        if constexpr (smp::shared_smp_state)
+        {
+            if (credit_ready_.load(std::memory_order_acquire) && frames_->exchange_credit(this, count, true))
+            {
+                return {};
+            }
+        }
         const Guard guard(lock_);
         if (!frames_)
         {
             return Status::not_initialized("native page pool inactive");
         }
-        if (count > user_limit_ - user_count_ - reserved_)
+        if (!admits_user(count))
         {
             return Status::no_memory("native user reservation exceeds quota");
         }
@@ -172,13 +219,33 @@ public:
 
     Status cancel_user(usize count)
     {
+        if constexpr (smp::shared_smp_state)
+        {
+            if (credit_ready_.load(std::memory_order_acquire) && frames_->exchange_credit(this, count, false))
+            {
+                return {};
+            }
+        }
         const Guard guard(lock_);
+        if (count > reserved_)
+        {
+            collect_credits();
+        }
         if (count > reserved_)
         {
             return Status::fault("native user reservation underflow");
         }
         if (count)
         {
+            if constexpr (smp::shared_smp_state)
+            {
+                if (frames_->cache_cancelled(this, count))
+                {
+                    reserved_ -= count;
+                    local_bound_ += count;
+                    return {};
+                }
+            }
             if (auto status = frames_->cancel(count); !status)
             {
                 return status;
@@ -191,33 +258,45 @@ public:
     [[nodiscard]] usize charged() const
     {
         const Guard guard(lock_);
+        collect_credits();
         return user_count_ + reserved_;
     }
 
     [[nodiscard]] usize reserved_count() const
     {
-        return read(reserved_);
+        const Guard guard(lock_);
+        collect_credits();
+        return reserved_;
     }
 
     static constexpr usize commit_limit = 16;
 
-    // The first page is required. Do not prefetch when either reserve is tight.
-    Result<usize> commit_user(std::span<memory::PhysicalFrame> output, bool shared)
+    // Return the committed prefix. Only the faulting page is required.
+    Result<usize> commit_user(std::span<memory::PhysicalFrame> out, bool shared = false)
     {
+        if (out.empty() || out.size() > commit_limit)
+        {
+            return Status::invalid_argument("invalid native commit batch");
+        }
         const Guard guard(lock_);
-        if (output.empty() || output.size() > commit_limit || output.size() > reserved_ || !frames_)
+        if (reserved_ < out.size())
+        {
+            collect_credits();
+        }
+        if (!reserved_)
         {
             return Status::fault("missing native user reservation");
         }
-        const memory::FrameAllocator::Guard physical(frames_->lock_);
-        if (output.size() > 1
-            && (frames_->free_frames() - frames_->promised_ < output.size()
-                || user_limit_ - user_count_ - reserved_ < output.size()))
+        const memory::FrameAllocator::Guard frames(frames_->lock_);
+        // Keep the faulting page funded when either reserve is tight.
+        if (out.size() > 1
+            && (frames_->free_frames() - frames_->promised_ < out.size()
+                || user_limit_ - user_count_ - reserved_ - local_bound_ < out.size()))
         {
-            output = output.first(1);
+            out = out.first(1);
         }
         usize count = 0;
-        for (auto& token : output)
+        while (count < out.size() && reserved_)
         {
             auto result = frames_->commit_locked();
             if (!result)
@@ -228,29 +307,24 @@ public:
                 }
                 break;
             }
-            token = result.value();
-            // take() just created the exact descriptor under this same lock.
-            auto& descriptor = frames_->descriptors_[token.index];
+            const auto frame = result.value();
+            auto& descriptor = frames_->descriptors_[frame.index];
             descriptor.kind = static_cast<u8>(memory::PageKind::native_user);
             descriptor.references = 1;
             descriptor.flags = shared ? shared_flag : 0;
-            ++count;
+            out[count++] = frame;
+            --reserved_;
         }
-        reserved_ -= count;
         user_count_ += count;
-        allocations_ += count;
-        if (user_count_ + object_count_ > peak_)
-        {
-            peak_ = user_count_ + object_count_;
-        }
+        record_allocations(count);
         return count;
     }
 
     Result<memory::PhysicalFrame> commit_user()
     {
         memory::PhysicalFrame frame;
-        auto result = commit_user({&frame, 1}, false);
-        return result ? Result<memory::PhysicalFrame>{frame} : Result<memory::PhysicalFrame>{result.status()};
+        auto result = commit_user({&frame, 1});
+        return result ? Result<memory::PhysicalFrame>(frame) : Result<memory::PhysicalFrame>(result.status());
     }
 
     Status undo_commit(const memory::PhysicalFrame& frame)
@@ -556,10 +630,14 @@ public:
         return exclusive;
     }
 
-    [[nodiscard]] bool referenced(const memory::PhysicalFrame& frame) const
+    [[nodiscard]] bool referenced(const memory::PhysicalFrame& frame, bool* exclusive = nullptr) const
     {
         const Guard guard(lock_);
         const auto* descriptor = state(frame, memory::PageKind::native_user);
+        if (exclusive)
+        {
+            *exclusive = descriptor && descriptor->references == 1 && !descriptor->pins;
+        }
         return descriptor && descriptor->references;
     }
 
@@ -650,6 +728,11 @@ public:
     Status release_reference(const memory::PhysicalFrame& frame, bool named = false)
     {
         const Guard guard(lock_);
+        if (!frames_)
+        {
+            return Status::invalid_argument("native user frame is foreign");
+        }
+        const memory::FrameAllocator::Guard frames(frames_->lock_);
         return release_reference_locked(frame, named);
     }
 
@@ -658,18 +741,21 @@ public:
     {
         const Guard guard(lock_);
         consumed = 0;
-        if (!frames_)
+        if (!frames_ && !frames.empty())
         {
-            return Status::not_initialized("native page pool inactive");
+            return Status::invalid_argument("native user frame is foreign");
         }
-        const memory::FrameAllocator::Guard physical(frames_->lock_);
-        for (const auto& frame : frames)
+        while (consumed < frames.size())
         {
-            if (auto status = drop_reference(frame, false, true); !status)
+            const memory::FrameAllocator::Guard held(frames_->lock_);
+            for (usize i = 0; i < 64 && consumed < frames.size(); ++i)
             {
-                return status.code() == StatusCode::unsupported ? Status{} : status;
+                if (auto status = release_reference_locked(frames[consumed], false, true); !status)
+                {
+                    return status.code() == StatusCode::unsupported ? Status{} : status;
+                }
+                ++consumed;
             }
-            ++consumed;
         }
         return {};
     }
@@ -682,6 +768,7 @@ public:
         {
             return Status::not_found("native user frame has no retained owner");
         }
+        const memory::FrameAllocator::Guard frames(frames_->lock_);
         return release_reference_locked(*frame);
     }
 
@@ -887,6 +974,24 @@ private:
     }
 
     // The caller holds lock_ for every helper below.
+    void collect_credits() const
+    {
+        if (local_bound_)
+        {
+            reserved_ += frames_->collect_credits(this);
+            local_bound_ = 0;
+        }
+    }
+
+    bool admits_user(usize count) const
+    {
+        if (count > user_limit_ - user_count_ - reserved_ - local_bound_)
+        {
+            collect_credits();
+        }
+        return count <= user_limit_ - user_count_ - reserved_;
+    }
+
     Result<memory::PhysicalFrame> acquire(memory::PageKind kind)
     {
         if (!frames_)
@@ -894,7 +999,7 @@ private:
             return Status::not_initialized("native page pool inactive");
         }
         const bool user = kind == memory::PageKind::native_user;
-        if ((user && user_count_ + reserved_ >= user_limit_) || (!user && object_count_ >= object_limit_))
+        if ((user && !admits_user(1)) || (!user && object_count_ >= object_limit_))
         {
             return Status::no_memory("native page purpose quota exhausted");
         }
@@ -919,13 +1024,18 @@ private:
         {
             ++object_count_;
         }
-        ++allocations_;
+        record_allocations(1);
+        return frame;
+    }
+
+    void record_allocations(usize count)
+    {
+        allocations_ += count;
         const auto used = user_count_ + object_count_;
         if (used > peak_)
         {
             peak_ = used;
         }
-        return frame;
     }
 
     // A run of `pages` object frames, owned by the caller and not yet zeroed.
@@ -962,12 +1072,7 @@ private:
             descriptor->kind = static_cast<u8>(memory::PageKind::native_object);
         }
         object_count_ += pages;
-        allocations_ += pages;
-        const auto used = user_count_ + object_count_;
-        if (used > peak_)
-        {
-            peak_ = used;
-        }
+        record_allocations(pages);
         return first.value().address;
     }
 
@@ -990,19 +1095,9 @@ private:
         return frame.value();
     }
 
-    Status release_reference_locked(const memory::PhysicalFrame& frame, bool named = false)
+    Status release_reference_locked(const memory::PhysicalFrame& frame, bool named = false, bool stop_at_file = false)
     {
-        if (!frames_)
-        {
-            return Status::invalid_argument("inactive native page pool");
-        }
-        const memory::FrameAllocator::Guard physical(frames_->lock_);
-        return drop_reference(frame, named, false);
-    }
-
-    // Both locks held. A file alias leaves this path before its provider is called.
-    Status drop_reference(const memory::PhysicalFrame& frame, bool named, bool stop_at_file)
-    {
+        smp::check_held(frames_->lock_, "NativePagePool::release_reference_locked");
         auto* descriptor = frames_->exact(frame) ? &frames_->descriptors_[frame.index] : nullptr;
         if (!descriptor || descriptor->kind != static_cast<u8>(memory::PageKind::native_user)
             || !descriptor->references)
@@ -1049,7 +1144,7 @@ private:
         {
             return status;
         }
-        return account_release(saved);
+        return record_release(saved);
     }
 
     Status pin_locked(const memory::PhysicalFrame& frame)
@@ -1104,10 +1199,10 @@ private:
         {
             return status;
         }
-        return account_release(descriptor);
+        return record_release(descriptor);
     }
 
-    Status account_release(const memory::PageDescriptor& descriptor)
+    Status record_release(const memory::PageDescriptor& descriptor)
     {
         if (descriptor.kind == static_cast<u8>(memory::PageKind::native_user))
         {
@@ -1139,6 +1234,7 @@ private:
 
     mutable Lock lock_{};
     memory::FrameAllocator* frames_{};
+    std::atomic<bool> credit_ready_{};
     memory::ChargeAccount runs_{};
     Source source_{Source::inactive};
 #if defined(OK_ENABLE_TEST_POINTS)
@@ -1149,7 +1245,7 @@ private:
     usize refuse_unpins_{};
 #endif
     usize kernel_reserve_{}, object_limit_{}, user_limit_{}, user_count_{}, object_count_{}, peak_{};
-    usize reserved_{};
+    mutable usize reserved_{}, local_bound_{};
     usize pinned_count_{}, pending_count_{}, pending_mount_pages_{}, quarantined_count_{};
     u64 allocations_{}, releases_{};
 };

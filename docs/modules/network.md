@@ -44,11 +44,14 @@ Layers:
   Endpoint lookup and the selected connection share a validated TCP view.
   Independent raw packet calls still validate their input.
 - Sockets: `AF_INET` and `AF_INET6` datagram and stream sockets in the native
-  and Linux personalities. A socket keeps its `socket()` family; IPv6 sockets
-  are v6-only. Linux records go through `ok/abi/linux_udp_address.hpp`
+  and Linux personalities. IPv6 sockets start v6-only. Linux callers can
+  clear `IPV6_V6ONLY` before binding or connecting. A dual-stack wildcard
+  reserves both families. IPv4-mapped names use IPv4 tuples and routing.
+  Peer names on the IPv6 socket, including accepts, stay `sockaddr_in6`.
+  Linux records go through `ok/abi/linux_udp_address.hpp`
   (`sockaddr_in`, `sockaddr_in6` per profile); the native UAPI has
   `ok_sockaddr_in` and `ok_sockaddr_in6`. ICMP errors reach the TCP
-  connection or connected UDP socket they quote (Linux hard/soft rules).
+  connection or UDP endpoint they quote, subject to the checks below.
   Ports below 1024 are euid 0's. UDP sockets take `SO_BROADCAST` (required
   for limited and directed broadcasts), `SO_REUSEADDR`, `SO_KEEPALIVE` and
   `SO_BINDTODEVICE`, and send from 0.0.0.0 while the interface has no
@@ -63,8 +66,8 @@ Layers:
   accepts on the addressed alias. An unbound client uses `127.0.0.1` and
   a free ephemeral port. A UDP sender gathers directly into a spare slot.
   Local delivery exchanges its index with a free queue slot. A destructive
-  Linux receive detaches the head by exchanging it with the spare before
-  publishing bytes. Reentrant sends cannot overwrite that view. Peeks
+  Linux receive with fallible recovery detaches the head by exchanging it
+  with the spare before publishing bytes. Reentrant sends cannot overwrite that view. Peeks
   and nested transfers use private scratch. Native receives retain the
   head until successful publication. NIC ingress copies borrowed bytes.
   TCP runs the ordinary handshake, data, reset and FIN state machines
@@ -77,8 +80,32 @@ Layers:
   same `take_changed` notifications to queue interested registrations.
   A TCP endpoint change rebinds the watch under the service gate.
   Neither local path needs NIC credit. See [local socket calls](../qualification/NETPATH.md).
-- UDP reserves the bound address and port within the socket family. A
-  wildcard covers every address in that family even while connected.
+  Under shared admission a local transfer can wake poll channels
+  directly when no receive or stream ticket needs evaluation. Otherwise
+  exclusive service delivers the edge before return.
+- Direct Linux UDP sendto on an already bound, connected loopback
+  socket with no address override, and recvfrom of a single queued
+  datagram without name output, can use a receiver lock. Flags, a burst,
+  an unbound sender and pending errors take the regular path. The direct
+  IPv4 loopback path preserves a hop count of 64. Device restrictions, path
+  MTU state and datagrams larger than the inline payload buffer return
+  to the protocol service before copying. Readiness
+  includes each slot's local increments. A local counter can cover at
+  most 2^32 − 1 moves. Both protocols require that much serial space
+  per slot before local admission, then fall back to serialized accounting
+  near saturation. A UDP close folds its count and returns any cached slot.
+- During a [bounded return](scheduler.md#bounded-return), a sole Linux
+  caller can transfer resident data on an established local TCP stream
+  or an already bound UDP socket under the service gate. This covers
+  plain sends and receives without flags or a source-address result.
+  UDP send accepts a connected peer or an IPv4 destination. A resident
+  receive checks the output, copies the head and consumes it in the same
+  hold, without a recovery callback. TCP uses the endpoint rings and
+  pumps loopback before releasing the gate. A missing page, wait,
+  outstanding TCP deadline or unsupported argument goes through capture.
+  After a commit the return path publishes the result exactly once.
+- UDP reserves the bound address and port across the enabled families.
+  A wildcard continues to reserve its addresses even while connected.
   Distinct specific addresses can share a port. A port-indexed bitmap
   selects candidates in slot order. Delivery checks the full port and
   chooses the most specific matching local address and peer. Changes in local writability
@@ -103,9 +130,13 @@ Layers:
   leaves that memory allocated.
   For small-memory images configure xmake with `--small_udp_pool=y`.
   This removes the extra slots and keeps two per socket (2,944 bytes
-  reported by SO_RCVBUF). Use the matching SDK. Including metadata the
-  service takes 101,312 bytes by default or 52,640 with the smaller pool
-  on hosted x86-64. Alignment and pointer widths depend on the profile.
+  reported by SO_RCVBUF). Use the matching SDK. Both configurations
+  have two additional 4096-byte buffers for reassembled UDP payloads.
+  Each large datagram occupies a regular queue slot and one large buffer.
+  Exhausting either drops the new arrival. A shared 4096-byte transfer
+  buffer and a 4138-byte frame buffer keep oversized sends off the stack.
+  Including metadata the default service takes 126,184 bytes on hosted
+  x86-64. Alignment and pointer widths depend on the profile.
 - A single UDP poll pins the description once. A ready result or a
   zero-timeout miss publishes revents without allocating a wait object.
   A sleeper retains the pin through registration and checks readiness
@@ -133,6 +164,15 @@ Layers:
   capture to the new dispatch. The owner, image, frame, inactive stack
   lease and wait ticket must still match. A failed transfer returns EBADF
   without entering the provider.
+  On SMP, a fresh Linux read or write, or sendto or recvfrom with no
+  flags or address, can copy on an established TCP pair under shared
+  admission. The installed descriptor in the selected single-threaded
+  process keeps the endpoint alive. Ring growth, control states and
+  pending errors require exclusive service. Local serial counts fold
+  before issuing another transmit ticket. A changed work-tree leaf
+  requests a service pass. A blocked writer sees a reopened receive
+  window before return. A pending FIN or reset goes through loopback
+  before another payload. Device work always stays exclusive.
   TCP checks stream liveness under the network gate after pinning the
   operation's descriptor. A blocking wait checks the original installation
   again after acquiring its own pin. Closing and reinstalling even the same
@@ -149,8 +189,14 @@ Layers:
   clock value. Expiry returns `EINPROGRESS` and leaves the attempt observable
   with poll or epoll and `SO_ERROR`. A caught signal
   interrupts the wait. Only untimed connects can restart with `SA_RESTART`.
-- TCP copies between user memory and up to two ring spans under the
-  service gate. A failed copy leaves that range uncommitted. A partial
+- A captured, single-threaded Linux TCP read or write can copy between
+  user memory and two ring spans under one pair lock. The shared admission
+  prevents endpoint retirement and device service during the copy.
+  A direct segment and its ACK spend up to two transmit serials. Per-slot
+  counts fold into the table before issuing another packet ticket. Near
+  exhaustion, growth, partial sends and recovery use exclusive service.
+  A connection without a local peer owns just its own ring during a copy.
+  All device output still goes through the single service context. A failed copy leaves that range uncommitted. A partial
   vector transfer reports prior progress. Packet assembly reads directly
   from the send ring, which retains the data until acknowledged.
 - Linux TCP reads, including vector and message receives, wait for bytes,
@@ -315,12 +361,110 @@ Layers:
   completion or failed reset must fail producer stop and prevent the seal.
   A valid late completion leaves the COMMIT count unchanged.
 
-Limits: no dual-stack (IPv4-mapped addresses are refused), no IPv6 flow
-labels or scope selection (one interface), no fragmentation, no forwarding.
+The host has one Ethernet interface. It does not forward packets, select
+IPv6 flow labels or scopes, or support IPv6 fragmentation.
 TCP sends a sliding window under NewReno congestion control, reassembles
 out-of-order segments and probes zero windows.
-See [NET_CORE](../qualification/NET_CORE.md) and
+See [NET_CORE](../qualification/NET_CORE.md),
+[the address and socket models](../qualification/astra-net6.md) and
 [the TCP window models](../qualification/astra-tcpwin.md).
+
+## IPv6 configuration and reachability
+
+An advertisement carries up to four prefix records, four route information
+records and four recursive servers into the interface. The wire parser
+checks option lengths before applying the advertisement. On-link routes,
+default routers, more specific routes and DNS servers age independently.
+Route preference gives metrics 512, 1024 or 2048 in descending preference.
+A zero route or server lifetime withdraws the entry. Each family has 16
+route slots. The four server slots are keyed by address and router and
+replace the earliest expiry first.
+
+There are 13 IPv6 address slots including link-local. Autonomous /64s
+use a stable interface identifier and run DAD. Renewal can restore a
+deprecated address. Unauthenticated shortening of a long valid lifetime
+has a two-hour floor. A shorter remaining lifetime can run to expiry.
+The preferred lifetime may drop to zero immediately.
+
+A platform can opt in with `InterfaceConfig::temporary_iid`, a nonblocking
+provider of random 64-bit identifiers. The default is null. Each temporary
+address runs DAD and follows the prefix lifetimes, capped at 24 hours
+preferred and 48 hours valid from creation. The interface tries to replace
+it when its preferred interval ends. Within the appropriate scope, a
+preferred address outranks a deprecated one. Temporary addresses win
+ties, followed by longest matching prefix. A full table retains
+existing addresses.
+
+ARP and IPv6 neighbour discovery each keep 16 neighbours. Under pressure
+the least recently used eligible dynamic entry goes first. Permanent,
+incomplete and packet-holding entries are protected. Four packets can
+wait per family, at most three for one neighbour. Overflow replaces the
+oldest packet at the applicable limit. Loss of a router's neighbour
+entry after failed probes prunes learned gateways and restarts router
+solicitation. An accepted advertisement clearing the neighbour's router
+flag removes its gateway routes.
+
+## IPv4 datagrams and lease checks
+
+Only the interface admits fragments. It checks each header and destination
+before lookup by source, destination, protocol and identification. Four
+slots each hold 4104 IP payload bytes. The first fragment seen starts a
+fixed 30-second deadline. Reuse takes a free or expired slot first, then
+the earliest deadline. Overlap, duplicates and conflicting ends discard
+the assembly. Offsets, lengths and non-final alignment are checked before
+copying. A complete datagram gets a reconstructed header and follows the
+ordinary transport checks. Changing the address or taking the link down
+clears incomplete packets.
+
+Linux UDP supports `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` modes 0–5 and
+the connected `IP_MTU` and `IPV6_MTU` queries. WANT and DO use a learned
+path limit. DO and PROBE set IPv4 DF and reject oversized sends with
+EMSGSIZE. PROBE uses the interface limit. WANT sets DF for packets that
+fit and permits fragmentation on a smaller path. DONT, INTERFACE and OMIT
+clear DF and use the interface limit. Sending over 1472 IPv4 payload bytes
+requires DONT or OMIT and an Ethernet route. The maximum is 4096 bytes
+and at most three fragments, with eight-byte alignment except at the end.
+Fragments use the four control slots or wait for ARP. The native UDP
+send limit stays 1472 bytes. IPv6 UDP sends at most 1452 payload bytes.
+
+ICMP fragmentation needed and ICMPv6 packet too big can lower one cached
+UDP destination limit per socket for ten minutes, with floors of 576 and
+1280 bytes. Quotes must match a connected tuple or the latest unconnected
+send. The UDP handler checks quoted lengths, the inner IPv4 checksum and
+that the reported MTU is smaller than the quoted packet. Old IPv4 reports
+with zero MTU use a lower plateau. IPv6 quotes require a direct UDP header.
+
+The OS DHCP client can probe a lease before assignment. As root, use
+`SIOCDEVPRIVATE` (0x89f0) with an eth0 ifreq containing the AF_INET
+candidate. Retry on EAGAIN. Three ARP probes with a zero sender address
+are spaced one second apart after transmission. Completion waits another
+two seconds and a drained receive pass. A claim or competing probe returns
+EADDRINUSE. Success is cached for ten seconds. The OS owns DHCPDECLINE
+and subsequent assignment by SIOCSIFADDR. Static assignments stay immediate.
+
+## Multicast
+
+The Ethernet host sends IGMPv3 and MLDv2 reports with Router Alert and a
+hop count of one. A membership change schedules two reports one second
+apart. Valid general, group and source queries schedule an immediate
+group-state response. Older querier modes are unsupported. The table
+holds 16 groups shared by both families and 32 socket source filters.
+Closing a socket releases its subscriptions. A join can reclaim an empty
+group awaiting a leave report. Live subscriptions are retained and a full
+table returns ENOBUFS.
+
+Linux UDP accepts IPv4 ADD/DROP_MEMBERSHIP, ADD/DROP_SOURCE_MEMBERSHIP
+and BLOCK/UNBLOCK_SOURCE, IPv6 JOIN/LEAVE_GROUP and MCAST group and source
+operations for either family. The single Ethernet link can be selected
+by its IPv4 address or interface index. IP_MULTICAST_TTL and
+IPV6_MULTICAST_HOPS default to one. The corresponding LOOP and IF options
+control local delivery and interface selection. Zero hops gives local
+delivery only when loopback is enabled.
+
+Overlapping UDP binds require mutual SO_REUSEADDR or compatible
+SO_REUSEPORT. Unicast retains a single winner. Multicast queues a copy
+for each matching member that accepts the source and has capacity,
+including multiple mDNS readers on port 5353.
 
 ## TCP buffers and wire options
 
@@ -456,7 +600,8 @@ immediately.
 
 The musl 1.2.5 paths in `src/network/if_nameindex.c`, `getifaddrs.c`
 and `netlink.c` use a raw NETLINK_ROUTE socket. Each description can
-hold one request. A direct sendto of RTM_GETLINK or RTM_GETADDR with
+hold one request. A direct sendto of RTM_GETLINK, RTM_GETADDR,
+RTM_GETROUTE or the local RTM_NEWNDUSEROPT dump extension with
 REQUEST and DUMP queues the selection and sequence. One recvfrom returns
 the multipart records and NLMSG_DONE in target byte order. There are no
 subscriptions or routing updates. A second outstanding dump gives EBUSY,
@@ -466,12 +611,34 @@ IPv4 labels and broadcasts where applicable. Ethernet is eth0 at 1 when
 configured. IPv4 loopback is lo at 2. SIOCGIFINDEX and SIOCGIFNAME on
 the Unix datagram socket used by musl also recognize these links.
 
-A Linux IPv6 socket requires IPv6 configured on the interface after the
-activation attempt. Otherwise creation returns EAFNOSUPPORT. IPv4 UDP
-IP_PKTINFO supplies the receiving index, local address and packet
-destination on recvmsg, with MSG_CTRUNC for insufficient control space.
-Sendmsg accepts a single IP_PKTINFO, checks the interface against the
-route and checks a requested source against local addresses.
+Usable IPv6 address records include IFA_CACHEINFO, temporary and deprecated
+flags. RTM_GETROUTE lists IPv6 routes with metrics and remaining lifetimes.
+To read RDNSS, send type 68 with flags 0x301 and at least one family byte
+after the netlink header. Each returned RTM_NEWNDUSEROPT contains a
+16-byte nduseroptmsg, one network-order type 25 option with remaining
+lifetime in seconds, and a source router attribute. The OS resolver must
+refresh this snapshot. The kernel sends no unsolicited notifications.
+
+A Linux IPv6 socket requires IPv6 configured after the activation attempt.
+Otherwise creation returns EAFNOSUPPORT. SO_BINDTODEVICE restricts TCP
+and UDP to eth0 or lo. Set TCP device selection before starting the stream.
+An empty name clears the binding. Changing an existing binding requires
+root. SO_RCVTIMEO accepts the target's legacy timeval and time64 forms.
+
+UDP recvmsg can return IP_PKTINFO, IP_TTL, IPV6_PKTINFO and IPV6_HOPLIMIT.
+Enable them with IP_PKTINFO, IP_RECVTTL, IPV6_RECVPKTINFO and
+IPV6_RECVHOPLIMIT. Sendmsg accepts one packet info record and one hop
+count for the destination family, checks the interface against the route
+and checks the requested source locally. Control space is bounded at 128
+bytes. Records use the target word alignment and byte order. A short
+receive buffer sets MSG_CTRUNC.
+
+IP_RECVERR or IPV6_RECVERR enables a four-entry UDP error FIFO, replacing
+the oldest entry on overflow. Poll reports POLLERR. A nonblocking
+recvmsg with MSG_ERRQUEUE returns a target-layout sock_extended_err,
+offender, original destination and up to 64 quoted payload bytes.
+An empty queue returns EAGAIN. Connected UDP retains its ordinary
+one-shot ECONNREFUSED path.
 
 Set SO_REUSEPORT before binding. Each overlapping owner must opt in and
 have the same effective UID at socket creation. UDP hashes the source

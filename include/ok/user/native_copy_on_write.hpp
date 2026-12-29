@@ -39,15 +39,23 @@ inline constinit CopyOnWriteStats copy_on_write_stats{};
     {
         return page.deferred & 7;
     }
+    if (page.sampled_access)
+    {
+        return page.sampled_access;
+    }
     return static_cast<u8>(page.flags | (page.copy_on_write ? arch::execution::page_write : 0));
 }
 
 // Without copy-on-write fork every private frame has exactly one reference, so
 // this reduces to plain assignment of `access`.
-inline void settle_access(arch::execution::PageMapping& page, u8 access, bool exclusive)
+constexpr void settle_access(arch::execution::PageMapping& page, u8 access, bool exclusive)
 {
+    const auto previous = page.flags;
+    page.sampled_access = 0;
     const bool withheld = !exclusive && (access & arch::execution::page_write);
     page.flags = withheld ? static_cast<u8>(access & ~arch::execution::page_write) : access;
+    // An unchanged protection can leave a cleared hardware AF/A in place.
+    page.aged = page.aged && page.flags && page.flags == previous;
     page.copy_on_write = withheld;
 }
 

@@ -3,6 +3,7 @@
 #include "ok/arch/execution.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/lowest_bit.hpp"
+#include "ok/core/path.hpp"
 #include "ok/fs/control_node.hpp"
 #include "ok/fs/notice.hpp"
 #include "ok/fs/terminal_node.hpp"
@@ -98,6 +99,7 @@ struct UnixSocketReadiness
     u16 incoming{invalid_description}, outgoing{invalid_description};
 };
 
+inline constexpr u64 socket_inode_base = 0x0a120000;
 struct OpenFileDescription;
 
 struct FileDescriptor
@@ -192,6 +194,15 @@ struct OpenFileDescription
     u32 pid_target{}; // Process IDs are never recycled.
     DescriptionFlags flags{};
     usize offset{0};
+    u64 proc_inode{};
+
+    // Position writers already serialize. Observing a second description
+    // from fdinfo must never nest two position locks.
+    void set_position(usize value)
+    {
+        __atomic_store_n(&offset, value, __ATOMIC_RELAXED);
+    }
+
     usize references{0};
     usize unix_queue_references{0}; // Included in references, but never an external collection root.
     u16 pipe{invalid_description};
@@ -220,7 +231,15 @@ struct OpenFileDescription
     fs::Node* node{nullptr};
     usize mount_id{0};
     fs::notify::Alias* alias{};
-    FixedString<96> path{}; // For /proc/PID/fd only; empty when it was longer.
+    FixedString<96> path{};
+    using LongPath = std::array<char, path_capacity>;
+    LongPath* long_path{};
+    FilePages* path_pool{};
+
+    [[nodiscard]] std::string_view open_path() const
+    {
+        return long_path ? std::string_view{long_path->data()} : path.view();
+    }
 
     [[nodiscard]] bool process_local() const
     {
@@ -803,6 +822,11 @@ public:
         gate_.leave();
     }
 
+    [[nodiscard]] bool try_enter() noexcept
+    {
+        return gate_.try_enter();
+    }
+
     [[nodiscard]] bool owned_by_current_cpu() const noexcept
     {
         return gate_.owned_by_current_cpu();
@@ -901,6 +925,11 @@ struct ExecVectors
 
 struct ProcessResources
 {
+    memory::OomPolicy oom{};
+    u64 age_round{};
+    usize age_cursor{};
+    bool age_revisit{};
+    uptr unfunded{};
     usize unix_receive_operations{};        // Prepared UNIX receives/accepts prevent resource retirement.
     usize prepared_descriptor_operations{}; // PID-resolved TCP admission shares descriptor tokens with UNIX receive.
     UserPersonality personality{UserPersonality::native};
@@ -914,7 +943,7 @@ struct ProcessResources
     MemoryMap memory{};
     std::array<MemoryMapping, 32> mappings{};
     fs::Node* cwd_node{nullptr};
-    FixedString<96> cwd_path{}; // For the saved paths of open files; empty until needed.
+    FixedString<path_capacity> cwd_path{};
     usize cwd_mount_id{0};
     uptr program_break_base{0x1000'0000};
     uptr program_break{0x1000'0000};
@@ -928,6 +957,7 @@ struct ProcessResources
     ResourceLimits limits{};
     bool nproc_exceeded{};
     AddressSpaceGate mm{};
+    bool replacing_image{}; // Under mm, from scheduler commit through command publication.
     mutable FilesLock files_lock{};
 
     // The scheduler keeps the lender frozen until exec or exit.
@@ -975,6 +1005,9 @@ struct ProcessResources
 inline void publish_native_space(ProcessResources& resources, const arch::execution::AddressSpace& space) noexcept
 {
     smp::check_held(resources.mm, "publish_native_space");
+    resources.unfunded = 0;
+    resources.age_cursor = 0;
+    resources.age_revisit = false;
     auto& sequence = resources.mm.space_sequence;
     const auto start = sequence.load(std::memory_order_relaxed);
     sequence.store(start + 1, std::memory_order_relaxed);
@@ -1100,6 +1133,7 @@ struct PipeBuffer
     u64 inode{};
     u32 uid{}, gid{};
     bool paged{};
+    u8 extra_pages{};
     std::array<uptr, max_pipe_capacity / pipe_capacity - 1> pages{};
     // The first page. It belongs to the slot (SchedulerState::pipe_rings_).
     std::byte* data{};

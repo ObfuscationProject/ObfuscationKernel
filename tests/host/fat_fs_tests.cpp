@@ -395,7 +395,25 @@ int main(int argc, char** argv)
         auto child = root->create_child_retained("file", {fs::NodeType::regular, 0644, 0, 0});
         CHECK(child);
         auto* node = child.value();
+        const auto before = disk.writes;
         CHECK(node->truncate(123));
+        // One cleared cluster, both FAT mirrors and the directory record.
+        CHECK(disk.writes == before + 4);
+        const auto prior = disk.reads;
+        CHECK(node->truncate(512));
+        // The run index already owns both chains. Only the gap and directory need reads.
+        CHECK(disk.reads == prior + 2);
+        std::array<std::byte, 512> payload;
+        payload.fill(std::byte{37});
+        const auto reads_before = disk.reads, writes_before = disk.writes;
+        CHECK(node->write(0, payload));
+        CHECK(disk.reads == reads_before && disk.writes == writes_before + 1);
+        CHECK(node->truncate(120) && node->truncate(123));
+        auto tail = node->read(119, 4);
+        CHECK(
+            tail && tail.value().data[0] == std::byte{37} && tail.value().data[1] == std::byte{}
+            && tail.value().data[3] == std::byte{}
+        );
         disk.probe = node;
         CHECK(node->read(0, 1) && !disk.probe);
         disk.probe = root;

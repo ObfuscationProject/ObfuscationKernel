@@ -486,6 +486,33 @@ static Status rewrite(const AddressSpace& space, Space& stored, MappingView mapp
     return result;
 }
 
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)
+Reference sample_reference(const AddressSpace& space, uptr address)
+{
+    auto* value = lookup(space);
+    if (!value)
+    {
+        return Reference::recent;
+    }
+    auto* leaf = leaf_word(*value, address);
+    if (!leaf)
+    {
+        return Reference::recent;
+    }
+    const auto old = std::atomic_ref<u64>{*leaf}.fetch_and(~pte_accessed, std::memory_order_acq_rel);
+    if (!(old & 1))
+    {
+        return Reference::recent;
+    }
+    if (!(old & pte_accessed))
+    {
+        return Reference::cold;
+    }
+    settle_leaves(space, *value);
+    return Reference::recent;
+}
+#endif
+
 Status remap(const AddressSpace& space, const PageMapping& mapping)
 {
     auto* stored = lookup(space);

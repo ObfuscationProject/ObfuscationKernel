@@ -446,6 +446,9 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
     state_ = TaskState::created;
     exit_code_ = 0;
     termination_signal_ = 0;
+    dumpable_ = true;
+    folded_io_ = {};
+    executable_.clear();
     command_named_ = false;
     return name_.assign(name);
 }

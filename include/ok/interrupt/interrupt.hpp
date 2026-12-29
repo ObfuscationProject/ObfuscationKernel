@@ -2,9 +2,11 @@
 
 #include "ok/arch/arch.hpp"
 #include "ok/core/types.hpp"
+#include "ok/smp/cpu.hpp"
 
 #include <array>
 #include <concepts>
+#include <span>
 #include <string_view>
 
 namespace ok::interrupt
@@ -55,6 +57,20 @@ public:
     Status dispatch_vector(Vector vector, arch::TrapFrame& frame);
 
     [[nodiscard]] usize handled_count(Vector vector) const;
+
+    [[nodiscard]] std::string_view sample(Vector vector, std::span<u64> out) const
+    {
+        if (vector >= max_vectors || out.size() != smp::max_cpus)
+        {
+            return {};
+        }
+        for (usize i = 0; i < out.size(); ++i)
+        {
+            out[i] = __atomic_load_n(&handled_counts_[i][vector], __ATOMIC_RELAXED);
+        }
+        return handlers_[vector].name;
+    }
+
     [[nodiscard]] bool has_handler(Vector vector) const;
 
 private:
@@ -68,7 +84,14 @@ private:
 
     DispatchMode mode_{DispatchMode::direct};
     std::array<Entry, max_vectors> handlers_{};
-    std::array<usize, max_vectors> handled_counts_{};
+
+    void handled(Vector vector)
+    {
+        auto& count = handled_counts_[smp::current_cpu()][vector];
+        __atomic_store_n(&count, __atomic_load_n(&count, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+    }
+
+    std::array<std::array<usize, max_vectors>, smp::max_cpus> handled_counts_{};
 };
 
 class InterruptController

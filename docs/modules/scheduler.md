@@ -129,22 +129,28 @@ slots on every return, including early test failures.
   slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
   `complete_wait` finds its waiter without a search; a ticket armed outside
   `register_current_wait` (no index) is still found by its identities.
-  Detached channel and deadline batches carry the PID as well as the slot,
-  TID and low 32 bits of the wait generation. Under the task lock, lookup
-  checks that the slot is live and still names that PID before reading the
-  PCB. Completion and probing repeat the check after reacquiring the lock.
+  Detached channel batches carry the PID as well as the slot, TID and
+  low 32 bits of the wait generation. The waker validates the slot and
+  identities and claims the full ticket under one task hold. Deadline
+  batches already have the full generation and go straight to the claim
+  or probe. Both check the live owner under the task lock.
   Signal interruption distinguishes a matching completion from a stale
   ticket under the task lock. See [locking](locking.md).
 - A pipe or UNIX stream waiter links its ticket before checking the ring
   under the pipe lock. It drops that lock before completing a ready ticket.
   Each bucket lists one FIFO per channel. A wake looks through FIFO heads
   and detaches up to 16 tickets from the matching channel. If more remain,
-  it puts that FIFO first for the next batch. The common single-channel
-  wake still takes one lock and needs no allocation. Insertion and owner
-  removal at either end can inspect one head per colliding channel.
+  it puts that FIFO first for the next batch. An empty SMP bucket can
+  acknowledge a wake without taking its lock using the [first insertion
+  handshake](locking.md). A populated bucket takes one lock per batch.
+  Insertion and owner removal at either end can inspect one head per
+  colliding channel.
   A wake records the bucket's last insertion sequence with its first
   batch. Later batches stop at that cutoff, leaving new and rearmed
   waiters for another wake. Completion runs outside the bucket lock.
+  Channel and deadline completions collect destination CPUs in a mask
+  and notify each once per batch after releasing the task locks. Probes
+  keep their own placement and notification rules.
   Exit and exec retire a waiter's queue membership and reset its wait under
   the task lock, so a racing completion cannot leave a retired slot queued.
 - A step can expire due thread tickets under the signal gate before taking
@@ -238,20 +244,32 @@ The ordinary admission checks still apply. A wait arm posts work even
 when the wait completes during dispatch.
 Interrupts, ticks, faults, yield, exec, exit, stops, frozen traps and file
 slices end the turn. A caught self-directed Linux `kill` on a sole running
-leader and a validated signal return can keep the pick. Both close the
-activation and require a new one. A pending signal, wait or work post
-prevents direct resumption. Other deliveries use the normal pick path.
+leader and a validated signal return can keep the pick. The captured path
+closes the activation and requires a new one. On x86_64 the backend can
+instead spill resident FP state and deliver or restore on its pinned frame
+under the signal gate. The same frame codec and entry checks apply. A
+pending signal, wait or work post prevents direct admission. Other deliveries
+use the normal pick path.
 
 The backend itself can complete identity reads, monotonic clock reads,
 empty private Linux futex wakes, untimed private futex mismatches,
-small scalar plain-pipe transfers and a zero-timeout Linux `poll` of
-one anonymous pipe by a sole thread with resident input and output.
+small scalar plain-pipe transfers, immediately ready [local socket
+transfers](network.md), eligible polls and a Linux positioned RAM read
+of at most one page and one transfer chunk. A sole caller proves absence
+of I/O continuations on first use in that backend invocation. Installing
+one or creating a sibling requires leaving the invocation. A sole caller
+can reuse its identity and lease proof across Linux identity, clock,
+mask and empty-wake calls until a different operation or backend exit.
+Each trap still checks the view and both stack edges. Each operation
+checks its descriptor and user addresses. Local socket transfers, x86_64
+signal frames and synchronous RAM reads also match the entered address
+space's generation, slot and root and exclude active waits and deferrals.
 Linux `rt_sigprocmask` can also complete here under the signal gate
 when both masks block all queued signals. Exposing a signal, recovery
 of user memory or contention on the gate moves the call to dispatch.
 The last trap reaches the observers. An inaccessible buffer, a potentially
 blocking operation or a broken pipe goes through normal dispatch. A wake
-from a committed pipe transfer can end a turn without replaying the I/O.
+from a committed pipe or socket transfer can end a turn without replaying the I/O.
 Each entry still opens and closes translation and RCU windows. See the
 [producer inventory and model](../qualification/SYSCALL_RETURN.md).
 
@@ -481,6 +499,12 @@ the previous action back to the caller fails.
   the signal gate alone. A retry that needs the kernel lock leaves the
   probe for the locked path, including across a job-control stop.
   Periodic audits are a safety net. Expiry and thaw need no audit pass.
+  A thread waking a local parked pipe, UNIX stream, TCP or UDP peer can
+  hand it the next pick if the waker parks. The queue remembers one
+  node under its existing lock. Removal and stealing clear that hint.
+  Refill priority and the fair granule still apply, and competing entries
+  cannot be bypassed on two consecutive handoffs. The peer still passes
+  the regular task, affinity, stop and slot checks.
 - `put_prev(cpu)` (and `vacate_cpu_slot`, which `activate(0)`, exit and exec
   use) turns a running thread back to runnable, queues it if
   it may run, drops the CPU-slot pin and releases `on_cpu` last.
@@ -650,6 +674,12 @@ The scheduler's state is split across the locks of [locking](locking.md):
 | The online mask | an atomic word with one writer, CPU 0 |
 | Descriptions, pipes, terminals | `ofd_table` (32), `pipe` (34), `tty` (36) |
 
+Pipe and socket channel wakes publish the reverse-index notification and
+edge serial before consulting the bucket's claim count. An empty bucket
+needs no batch detach. The bucket lock serializes count changes. A waiter
+either links under the condition lock or links before checking readiness.
+Collisions and detached claims keep the locked probe enabled.
+
 All providers read and change shared open-description reference counts
 under `ofd_table`. A pin keeps the description alive across slot replacement.
 It does not serialize count reads. Retained POSIX and PTY operations use
@@ -762,6 +792,10 @@ unlink. Exhausting link storage fails a wide poll with ENOMEM.
 [Epoll waits](desktop-abi.md#page-pressure) keep partial links and use
 the same periodic readiness check as sources without a channel.
 
+Arming a wait sets `deadline_armed` under the task lock. A clear bit lets
+completion skip the deadline lock. Expiry can leave the bit set until
+completion or teardown, which checks the tree and clears the bit.
+The scheduler publishes the minimum only when its value changes.
 Deadline service detaches up to 32 keys per lock hold and 256 per pass.
 It alternates due threads and timers, taking the oldest due entry in each
 tree. Reinserted timers join the tail even at deadline zero. Both minima

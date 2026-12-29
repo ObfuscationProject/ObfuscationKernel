@@ -175,7 +175,7 @@ inline void copy(std::span<std::byte> output, usize at, Bytes input)
 
 // Hop-by-hop, destination-options and exhausted routing headers are skipped;
 // `protocol` names the upper layer and `payload` starts after the last
-// extension header. Fragments stay unsupported, as for IPv4.
+// extension header. IPv6 fragments are unsupported.
 inline Result<Ipv6Packet> ipv6(Bytes packet)
 {
     if (packet.size() < 40)

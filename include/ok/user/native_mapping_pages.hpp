@@ -420,6 +420,18 @@ public:
         return status;
     }
 
+    // The writer already withdrew access and drained every translation user.
+    void set_packed(usize index, u32 id)
+    {
+        auto& page = records_[index];
+        page.deferred = Mapping::demand_packed | page.sampled_access;
+        page.physical_address = 0;
+        page.sampled_access = 0;
+        page.block_id = id;
+        page.aged = false;
+        frames_[index] = {};
+    }
+
     // Copy-on-write keeps the address and swaps the frame or access. The caller then
     // re-synchronizes the live translation with execution::remap.
     Status replace(usize index, Mapping mapping, memory::PhysicalFrame frame)

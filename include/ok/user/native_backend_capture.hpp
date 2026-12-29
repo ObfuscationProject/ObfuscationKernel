@@ -232,7 +232,7 @@ private:
         const auto translations = process->resources().vm().mm.translation_sequence.load(std::memory_order_acquire);
         auto trap =
             entry_ ? entry_(space, frame, view, lease, pid, tid) : arch::execution::enter_owned(space, frame, view);
-        if (space_hold && process->live_count() > 1)
+        if (space_hold && !process->sole_caller())
         {
             space_hold->emplace(process->resources().vm().mm);
         }

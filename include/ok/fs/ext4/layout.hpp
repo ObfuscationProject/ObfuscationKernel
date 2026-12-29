@@ -892,8 +892,15 @@ private:
     Result<Location> find(u32 dir, const Inode& directory, std::string_view name) const;
     Result<u32> child(u32 dir, const Inode& directory, std::string_view name) const;
     Status insert(u32 parent, Inode& directory, std::string_view name, u32 ino, NodeType type);
-    Status replace_entry(u32 dir, Inode& directory, std::string_view name, u32 ino, NodeType type);
-    Status erase_entry(u32 dir, Inode& directory, std::string_view name);
+    Status replace_entry(
+        u32 dir,
+        Inode& directory,
+        std::string_view name,
+        u32 ino,
+        NodeType type,
+        const Location* known = nullptr
+    );
+    Status erase_entry(u32 dir, Inode& directory, std::string_view name, const Location* known = nullptr);
     Result<bool> empty_directory(u32 dir, const Inode& directory) const;
     Result<FixedString<name_capacity>> child_name(u32 dir, const Inode& directory, u32 ino) const;
     Status validate_move(u32 source, u32 destination_parent) const;

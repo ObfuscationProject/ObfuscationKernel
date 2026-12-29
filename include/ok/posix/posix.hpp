@@ -547,7 +547,7 @@ public:
     requires requires(Consumer consumer, const fs::DirectoryEntry& entry, u64 cookie) {
         { consumer(entry, cookie) } -> std::same_as<Result<usize>>;
     }
-    Result<usize> enumerate_directory(Fd fd, Consumer&& consumer);
+    Result<usize> enumerate_directory(Fd fd, Consumer&& consumer, bool dirents = false);
     [[nodiscard]] ClockTime clock_gettime() const;
     [[nodiscard]] ClockTime clock_getres() const;
     Status nanosleep(ClockTime requested, ClockTime* remaining = nullptr);
@@ -637,7 +637,7 @@ private:
     [[nodiscard]] Result<HeldResolveContext> path_context(Fd dirfd, std::string_view path);
     // The cwd as a retained start (none for a process without one).
     [[nodiscard]] Result<HeldResolveContext> cwd_context(fs::ResolveContext context = {});
-    [[nodiscard]] bool working_path(fs::PathHandle start, FixedString<96>& output);
+    [[nodiscard]] bool working_path(fs::PathHandle start, PathString& output);
     [[nodiscard]] Status copy_descriptor(Fd source, Fd target, u32 flags);
     [[nodiscard]] static bool file_backed(const FileDescriptor& entry, bool writing);
     // Reads preview the current offset. Writes also commit the new offset.
@@ -679,7 +679,7 @@ template <DirectoryPolicy Policy, typename Consumer>
 requires requires(Consumer consumer, const fs::DirectoryEntry& entry, u64 cookie) {
     { consumer(entry, cookie) } -> std::same_as<Result<usize>>;
 }
-Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
+Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer, bool dirents)
 {
     auto pinned = pin(fd);
     auto* description = pinned.get();
@@ -713,7 +713,11 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
     // Entries arrive one listing (page) at a time from the stream position.
     const auto page_at = [&](usize start) -> Result<fs::DirectoryListing>
     {
-        auto page = description->node->list_from(start);
+        auto page = description->node->list_from(
+            start,
+            dirents && description->node->ram_node() ? fs::DirectoryReadIntent::dirents
+                                                     : fs::DirectoryReadIntent::access
+        );
         if (page && page.value().count > page.value().entries.size())
         {
             return Status::io_error("directory provider exceeded listing capacity");
@@ -824,7 +828,7 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
             directory_access(*description);
         }
         written += emitted.value();
-        description->offset = next;
+        description->set_position(next);
         if (position >= dots)
         {
             ++index;

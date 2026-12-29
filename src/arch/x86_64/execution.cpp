@@ -321,7 +321,7 @@ u64* leaf_word(const Space& value, uptr address)
     return &reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(address >> 12) & 511];
 }
 
-u64 lookup(const Space& value, uptr address)
+[[gnu::always_inline]] inline u64 lookup(const Space& value, uptr address)
 {
     if (address < user_begin || address >= user_end)
     {
@@ -763,6 +763,34 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
     return result;
 }
 
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)
+Reference sample_reference(const AddressSpace& space, uptr address)
+{
+    auto* value = storage(space);
+    if (!value)
+    {
+        return Reference::recent;
+    }
+    auto* leaf = leaf_word(*value, address);
+    if (!leaf)
+    {
+        return Reference::recent;
+    }
+    const auto old = std::atomic_ref<u64>{*leaf}.fetch_and(~u64{32}, std::memory_order_acq_rel);
+    if (!(old & 1))
+    {
+        return Reference::recent;
+    }
+    if (!(old & u64{32}))
+    {
+        return Reference::cold;
+    }
+    bump_generation(*value);
+    static_cast<void>(smp::quiesce_root(space.root));
+    return Reference::recent;
+}
+#endif
+
 Status remap(const AddressSpace& space, const PageMapping& mapping)
 {
     auto* value = storage(space);
@@ -1034,13 +1062,8 @@ static u8* user_bytes(const AddressSpace& space, uptr address, bool write)
     return reinterpret_cast<u8*>((entry & address_mask) + (address & (page_size - 1)));
 }
 
-bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
+static bool mapped_range(const Space& space, uptr address, usize size, bool write)
 {
-    const smp::KernelWindow window(space.root);
-    if (storage(space) == nullptr)
-    {
-        return false;
-    }
     if (size == 0)
     {
         return true;
@@ -1060,58 +1083,154 @@ bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
     return true;
 }
 
+bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
+{
+    const smp::KernelWindow window(space.root);
+    const auto* value = storage(space);
+    return value && mapped_range(*value, address, size, write);
+}
+
+// Read the entire short value before writing, including for overlapping aliases.
+static inline void move_user_bytes(u8* out, const u8* in, usize length)
+{
+    if (length > 64)
+    {
+        bulk::move(out, in, length);
+        return;
+    }
+    if (length == sizeof(uptr))
+    {
+        bulk::store_word(out, bulk::load_word(in));
+    }
+    else if (length == 2 * sizeof(uptr))
+    {
+        const auto low = bulk::load_word(in);
+        const auto high = bulk::load_word(in + sizeof(uptr));
+        bulk::store_word(out, low);
+        bulk::store_word(out + sizeof(uptr), high);
+    }
+    else if (length == 1)
+    {
+        *out = *in;
+    }
+    else
+    {
+        bulk::move(out, in, length);
+    }
+}
+
+// The window holds the pages while both permissions and addresses come
+// from the same leaf samples. Check both halves before changing either.
+template <bool Write>
+[[gnu::always_inline]] static inline bool copy_pages(
+    const Space& space,
+    uptr address,
+    std::conditional_t<Write, const u8*, u8*> buffer,
+    usize size
+)
+{
+    const auto resolve = [&](uptr at) -> u8*
+    {
+        const auto entry = lookup(space, at);
+        return permits(entry, Write) ? reinterpret_cast<u8*>((entry & address_mask) + (at & (page_size - 1))) : nullptr;
+    };
+    const auto move = [&](u8* page, usize length)
+    {
+        if constexpr (Write)
+        {
+            move_user_bytes(page, buffer, length);
+        }
+        else
+        {
+            move_user_bytes(buffer, page, length);
+        }
+    };
+    if (size && size <= page_size)
+    {
+        auto* first = resolve(address);
+        if (!first || !buffer)
+        {
+            return false;
+        }
+        const auto left = page_size - (address & (page_size - 1));
+        if (size <= left)
+        {
+            move(first, size);
+            return true;
+        }
+        auto* second = resolve(address + left);
+        if (!second)
+        {
+            return false;
+        }
+        move(first, left);
+        buffer += left;
+        move(second, size - left);
+        return true;
+    }
+    if ((size && !buffer) || !mapped_range(space, address, size, Write))
+    {
+        return false;
+    }
+    while (size)
+    {
+        const auto left = page_size - (address & (page_size - 1));
+        const auto length = size < left ? size : left;
+        auto* page = resolve(address);
+        if (!page)
+        {
+            return false;
+        }
+        move(page, length);
+        buffer += length;
+        address += length;
+        size -= length;
+    }
+    return true;
+}
+
+// These widths are fixed by the x86_64 Linux ABI. Keep the window and
+// leaf checks, but return one bit and let the caller decide on recovery.
+template <bool Write, usize Width>
+static bool scalar_copy(const AddressSpace& space, uptr address, std::conditional_t<Write, const void*, void*> buffer)
+{
+    const smp::KernelWindow window(space.root);
+    const auto* value = storage(space);
+    return value
+           && copy_pages<Write>(*value, address, static_cast<std::conditional_t<Write, const u8*, u8*>>(buffer), Width);
+}
+
+bool read_mask_word(const AddressSpace& space, uptr address, void* out)
+{
+    return scalar_copy<false, 8>(space, address, out);
+}
+
+bool write_mask_word(const AddressSpace& space, uptr address, const void* in)
+{
+    return scalar_copy<true, 8>(space, address, in);
+}
+
+bool write_clock_pair(const AddressSpace& space, uptr address, const void* in)
+{
+    return scalar_copy<true, 16>(space, address, in);
+}
+
 Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size)
 {
     const smp::KernelWindow window(space.root);
-    // A single checked leaf supplies both permission and the copy address.
-    const bool one_page = size && size <= page_size - (source & (page_size - 1));
-    if ((size != 0 && destination == nullptr) || (!one_page && !user_range(space, source, size)))
-    {
-        return Status::fault("user source range is not mapped readable memory");
-    }
-    auto* out = static_cast<u8*>(destination);
-    while (size != 0)
-    {
-        const auto offset = source & (page_size - 1);
-        const auto length = size < page_size - offset ? size : page_size - offset;
-        const auto* in = user_bytes(space, source, false);
-        if (in == nullptr)
-        {
-            return Status::fault("user source page changed during the copy");
-        }
-        bulk::move(out, in, length);
-        out += length;
-        source += length;
-        size -= length;
-    }
-    return Status::success();
+    const auto* value = storage(space);
+    return value && copy_pages<false>(*value, source, static_cast<u8*>(destination), size)
+               ? Status::success()
+               : Status::fault("user source range is not mapped readable memory");
 }
 
 Status copy_to_user(const AddressSpace& space, uptr destination, const void* source, usize size)
 {
     const smp::KernelWindow window(space.root);
-    // A single checked leaf supplies both permission and the copy address.
-    const bool one_page = size && size <= page_size - (destination & (page_size - 1));
-    if ((size != 0 && source == nullptr) || (!one_page && !user_range(space, destination, size, true)))
-    {
-        return Status::fault("user destination range is not mapped writable memory");
-    }
-    const auto* in = static_cast<const u8*>(source);
-    while (size != 0)
-    {
-        const auto offset = destination & (page_size - 1);
-        const auto length = size < page_size - offset ? size : page_size - offset;
-        auto* out = user_bytes(space, destination, true);
-        if (out == nullptr)
-        {
-            return Status::fault("user destination page changed during the copy");
-        }
-        bulk::move(out, in, length);
-        in += length;
-        destination += length;
-        size -= length;
-    }
-    return Status::success();
+    const auto* value = storage(space);
+    return value && copy_pages<true>(*value, destination, static_cast<const u8*>(source), size)
+               ? Status::success()
+               : Status::fault("user destination range is not mapped writable memory");
 }
 
 // The pointer outlives this call's window: the caller holds the owning mm
@@ -1131,16 +1250,18 @@ Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
     return reinterpret_cast<u32*>(word);
 }
 
-static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top, u32* resident = nullptr)
+const Trap* enter_pinned(AddressSpace& space, UserFrame& frame, uptr stack_top, u32* resident, Status& failure)
 {
     if (!initialized)
     {
-        return Status::not_initialized("native address space is unavailable");
+        failure = Status::not_initialized("native address space is unavailable");
+        return nullptr;
     }
     auto& cpu = this_cpu();
     if (cpu.executing)
     {
-        return Status::busy("this CPU is already executing native code");
+        failure = Status::busy("this CPU is already executing native code");
+        return nullptr;
     }
     // The caller opened this CPU's user window (begin_user), so the space
     // validated here is not freed before the window closes. A replacement
@@ -1149,24 +1270,27 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     const auto* value = storage(space);
     if (value == nullptr)
     {
-        return Status::not_initialized("native address space is unavailable");
+        failure = Status::not_initialized("native address space is unavailable");
+        return nullptr;
     }
     const u64 code = lookup(*value, frame.pc);
-    const auto tlb = value->tlb.current();
     // Like Linux, the stack need not be mapped; only an access to it faults (a
     // detached musl thread unmaps its own stack before its exit syscall).
     if (frame.sp <= user_begin || frame.sp > user_end)
     {
-        return Status::fault("native user entry or stack pointer is invalid");
+        failure = Status::fault("native user entry or stack pointer is invalid");
+        return nullptr;
     }
     if ((frame.fs_base != 0 && (frame.fs_base < user_begin || frame.fs_base >= user_end))
         || (frame.gs_base != 0 && (frame.gs_base < user_begin || frame.gs_base >= user_end)))
     {
-        return Status::fault("user TLS base lies outside the native user window");
+        failure = Status::fault("user TLS base lies outside the native user window");
+        return nullptr;
     }
     if (!permits(code, false) || (code & no_execute) != 0)
     {
-        return Status::not_found("native entry has no executable translation");
+        failure = Status::not_found("native entry has no executable translation");
+        return nullptr;
     }
     frame.flags = (frame.flags & 0x250fd5u) | 0x202u;
     uptr saved_mask;
@@ -1185,7 +1309,8 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     cpu.executing = true;
     const bool routed = !boot || interrupt::platform_irqs_started();
     const arch::x86::EntryPicMasks masks{routed, inb, outb};
-    pc_timer().arm(pc_timer().user, false, !stack_top);
+    auto& timer = arch::x86::timers[cpu.logical];
+    timer.arm(timer.user, false, !stack_top, static_cast<smp::CpuId>(cpu.logical));
     write_msr(0xc0000100, frame.fs_base);
     write_msr(0xc0000102, frame.gs_base); // GS_BASE after the swapgs to user mode.
     // Untagged, each CR3 load flushes every non-global translation. With
@@ -1194,7 +1319,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     const bool tagged = cpu.tlb_tags.tagged();
     if (tagged)
     {
-        const auto selection = cpu.tlb_tags.select(tlb);
+        const auto selection = cpu.tlb_tags.select(value->tlb.current());
         write_cr3(space.root | selection.tag | (selection.invalidate ? 0 : cr3_keep));
     }
     else
@@ -1204,10 +1329,10 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     ok_x86_execution_enter(&frame, resident);
     write_cr3(tagged ? old_root | cr3_keep : old_root);
     // Module code published while this CPU ran user code (SYSCALL does not serialize).
-    arch::synchronize_published_code();
-    if (!stack_top || !pc_timer().managed || cpu.last_trap.kind != TrapKind::syscall)
+    arch::synchronize_published_code_on(static_cast<smp::CpuId>(cpu.logical));
+    if (!stack_top || !timer.managed || cpu.last_trap.kind != TrapKind::syscall)
     {
-        pc_timer().cancel();
+        timer.cancel();
     }
     masks.restore(outb);
     cpu.executing = false;
@@ -1217,12 +1342,14 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     cpu.user_rsp = 0;
     cpu.stack_top = old_stack_top;
     asm volatile("push %0; popfq" : : "r"(saved_mask) : "memory", "cc");
-    return cpu.last_trap;
+    return &cpu.last_trap;
 }
 
 Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 {
-    return enter_impl(space, frame, 0);
+    Status failure;
+    const auto* trap = enter_pinned(space, frame, 0, nullptr, failure);
+    return trap ? Result<Trap>{*trap} : Result<Trap>{failure};
 }
 
 Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
@@ -1237,12 +1364,23 @@ Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEn
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, top, resident);
-    if (result && result.value().kernel_stack_pointer && !stack.contains(result.value().kernel_stack_pointer))
+    Status failure;
+    const auto* trap = enter_pinned(space, frame, top, resident, failure);
+    if (!trap)
+    {
+        return failure;
+    }
+    if (trap->kernel_stack_pointer && !stack.contains(trap->kernel_stack_pointer))
     {
         return Status::fault("privileged capture escaped the owned kernel stack");
     }
-    return result;
+    return *trap;
+}
+
+extern "C" void ok_x86_execution_syscall(uptr capture)
+{
+    ok::smp::rcu_resume();
+    this_cpu().last_trap = {TrapKind::syscall, 256, 0, 0, capture};
 }
 
 extern "C" void ok_x86_execution_trap(const SavedTrap* saved)

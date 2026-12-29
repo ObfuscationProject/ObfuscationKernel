@@ -17,8 +17,7 @@ namespace ok::smp
 //     its pending interrupts on every pass (serve_while_spinning), since the
 //     holder may wait for a device line routed to the waiting CPU;
 //   - the hold is order-checked and recorded at the gate's rank like a lock.
-// Only an atomic flag swap and plain loads and stores are used, so every
-// profile has them (i386 has no compare-exchange).
+// UP builds need only flag swaps and ordinary loads and stores.
 
 namespace detail
 {
@@ -72,6 +71,9 @@ public:
         lock_debug_may_wait(this, Rank);
         if (!take(cpu))
         {
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+            const HostedLockWait timer(Rank);
+#endif
             count_lock_contended(Rank, cpu);
             const SpinningScope spinning;
             do
@@ -195,11 +197,8 @@ private:
     std::atomic<u32> owner_{0};
 };
 
-// Many shared holders or one exclusive holder (the VFS namespace: lookups
-// shared, mount and detach exclusive). A waiting exclusive entry holds new
-// shared entries off, so a stream of readers cannot starve it. The state
-// words are changed only under `state_`, an unranked flag held for a few
-// loads and stores, and read lock-free by waiters.
+// A reader normally writes only its own line. A writer closes admission
+// with a ticket. Late readers queue too, so neither side can barge.
 template <LockRank Rank>
 class SharedGate final
 {
@@ -227,18 +226,10 @@ public:
         lock_debug_may_wait(this, Rank);
         if (!take_shared(cpu))
         {
-            count_lock_contended(Rank, cpu);
-            const SpinningScope spinning;
-            do
-            {
-                detail::gate_wait(
-                    [this]
-                    {
-                        return writer_.load(std::memory_order_relaxed) != 0
-                               || waiting_writer_.load(std::memory_order_relaxed) != 0;
-                    }
-                );
-            } while (!take_shared(cpu));
+            const auto ticket = enqueue();
+            wait_for([&] { return turn_.load(std::memory_order_acquire) != ticket; });
+            reader(cpu).store(true, std::memory_order_release);
+            advance();
         }
         lock_debug_hold(this, Rank);
         return {};
@@ -247,7 +238,7 @@ public:
     void leave_shared() noexcept
     {
         const auto cpu = current_cpu();
-        if ((readers_.load(std::memory_order_relaxed) & bit(cpu)) == 0)
+        if (!reader(cpu).load(std::memory_order_relaxed))
         {
             if constexpr (lock_debug_enabled)
             {
@@ -256,8 +247,7 @@ public:
             return;
         }
         lock_debug_release(this, Rank);
-        const StateGuard guard(*this);
-        readers_.store(readers_.load(std::memory_order_relaxed) & ~bit(cpu), std::memory_order_relaxed);
+        reader(cpu).store(false, std::memory_order_release);
     }
 
     [[nodiscard]] Status enter_exclusive() noexcept
@@ -272,21 +262,13 @@ public:
             return Status::busy("shared gate re-entered on a holding CPU");
         }
         lock_debug_may_wait(this, Rank);
-        if (!take_exclusive(cpu, true))
+        const auto ticket = enqueue();
+        wait_for([&] { return turn_.load(std::memory_order_acquire) != ticket || has_readers(); });
+        if constexpr (Rank == LockRank::signal || Rank == LockRank::net_service)
         {
-            count_lock_contended(Rank, cpu);
-            const SpinningScope spinning;
-            do
-            {
-                detail::gate_wait(
-                    [this]
-                    {
-                        return writer_.load(std::memory_order_relaxed) != 0
-                               || readers_.load(std::memory_order_relaxed) != 0;
-                    }
-                );
-            } while (!take_exclusive(cpu, true));
+            count_shared_writes(4);
         }
+        writer_.store(detail::gate_owner(cpu), std::memory_order_relaxed);
         lock_debug_hold(this, Rank);
         return {};
     }
@@ -303,8 +285,8 @@ public:
             return;
         }
         lock_debug_release(this, Rank);
-        const StateGuard guard(*this);
         writer_.store(0, std::memory_order_relaxed);
+        advance();
     }
 
     // Never wait; false when the mode is not available now.
@@ -323,10 +305,20 @@ public:
     [[nodiscard]] bool try_enter_exclusive() noexcept
     {
         const auto cpu = current_cpu();
-        if (owned_by(cpu) || !take_exclusive(cpu, false))
+        if (owned_by(cpu) || !try_enqueue())
         {
             return false;
         }
+        if (has_readers())
+        {
+            advance();
+            return false;
+        }
+        if constexpr (Rank == LockRank::signal || Rank == LockRank::net_service)
+        {
+            count_shared_writes(4);
+        }
+        writer_.store(detail::gate_owner(cpu), std::memory_order_relaxed);
         lock_debug_may_wait(this, Rank);
         lock_debug_hold(this, Rank);
         return true;
@@ -346,7 +338,15 @@ public:
     // CPUs holding it shared, as a mask.
     [[nodiscard]] u32 shared_holders() const noexcept
     {
-        return readers_.load(std::memory_order_relaxed);
+        u32 mask = 0;
+        for (CpuId cpu = 0; cpu < readers_.size(); ++cpu)
+        {
+            if (reader(cpu).load(std::memory_order_relaxed))
+            {
+                mask |= u32{1} << cpu;
+            }
+        }
+        return mask;
     }
 
     [[nodiscard]] bool exclusive_held() const noexcept
@@ -355,82 +355,178 @@ public:
     }
 
 private:
-    class StateGuard final
+    struct alignas(shared_smp_state ? 64 : 1) Reader
     {
-    public:
-        explicit StateGuard(SharedGate& gate) noexcept
-            : gate_(gate)
-        {
-            while (gate_.state_.test_and_set(std::memory_order_acquire))
-            {
-                while (gate_.state_.test(std::memory_order_relaxed))
-                {
-                    arch::ArchOperations::spin_pause();
-                }
-            }
-        }
-
-        ~StateGuard()
-        {
-            gate_.state_.clear(std::memory_order_release);
-        }
-
-        StateGuard(const StateGuard&) = delete;
-        StateGuard& operator=(const StateGuard&) = delete;
-
-    private:
-        SharedGate& gate_;
+        std::atomic<bool> active{};
     };
 
-    [[nodiscard]] static constexpr u32 bit(CpuId cpu) noexcept
+    auto& reader(CpuId cpu) const noexcept
     {
-        return u32{1} << cpu;
+        return readers_[cpu].active;
     }
 
-    [[nodiscard]] bool owned_by(CpuId cpu) const noexcept
+    bool owned_by(CpuId cpu) const noexcept
     {
-        return (readers_.load(std::memory_order_relaxed) & bit(cpu)) != 0
+        return reader(cpu).load(std::memory_order_relaxed)
                || writer_.load(std::memory_order_relaxed) == detail::gate_owner(cpu);
     }
 
-    [[nodiscard]] bool take_shared(CpuId cpu) noexcept
+    // SC pairs reader publication and the writer's ticket with their
+    // opposite loads. They cannot both miss the other CPU's announcement.
+    bool has_readers() const noexcept
     {
-        const StateGuard guard(*this);
-        if (writer_.load(std::memory_order_relaxed) != 0 || waiting_writer_.load(std::memory_order_relaxed) != 0)
+        for (auto& slot : readers_)
         {
-            return false;
-        }
-        readers_.store(readers_.load(std::memory_order_relaxed) | bit(cpu), std::memory_order_relaxed);
-        return true;
-    }
-
-    // `announce`: a failed attempt marks this CPU as the waiting writer when
-    // none is, holding new shared entries off until a writer gets in.
-    [[nodiscard]] bool take_exclusive(CpuId cpu, bool announce) noexcept
-    {
-        const auto self = detail::gate_owner(cpu);
-        const StateGuard guard(*this);
-        const auto waiting = waiting_writer_.load(std::memory_order_relaxed);
-        if (writer_.load(std::memory_order_relaxed) == 0 && readers_.load(std::memory_order_relaxed) == 0)
-        {
-            writer_.store(self, std::memory_order_relaxed);
-            if (waiting == self)
+            if (slot.active.load(std::memory_order_seq_cst))
             {
-                waiting_writer_.store(0, std::memory_order_relaxed);
+                return true;
             }
-            return true;
-        }
-        if (announce && waiting == 0)
-        {
-            waiting_writer_.store(self, std::memory_order_relaxed);
         }
         return false;
     }
 
-    std::atomic_flag state_{};
-    std::atomic<u32> readers_{0};
-    std::atomic<u32> writer_{0};
-    std::atomic<u32> waiting_writer_{0};
+    bool take_shared(CpuId cpu) noexcept
+    {
+        if (turn_.load(std::memory_order_relaxed) != next_.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+        reader(cpu).store(true, std::memory_order_seq_cst);
+        const auto turn = turn_.load(std::memory_order_seq_cst);
+        if (next_.load(std::memory_order_seq_cst) == turn)
+        {
+            return true;
+        }
+        reader(cpu).store(false, std::memory_order_release);
+        return false;
+    }
+
+    u32 enqueue() noexcept
+    {
+        if constexpr (shared_smp_state)
+        {
+            return next_.fetch_add(1, std::memory_order_seq_cst);
+        }
+        const auto ticket = next_.load(std::memory_order_relaxed);
+        next_.store(ticket + 1, std::memory_order_relaxed);
+        return ticket;
+    }
+
+    bool try_enqueue() noexcept
+    {
+        auto turn = turn_.load(std::memory_order_acquire);
+        if constexpr (shared_smp_state)
+        {
+            return next_.compare_exchange_strong(turn, turn + 1, std::memory_order_seq_cst);
+        }
+        if (next_.load(std::memory_order_relaxed) != turn)
+        {
+            return false;
+        }
+        next_.store(turn + 1, std::memory_order_relaxed);
+        return true;
+    }
+
+    void advance() noexcept
+    {
+        turn_.store(turn_.load(std::memory_order_relaxed) + 1, std::memory_order_seq_cst);
+    }
+
+    template <typename Busy>
+    void wait_for(Busy busy) noexcept
+    {
+        if (busy())
+        {
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+            const HostedLockWait timer(Rank);
+#endif
+            count_lock_contended(Rank, current_cpu());
+            const SpinningScope spinning;
+            detail::gate_wait(busy);
+        }
+    }
+
+    std::atomic<u32> next_{}, turn_{}, writer_{};
+    mutable std::array<Reader, max_cpus> readers_{};
 };
 
+// A service transaction excludes all its independent owners. A local
+// operation announces on this CPU's line, then takes its own object's lock.
+template <LockRank Rank>
+class ServiceDomain final
+{
+public:
+    static constexpr LockRank rank = Rank;
+
+    Status enter() noexcept
+    {
+        return gate_.enter_exclusive();
+    }
+
+    bool enter_scope() noexcept
+    {
+        if (owned_by_current_cpu())
+        {
+            return false;
+        }
+        if (!enter())
+        {
+            __builtin_trap();
+        }
+        return true;
+    }
+
+    bool try_enter() noexcept
+    {
+        return gate_.try_enter_exclusive();
+    }
+
+    void leave() noexcept
+    {
+#if defined(OK_HOSTED_LOCK_MODEL)
+        if (detail::hosted_gate_leaving)
+        {
+            detail::hosted_gate_leaving(Rank);
+        }
+#endif
+        gate_.leave_exclusive();
+    }
+
+    bool held() const noexcept
+    {
+        return gate_.exclusive_held() || gate_.shared_holders();
+    }
+
+    bool owned_by_current_cpu() const noexcept
+    {
+        return gate_.owned_exclusive_by_current_cpu();
+    }
+
+    class Local final
+    {
+    public:
+        explicit Local(ServiceDomain& service)
+            : gate_(service.gate_)
+        {
+            if (!gate_.enter_shared())
+            {
+                __builtin_trap();
+            }
+        }
+
+        ~Local()
+        {
+            gate_.leave_shared();
+        }
+
+        Local(const Local&) = delete;
+        Local& operator=(const Local&) = delete;
+
+    private:
+        SharedGate<Rank>& gate_;
+    };
+
+private:
+    SharedGate<Rank> gate_{};
+};
 } // namespace ok::smp

@@ -37,9 +37,10 @@ def main():
                                 *SOURCES, f'src/arch/{arch}/ops.cpp', '-o', str(binary)], cwd=root, check=True)
                 output = subprocess.run([str(binary)], env=environment, check=True, timeout=300, text=True,
                                         stdout=subprocess.PIPE).stdout
-                if not output.startswith(MARKER):
+                prefix, marker, result = output.partition(MARKER)
+                if not marker or (prefix and not prefix.endswith("\n")):
                     raise SystemExit(f'{arch} {model}: missing success marker')
-                print(f'PASS {arch} lock={model} {output.strip()[len(MARKER):]}', flush=True)
+                print(f'{prefix}PASS {arch} lock={model} {result.strip()}', flush=True)
 
 
 if __name__ == '__main__':

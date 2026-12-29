@@ -401,7 +401,7 @@ u64 detail::read_clock_counter()
     return PlatformClock::read();
 }
 
-static Result<u64> sample_clock(u64* origin)
+[[gnu::always_inline]] static inline Result<u64> sample_clock(u64* origin)
 {
     if (invalidated())
     {
@@ -411,7 +411,7 @@ static Result<u64> sample_clock(u64* origin)
     {
         return clock_failure;
     }
-    auto sample = [origin]
+    auto sample = [origin]() __attribute__((always_inline))
     {
         const auto counter = PlatformClock::read();
         if (origin)
@@ -438,6 +438,12 @@ static Result<u64> sample_clock(u64* origin)
     }
     const smp::RankedSpinLock<smp::LockRank::monotonic_clock>::Guard guard(clock_lock);
     return sample();
+}
+
+u64 accounting_nanoseconds() noexcept
+{
+    const auto now = sample_clock(nullptr);
+    return now ? now.value() : 0;
 }
 
 Result<u64> monotonic_nanoseconds()

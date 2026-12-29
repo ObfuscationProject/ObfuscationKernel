@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ok/fs/vfs.hpp"
+#include "ok/memory/pressure.hpp"
+#include "ok/sched/io_accounting.hpp"
 #include "ok/smp/gate.hpp"
 
 #include <array>
@@ -10,18 +12,49 @@
 
 namespace ok::fs
 {
-// The process part of Linux procfs (docs/modules/procfs.md): what ps, top,
-// pidof, uptime and a task manager read. Where it is mounted (normally
-// /proc) is distribution policy; the tree is
-//
-//   stat, meminfo, uptime, loadavg, version, cpuinfo   0444, root
-//   self                                      a symlink to the reader's PID
-//   PID/                                      0555, the process's effective IDs
-//   PID/{stat, statm, status, cmdline, comm}  0444, likewise
-//
-// Everyone may list every process and read these files, as on Linux without
-// hidepid. The source checks credentials for fd, exe, maps, environ and auxv.
-// The kernel and VM controls under sys are read-only.
+// Retained nodes bind both task identity and executable image.
+enum class ProcSample : u8
+{
+    identity,
+    command,
+    memory,
+    io
+};
+
+struct ProcDescriptor
+{
+    PathString target{};
+    u64 position{}, inode{}, mount{}, installation{};
+    u32 flags{};
+    u64 event_count{}, timer_ticks{}, interval{}, remaining{};
+    u32 event_id{}, pid{};
+    i32 clock{-1};
+    bool semaphore{}, signal{}, wall{}, reaped{};
+    std::array<u64, 2> mask{};
+};
+
+struct ProcWatch
+{
+    i32 fd{};
+    u32 events{};
+    u64 data{}, inode{}, position{};
+};
+
+struct ProcSocket
+{
+    u64 inode{}, tx{}, rx{}, references{};
+    u32 uid{}, state{}, retransmits{};
+    std::array<u32, 4> local{}, peer{};
+    u16 port{}, remote{};
+    FixedString<109> path{};
+    bool datagram{}, listening{};
+};
+
+struct ProcInterface
+{
+    u64 received{}, sent{}, rx_bytes{}, tx_bytes{}, dropped{}, tx_dropped{}, multicast{}, tx_errors{};
+    bool present{};
+};
 
 struct ProcProcess
 {
@@ -35,7 +68,12 @@ struct ProcProcess
     u32 threads{}, processor{};
     i8 nice{};
     u64 cpu_ns{}, start_ns{};
-    u64 virtual_pages{}, resident_pages{};
+    u64 virtual_pages{}, resident_pages{}, shared_pages{}, text_pages{}, data_pages{};
+    u64 image{}, system_ns{}, child_user_ns{}, child_system_ns{};
+    u64 first{}, last{};
+    sched::IoTotals io{};
+    bool inspect{};
+    memory::OomPolicy oom{};
 };
 
 struct ProcSystem
@@ -43,8 +81,11 @@ struct ProcSystem
     u64 uptime_ns{}, boot_epoch_seconds{};
     u64 total_memory{}, free_memory{}, page_size{4096};
     u64 switches{}, created_processes{}, last_pid{};
-    u32 processes{}, running{}, blocked{};
-    u32 online_cpus{}; // mask
+    u32 processes{}, running{};
+    u32 online_cpus{};         // mask
+    std::array<u32, 3> load{}; // hundredths
+    u64 cached_pages{}, dirty_pages{};
+    bool clock_known{true};
 
     struct Times
     {
@@ -52,6 +93,8 @@ struct ProcSystem
     };
 
     std::array<Times, smp::max_cpus> times{};
+    u64 available{}, stolen{}, packed{}, zero{}, bins{}, restored{}, kills{}, scanned{};
+    memory::StallSample stalls{};
 };
 
 // Formats a whole file and keeps the bytes a read asked for.
@@ -101,6 +144,31 @@ public:
             put(digits[--count]);
         }
         return *this;
+    }
+
+    ProcText& base(u64 value, usize width = 1, u32 radix = 16)
+    {
+        char digits[22];
+        usize count = 0;
+        do
+        {
+            digits[count++] = "0123456789ABCDEF"[value % radix];
+        } while ((value /= radix));
+        while (width > count)
+        {
+            put('0');
+            --width;
+        }
+        while (count)
+        {
+            put(digits[--count]);
+        }
+        return *this;
+    }
+
+    bool full() const
+    {
+        return out_.size == end_;
     }
 
     // A name set by its process: controls and the escape character are not
@@ -180,13 +248,23 @@ struct ProcSource
     ProcSystem (*system)(void* context){};
     u64 (*self)(void* context){};
     // First open descriptor at or above start, or -1 at the end.
-    Result<i32> (*descriptor)(void*, u64 pid, i32 start, FixedString<96>& target){};
+    Result<i32> (*descriptor)(void*, u64 pid, i32 start, ProcDescriptor& out){};
     Result<PathString> (*executable)(void*, u64 pid){};
     // First live thread strictly above after, in the named process.
     bool (*task)(void*, u64 pid, u64 after, ProcProcess& out){};
     Status (*detail)(void*, u64, ProcDetail, ProcText&){};
     Result<usize> (*random)(void*, std::span<std::byte>){};
     std::string_view machine{};
+    Status (*adjust)(void*, u64 pid, u64 image, i32 value){};
+    bool (*sample)(void*, u64 pid, ProcProcess&, ProcSample){};
+    Result<PathString> (*cwd)(void*, u64 pid){};
+    Result<u32> (*watch)(void*, u64 pid, i32 fd, u64 installation, u32 cursor, ProcWatch&){};
+    Status (*mount)(void*, u32, MountSnapshot&){};
+    Result<u32> (*socket)(void*, std::string_view, u32 cursor, ProcSocket&){};
+    ProcInterface (*interface)(void*){};
+    std::string_view (*hostname)(void*){};
+    std::string_view (*interrupt)(void*, u16, std::span<u64>){};
+    u64 page_size{4096};
 };
 
 class ProcFileSystem final
@@ -201,6 +279,12 @@ public:
         loadavg,
         version,
         cpuinfo,
+        vmstat,
+        pressure,
+        interrupts,
+        mounts,
+        filesystems,
+        net,
         sys,
         kernel,
         vm,
@@ -209,6 +293,17 @@ public:
         uuid,
         boot_id,
         pid_max,
+        hostname,
+        ostype,
+        osrelease,
+        kernel_version,
+        domainname,
+        memory,
+        dev,
+        tcp,
+        tcp6,
+        udp,
+        unix_sockets,
         self,
         pid,
         pid_stat,
@@ -219,14 +314,24 @@ public:
         exe,
         task,
         fd,
+        fdinfo,
+        cwd,
+        process_root,
+        io,
+        smaps_rollup,
+        wchan,
         maps,
         limits,
         environ,
         auxv,
         mountinfo,
-        link
+        oom_adj,
+        link,
+        info
     };
-    static constexpr usize system_file_count = 7, pid_file_count = 13;
+    static constexpr usize system_file_count = static_cast<usize>(Kind::sys),
+                           control_count = static_cast<usize>(Kind::self) - static_cast<usize>(Kind::kernel),
+                           pid_file_count = static_cast<usize>(Kind::link) - static_cast<usize>(Kind::pid_stat);
     // Directory pagination is independent of the node cache. PIDs are not
     // reused, so such a descriptor reads ESRCH, never another process.
     static constexpr usize entry_count = 80;
@@ -270,14 +375,16 @@ private:
         Result<FileBuffer> read(usize offset, usize count) const override;
         Result<usize> read_link(std::span<std::byte> out) const override;
 
-        Status write(usize, std::span<const std::byte>) override
-        {
-            return Status::denied("procfs is read-only");
-        }
+        Status write(usize offset, std::span<const std::byte> bytes) override;
 
         Status truncate(usize) override
         {
             return Status::success();
+        }
+
+        bool concurrent_io() const override
+        {
+            return kind_ != Kind::hostname;
         }
 
         Status retain() override;
@@ -334,8 +441,9 @@ private:
 
         [[nodiscard]] bool directory() const
         {
-            return kind_ == Kind::root || (kind_ >= Kind::sys && kind_ <= Kind::random) || kind_ == Kind::pid
-                   || kind_ == Kind::task || kind_ == Kind::fd;
+            return kind_ == Kind::root || kind_ == Kind::pid || kind_ == Kind::task || kind_ == Kind::fd
+                   || kind_ == Kind::fdinfo || kind_ == Kind::net || kind_ == Kind::sys
+                   || (kind_ >= Kind::kernel && kind_ <= Kind::random) || kind_ == Kind::pressure;
         }
 
         ProcFileSystem* owner_{};
@@ -350,65 +458,64 @@ private:
         ProcNode node{};
         FixedString<21> name{};
         i32 fd{};
+        u64 installation{};
         u32 references{};
     };
 
     struct Entry
     {
-        u64 pid{}, tid{};
+        u64 pid{}, tid{}, image{};
         u32 references{};
+        bool zombie{};
         FixedString<21> name{};
         ProcNode directory{};
         std::array<ProcNode, pid_file_count> files{};
     };
     friend class ProcNode;
 
+    template <usize Count>
+    constexpr std::array<ProcNode, Count> nodes(Kind start, u16 index = 0)
+    {
+        std::array<ProcNode, Count> result{};
+        for (usize i = 0; i < Count; ++i)
+        {
+            auto& node = result[i];
+            node.owner_ = this;
+            node.kind_ = static_cast<Kind>(static_cast<usize>(start) + i);
+            node.entry_ = index;
+        }
+        return result;
+    }
+
     template <usize... Index>
     constexpr explicit ProcFileSystem(std::index_sequence<Index...>)
         : root_(*this, Kind::root)
         , self_(*this, Kind::self)
-        , system_{ProcNode{*this, Kind::stat}, ProcNode{*this, Kind::meminfo}, ProcNode{*this, Kind::uptime}, ProcNode{*this, Kind::loadavg}, ProcNode{*this, Kind::version}, ProcNode{*this, Kind::cpuinfo}, ProcNode{*this, Kind::sys}}
-        , controls_{ProcNode{*this, Kind::kernel}, ProcNode{*this, Kind::vm}, ProcNode{*this, Kind::random}, ProcNode{*this, Kind::overcommit}, ProcNode{*this, Kind::uuid}, ProcNode{*this, Kind::boot_id}, ProcNode{*this, Kind::pid_max}}
-        , entries_{make_entry(static_cast<u16>(Index))...}
+        , system_(nodes<system_file_count>(Kind::stat))
+        , controls_(nodes<control_count>(Kind::kernel))
+        , entries_{Entry{
+              .directory = ProcNode{*this, Kind::pid, Index},
+              .files = nodes<pid_file_count>(Kind::pid_stat, Index)
+          }...}
     {
-    }
-
-    constexpr Entry make_entry(u16 index)
-    {
-        return Entry{
-            .directory = ProcNode{*this, Kind::pid, index},
-            .files = {
-                ProcNode{*this, Kind::pid_stat, index},
-                ProcNode{*this, Kind::pid_statm, index},
-                ProcNode{*this, Kind::pid_status, index},
-                ProcNode{*this, Kind::pid_cmdline, index},
-                ProcNode{*this, Kind::pid_comm, index},
-                ProcNode{*this, Kind::exe, index},
-                ProcNode{*this, Kind::task, index},
-                ProcNode{*this, Kind::fd, index},
-                ProcNode{*this, Kind::maps, index},
-                ProcNode{*this, Kind::limits, index},
-                ProcNode{*this, Kind::environ, index},
-                ProcNode{*this, Kind::auxv, index},
-                ProcNode{*this, Kind::mountinfo, index}
-            }
-        };
     }
 
     // The entry of a live process, taking an unused one for a new PID. The
     // gate is held: path walks run without the kernel lock, on any CPU.
-    [[nodiscard]] Entry* entry_of(u64 pid, u64 tid = 0);
-    [[nodiscard]] bool describe(const Entry& entry, ProcProcess& out) const;
+    [[nodiscard]] Entry* entry_of(u64 pid, u64 image, bool zombie, u64 tid = 0);
+    [[nodiscard]] bool describe(const Entry& entry, ProcProcess& out, ProcSample sample = ProcSample::identity) const;
+    [[nodiscard]] bool sample(u64 pid, ProcProcess& out, ProcSample what = ProcSample::identity) const;
+    Result<PathString> path(const Entry& entry, Kind kind) const;
     [[nodiscard]] Metadata metadata_of(Kind kind, u64 pid, const ProcProcess* process) const;
 
-    Result<FixedString<96>> target(u16 entry, i32 fd) const;
+    Result<ProcDescriptor> target(u16 entry, i32 fd, u64 installation = 0) const;
     std::array<Link, entry_count> links_{};
     ProcSource source_{};
     // Which PID an entry names, and its references. A retained entry keeps its PID.
     smp::ServingGate<smp::LockRank::fs_provider> gate_{};
     ProcNode root_, self_;
     std::array<ProcNode, system_file_count> system_;
-    std::array<ProcNode, 7> controls_;
+    std::array<ProcNode, control_count> controls_;
     std::array<std::byte, 16> boot_id_{};
     std::atomic<u8> boot_state_{};
     std::array<Entry, entry_count> entries_;

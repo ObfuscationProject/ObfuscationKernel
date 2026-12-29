@@ -92,6 +92,13 @@ not guarantee leak-free allocation, transaction rollback or an atomic
 rename. Check dirty media externally before returning it to writable use.
 FAT32 rejects dirty media and mirror disagreements.
 
+Checked removal and rename validate retained slots against the current
+parent, long name and short alias under the volume gate. A mismatch
+requires a fresh lookup. File growth reuses the mounted run index.
+Full-sector overwrites skip reads. A bitmap tracks unlinked slots,
+including rename victims and retained empty files that can grow later.
+Sync checks these slots before its first reclamation write.
+
 Sync refuses to clear dirty state while an unlinked open file still has
 clusters. It retries reclamation that failed before the first free. A
 partial mutation or failed write disables further writes. Successful

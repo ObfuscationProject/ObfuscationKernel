@@ -113,14 +113,24 @@ the entry. From then on moves and removals change the listed name. The
 open reports `IN_OPEN` only when the descriptor is installed. A failed or
 cancelled open takes the alias off the list and reports nothing.
 
-Between a lookup and the listing another CPU can change the name. Every
-move and removal therefore raises a count kept for its parent, after the
+For an unwatched RAM open under the original name, the pending reference
+keeps the node's name and inode alive. The slot records the parent and
+borrows the node until a watch or name change needs the full alias.
+Renamed entries and hard links with other names keep their own spelling.
+A bitmap of listed slots lets a scanner skip empty description slots.
+Publication sets the bit before sampling watch interest. Withdrawal clears
+the pointer and bit before checking for a scanner holding the alias.
+
+Between a lookup and the listing another CPU can change the name. A
+move or removal that can affect an alias raises a count kept for its parent, after the
 provider changed the entry and before the search for aliases. The lookup
 notes the count first. If it has moved when the alias is listed, the open
 looks the path up again. After sixteen collisions it goes on without a
 name, and only the watches on the file itself hear of it. Path calls such
 as chmod and truncate use a list of their own in the same way, chmod and
-its kind only while watches exist.
+its kind only while watches exist. A checked RAM removal or move can skip
+the count and alias scan when no watches exist and its retained operands
+have no other references. An open in progress would hold another reference.
 
 Listing checks a shared interest word. A possible hit checks the inode and
 parent buckets before taking the lock for exact matching. Hash collisions

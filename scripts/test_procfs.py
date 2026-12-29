@@ -12,7 +12,7 @@ import shutil
 import subprocess
 
 TEST = 'tests/host/procfs_tests.cpp'
-SOURCES = ('src/fs/procfs.cpp', 'src/sched/scheduler.cpp', 'src/sched/descriptions.cpp', 'src/sched/process.cpp', 'src/posix/posix.cpp',
+SOURCES = ('src/fs/procfs.cpp', 'src/interrupt/interrupt.cpp', 'src/sched/scheduler.cpp', 'src/sched/descriptions.cpp', 'src/sched/process.cpp', 'src/posix/posix.cpp',
            'src/posix/fd.cpp', 'src/posix/path.cpp', 'src/posix/process.cpp', 'src/fs/vfs.cpp',
            'src/driver/driver.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp',
            'src/syscall/linux.cpp', 'src/memory/memory.cpp', 'src/net/native_udp.cpp', 'src/arch/x86_64/ops.cpp')
@@ -37,7 +37,7 @@ def main():
     shutil.copytree(root / 'src', source / 'src')
     (source / TEST).parent.mkdir(parents=True)
     shutil.copy2(root / TEST, source / TEST)
-    record = dict(status='running', scope='Hosted procfs provider, VFS, open and accounting model on the x86_64 host '
+    record = dict(status='running', scope='Hosted procfs provider, VFS, open and accounting model with ten Linux ABI profiles on the x86_64 host '
                   'profile; no guest, hardware or SMP evidence.',
                   source_sha256={str(p.relative_to(source)): sha(p) for p in sorted(source.rglob('*')) if p.is_file()})
     binary = out / 'procfs-tests'
@@ -57,7 +57,7 @@ def main():
         raise
     finally:
         (out / 'result.json').write_text(json.dumps(record, indent=2) + '\n')
-    print('PASS procfs: tree, text, owners, opens, ended processes, listings, CPU time; '
+    print('PASS procfs: ten Linux profiles, tree, permissions, listings, CPU time and I/O; '
           'hosted model only, no guest execution', flush=True)
 
 

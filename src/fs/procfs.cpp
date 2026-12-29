@@ -5,25 +5,45 @@ namespace ok::fs
 namespace
 {
 using Kind = ProcFileSystem::Kind;
-constexpr std::array<std::string_view, ProcFileSystem::system_file_count>
-    system_names{"stat", "meminfo", "uptime", "loadavg", "version", "cpuinfo", "sys"};
-constexpr std::array<std::string_view, ProcFileSystem::pid_file_count> pid_names{
+constexpr std::array<std::string_view, ProcFileSystem::system_file_count> system_names{
     "stat",
-    "statm",
-    "status",
-    "cmdline",
-    "comm",
-    "exe",
-    "task",
-    "fd",
-    "maps",
-    "limits",
-    "environ",
-    "auxv",
-    "mountinfo"
+    "meminfo",
+    "uptime",
+    "loadavg",
+    "version",
+    "cpuinfo",
+    "vmstat",
+    "pressure",
+    "interrupts",
+    "mounts",
+    "filesystems",
+    "net",
+    "sys"
 };
-constexpr std::array<std::string_view, 7>
-    control_names{"kernel", "vm", "random", "overcommit_memory", "uuid", "boot_id", "pid_max"};
+constexpr std::array<std::string_view, ProcFileSystem::pid_file_count> pid_names{
+    "stat", "statm", "status",       "cmdline", "comm", "exe",    "task",    "fd",   "fdinfo",    "cwd",
+    "root", "io",    "smaps_rollup", "wchan",   "maps", "limits", "environ", "auxv", "mountinfo", "oom_score_adj"
+};
+constexpr std::array<std::string_view, ProcFileSystem::control_count> control_names{
+    "kernel",
+    "vm",
+    "random",
+    "overcommit_memory",
+    "uuid",
+    "boot_id",
+    "pid_max",
+    "hostname",
+    "ostype",
+    "osrelease",
+    "version",
+    "domainname",
+    "memory",
+    "dev",
+    "tcp",
+    "tcp6",
+    "udp",
+    "unix"
+};
 
 constexpr Kind parent_of(Kind kind)
 {
@@ -40,9 +60,21 @@ constexpr Kind parent_of(Kind kind)
             return Kind::random;
         case Kind::overcommit:
             return Kind::vm;
+        case Kind::memory:
+            return Kind::pressure;
         default:
-            return Kind::root;
+            return kind >= Kind::dev ? Kind::net : Kind::kernel;
     }
+}
+
+constexpr bool process_link(Kind kind)
+{
+    return kind == Kind::exe || kind == Kind::cwd || kind == Kind::process_root;
+}
+
+constexpr bool descriptor_node(Kind kind)
+{
+    return kind == Kind::link || kind == Kind::info;
 }
 
 constexpr u64 tick_ns = 1000000000 / ProcFileSystem::user_hz;
@@ -101,6 +133,323 @@ using Text = ProcText;
     return text;
 }
 
+void io_text(Text& text, const sched::IoTotals& io)
+{
+    text.put("rchar: ")
+        .number(io.rchar)
+        .put("\nwchar: ")
+        .number(io.wchar)
+        .put("\nsyscr: ")
+        .number(io.syscr)
+        .put("\nsyscw: ")
+        .number(io.syscw)
+        .put("\nread_bytes: ")
+        .number(io.read_bytes)
+        .put("\nwrite_bytes: ")
+        .number(io.write_bytes)
+        .put("\ncancelled_write_bytes: ")
+        .number(io.cancelled_write_bytes)
+        .put('\n');
+}
+
+void rollup(Text& text, const ProcProcess& process, u64 page_size)
+{
+    if (!process.last)
+    {
+        return;
+    }
+    text.base(process.first, 8).put('-').base(process.last, 8).put(" ---p 00000000 00:00 0 [rollup]\n");
+    text.put("Rss:").number(process.resident_pages * page_size / 1024, 20).put(" kB\nSwap:                  0 kB\n");
+}
+
+Status fdinfo(Text& text, const ProcDescriptor& file, const ProcSource& source, u64 pid, i32 fd)
+{
+    text.put("pos:\t").number(file.position).put("\nflags:\t0").base(file.flags, 1, 8).put('\n');
+    if (file.mount)
+    {
+        text.put("mnt_id:\t").number(file.mount).put('\n');
+    }
+    if (file.inode)
+    {
+        text.put("ino:\t").number(file.inode).put('\n');
+    }
+    if (file.event_id)
+    {
+        text.put("eventfd-count: ")
+            .base(file.event_count)
+            .put("\neventfd-id: ")
+            .number(file.event_id)
+            .put("\neventfd-semaphore: ")
+            .number(file.semaphore)
+            .put('\n');
+    }
+    if (file.signal)
+    {
+        text.put("sigmask:\t");
+        if (file.mask[1])
+        {
+            text.base(file.mask[1], 16);
+        }
+        text.base(file.mask[0], 16).put('\n');
+    }
+    if (file.clock >= 0)
+    {
+        text.put("clockid: ").number(file.clock).put("\nticks: ").number(file.timer_ticks).put('\n');
+        const auto time = [&](std::string_view name, u64 ns)
+        { text.put(name).put(": (").number(ns / 1000000000).put(", ").number(ns % 1000000000).put(")\n"); };
+        time("it_value", file.remaining);
+        time("it_interval", file.interval);
+    }
+    if (file.reaped)
+    {
+        text.put("Pid:\t-1\nNSpid:\t-1\n");
+    }
+    else if (file.pid)
+    {
+        text.put("Pid:\t").number(file.pid).put("\nNSpid:\t").number(file.pid).put('\n');
+    }
+    const bool inotify = file.target.view() == "anon_inode:inotify";
+    if (source.watch && (file.target.view() == "anon_inode:[eventpoll]" || inotify))
+    {
+        for (u32 cursor = 0; !text.full();)
+        {
+            ProcWatch watch;
+            auto next = source.watch(source.context, pid, fd, file.installation, cursor, watch);
+            if (!next)
+            {
+                return next.status();
+            }
+            if (!next.value())
+            {
+                break;
+            }
+            cursor = next.value();
+            if (inotify)
+            {
+                text.put("inotify wd:").base(watch.fd);
+                if (watch.inode)
+                {
+                    text.put(" ino:").base(watch.inode);
+                }
+                text.put(" mask:").base(watch.events).put(" ignored_mask:0\n");
+                continue;
+            }
+            text.put("tfd: ")
+                .number(watch.fd)
+                .put(" events: ")
+                .base(watch.events)
+                .put(" data: ")
+                .base(watch.data)
+                .put("  pos:")
+                .number(watch.position);
+            if (watch.inode)
+            {
+                text.put(" ino:").base(watch.inode);
+            }
+            text.put('\n');
+        }
+    }
+    return {};
+}
+
+Status mounts(Text& text, const ProcSource& source)
+{
+    if (!source.mount)
+    {
+        return Status::not_initialized("no mount table");
+    }
+    u32 generation{};
+    for (u32 slot = 0; slot < mount_snapshot_capacity; ++slot)
+    {
+        MountSnapshot mount;
+        if (auto status = source.mount(source.context, slot, mount); !status)
+        {
+            return status;
+        }
+        if (slot && generation != mount.generation)
+        {
+            return Status::busy("mount table changed");
+        }
+        generation = mount.generation;
+        if (mount.covered || mount.state == MountSnapshotState::unused || mount.state == MountSnapshotState::detached)
+        {
+            continue;
+        }
+        const std::string_view path{mount.path.data(), mount.path_length};
+        constexpr std::array<std::string_view, 7> types{"none", "ramfs", "proc", "devfs", "sysfs", "ext4", "vfat"};
+        const auto type = types[static_cast<usize>(mount.provider.type)];
+        text.put("none ");
+        for (const char c : path)
+        {
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\\')
+            {
+                text.put('\\').base(static_cast<u8>(c), 3, 8);
+            }
+            else
+            {
+                text.put(c);
+            }
+        }
+        text.put(' ')
+            .put(type)
+            .put(
+                mount.provider.type == ProviderType::unknown ? " defaults"
+                : mount.provider.read_only                   ? " ro"
+                                                             : " rw"
+            )
+            .put(" 0 0\n");
+    }
+    return {};
+}
+
+Status sockets(Text& text, const ProcSource& source, Kind kind)
+{
+    if (!source.socket)
+    {
+        return Status::not_initialized("no socket table");
+    }
+    const bool local = kind == Kind::unix_sockets;
+    text.put(
+        local ? "Num       RefCount Protocol Flags    Type St Inode Path\n"
+              : "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    );
+    for (u32 cursor = 0, index = 0; !text.full(); ++index)
+    {
+        ProcSocket item;
+        auto next = source.socket(source.context, name_of(kind), cursor, item);
+        if (!next)
+        {
+            return next.status();
+        }
+        if (!next.value())
+        {
+            break;
+        }
+        cursor = next.value();
+        if (local)
+        {
+            text.put("00000000: ")
+                .base(item.references, 8)
+                .put(" 00000000 ")
+                .base(item.listening ? 0x10000 : 0, 8)
+                .put(item.datagram ? " 0002 " : " 0001 ")
+                .base(item.state, 2)
+                .put(' ')
+                .number(item.inode);
+            if (!item.path.empty())
+            {
+                text.put(' ');
+                for (char c : item.path.view())
+                {
+                    text.put(!c ? '@' : c == '\n' || c == '\r' ? '?' : c);
+                }
+            }
+        }
+        else
+        {
+            const auto address = [&](const auto& words, u16 port)
+            {
+                for (usize i = 0; i < (kind == Kind::tcp6 ? 4u : 1u); ++i)
+                {
+                    text.base(words[i], 8);
+                }
+                text.put(':').base(port, 4).put(' ');
+            };
+            text.number(index, 4).put(": ");
+            address(item.local, item.port);
+            address(item.peer, item.remote);
+            text.base(item.state, 2)
+                .put(' ')
+                .base(item.tx, 8)
+                .put(':')
+                .base(item.rx, 8)
+                .put(" 00:00000000 ")
+                .base(item.retransmits, 8)
+                .put(' ')
+                .number(item.uid)
+                .put(" 0 ")
+                .number(item.inode);
+        }
+        text.put('\n');
+    }
+    return {};
+}
+
+void interface_text(Text& text, const ProcInterface& device)
+{
+    text.put(
+        "Inter-|   Receive                                                |  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls "
+        "carrier compressed\n"
+    );
+    if (device.present)
+    {
+        text.put("  eth0: ")
+            .number(device.rx_bytes)
+            .put(' ')
+            .number(device.received)
+            .put(" 0 ")
+            .number(device.dropped)
+            .put(" 0 0 0 ")
+            .number(device.multicast)
+            .put(' ')
+            .number(device.tx_bytes)
+            .put(' ')
+            .number(device.sent)
+            .put(' ')
+            .number(device.tx_errors)
+            .put(' ')
+            .number(device.tx_dropped)
+            .put(" 0 0 0 0\n");
+    }
+}
+
+void interrupts(Text& text, const ProcSource& source, const ProcSystem& system, bool aggregate)
+{
+    std::array<u64, smp::max_cpus> counts{};
+    u64 total = 0;
+    if (!aggregate)
+    {
+        text.put("           ");
+        for (usize cpu = 0; cpu < counts.size(); ++cpu)
+        {
+            if (system.online_cpus & (1u << cpu))
+            {
+                text.put("CPU").number(cpu).put("       ");
+            }
+        }
+        text.put('\n');
+    }
+    for (u16 vector = 0; source.interrupt && vector < 256; ++vector)
+    {
+        const auto name = source.interrupt(source.context, vector, counts);
+        if (name.empty())
+        {
+            continue;
+        }
+        if (!aggregate)
+        {
+            text.number(vector, 4).put(':');
+        }
+        for (usize cpu = 0; cpu < counts.size(); ++cpu)
+        {
+            total += counts[cpu];
+            if (!aggregate && (system.online_cpus & (1u << cpu)))
+            {
+                text.number(counts[cpu], 11);
+            }
+        }
+        if (!aggregate)
+        {
+            text.put(' ').name(name).put('\n');
+        }
+    }
+    if (aggregate)
+    {
+        text.put("intr ").number(total).put('\n');
+    }
+}
+
 ProcSystem::Times combined(const ProcSystem& system)
 {
     ProcSystem::Times sum{};
@@ -134,9 +483,13 @@ void system_stat(Text& text, const ProcSystem& system)
             line(system.times[cpu]);
         }
     }
-    text.put("ctxt ").number(system.switches).put("\nbtime ").number(system.boot_epoch_seconds);
+    text.put("ctxt ").number(system.switches);
+    if (system.clock_known)
+    {
+        text.put("\nbtime ").number(system.boot_epoch_seconds);
+    }
     text.put("\nprocesses ").number(system.created_processes);
-    text.put("\nprocs_running ").number(system.running).put("\nprocs_blocked 0\n");
+    text.put("\nprocs_running ").number(system.running).put('\n');
 }
 
 void meminfo(Text& text, const ProcSystem& system)
@@ -152,8 +505,12 @@ void meminfo(Text& text, const ProcSystem& system)
     };
     line("MemTotal:", system.total_memory);
     line("MemFree:", system.free_memory);
-    line("MemAvailable:", system.free_memory);
-    for (const std::string_view label : {"Buffers:", "Cached:", "SwapCached:", "SwapTotal:", "SwapFree:"})
+    line("MemAvailable:", system.available);
+    line("Cached:", system.cached_pages * system.page_size);
+    line("Dirty:", system.dirty_pages * system.page_size);
+    line("Zswap:", system.bins * system.page_size);
+    line("Zswapped:", system.packed * system.page_size);
+    for (const std::string_view label : {"SwapCached:", "SwapTotal:", "SwapFree:"})
     {
         line(label, 0);
     }
@@ -171,7 +528,17 @@ void pid_stat(Text& text, const ProcProcess& process, u64 page_size)
         text.put(' ').number(value);
     }
     text.put(" 0 -1 ").number(process.kernel ? 0x00200000 : 0); // tty_nr, tpgid, flags (PF_KTHREAD)
-    text.put(" 0 0 0 0 ").number(process.cpu_ns / tick_ns).put(" 0 0 0 ").number(20 + process.nice).put(' ');
+    text.put(" 0 0 0 0 ")
+        .number(process.cpu_ns / tick_ns)
+        .put(' ')
+        .number(process.system_ns / tick_ns)
+        .put(' ')
+        .number(process.child_user_ns / tick_ns)
+        .put(' ')
+        .number(process.child_system_ns / tick_ns)
+        .put(' ')
+        .number(20 + process.nice)
+        .put(' ');
     if (process.nice < 0)
     {
         text.put('-');
@@ -229,7 +596,7 @@ void pid_status(Text& text, const ProcProcess& process, u64 page_size)
 
 std::string_view ProcFileSystem::ProcNode::name() const
 {
-    if (kind_ == Kind::link)
+    if (descriptor_node(kind_))
     {
         return owner_->links_[link_].name.view();
     }
@@ -238,22 +605,25 @@ std::string_view ProcFileSystem::ProcNode::name() const
 
 Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* process) const
 {
-    const bool folder = kind == Kind::root || (kind >= Kind::sys && kind <= Kind::random) || kind == Kind::pid
-                        || kind == Kind::task || kind == Kind::fd,
-               link = kind == Kind::self || kind == Kind::exe || kind == Kind::link;
+    const bool folder = kind == Kind::root || kind == Kind::pid || kind == Kind::task || kind == Kind::fd
+                        || kind == Kind::fdinfo || kind == Kind::net || kind == Kind::sys
+                        || (kind >= Kind::kernel && kind <= Kind::random) || kind == Kind::pressure,
+               link = kind == Kind::self || process_link(kind) || kind == Kind::link;
     const auto type = folder ? NodeType::directory : link ? NodeType::symlink : NodeType::regular;
     // Linux gives procfs files size 0; a symlink's size is its target's here,
     // which the path walk reads by.
     Metadata result{
         .type = type,
+        .provider = {ProviderType::proc, true},
         .size = 0,
         .mode = mode_for(
             type,
-            (kind == Kind::auxv || kind == Kind::environ) ? 0400u
-            : kind == Kind::fd                            ? 0500u
-            : folder                                      ? 0555u
-            : link                                        ? 0777u
-                                                          : 0444u
+            kind == Kind::oom_adj                                                                   ? 0644u
+            : kind == Kind::auxv || kind == Kind::environ || kind == Kind::io || kind == Kind::info ? 0400u
+            : kind == Kind::fd || kind == Kind::fdinfo                                              ? 0500u
+            : folder                                                                                ? 0555u
+            : link                                                                                  ? 0777u
+                                                                                                    : 0444u
         ),
         .uid = 0,
         .gid = 0,
@@ -291,22 +661,60 @@ Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* proc
     return result;
 }
 
-Result<FixedString<96>> ProcFileSystem::target(u16 entry, i32 fd) const
+Result<ProcDescriptor> ProcFileSystem::target(u16 index, i32 fd, u64 installation) const
 {
-    FixedString<96> path;
+    const auto& entry = entries_[index];
     if (source_.descriptor)
     {
-        auto next = source_.descriptor(source_.context, entries_[entry].pid, fd, path);
+        ProcDescriptor file;
+        auto next = source_.descriptor(source_.context, entry.pid, fd, file);
         if (!next)
         {
             return next.status();
         }
-        if (next.value() == fd)
+        if (next.value() == fd && (!installation || installation == file.installation))
         {
-            return path;
+            ProcProcess process;
+            if (!describe(entry, process) || !process.inspect)
+            {
+                return Status::no_process("image retired");
+            }
+            return file;
         }
     }
     return Status::not_found("descriptor closed");
+}
+
+Result<PathString> ProcFileSystem::path(const Entry& entry, Kind kind) const
+{
+    ProcProcess process;
+    if (!describe(entry, process))
+    {
+        return Status::no_process("image retired");
+    }
+    if (!process.inspect)
+    {
+        return Status::denied("private process link");
+    }
+    if (process.kernel || process.state == 'Z')
+    {
+        return Status::not_found("no user paths");
+    }
+    if (kind == Kind::process_root)
+    {
+        return PathString{"/"};
+    }
+    auto read = kind == Kind::exe ? source_.executable : source_.cwd;
+    if (!read)
+    {
+        return Status::not_found("no path source");
+    }
+    auto result = read(source_.context, entry.pid);
+    if (!describe(entry, process) || !process.inspect)
+    {
+        return Status::no_process("image retired");
+    }
+    return result;
 }
 
 Result<Metadata> ProcFileSystem::ProcNode::query_metadata() const
@@ -322,25 +730,25 @@ Result<Metadata> ProcFileSystem::ProcNode::query_metadata() const
         return Status::not_found("process ended");
     }
     auto meta = owner_->metadata_of(kind_, pid, &process);
-    if (kind_ == Kind::exe && owner_->source_.executable)
+    if (process_link(kind_))
     {
-        auto path = owner_->source_.executable(owner_->source_.context, pid);
+        auto path = owner_->path(owner_->entries_[entry_], kind_);
         if (!path)
         {
             return path.status();
         }
         meta.size = path.value().size();
     }
-    if (kind_ == Kind::link)
+    if (descriptor_node(kind_))
     {
-        const auto fd = owner_->links_[link_].fd;
-        auto path = owner_->target(entry_, fd);
-        if (!path)
+        const auto& link = owner_->links_[link_];
+        auto file = owner_->target(entry_, link.fd, link.installation);
+        if (!file)
         {
-            return path.status();
+            return file.status();
         }
-        meta.size = path.value().view().size();
-        meta.attributes.inode += fd;
+        meta.size = kind_ == Kind::link ? file.value().target.size() : 0;
+        meta.attributes.inode += 2 * link.fd;
     }
     return meta;
 }
@@ -362,7 +770,7 @@ Status ProcFileSystem::ProcNode::retain()
     {
         return guard.status();
     }
-    if (kind_ == Kind::link)
+    if (descriptor_node(kind_))
     {
         ++owner_->links_[link_].references;
     }
@@ -386,7 +794,7 @@ Status ProcFileSystem::ProcNode::release()
     {
         return Status::invalid_argument("procfs node released without a retain");
     }
-    if (kind_ == Kind::link)
+    if (descriptor_node(kind_))
     {
         --owner_->links_[link_].references;
     }
@@ -394,50 +802,44 @@ Status ProcFileSystem::ProcNode::release()
     return Status::success();
 }
 
-bool ProcFileSystem::describe(const Entry& entry, ProcProcess& out) const
+bool ProcFileSystem::sample(u64 pid, ProcProcess& out, ProcSample what) const
 {
-    if (entry.tid)
-    {
-        return source_.task && source_.task(source_.context, entry.pid, entry.tid - 1, out) && out.tid == entry.tid;
-    }
-    return source_.process && source_.process(source_.context, entry.pid, out);
+    return source_.sample ? source_.sample(source_.context, pid, out, what)
+                          : source_.process && source_.process(source_.context, pid, out);
 }
 
-ProcFileSystem::Entry* ProcFileSystem::entry_of(u64 pid, u64 tid)
+bool ProcFileSystem::describe(const Entry& entry, ProcProcess& out, ProcSample what) const
 {
-    Entry *free = nullptr, *idle = nullptr;
+    const bool found =
+        entry.tid ? source_.task && source_.task(source_.context, entry.pid, entry.tid - 1, out) && out.tid == entry.tid
+                  : sample(entry.pid, out, what);
+    return found && out.image == entry.image && (out.state == 'Z') == entry.zombie;
+}
+
+ProcFileSystem::Entry* ProcFileSystem::entry_of(u64 pid, u64 image, bool zombie, u64 tid)
+{
+    Entry* free = nullptr;
     for (auto& entry : entries_)
     {
-        if (entry.pid == pid && entry.tid == tid)
+        if (entry.pid == pid && entry.tid == tid && entry.image == image && entry.zombie == zombie)
         {
             return &entry;
         }
-        if (entry.references)
+        // An unreferenced entry can be reused even if its old process lives.
+        if (!entry.references && (!free || !entry.pid))
         {
-            continue;
-        }
-        if (!entry.pid)
-        {
-            free = free ? free : &entry;
-        }
-        else if (ProcProcess process; !describe(entry, process))
-        {
-            free = free ? free : &entry;
-        }
-        else
-        {
-            idle = &entry;
+            free = &entry;
         }
     }
-    auto* entry = free ? free : idle;
-    if (!entry)
+    if (free)
     {
-        return nullptr; // Every cached node is retained.
+        free->pid = pid;
+        free->tid = tid;
+        free->image = image;
+        free->zombie = zombie;
+        free->name = decimal(tid ? tid : pid);
     }
-    entry->pid = pid;
-    entry->tid = tid;
-    entry->name = decimal(tid ? tid : pid);
-    return entry;
+    return free;
 }
 
 Node* ProcFileSystem::ProcNode::lookup(std::string_view child)
@@ -462,7 +864,7 @@ Result<Node*> ProcFileSystem::ProcNode::lookup_child_retained(std::string_view c
     }
     if (node->kind_ >= Kind::pid)
     {
-        if (node->kind_ == Kind::link)
+        if (descriptor_node(node->kind_))
         {
             ++owner_->links_[node->link_].references;
         }
@@ -474,11 +876,11 @@ Result<Node*> ProcFileSystem::ProcNode::lookup_child_retained(std::string_view c
 Node* ProcFileSystem::ProcNode::find(std::string_view child)
 {
     auto& owner = *owner_;
-    if (kind_ >= Kind::sys && kind_ <= Kind::random)
+    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random))
     {
         if (child == "..")
         {
-            if (kind_ == Kind::sys)
+            if (kind_ == Kind::sys || kind_ == Kind::net || kind_ == Kind::pressure)
             {
                 return &owner.root_;
             }
@@ -497,21 +899,28 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
         }
         return nullptr;
     }
-    if (kind_ == Kind::fd)
+    if (kind_ == Kind::fd || kind_ == Kind::fdinfo)
     {
         if (child == "..")
         {
             return &owner.entries_[entry_].directory;
         }
         u64 fd{};
-        if ((child != "0" && !parse_pid(child, fd)) || fd >= 0x7fffffff || !owner.target(entry_, fd))
+        if ((child != "0" && !parse_pid(child, fd)) || fd >= 0x7fffffff)
         {
             return nullptr;
         }
+        const auto file = owner.target(entry_, fd);
+        if (!file)
+        {
+            return nullptr;
+        }
+        const auto kind = kind_ == Kind::fd ? Kind::link : Kind::info;
         Link* free = nullptr;
         for (auto& link : owner.links_)
         {
-            if (link.references && link.node.entry_ == entry_ && link.fd == static_cast<i32>(fd))
+            if (link.references && link.node.kind_ == kind && link.installation == file.value().installation
+                && link.node.entry_ == entry_ && link.fd == static_cast<i32>(fd))
             {
                 return &link.node;
             }
@@ -527,7 +936,8 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
         free->fd = fd;
         free->name = decimal(fd);
         free->node.owner_ = &owner;
-        free->node.kind_ = Kind::link;
+        free->node.kind_ = kind;
+        free->installation = file.value().installation;
         free->node.entry_ = entry_;
         free->node.link_ = free - owner.links_.data();
         return &free->node;
@@ -542,11 +952,12 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
         u64 tid{};
         ProcProcess process;
         if (!parse_pid(child, tid) || !owner.source_.task
-            || !owner.source_.task(owner.source_.context, pid, tid - 1, process) || process.tid != tid)
+            || !owner.source_.task(owner.source_.context, pid, tid - 1, process) || process.tid != tid
+            || process.image != owner.entries_[entry_].image)
         {
             return nullptr;
         }
-        auto* entry = owner.entry_of(pid, tid);
+        auto* entry = owner.entry_of(pid, process.image, false, tid);
         return entry ? &entry->directory : nullptr;
     }
     if (kind_ == Kind::pid)
@@ -558,12 +969,8 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
             {
                 return &owner.root_;
             }
-            auto* parent = owner.entry_of(entry.pid);
+            auto* parent = owner.entry_of(entry.pid, entry.image, entry.zombie);
             return parent ? parent->directory.find("task") : nullptr;
-        }
-        if (entry.tid && (child == "task" || child == "fd" || child == "exe"))
-        {
-            return nullptr;
         }
         ProcProcess process;
         if (!owner.describe(entry, process))
@@ -572,11 +979,7 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
         }
         for (auto& file : owner.entries_[entry_].files)
         {
-            if (entry.tid && file.kind_ >= Kind::exe)
-            {
-                break;
-            }
-            if (file.name() == child)
+            if ((!entry.tid || file.kind_ < Kind::exe) && file.name() == child)
             {
                 return &file;
             }
@@ -608,25 +1011,25 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
     }
     u64 pid{};
     ProcProcess process;
-    if (!parse_pid(child, pid) || !owner.source_.process(owner.source_.context, pid, process))
+    if (!parse_pid(child, pid) || !owner.sample(pid, process))
     {
         return nullptr;
     }
-    auto* entry = owner.entry_of(pid);
+    auto* entry = owner.entry_of(pid, process.image, process.state == 'Z');
     return entry ? &entry->directory : nullptr;
 }
 
 usize ProcFileSystem::ProcNode::next_directory_cookie(usize current, const DirectoryEntry& entry) const
 {
-    if (kind_ == Kind::fd)
+    if (kind_ == Kind::fd || kind_ == Kind::fdinfo)
     {
-        return entry.metadata.attributes.inode % pid_inode_stride - static_cast<u64>(Kind::link) + 1;
+        return (entry.metadata.attributes.inode % pid_inode_stride - static_cast<u64>(Kind::link)) / 2 + 1;
     }
     if (kind_ == Kind::task)
     {
         return entry.metadata.attributes.inode / pid_inode_stride;
     }
-    if (kind_ != Kind::root || entry.metadata.type != NodeType::directory)
+    if (kind_ != Kind::root || entry.metadata.attributes.inode < pid_inode_stride)
     {
         return current + 1;
     }
@@ -673,7 +1076,7 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         entry.metadata = metadata;
         static_cast<void>(entry.name.assign(name));
     };
-    if (kind_ >= Kind::sys && kind_ <= Kind::random)
+    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random))
     {
         for (const auto& item : owner_->controls_)
         {
@@ -684,19 +1087,19 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         }
         return result;
     }
-    if (kind_ == Kind::fd)
+    if (kind_ == Kind::fd || kind_ == Kind::fdinfo)
     {
         const auto pid = owner_->entries_[entry_].pid;
         ProcProcess process;
-        if (!source.process(source.context, pid, process))
+        if (!owner_->describe(owner_->entries_[entry_], process))
         {
             return Status::no_process("process ended");
         }
         skip = 0;
         while (source.descriptor && start < 0x7fffffff && listing.count < listing.entries.size())
         {
-            FixedString<96> path;
-            auto next = source.descriptor(source.context, pid, start, path);
+            ProcDescriptor file;
+            auto next = source.descriptor(source.context, pid, start, file);
             if (!next)
             {
                 return next.status();
@@ -705,11 +1108,15 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
             {
                 break;
             }
-            auto meta = owner_->metadata_of(Kind::link, pid, &process);
-            meta.attributes.inode += next.value();
-            meta.size = path.view().size();
+            auto meta = owner_->metadata_of(kind_ == Kind::fd ? Kind::link : Kind::info, pid, &process);
+            meta.attributes.inode += 2 * next.value();
+            meta.size = kind_ == Kind::fd ? file.target.size() : 0;
             add(decimal(next.value()).view(), meta);
             start = next.value() + 1;
+        }
+        if (!owner_->describe(owner_->entries_[entry_], process))
+        {
+            return Status::no_process("image retired");
         }
         return result;
     }
@@ -717,7 +1124,7 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
     {
         const auto pid = owner_->entries_[entry_].pid;
         ProcProcess process;
-        if (!source.process(source.context, pid, process))
+        if (!owner_->describe(owner_->entries_[entry_], process))
         {
             return Status::no_process("process ended");
         }
@@ -725,6 +1132,10 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         while (source.task && listing.count < listing.entries.size() && source.task(source.context, pid, start, process)
                && process.tid > start)
         {
+            if (process.image != owner_->entries_[entry_].image)
+            {
+                return Status::no_process("image retired");
+            }
             add(decimal(process.tid).view(), owner_->metadata_of(Kind::pid, pid, &process));
             start = process.tid;
         }
@@ -733,13 +1144,18 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
     if (kind_ == Kind::pid)
     {
         const auto& entry = owner_->entries_[entry_];
+        ProcProcess process;
+        if (!owner_->describe(entry, process))
+        {
+            return Status::no_process("image retired");
+        }
         for (const auto& file : entry.files)
         {
             if (entry.tid && file.kind_ >= Kind::exe)
             {
                 break;
             }
-            add(file.name(), file.metadata());
+            add(file.name(), owner_->metadata_of(file.kind_, entry.pid, &process));
         }
         return result;
     }
@@ -765,7 +1181,7 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         {
             after = pids[i];
             ProcProcess process;
-            if (!source.process(source.context, after, process))
+            if (!owner_->sample(after, process))
             {
                 continue;
             }
@@ -782,17 +1198,21 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
     {
         return path;
     }
-    if (&root == &owner_->root_ && kind_ >= Kind::sys && kind_ <= Kind::random)
+    if (&root == &owner_->root_
+        && (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random)))
     {
         static_cast<void>(path.assign(
-            kind_ == Kind::sys      ? "/sys"
+            kind_ == Kind::pressure ? "/pressure"
+            : kind_ == Kind::net    ? "/net"
+            : kind_ == Kind::sys    ? "/sys"
             : kind_ == Kind::kernel ? "/sys/kernel"
             : kind_ == Kind::vm     ? "/sys/vm"
                                     : "/sys/kernel/random"
         ));
         return path;
     }
-    if ((kind_ != Kind::pid && kind_ != Kind::fd && kind_ != Kind::task) || &root != &owner_->root_)
+    if ((kind_ != Kind::pid && kind_ != Kind::fd && kind_ != Kind::fdinfo && kind_ != Kind::task)
+        || &root != &owner_->root_)
     {
         return Status::not_found("directory is outside this root");
     }
@@ -808,9 +1228,9 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
         static_cast<void>(path.append('/'));
         static_cast<void>(path.append(entry.name.view()));
     }
-    if (kind_ == Kind::fd)
+    if (kind_ == Kind::fd || kind_ == Kind::fdinfo)
     {
-        static_cast<void>(path.append("/fd"));
+        static_cast<void>(path.append(kind_ == Kind::fd ? "/fd" : "/fdinfo"));
     }
     return path;
 }
@@ -818,11 +1238,47 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
 // The kernfs rule of /sys: opening a 0444 file for writing is EACCES for root too.
 ControlNode ProcFileSystem::ProcNode::control_node() const
 {
-    if (directory() || kind_ == Kind::self || kind_ == Kind::exe || kind_ == Kind::link)
+    if (kind_ == Kind::oom_adj || directory() || kind_ == Kind::self || process_link(kind_) || kind_ == Kind::link)
     {
         return {};
     }
-    return {.kind = ControlNodeKind::attribute};
+    return {.kind = ControlNodeKind::attribute, .network = kind_ >= Kind::dev && kind_ <= Kind::udp};
+}
+
+Status ProcFileSystem::ProcNode::write(usize offset, std::span<const std::byte> bytes)
+{
+    if (kind_ != Kind::oom_adj || !owner_->source_.adjust)
+    {
+        return Status::denied("read-only procfs file");
+    }
+    if (offset || bytes.empty() || bytes.size() > 32)
+    {
+        return Status::invalid_argument("invalid adjustment write");
+    }
+    if (bytes.back() == std::byte{'\n'})
+    {
+        bytes = bytes.first(bytes.size() - 1);
+    }
+    const bool negative = !bytes.empty() && bytes.front() == std::byte{'-'};
+    if (negative || (!bytes.empty() && bytes.front() == std::byte{'+'}))
+    {
+        bytes = bytes.subspan(1);
+    }
+    if (bytes.empty())
+    {
+        return Status::invalid_argument("missing adjustment");
+    }
+    i32 value{};
+    for (auto byte : bytes)
+    {
+        const int digit = std::to_integer<int>(byte) - '0';
+        if (digit < 0 || digit > 9 || (value = value * 10 + digit) > 1000)
+        {
+            return Status::invalid_argument("invalid adjustment");
+        }
+    }
+    const auto& entry = owner_->entries_[entry_];
+    return owner_->source_.adjust(owner_->source_.context, entry.pid, entry.image, negative ? -value : value);
 }
 
 Result<usize> ProcFileSystem::ProcNode::read_link(std::span<std::byte> out) const
@@ -839,12 +1295,13 @@ Result<usize> ProcFileSystem::ProcNode::read_link(std::span<std::byte> out) cons
     const auto& source = owner_->source_;
     if (kind_ == Kind::link)
     {
-        const auto path = owner_->target(entry_, owner_->links_[link_].fd);
-        return path ? Result<usize>{copy(path.value().view())} : path.status();
+        const auto& link = owner_->links_[link_];
+        const auto file = owner_->target(entry_, link.fd, link.installation);
+        return file ? Result<usize>{copy(file.value().target.view())} : file.status();
     }
-    if (kind_ == Kind::exe && source.executable)
+    if (process_link(kind_))
     {
-        auto path = source.executable(source.context, owner_->entries_[entry_].pid);
+        auto path = owner_->path(owner_->entries_[entry_], kind_);
         return path ? Result<usize>{copy(path.value().view())} : path.status();
     }
     if (kind_ != Kind::self || !source.self)
@@ -871,23 +1328,36 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         }
         return result;
     }
-    if (kind_ == Kind::link)
+    const auto& entry = owner_->entries_[entry_];
+    if (descriptor_node(kind_))
     {
-        auto path = owner_->target(entry_, owner_->links_[link_].fd);
-        if (!path)
+        const auto& link = owner_->links_[link_];
+        auto file = owner_->target(entry_, link.fd, link.installation);
+        if (!file)
         {
-            return path.status();
+            return file.status();
         }
-        text.put(path.value().view());
+        if (kind_ == Kind::info)
+        {
+            if (auto status = fdinfo(text, file.value(), source, entry.pid, link.fd); !status)
+            {
+                return status;
+            }
+            ProcProcess current;
+            if (!owner_->describe(entry, current) || !current.inspect)
+            {
+                return Status::no_process("image retired");
+            }
+        }
+        else
+        {
+            text.put(file.value().target.view());
+        }
         return result;
     }
-    if (kind_ == Kind::exe)
+    if (process_link(kind_))
     {
-        if (!source.executable)
-        {
-            return Status::not_found("no executable path");
-        }
-        auto path = source.executable(source.context, owner_->entries_[entry_].pid);
+        auto path = owner_->path(entry, kind_);
         if (!path)
         {
             return path.status();
@@ -899,13 +1369,20 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
     {
         return Status::not_initialized("procfs has no source");
     }
-    const auto system = source.system(source.context);
     if (kind_ > Kind::pid)
     {
         ProcProcess process;
-        if (!owner_->describe(owner_->entries_[entry_], process))
+        auto sample = kind_ == Kind::io ? ProcSample::io
+                      : kind_ == Kind::pid_comm || kind_ == Kind::pid_cmdline || kind_ == Kind::wchan
+                          ? ProcSample::command
+                          : ProcSample::memory;
+        if (!owner_->describe(entry, process, sample))
         {
             return Status::no_process("process ended");
+        }
+        if ((kind_ == Kind::io || kind_ == Kind::smaps_rollup) && !process.inspect)
+        {
+            return Status::denied("private process detail");
         }
         if (kind_ >= Kind::maps && kind_ <= Kind::mountinfo)
         {
@@ -918,19 +1395,56 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
             {
                 return status;
             }
+            if (!owner_->describe(entry, process))
+            {
+                return Status::no_process("image retired");
+            }
             return result;
         }
         switch (kind_)
         {
             case Kind::pid_stat:
-                pid_stat(text, process, system.page_size);
+                pid_stat(text, process, source.page_size);
+                break;
+            case Kind::oom_adj:
+                if (process.oom.adjustment < 0)
+                {
+                    text.put('-');
+                }
+                text.number(process.oom.adjustment < 0 ? -process.oom.adjustment : process.oom.adjustment).put('\n');
                 break;
             case Kind::pid_status:
-                pid_status(text, process, system.page_size);
+                pid_status(text, process, source.page_size);
+                if (process.oom.killed)
+                {
+                    text.put("ExitReason:\tout of memory\nOomPages:\t").number(process.oom.pages).put("\nOomScore:\t");
+                    if (process.oom.score < 0)
+                    {
+                        text.put('-');
+                    }
+                    text.number(process.oom.score < 0 ? -process.oom.score : process.oom.score).put('\n');
+                }
                 break;
             case Kind::pid_statm:
-                text.number(process.virtual_pages).put(' ').number(process.resident_pages).put(" 0 0 0 ");
-                text.number(process.virtual_pages).put(" 0\n");
+                text.number(process.virtual_pages)
+                    .put(' ')
+                    .number(process.resident_pages)
+                    .put(' ')
+                    .number(process.shared_pages)
+                    .put(' ')
+                    .number(process.text_pages)
+                    .put(" 0 ")
+                    .number(process.data_pages)
+                    .put(" 0\n");
+                break;
+            case Kind::io:
+                io_text(text, process.io);
+                break;
+            case Kind::smaps_rollup:
+                rollup(text, process, source.page_size);
+                break;
+            case Kind::wchan:
+                text.put('0');
                 break;
             case Kind::pid_cmdline:
                 text.put(std::string_view{process.command_line.data(), process.command_line_size});
@@ -943,6 +1457,57 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
     }
     switch (kind_)
     {
+        case Kind::net:
+            return Status::is_directory("net");
+        case Kind::tcp:
+        case Kind::tcp6:
+        case Kind::udp:
+        case Kind::unix_sockets:
+            if (auto status = sockets(text, source, kind_); !status)
+            {
+                return status;
+            }
+            return result;
+        case Kind::dev:
+            interface_text(text, source.interface ? source.interface(source.context) : ProcInterface{});
+            return result;
+        case Kind::mounts:
+            if (auto status = mounts(text, source); !status)
+            {
+                return status;
+            }
+            return result;
+        case Kind::filesystems:
+            text.put("nodev\tramfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevfs\nnodev\ttmpfs\n\text4\n\tvfat\n");
+            return result;
+        case Kind::hostname:
+            if (!source.hostname)
+            {
+                return Status::not_initialized("no hostname");
+            }
+            text.put(source.hostname(source.context)).put('\n');
+            return result;
+        case Kind::ostype:
+            text.put("Linux\n");
+            return result;
+        case Kind::osrelease:
+            text.put("6.13.0-obfuscation\n");
+            return result;
+        case Kind::kernel_version:
+            text.put("#1 ObfuscationKernel\n");
+            return result;
+        case Kind::domainname:
+            text.put("(none)\n");
+            return result;
+        default:
+            break;
+    }
+    const auto system = source.system(source.context);
+    switch (kind_)
+    {
+        case Kind::interrupts:
+            interrupts(text, source, system, false);
+            break;
         case Kind::cpuinfo:
             for (u32 cpu = 0; cpu < 32; ++cpu)
             {
@@ -1012,10 +1577,45 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         }
         case Kind::stat:
             system_stat(text, system);
+            if (source.interrupt)
+            {
+                interrupts(text, source, system, true);
+            }
             break;
         case Kind::meminfo:
             meminfo(text, system);
             break;
+        case Kind::vmstat:
+            text.put("nr_free_pages ")
+                .number(system.free_memory / system.page_size)
+                .put("\nnr_file_pages ")
+                .number(system.cached_pages)
+                .put("\nnr_dirty ")
+                .number(system.dirty_pages)
+                .put("\npgsteal ")
+                .number(system.stolen)
+                .put("\npgscan_anon ")
+                .number(system.scanned)
+                .put("\nzswpin ")
+                .number(system.restored)
+                .put("\nzero_pages ")
+                .number(system.zero)
+                .put("\noom_kill ")
+                .number(system.kills)
+                .put('\n');
+            break;
+        case Kind::memory:
+        {
+            text.put("some");
+            usize index{};
+            for (auto label : {" avg10=", " avg60=", " avg300="})
+            {
+                const auto value = system.stalls.percent_hundredths[index++];
+                text.put(label).number(value / 100).put('.').number(value % 100, 2, '0');
+            }
+            text.put(" total=").number(system.stalls.microseconds).put('\n');
+            break;
+        }
         case Kind::uptime:
         {
             // Uptime, then the CPUs' idle time together, in seconds.
@@ -1027,8 +1627,11 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
             break;
         }
         case Kind::loadavg:
-            // The kernel keeps no load averages.
-            text.put("0.00 0.00 0.00 ").number(system.running).put('/').number(system.processes).put(' ');
+            for (const auto load : system.load)
+            {
+                text.number(load / 100).put('.').number(load % 100, 2, '0').put(' ');
+            }
+            text.number(system.running).put('/').number(system.processes).put(' ');
             text.number(system.last_pid).put('\n');
             break;
         default:

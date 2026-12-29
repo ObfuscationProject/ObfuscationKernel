@@ -125,6 +125,33 @@ public:
         return result;
     }
 
+    // The caller already matched a direct syscall number. O32 stack words
+    // must still go through decode_call with a checked copy.
+    template <usize Index>
+    [[nodiscard]] static u64 argument(const Frame& frame)
+    {
+        static_assert(Index < (Selected == Profile::mips ? 4u : 6u));
+        return register_word(frame, Index);
+    }
+
+private:
+    [[nodiscard]] static u64 register_word(const Frame& frame, usize index)
+    {
+        usize slot = profile.argument_registers[index];
+        if constexpr (Selected == Profile::i386)
+        {
+            constexpr usize slots[]{4, 6, 5, 1, 0, 2};
+            slot = slots[index];
+        }
+        else if constexpr (Selected == Profile::x86_64)
+        {
+            constexpr usize slots[]{9, 10, 11, 5, 7, 6};
+            slot = slots[index];
+        }
+        return word(frame.registers[slot]);
+    }
+
+public:
     [[nodiscard]] static Result<Call> decode_call(
         const Frame& frame,
         usize count,
@@ -142,18 +169,7 @@ public:
             Call call{static_cast<u32>(number), {}, count};
             for (usize i = 0; i < count; ++i)
             {
-                usize slot = profile.argument_registers[i];
-                if constexpr (Selected == Profile::i386)
-                {
-                    constexpr usize slots[]{4, 6, 5, 1, 0, 2};
-                    slot = slots[i];
-                }
-                else if constexpr (Selected == Profile::x86_64)
-                {
-                    constexpr usize slots[]{9, 10, 11, 5, 7, 6};
-                    slot = slots[i];
-                }
-                call.arguments[i] = word(frame.registers[slot]);
+                call.arguments[i] = register_word(frame, i);
             }
             return call;
         }

@@ -10,6 +10,7 @@
 #include "ok/fs/vfs.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "resource_drain.hpp"
+#include "ok/smp/process_work.hpp"
 #include "ok/net/service_gate.hpp"
 // clang-format on
 #include "../fs/inotify.hpp"
@@ -1176,7 +1177,7 @@ Result<u16> SchedulerState::reserve_open(ProcessResources& resources, Descriptor
     }
 }
 
-static Status finish_open(OpenFileDescription* open, const SchedulerState::FileOpen& file)
+static Status finish_open(OpenFileDescription* open, const SchedulerState::FileOpen& file, FilePages* pool)
 {
     if (!open || !open->references || open->reservation || !file.node || open->node != file.node)
     {
@@ -1188,8 +1189,22 @@ static Status finish_open(OpenFileDescription* open, const SchedulerState::FileO
     open->large_file = file.large_file;
     open->flags = file.flags;
     open->mount_id = file.mount_id;
+    open->proc_inode = file.inode;
     open->control = file.control;
-    static_cast<void>(open->path.assign(file.path.view()));
+    // A diagnostic path must not turn an otherwise successful open into ENOMEM.
+    if (!open->path.assign(file.path) && file.path.size() < path_capacity && !open->long_path)
+    {
+        if (auto* saved = acquire_file_page<OpenFileDescription::LongPath>(pool))
+        {
+            open->long_path = saved;
+            open->path_pool = pool;
+            for (usize i = 0; i < file.path.size(); ++i)
+            {
+                (*saved)[i] = file.path[i];
+            }
+            (*saved)[file.path.size()] = 0;
+        }
+    }
     return {};
 }
 
@@ -1230,7 +1245,7 @@ Status SchedulerState::install_reserved_descriptor(
             {
                 return Status::busy("opening requires a transferred reference");
             }
-            if (auto status = finish_open(file, *opening); !status)
+            if (auto status = finish_open(file, *opening, pipe_pages_); !status)
             {
                 return status;
             }
@@ -1315,6 +1330,48 @@ Result<WaitTicket> SchedulerState::arm_pipe_wait(ThreadWaitReason reason, u16 pi
     return ticket;
 }
 
+// Only a frozen exit owner can detach files before the zombie commit.
+// Job aliases and terminal hangups must still follow the tree transaction.
+void SchedulerState::drain_exiting_files(ProcessControlBlock& process)
+{
+    auto& resources = process.resources();
+    if (resources.unix_receive_operations || resources.prepared_descriptor_operations)
+    {
+        return;
+    }
+    usize consumed = 0;
+    {
+        const smp::ProcessWork work{smp::ProcessPhase::destroy, true};
+        for (i32 fd = resources.files.next_open(0); fd >= 0; fd = resources.files.next_open(fd + 1))
+        {
+            const auto& entry = *resources.files.entry(fd);
+            const auto* open = entry.open;
+            if (!open || (!(open->console || open->input_console) && (!open->node || !open->node->concurrent_io()))
+                || open->process_local() || open->pty_endpoint || open->module_file || open->unix_endpoint)
+            {
+                continue;
+            }
+            const auto description = entry.description;
+            const auto mount = open->mount_id;
+            ++consumed;
+            record_resource_failure(close_descriptor(resources, fd), fd, description, mount, false);
+        }
+        FileDescriptorTable detached;
+        {
+            const FilesGuard files(resources.files_lock.lock());
+            if (!resources.files.open_count())
+            {
+                detached = std::move(resources.files);
+            }
+        }
+    }
+    while (consumed)
+    {
+        --consumed;
+        count_resource_event(resource_drain_report_.descriptors_consumed);
+    }
+}
+
 void SchedulerState::release_resources(ProcessResources& resources)
 {
     static_cast<void>(drain_resources(resources));
@@ -1358,13 +1415,18 @@ Status SchedulerState::consume_resources(ProcessResources& resources)
             result = released;
         }
     }
-    resources.files.clear();
+    fs::Node* cwd;
+    usize mount_id;
+    {
+        // A procfs reader can still hold a pin on the departing process.
+        const FilesGuard files(resources.files_lock.lock());
+        resources.files.clear();
+        cwd = std::exchange(resources.cwd_node, nullptr);
+        mount_id = std::exchange(resources.cwd_mount_id, 0);
+        resources.cwd_path.clear();
+    }
     resources.memory = {};
     resources.mappings = {};
-    const auto cwd = resources.cwd_node;
-    const auto mount_id = resources.cwd_mount_id;
-    resources.cwd_node = nullptr;
-    resources.cwd_mount_id = 0;
     if (cwd)
     {
         count_resource_event(resource_drain_report_.cwd_consumed);
@@ -1418,10 +1480,9 @@ bool SchedulerState::pipe_has_endpoint(u16 pipe, bool writable) const
     }
     const bool counted = (writable ? pipes_[pipe].writers : pipes_[pipe].readers) != 0;
     // Even locked teardown can run beside changes to the description table.
-    const bool scan_valid = ofd_table_.owned_by_current_cpu();
     if constexpr (smp::lock_debug_enabled)
     {
-        if (scan_valid && pipes_[pipe].used && pipe_endpoint_audit(pipe, writable) != counted)
+        if (ofd_table_.owned_by_current_cpu() && pipes_[pipe].used && pipe_endpoint_audit(pipe, writable) != counted)
         {
             smp::count_check(smp::KernelCheck::audit_repairs, "pipe endpoint count differs from the table");
             return !counted;
@@ -1595,7 +1656,7 @@ Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
 Status SchedulerState::finish_file_description(u16 id, const FileOpen& file)
 {
     const OfdGuard table(ofd_table_);
-    return finish_open(open_description(id), file);
+    return finish_open(open_description(id), file, pipe_pages_);
 }
 
 fs::notify::Alias* SchedulerState::name_description(u16 id)
@@ -1707,6 +1768,7 @@ Status SchedulerState::prepare_pipe_pages(PipeBuffer& buffer, usize count)
                 return frame.status();
             }
             buffer.pages[page - 1] = frame.value();
+            ++buffer.extra_pages;
         }
         offset += pipe_capacity - index % pipe_capacity;
     }
@@ -1723,6 +1785,13 @@ void SchedulerState::trim_pipe_pages(PipeBuffer& buffer)
     {
         buffer.head = 0;
     }
+    if (!buffer.extra_pages)
+    {
+        return;
+    }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(page_scans, 1);
+#endif
     for (usize i = 0; i < buffer.pages.size(); ++i)
     {
         auto& address = buffer.pages[i];
@@ -1742,6 +1811,7 @@ void SchedulerState::trim_pipe_pages(PipeBuffer& buffer)
             static_cast<void>(pipe_pages_->quarantine_object_run(address, 1));
         }
         address = 0;
+        --buffer.extra_pages;
     }
 }
 

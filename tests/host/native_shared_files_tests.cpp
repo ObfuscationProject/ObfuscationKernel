@@ -8,7 +8,8 @@ namespace ok::user::native
 struct SharedFileWork
 {
     using Lock = smp::FineLock<smp::LockRank::shared_files>;
-    static inline thread_local usize holds{}, entries{}, old_entries{}, published{}, locked{}, longest{}, scans{};
+    static inline thread_local usize holds{}, entries{}, old_entries{}, published{}, locked{}, longest{}, scans{},
+        cleared{}, private_copies{};
     static inline thread_local bool held{};
     static inline thread_local std::function<void()> staged{};
 
@@ -44,7 +45,7 @@ struct SharedFileWork
 
     static void reset()
     {
-        holds = entries = old_entries = published = locked = longest = scans = 0;
+        holds = entries = old_entries = published = locked = longest = scans = cleared = private_copies = 0;
     }
 };
 } // namespace ok::user::native
@@ -394,6 +395,44 @@ void ownership_and_retry(Fixture& f)
     CHECK(f.pool.unpin(first));
 }
 
+void named_cost(Fixture& f)
+{
+    const auto storage = f.store.storage();
+    Work::reset();
+    const auto file = storage.create(f.store, "first", 20, 21).value();
+    CHECK(Work::holds == 1 && !f.pool.object_count());
+    std::array<std::byte, page_size> data;
+    data.fill(std::byte{33});
+    Work::reset();
+    CHECK(f.store.write(file, 0, data).value() == page_size);
+    CHECK(Work::holds == 2 && Work::entries == 1 && !Work::cleared);
+    Work::reset();
+    CHECK(f.store.write(file, 0, data).value() == page_size);
+    CHECK(Work::holds == 1 && Work::entries == 1 && !Work::cleared && Work::private_copies == 1);
+    const auto frame = f.store.page(file, 0).value();
+    CHECK(f.pool.pin(frame) && f.store.write(file, 0, data).value() == page_size);
+    CHECK(f.pool.unpin(frame) && Work::private_copies == 1);
+    CHECK(f.store.write(file, 2 * page_size + 7, bytes("ok")).value() == 2);
+    CHECK(Work::cleared == 2 * page_size - 2);
+    CHECK(f.store.read(file, page_size + 9, data).value() == page_size);
+    CHECK(data[page_size - 2] == std::byte{'o'} && data.back() == std::byte{'k'});
+    for (usize i = 0; i < page_size - 2; ++i)
+    {
+        CHECK(data[i] == std::byte{});
+    }
+    const auto second = storage.create(f.store, "second", 1, 1).value();
+    const auto third = storage.create(f.store, "third", 1, 1).value();
+    CHECK(f.store.release_description(second) && f.store.release_description(file));
+    const auto reused = storage.create(f.store, "again", 1, 1).value();
+    CHECK(reused.slot == file.slot && !f.store.valid(file) && !f.store.info(reused).value().size);
+    FixedString<256> name;
+    u64 inode{};
+    CHECK(f.store.describe(reused, name, inode) && name.view() == "again" && inode);
+    CHECK(!f.store.describe(file, name, inode));
+    CHECK(f.store.release_description(third) && f.store.release_description(reused));
+    CHECK(!f.pool.object_count() && !f.pool.user_count());
+}
+
 int main()
 {
     test(
@@ -433,6 +472,7 @@ int main()
             CHECK(f.store.release_description(file));
         }
     );
+    test(named_cost);
     test(ownership_and_retry);
     test<Store<1024, 32>>(fragmented_growth);
     test<Store<512, 16>>(allocation_boundaries);

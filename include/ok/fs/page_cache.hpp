@@ -75,6 +75,7 @@ private:
     bool read_resident(usize offset, std::span<std::byte> out) const;
     Result<usize> overwrite_resident(usize offset, std::span<const std::byte> in);
     Result<bool> dirty_frame(const memory::PhysicalFrame& frame);
+    Result<usize> evict_batch(usize limit, bool age);
 
     struct Entry
     {
@@ -82,7 +83,7 @@ private:
         memory::PhysicalFrame frame{};
     };
 
-    static constexpr u8 uptodate_flag = 1, dirty_flag = 2, submitted_flag = 0x3c;
+    static constexpr u8 uptodate_flag = 1, dirty_flag = 2, submitted_flag = 0x3c, recent_flag = 0x40;
 
     [[nodiscard]] usize position(u64 index) const;
     [[nodiscard]] memory::PageDescriptor* state(u64 index) const;

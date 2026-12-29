@@ -591,8 +591,13 @@ waits. Secondaries step only once the runtime admitted them, each through
 releases the lock around its userland step (`step_from_kernel_loop`). The
 unlocked step on each admitted CPU can [retain the slot](scheduler.md#bounded-return)
 for a bounded run of completed calls. Each user entry opens and closes its
-own user window. The [CPU time counters](procfs.md) change mode at the
-boundaries of a backend invocation. On a secondary, returning from WFI or
+own user window. Only the local CPU advances its generation and entry
+count. It publishes the root before the odd generation, fences before
+validation and closes with a release store. Nested kernel walks count
+depth in the same CPU record. The [CPU time counters](procfs.md) change
+mode at the boundaries of a backend invocation. The sequence protects
+the transition timestamp and the one elapsed counter being charged.
+On a secondary, returning from WFI or
 taking a kernel interrupt ends idle before local timer or IPI work.
 The guarded close on return from the backend also covers spurious wakes.
 
@@ -629,9 +634,10 @@ and immediate return check both inner canary edges (32 bytes each).
 The return budget caches the expected words for the current lease.
 Every trap rereads the stack bytes. RCU entry and resumption each use one
 lookup of the local CPU record and retain the pass exchange with the coordinator.
-Immediate returns verify the CPU, owner, lease, epoch, top and captured
-stack pointer. Detachment invalidates the view. Contiguous growth crosses
-an edge first. A discontinuous overwrite can escape detection until the
+The CPU pin holds the owner and lease across a sole caller's scalar
+repeats. Each checks the active epoch, generation, top, capture address
+and live bytes. Other operations renew the full owner check. Detachment
+invalidates the view. Contiguous growth crosses an edge first. A discontinuous overwrite can escape detection until the
 next full check, at latest on retirement before reuse. Test-point builds
 check both 4 KiB pages at every transition. Inactive epoch lookups check the owner,
 generation, state and quarantine under the pool lock. No hardware writer
@@ -762,10 +768,10 @@ The step and most syscalls run without the kernel lock
 ([locking](locking.md) lists what still takes it). What remains serialized:
 
 - **Under the kernel lock:**
-  - The kernel lock serializes fork, clone, vfork, execve, exit, exit_group,
+  - Publication and group transitions for fork, clone, vfork, execve, exit, exit_group,
     wait4, waitid, child_events and the [process job calls](process-jobs.md).
   - setpgid, setsid, the credential setters, getresuid and getresgid;
-  - the timer family and `clock_settime`;
+  - `clock_settime`;
   - module, mount, reboot and power calls;
   - the bail-outs: I/O and mm calls of a caller with sibling threads, a file
     mapping, continuations outside the free paths, console operations other
@@ -775,13 +781,18 @@ The step and most syscalls run without the kernel lock
   - all signal state, under the signal gate. Free signal calls of different
     processes therefore run one at a time, though in parallel with
     everything else;
-  - the UDP and TCP services, under the network service gate;
-  - the descriptions table, the terminals, the task table and the deadline
-    heap, each under one class A lock.
+  - network device service, waiter publication and socket lifetime under exclusive network admission;
+  - the descriptions table, terminals, task table and thread deadlines, each under one class A lock. Untimed waits skip deadline removal.
+    Channel and timeout completions batch kicks by destination CPU.
+  - page ownership and promise refills, under the native page pool and
+    frame locks. [Local credits](memory.md) cover repeated small exchanges.
 - **Per object:**
   - each filesystem runs one operation at a time (its provider gate);
   - each description serializes its own offset-dependent I/O;
-  - each process's address-space changes take its `mm`.
+  - each process's address-space changes take its `mm`;
+  - local timer calls take a process row and use partitioned deadline queues;
+  - independent UDP receivers and TCP pairs can copy in parallel. See
+    [the lock order and process transactions](locking.md#process-transactions).
 - **Other limits:**
   - a driver waiting for its device keeps whatever its caller holds while it
     halts;

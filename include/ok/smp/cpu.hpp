@@ -64,24 +64,24 @@ public:
     [[nodiscard]] u64 next() noexcept
     {
         const auto cpu = current_cpu();
-        if (cpu >= max_cpus || counts_[cpu] == limit)
+        if (cpu >= max_cpus || counts_[cpu].value == limit)
         {
             return 0;
         }
-        return (++counts_[cpu] << 4) | cpu;
+        return (++counts_[cpu].value << 4) | cpu;
     }
 
     [[nodiscard]] bool exhausted() const noexcept
     {
         const auto cpu = current_cpu();
-        return cpu >= max_cpus || counts_[cpu] == limit;
+        return cpu >= max_cpus || counts_[cpu].value == limit;
     }
 
     // How many values this CPU handed out.
     [[nodiscard]] u64 count() const noexcept
     {
         const auto cpu = current_cpu();
-        return cpu < max_cpus ? counts_[cpu] : 0;
+        return cpu < max_cpus ? counts_[cpu].value : 0;
     }
 
     // Fault injection for hosted tests: replaces this CPU's count (`limit`
@@ -93,13 +93,18 @@ public:
         {
             return 0;
         }
-        const auto previous = counts_[cpu];
-        counts_[cpu] = count;
+        const auto previous = counts_[cpu].value;
+        counts_[cpu].value = count;
         return previous;
     }
 
 private:
-    std::array<u64, max_cpus> counts_{};
+    struct alignas(64) Counter
+    {
+        u64 value{};
+    };
+
+    std::array<Counter, max_cpus> counts_{};
 };
 
 } // namespace ok::smp

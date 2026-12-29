@@ -181,6 +181,50 @@ void check_map_order_and_reference_oracle()
 }
 
 #if defined(OK_HOSTED_LOCK_MODEL)
+void local_frame_reuse()
+{
+    constexpr usize count = 64 * 1024 * 1024 / 4096;
+    static memory::FrameMetadataStorage<count> metadata;
+    memory::FrameAllocator frames;
+    const memory::MemoryRegion region{0x100000, count * 4096, memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    std::array<memory::PhysicalFrame, 8> old{};
+    for (auto& frame : old)
+    {
+        frame = frames.allocate().value();
+    }
+    test::race(8, [&](unsigned cpu) { CHECK(frames.release(old[cpu - 1])); });
+    CHECK(frames.free_frames() == count);
+    {
+        const smp::ScopedHostedCpu cpu{8};
+        auto reused = frames.allocate();
+        CHECK(reused && reused.value().index == old.back().index && !frames.live(old.back()));
+        CHECK(frames.release(reused.value()));
+    }
+    memory::ChargeAccount account;
+    auto run = frames.allocate_contiguous(count, account);
+    CHECK(run && !frames.free_frames());
+    CHECK(frames.release_contiguous(run.value(), count, account));
+    auto borrowed = frames.allocate_contiguous(8, account);
+    CHECK(borrowed && borrowed.value().index == 0);
+    test::race(
+        8,
+        [&](unsigned)
+        {
+            auto frame = frames.allocate();
+            CHECK(frame && frame.value().index >= 8);
+            CHECK(frames.release(frame.value()));
+        }
+    );
+    CHECK(frames.release_contiguous(borrowed.value(), 8, account));
+    CHECK(!account.used() && frames.free_frames() == count);
+    const memory::MemoryRegion small{0x400000, 4096, memory::RegionType::usable};
+    CHECK(frames.initialize({&small, 1}, 4096, metadata.bytes));
+    const smp::ScopedHostedCpu cpu{8};
+    auto reset = frames.allocate();
+    CHECK(reset && reset.value().address == small.base && frames.release(reset.value()));
+}
+
 // Four CPUs allocate, tag and release frames at once, single and contiguous,
 // while handle lookups run against stale handles. No frame may be handed out
 // twice, every descriptor keeps its owner's tag, and the counts balance.
@@ -326,6 +370,7 @@ int main()
     check_capacity_and_foreign_handles();
     check_map_order_and_reference_oracle();
 #if defined(OK_HOSTED_LOCK_MODEL)
+    local_frame_reuse();
     check_concurrent_frames();
     std::puts("PASS: runtime-sized physical frame bookkeeping, concurrent model (hosted model)");
 #else

@@ -1,5 +1,11 @@
 # Network core
 
+This records the original net-core slices and their evidence. For the
+current behaviour see [Network](../modules/network.md). The
+[Astra networking follow-up](astra-net6.md) covers the later address,
+multicast, fragmentation and socket changes. Earlier guest results do
+not qualify those changes.
+
 WT2.3 `feat/net-core`. Slice 1: the family-generic wire layer. Slice 2: the
 neighbour cache and routing tables. Slice 3: the Ethernet interface and the
 executor running through it. Slice 4: general TCP. Slice 5: IPv6 transport
@@ -25,7 +31,8 @@ also honours the receive timeout.
   and `tcp_wire.hpp` are unchanged, and for IPv4 the generic builders emit
   the same bytes. The IPv6 parser skips hop-by-hop, destination-options and
   exhausted routing headers whose options may be skipped, and refuses
-  fragments, as the IPv4 parser does.
+  fragments. IPv4 fragments now go through bounded interface reassembly
+  before the transport parser sees them.
 - `include/ok/net/icmp.hpp` has ICMPv4/ICMPv6 messages, echo and error
   builders (an error quotes what fits in 576 or 1280 bytes) and the neighbour
   discovery messages with RFC 4861 validity checks: hop limit 255, code 0,
@@ -123,7 +130,8 @@ also honours the receive timeout.
   is 1 for a link-local address, else 0; input flowinfo and scope_id are
   ignored. The native `ok_sockaddr_in6` has the same layout and requires
   exactly 28 bytes.
-- IPv6 sockets behave like Linux sockets with `IPV6_V6ONLY` set. Linux
+- The following checks cover the default `IPV6_V6ONLY` setting. Clearing
+  it before bind enables mapped IPv4 peers on Linux UDP and TCP. Linux
   personality: a record shorter than 24 bytes is EINVAL; bind and connect
   refuse a non-`AF_INET6` record with EAFNOSUPPORT; sendto with an
   `AF_INET` record is ENETUNREACH, with an unknown family EINVAL and with
@@ -156,8 +164,8 @@ also honours the receive timeout.
     report during the handshake survives the SYN-ACK. Failures map to
     ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, EACCES and EPROTO, with per-profile
     numbers in `linux_tcp_data.hpp`.
-  - UDP follows Linux `__udp4_lib_err`. Only a hard port-unreachable on a
-    connected socket is kept. It wakes the socket's waiters, makes poll report
+  - UDP can learn a path limit and queue extended errors. A hard port
+    unreachable on a connected socket also wakes waiters, makes poll report
     POLLERR, and is reported once as ECONNREFUSED by the next receive (before
     any queued datagram) or send.
 - Poll and select over TCP streams have a readiness provider
@@ -424,9 +432,9 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   EFAULT) and `SO_BROADCAST`, `SO_REUSEADDR` and `SO_KEEPALIVE` are stored,
   `SO_SNDBUF` and `SO_RCVBUF` accepted, read-only and unknown names
   ENOPROTOOPT; `SO_BINDTODEVICE` takes at most IFNAMSIZ - 1 name bytes, binds
-  to "eth0", unbinds on "" or a zero length, is ENODEV for another name and
+  to "eth0" or "lo", unbinds on "" or zero length, returns ENODEV for other names and
   EPERM when an unprivileged caller rebinds; `SOL_UDP` reads the int and
-  names nothing; other levels are ENOPROTOOPT without reading. getsockopt
+  names nothing. See the network guide for IP options. getsockopt
   reports the stored flags and `SO_BINDTODEVICE` (length 0 unbound, IFNAMSIZ
   required bound). `SO_BROADCAST` is 0x20 on MIPS, `SO_BINDTODEVICE` 25
   everywhere (`ok/abi/linux_tcp_data.hpp`). Sending to, or connecting to,
@@ -434,8 +442,8 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   otherwise, as `udp_sendmsg` and `ip4_datagram_connect`); the datagram
   leaves on the Ethernet broadcast address. With one interface a limited
   broadcast always leaves through it (Linux needs a route or
-  `SO_BINDTODEVICE` when the device has no address). `SO_REUSEADDR` is
-  reported only. The native UAPI gains no option names:
+  `SO_BINDTODEVICE` when the device has no address). UDP sockets may now
+  share an overlapping bind with mutual `SO_REUSEADDR`. The native UAPI gains no option names:
   native UDP has no `SO_BROADCAST` (the native ABI has no setsockopt call)
   and its broadcasts stay EACCES.
 - **Source address.** An IPv4 datagram's source is the socket's address,
@@ -484,7 +492,11 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   big kernel lock, as the network executor does; the changes touch only the
   interface and UDP service objects.
 
-## Not yet
+## Limits at the original qualification
+
+The following list describes the historical slice. In particular, the
+Astra changes add IPv6 route dumps, IP options, UDP error queues and
+overlapping UDP binds.
 
 - TCP has no timestamps or PAWS. Delayed ACKs and
   receive-window reopening use the current local MSS. Path MTU discovery

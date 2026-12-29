@@ -91,6 +91,13 @@ usize SchedulerState::unix_read_count(u16 pipe, usize requested, u16& record) co
         return length < requested ? length : requested;
     }
     usize count = requested < buffer.size ? requested : buffer.size;
+    if (!buffer.rights_count)
+    {
+        return count;
+    }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(rights_scans, 1);
+#endif
     usize first = pipe_capacity;
     for (usize index = 0; index < buffer.rights.size(); ++index)
     {
@@ -201,6 +208,13 @@ UnixRightsRecord SchedulerState::consume_unix_bytes_locked(u16 pipe, usize count
     trim_pipe_pages(buffer);
     // A preview pins the stream and depends only on its prefix.
     ++buffer.revision;
+    if (!buffer.rights_count)
+    {
+        return detached;
+    }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(rights_scans, 1);
+#endif
     for (auto& remaining : buffer.rights)
     {
         if (remaining.used)

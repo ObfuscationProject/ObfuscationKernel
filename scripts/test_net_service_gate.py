@@ -30,7 +30,7 @@ def main():
             "-fno-exceptions", "-pthread", *flags, "-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG",
             f"-I{root / 'include'}", f"-I{root / 'src'}",
             str(root / "tests/host/net_service_gate_tests.cpp"), str(root / "src/arch/x86_64/ops.cpp"),
-            "-o", str(output)], check=True)
+            str(root / "src/net/native_udp.cpp"), "-o", str(output)], check=True)
         subprocess.run([str(output)], check=True)
 
 
