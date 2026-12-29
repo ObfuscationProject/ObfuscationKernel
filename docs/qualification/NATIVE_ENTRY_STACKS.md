@@ -1,5 +1,9 @@
 # Native kernel entry stack ownership (SDK26)
 
+This note describes the SDK26 implementation. See the current
+[stack checks](../modules/smp.md) and [bounded identity return](SYSCALL_RETURN.md)
+for frame-backed leases, edge checks and repeated entries within one activation.
+
 Scheduled native execution uses `arch::execution::enter_owned` with a
 pool-minted active lease. The two-argument `enter` remains available only to
 standalone architecture diagnostics. Both interfaces are statically selected.
@@ -20,11 +24,21 @@ an earlier activation never revives. Canary corruption quarantines the slot,
 retains its charge, and closes allocation/entry. Other healthy inactive slots
 can still retire. Canary pages are mapped supervisor memory, not faulting guards.
 
-Creation reserves a lease before runnable publication. Linux clone uses a
+Creation obtains the lease and its canonical top together before runnable
+publication. Retirement compares the saved top under the same lock as the
+inactive lease, generation and full canary checks. Linux clone uses a
 constrained preparation callback on an unpublished TCB before parent-TID stores.
 Native fork keeps the child in a hidden embryo slot through entry-stack,
 address-space, return-frame and signal setup. A failed fork retires its
 lease before discarding that slot. Init prepares before `set_runnable`.
+
+The hosted lifecycle model counts two full canary checks during native
+thread preparation and one during retirement, down from three and two.
+Its 36-page stack fixture leaves two guard pages inaccessible and protects
+the rest without temporary frame allocations. Unmapping it after two
+pages have been touched uses one owner validation batch and one release
+batch. These counts cover thread setup and retirement in the model, with
+no guest timing or pthread join measurement.
 
 Each boot-CPU entry validates its lease and canaries, activates one view and
 passes its top to the architecture backend. The trap records an actual privileged

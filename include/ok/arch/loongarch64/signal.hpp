@@ -223,7 +223,8 @@ struct Loongarch64SignalFrame
         }
         const auto& bytes = image.bytes;
         const u64 pc = get(bytes, pc_offset, 8), sp = get(bytes, registers_offset + 3 * 8, 8);
-        if (!user_state(pc, sp, begin, end))
+        // An interrupted program may keep its stack pointer unaligned.
+        if (!program_state(pc, begin, end) || sp <= begin || sp > end)
         {
             return false;
         }

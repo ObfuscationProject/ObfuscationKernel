@@ -154,9 +154,31 @@ signalfd have no type bits, mode 0600 and one inode number for all. All belong
 to user 0, because the kernel does not keep who made them, and have no times:
 `statx` leaves these out of its mask.
 
+## Linux file and descriptor flags
+
+`close_range` uses inclusive unsigned endpoints and ignores holes. A reversed
+range or unknown flag is `EINVAL`. `CLOSE_RANGE_CLOEXEC` marks the entries.
+`CLOSE_RANGE_UNSHARE` works with a private table. A live sibling makes it
+`EOPNOTSUPP` because this kernel has one descriptor table per process.
+
+`renameat2` supports zero and `RENAME_NOREPLACE`. Exchange, whiteout and
+invalid combinations return `EINVAL` without changing the namespace.
+`faccessat2` accepts the three access bits, `AT_EACCESS`, `AT_EMPTY_PATH`
+and `AT_SYMLINK_NOFOLLOW`. Unknown bits give `EINVAL`.
+
+`memfd_create` accepts names up to 249 bytes, `MFD_CLOEXEC` and
+`MFD_ALLOW_SEALING`. The kernel returns `EINVAL` for `MFD_NOEXEC_SEAL`
+or `MFD_EXEC` so callers can retry without them. Unknown bits and huge
+page sizes without `MFD_HUGETLB` also give `EINVAL`. A valid huge page
+request returns `EOPNOTSUPP`.
+
 ## Names of threads
 
-`prctl` knows `PR_SET_NAME` and `PR_GET_NAME`; every other option returns `EINVAL`.
+`prctl` knows `PR_SET_NAME`, `PR_GET_NAME`, `PR_GET_TID_ADDRESS` and
+`PR_SET_NO_NEW_PRIVS` / `PR_GET_NO_NEW_PRIVS`. The latter pair requires
+zero in unused arguments. The flag is per thread, can only be set to 1,
+is inherited at creation and survives exec. This kernel does not grant
+set-ID or file capabilities on exec. Other options return `EINVAL`.
 A name has at most 15 bytes, a longer one is cut. The leader's name is the one
 procfs shows for the process and `execve` sets. A new thread and a forked child
 start with their creator's name.
@@ -176,13 +198,15 @@ including `RWF_NOWAIT` and `RWF_ATOMIC`, return `EOPNOTSUPP`.
 
 ## File copies
 
-`sendfile`, `sendfile64` and `copy_file_range` copy between two regular files of
-any mounted filesystems. A copy is a request like `read` and `write`: it owns both
+`sendfile` and `sendfile64` copy between regular files across mounts.
+`copy_file_range` requires regular files on the same mount. Crossing
+mounts returns `EXDEV`, directories give `EISDIR`, stream output or
+nonzero flags give `EINVAL`, and an append target gives `EBADF`. A copy is a request like `read` and `write`: it owns both
 positions and the target's writer while it waits for a commit or yields. The
 position of a descriptor, or the caller's offset in its place, moves by the bytes
 that were written. `copy_file_range` refuses overlapping ranges of one file.
 
-The personality also accepts a pipe, [named FIFO](abi/linux-pipes.md),
+Only the sendfile calls also accept a pipe, [named FIFO](abi/linux-pipes.md),
 UNIX stream or TCP stream as the output. A stream has no output position.
 Supplying one returns `ESPIPE`. The input must be a regular file. A full
 nonblocking output returns `EAGAIN` before progress. A blocking copy keeps

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/bytes.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/path.hpp"
 #include "ok/core/types.hpp"
@@ -10,6 +11,7 @@
 #include "ok/fs/module_device.hpp"
 #include "ok/fs/mount_retention.hpp"
 #include "ok/fs/mount_snapshot.hpp"
+#include "ok/fs/notice.hpp"
 #include "ok/fs/persistent_sync_profile.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/sched/wait_registration.hpp"
@@ -322,10 +324,7 @@ class Node
             {
                 return Status::io_error("provider exceeded output capacity");
             }
-            for (usize i = 0; i < bytes.size; ++i)
-            {
-                out[i] = bytes.data[i];
-            }
+            bulk::copy(out.data(), bytes.data.data(), bytes.size);
             return bytes.size;
         }
         return Status::no_memory("provider read pool exhausted");
@@ -336,6 +335,23 @@ public:
     [[nodiscard]] virtual std::string_view name() const = 0;
     [[nodiscard]] virtual Metadata metadata() const = 0;
     virtual Result<FileBuffer> read(usize offset, usize count) const = 0;
+
+    // One provider chunk into private kernel storage. Discard it on failure.
+    virtual Result<usize> read_chunk(usize offset, std::span<std::byte> out) const
+    {
+        auto data = read(offset, out.size());
+        if (!data)
+        {
+            return data.status();
+        }
+        const auto count = data.value().size < out.size() ? data.value().size : out.size();
+        if (count > data.value().data.size())
+        {
+            return Status::io_error("provider exceeded file buffer capacity");
+        }
+        bulk::copy(out.data(), data.value().data.data(), count);
+        return count;
+    }
 
     virtual Result<usize> read_link(std::span<std::byte> out) const
     {
@@ -690,6 +706,11 @@ public:
         return current + 1;
     }
 
+    [[nodiscard]] bool ram_node() const
+    {
+        return ram_;
+    }
+
     constexpr Node() = default;
 
 private:
@@ -718,6 +739,7 @@ struct ResolveContext
     Credentials credentials{};
     bool check_search{false};
     bool for_change{false};
+    notify::Alias* alias{};
 };
 
 struct RenameCheck
@@ -792,6 +814,11 @@ public:
         auto* node = handle_.node;
         handle_ = {};
         return node ? node->release() : Status::success();
+    }
+
+    [[nodiscard]] Node* take_node()
+    {
+        return std::exchange(handle_, PathHandle{}).node;
     }
 
     PathReference(const PathReference&) = delete;
@@ -954,6 +981,7 @@ public:
 
     [[nodiscard]] Metadata metadata() const override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
     Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
@@ -1035,9 +1063,20 @@ private:
     [[nodiscard]] user::native::SharedFileHandle backing(u32& times) const;
     void stored(u32 times);
     template <typename Operation>
-    Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
+    Result<Node*> with_child_identity(
+        std::string_view child,
+        Operation&& operation,
+        const ResolveContext* search = nullptr,
+        notify::Key* parent = nullptr
+    );
     template <bool Changing>
-    Result<Node*> lookup_retained(std::string_view child, bool final = true, NodeType* type = nullptr);
+    Result<Node*> lookup_retained(
+        std::string_view child,
+        bool final = true,
+        NodeType* type = nullptr,
+        const ResolveContext* search = nullptr,
+        notify::Key* parent = nullptr
+    );
 
     // One name in a directory, on the directory's list in creation order.
     // `node` is null exactly while the entry is free. Entries change under
@@ -1162,6 +1201,25 @@ public:
         return ram ? ram->backing_ : user::native::SharedFileHandle{};
     }
 
+    // The loader only keeps spans inside the linked, immutable boot archive.
+    [[nodiscard]] std::span<const std::byte> archive_bytes(Node* node, std::span<const std::byte> archive)
+    {
+        const auto* ram = ram_node(node);
+        if (!ram || archive.empty())
+        {
+            return {};
+        }
+        const smp::ScopedSpinLock guard(ram->lock_);
+        const auto bytes = ram->readonly_data_;
+        const uptr offset = reinterpret_cast<uptr>(bytes.data()) - reinterpret_cast<uptr>(archive.data());
+        if (!ram->readonly_ || ram->metadata_.type != NodeType::regular || offset > archive.size()
+            || bytes.size() > archive.size() - offset)
+        {
+            return {};
+        }
+        return bytes;
+    }
+
     Status allocate_ram(Node* node, usize end, bool keep)
     {
         auto* ram = ram_node(node);
@@ -1270,7 +1328,12 @@ public:
     Result<FileBuffer> read_file(std::string_view path);
     Result<DirectoryListing> list(std::string_view path);
     Result<Metadata> stat(std::string_view path);
-    Result<Metadata> stat_at(const ResolveContext& context, std::string_view path, FinalComponent policy);
+    Result<Metadata> stat_at(
+        const ResolveContext& context,
+        std::string_view path,
+        FinalComponent policy,
+        usize* mount_id = nullptr
+    );
     // Caller retains node identity through this checked snapshot.
     Result<Metadata> query_metadata(Node& node) const;
     [[nodiscard]] Node* lookup(std::string_view path, usize* mount_id = nullptr);
@@ -1278,6 +1341,9 @@ public:
     // Automatic selection is for inspection only. Directory handles retain an ID.
     static constexpr usize automatic_mount_id = ~usize{0};
     Result<PathString> directory_path(Node& directory, usize mount_id = automatic_mount_id);
+    // Its parent and entry name, for the watches on the parent. A mount root,
+    // a removed directory and a system without watches leave the alias alone.
+    void name_directory(PathHandle directory, notify::Alias& alias);
     // The scheduler's terminal namespace, attached once before the device
     // filesystem is (DeviceFileSystem::attach_terminals); the same object again
     // succeeds, another one is busy.
@@ -1477,11 +1543,17 @@ private:
     void add_socket_reference(PathHandle handle);
     [[nodiscard]] Status release_socket_reference(PathHandle handle);
     [[nodiscard]] Status retire_ram_tree(RamNode& root);
-    Result<Metadata> stat_unlocked(const ResolveContext& context, std::string_view path, FinalComponent policy);
+    Result<Metadata> stat_unlocked(
+        const ResolveContext& context,
+        std::string_view path,
+        FinalComponent policy,
+        usize* mount_id = nullptr
+    );
     void complete_metadata(const Node& node, Metadata& metadata) const;
     [[nodiscard]] Status validate_mount_id(usize mount_id) const;
     [[nodiscard]] PathHandle root_handle() const;
     [[nodiscard]] Result<PathReference> parent_reference(PathHandle directory, PathHandle root);
+    void name_directory_unlocked(PathHandle directory, notify::Alias& alias);
     [[nodiscard]] Result<Node*> lookup_for_change(Node* parent, std::string_view name, bool final = true);
     [[nodiscard]] Result<Resolution> resolve_unlocked(
         const ResolveContext& context,

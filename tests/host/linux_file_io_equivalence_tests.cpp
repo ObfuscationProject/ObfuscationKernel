@@ -6,6 +6,7 @@
 // Linux profiles with a hosted mapping/copy backend. No guest executes; the
 // hardware lane is the OS SMP stress gate.
 #include "native_runtime_units.hpp"
+#include "tcp_test_storage.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -527,6 +528,10 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
         && posix.seek(to.value(), 0, posix::SeekWhence::current).value() == 0
     );
     // Without a copy the offsets stay.
+    const auto mount = description(to.value())->mount_id;
+    description(to.value())->mount_id = mount + 1;
+    CHECK(call(O::copy_file_range, {in, place, out, place + 8, 10, 0}) == -18 && get(place, 8) == 5000);
+    description(to.value())->mount_id = mount;
     CHECK(call(O::copy_file_range, {in, place, out, place + 8, 10, 1}) == -22 && get(place, 8) == 5000);
     CHECK(call(O::copy_file_range, {in, 0, in, 0, 10, 0}) == -22);
     put(place, 8, 0);
@@ -575,10 +580,10 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
                 posix.read(pipe.value()[0], data).value() == 7
                 && std::equal(data.begin(), data.end(), bytes.begin() + 5)
             );
-            CHECK(call(O::copy_file_range, {in, 0, sink, 0, 10}) == 7 && description(from.value())->offset == 3007);
-            CHECK(call(O::copy_file_range, {in, 0, sink, place, 10}) == -29);
+            CHECK(call(O::copy_file_range, {in, 0, sink, 0, 10}) == -22 && description(from.value())->offset == 3000);
+            CHECK(call(O::copy_file_range, {in, 0, sink, place, 10}) == -22);
             CHECK(posix.close(pipe.value()[0]));
-            CHECK(call(operation, {sink, in, 0, 1}) == -32 && description(from.value())->offset == 3007);
+            CHECK(call(operation, {sink, in, 0, 1}) == -32 && description(from.value())->offset == 3000);
             CHECK(posix.close(pipe.value()[1]));
             CHECK(posix.seek(from.value(), 3000, posix::SeekWhence::set));
         }
@@ -605,6 +610,8 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
         CHECK(call(O::pwritev2, {out, record, 2, 0, 0, 48}) == -22);
         CHECK(call(O::pwritev2, {out, record, 2, 0, 0, 0x80}) == -95);
         CHECK(call(O::preadv2, {out, record, 2, 0, 0, 8}) == -95);
+        CHECK(call(O::preadv2, {out, record, 2, 0, 0, 0x80000000}) == -95);
+        CHECK(call(O::preadv2, {out, record, 2, 0, 0, 1}) == 4100 && !description(to.value())->offset);
         CHECK(
             call(O::pwritev2, {out, record, 2, ~u64{0}, ~u64{0}, 4}) == 4100 && description(to.value())->offset == 4100
         );
@@ -630,6 +637,18 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
         );
         CHECK(call(O::preadv, {out, record, 17, 0, 0}) == -22);
         CHECK(call(O::preadv, {out, 8, 1, 0, 0}) == -14);
+        // Only the returned bytes exist in the hosted user mapping.
+        constexpr auto hole = hw::user_begin + mock::memory.size();
+        put(record, width, hole - 4096);
+        put(record + width, width, 512u << 20);
+        CHECK(call(O::preadv, {out, record, 1, 4104, 0}) == 4096);
+        CHECK(call(O::preadv, {out, record, 1, 8200, 0}) == 0);
+        put(record, width, hole - 13);
+        CHECK(call(O::preadv, {out, record, 1, 0, 0}) == 13);
+        CHECK(call(O::pwritev, {out, record, 1, 0, 0}) == 13);
+        CHECK(description(to.value())->offset == 8200);
+        put(record, width, hw::user_end - 4);
+        CHECK(call(O::preadv, {out, record, 1, 8200, 0}) == -14);
     }
     // One descriptor at both ends, with ranges that do not meet; the count is cut to the file.
     put(place, 8, size - 10);
@@ -641,6 +660,8 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
     CHECK(posix.close(from.value()) && posix.close(to.value()) && posix.close(tail.value()));
     CHECK(posix.unlink("/copy-from") && posix.unlink("/copy-to") && posix.unlink("/copy-tail"));
 }
+
+#include "linux_program_calls.hpp"
 
 template <lu::Profile P>
 void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<usize, 6> slots)
@@ -846,6 +867,17 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
         CHECK(!std::memcmp(mock::memory.data() + (output + 9000 - hw::user_begin), na.bytes.data() + 1, 5000));
         CHECK(!std::memcmp(mock::memory.data() + (output - hw::user_begin), na.bytes.data() + 5001, 5096));
         CHECK(mock::memory[output - hw::user_begin + 5096] == std::byte{0});
+        vectors({{output, 512u << 20}});
+        CHECK(kernel.posix().seek(a.value(), 6001, posix::SeekWhence::set));
+        CHECK(native_call(syscall::Number::readv, 1) == 4096);
+        CHECK(kernel.posix().seek(a.value(), 0, posix::SeekWhence::set));
+        vectors({{output, 11}, {memory_end, 7}});
+        CHECK(native_call(syscall::Number::readv, 2) == 11 && offset_of(kernel, pid, a.value()) == 11);
+        CHECK(native_call(syscall::Number::writev, 2) == 11 && offset_of(kernel, pid, a.value()) == 22);
+        vectors({{memory_end, 7}});
+        CHECK(native_call(syscall::Number::readv, 1) == -14 && offset_of(kernel, pid, a.value()) == 22);
+        vectors({{output, 8}, {hw::user_end - 1, 2}});
+        CHECK(native_call(syscall::Number::readv, 2) == -14 && offset_of(kernel, pid, a.value()) == 22);
     }
     // A provider that does not serialize itself keeps its calls under the
     // kernel lock.
@@ -1377,6 +1409,8 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
         CHECK(service.close(reader) && service.close(both) && service.unlink(path));
         static_cast<void>(service.umask(mask));
     }
+    program_calls(model, process);
+    std::printf("PASS Linux program calls %s (hosted model)\n", lu::Codec<P>::profile.name);
     t.state = saved_state;
     t.native_active = saved_active;
     process.resources().personality = saved_personality;
@@ -1392,6 +1426,7 @@ int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
+    HostedTcpStorage tcp_storage(kernel.native_tcp());
     CHECK(kernel.scheduler().configure_cpus(2) && kernel.scheduler().set_online_cpus(3));
     auto made = kernel.scheduler().create_user_process(
         "file-io-model",

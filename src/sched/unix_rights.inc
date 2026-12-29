@@ -418,10 +418,7 @@ Result<usize> SchedulerState::send_unix_rights(
             ++open->references;
             ++open->unix_queue_references;
         }
-        for (usize index = 0; index < count; ++index)
-        {
-            buffer.data[(buffer.head + buffer.size + index) % pipe_capacity] = payload[index];
-        }
+        buffer.transfer(buffer.size, payload.first(count));
         if (record != invalid_description)
         {
             buffer.rights[record] = UnixRightsRecord{
@@ -486,7 +483,7 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         auto* open = open_description(description);
         const auto pipe = open->pipe;
         const PipeGuard guard(pipe_locks_[pipe]);
-        const auto& buffer = pipes_[pipe];
+        auto& buffer = pipes_[pipe];
         if (!buffer.shut
             && (buffer.datagram ? !buffer.rights_count
                                 : !preview.empty() && !buffer.size && pipe_has_endpoint(pipe, true)))
@@ -578,10 +575,7 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
                 operation.credentials_ = endpoint.identities[operation.record_];
             }
         }
-        for (usize index = 0; index < operation.bytes_; ++index)
-        {
-            preview[index] = buffer.data[(buffer.head + index) % pipe_capacity];
-        }
+        buffer.transfer(0, preview.first(operation.bytes_));
         if (operation.record_ != invalid_description)
         {
             const auto& record = buffer.rights[operation.record_];

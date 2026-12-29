@@ -52,6 +52,7 @@ inline constexpr u32 map_SHARED = 0x01;
 inline constexpr u32 map_PRIVATE = 0x02;
 inline constexpr u32 map_FIXED = 0x10;
 inline constexpr u32 map_ANONYMOUS = 0x20;
+inline constexpr u32 map_POPULATE = 0x8000;
 
 inline constexpr u32 f_DUPFD = 0;
 inline constexpr u32 f_GETFD = 1;
@@ -104,6 +105,7 @@ struct FileStatus
     u64 blocks{0};
     fs::FileAttributes attributes{};
     FileStatusProvider provider{FileStatusProvider::filesystem};
+    usize mount_id{fs::VirtualFileSystem::automatic_mount_id};
 };
 
 struct ClockTime
@@ -366,6 +368,7 @@ public:
         // A missing target parks with the retained start until retry or cancellation.
         bool defer_create{};
         std::optional<fs::PathHandle> create_from{};
+        fs::notify::PathAlias alias{};
     };
 
     Result<Fd> openat_limited(
@@ -429,6 +432,11 @@ public:
     [[nodiscard]] Result<DescriptorReadiness> ready_description(u16 id, ReadyEvents requested) const;
     template <ReadinessPolicy Policy>
     [[nodiscard]] Result<DescriptorReadiness> poll_description(u16 id, ReadyEvents requested) const;
+    [[nodiscard]] Result<DescriptorReadiness> epoll_readiness(
+        u16 id,
+        const sched::PollSource& source,
+        ReadyEvents requested
+    ) const;
     Status fallocate(Fd fd, u32 mode, i64 offset, i64 length);
     Status close(Fd fd);
     Status close_range(Fd first, Fd last);
@@ -477,7 +485,8 @@ public:
     Result<fs::PathReference> resolve_node(
         Fd dirfd,
         std::string_view path,
-        fs::FinalComponent policy = fs::FinalComponent::follow
+        fs::FinalComponent policy = fs::FinalComponent::follow,
+        fs::notify::PathAlias* alias = nullptr
     );
     Status link(std::string_view oldpath, std::string_view newpath);
     Status linkat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags = 0);
@@ -615,6 +624,7 @@ public:
 
 private:
     using FileDescriptor = sched::OpenFileDescription;
+    static void directory_access(const FileDescriptor& entry);
     using MemoryMapping = sched::MemoryMapping;
     [[nodiscard]] sched::ProcessResources& resources();
     [[nodiscard]] const sched::ProcessResources& resources() const;
@@ -808,6 +818,10 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
         if (!emitted.value())
         {
             return written;
+        }
+        if (!written)
+        {
+            directory_access(*description);
         }
         written += emitted.value();
         description->offset = next;

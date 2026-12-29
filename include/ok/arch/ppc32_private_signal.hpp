@@ -15,6 +15,8 @@ struct Ppc32PrivateViewAccess final
         uptr lower{}, top{};
         u64 pid{}, tid{}, generation{}, epoch{};
         bool inactive{};
+        // No hardware view: inactive, or kept by its CPU while a call is dispatched.
+        bool detached{};
     };
 
     template <class Pool>
@@ -29,7 +31,8 @@ struct Ppc32PrivateViewAccess final
             return {};
         }
         const auto& r = pool.records_[slot];
-        if (r.state != KernelEntryStackView::State::reserved && r.state != KernelEntryStackView::State::active)
+        using State = KernelEntryStackView::State;
+        if (r.state != State::reserved && r.state != State::active && r.state != State::dispatch)
         {
             return {};
         }
@@ -41,7 +44,8 @@ struct Ppc32PrivateViewAccess final
             r.tid,
             r.generation,
             r.epoch,
-            r.state == KernelEntryStackView::State::reserved
+            r.state == State::reserved,
+            r.state != State::active
         };
 #else
         (void)pool;
@@ -56,7 +60,7 @@ struct Ppc32PrivateViewAccess final
     defined(OK_NATIVE_SIGNAL_RUNTIME) && (defined(__powerpc__) || defined(__PPC__)) && __SIZEOF_POINTER__ == 4         \
     && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__                                                                          \
 ) || defined(OK_PPC32_ADMISSION_MODEL)
-        return view.valid() && !record.inactive && view.record_ == record.record
+        return view.valid() && !record.detached && view.record_ == record.record
                && view.generation_ == record.generation && view.epoch_ == record.epoch;
 #else
         (void)view;

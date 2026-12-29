@@ -58,7 +58,14 @@ public:
     // A clock step before admission also requires a fresh projection.
     void clock_changed()
     {
+        timers_changed_.store(true, std::memory_order_release);
         wall_changed_.store(true, std::memory_order_release);
+    }
+
+    // Idle admission and process timers consume the notification separately.
+    bool take_timer_change()
+    {
+        return timers_changed_.exchange(false, std::memory_order_acquire);
     }
 
     void reviewing_clock()
@@ -76,6 +83,7 @@ private:
 
     std::atomic<u32> state_{};
     std::atomic<bool> wall_changed_{};
+    std::atomic<bool> timers_changed_{};
 };
 
 inline constinit IdleWindow idle_window{};

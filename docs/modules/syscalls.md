@@ -3,6 +3,16 @@
 `ok::syscall::Table` maps syscall numbers to handlers. Function-backed handlers
 must satisfy `SyscallCallable`.
 
+The native runtime routes Linux syscall numbers through one 512-byte
+reverse table per selected ABI. MIPS subtracts its ABI base, ARM handles
+the private TLS number separately and aliases select the first generated
+row. Holes retain the locked fallback, including separate socket decoders.
+Positioned vector calls remain locked and count in `other`. Identity reads
+use the selected thread. Realtime and monotonic reads use the clock record
+encoder directly. CPU clocks keep their scheduler accounting path.
+The [bounded return](scheduler.md#bounded-return) applies to both
+personalities and preserves the forced kernel-lock option.
+
 The public downstream header is `include/ok/uapi/syscall.h`. It is C-compatible
 and freezes the 0.1.x syscall numbers, errno values, file flags, memory flags,
 and simple native ABI structs used by the Linux-style dispatcher. Kernel C++
@@ -21,6 +31,11 @@ Implemented baseline syscall groups:
   `close_range`, `dup`, `dup2`, `dup3`, `fcntl`, `ioctl`.
   Native `close_range` accepts inclusive ordered bounds and zero flags.
   Numbers beyond the descriptor ceiling are ignored after validation.
+  Linux also accepts CLOEXEC and private-table UNSHARE. See
+  [Linux file and descriptor flags](../POSIX.md#linux-file-and-descriptor-flags).
+- Linux socket batches use direct sendmmsg and recvmmsg numbers, including
+  recvmmsg_time64 on profiles with that entry. See the [socket and
+  interface limits](network.md#linux-interface-enumeration-and-socket-options).
 - Paths and metadata: `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`,
   `newfstatat`, `mkdir`, `mkdirat`, `unlink`, `unlinkat`, `chdir`, `fchdir`,
   `getcwd`, `access`, `faccessat`, `faccessat2`, `getdents64`.

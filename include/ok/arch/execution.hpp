@@ -47,7 +47,32 @@ struct PageMapping
     u8 shm{};
     u16 shm_slot{};
     bool private_anonymous{};
+    // No frame or PTE yet. Low bits hold intended access.
+    u8 deferred{};
     u32 shm_page{};
+    // Only this portion of a cached ELF page comes from the file.
+    u16 image_start{}, image_size{};
+    const std::byte* image{};
+
+    static constexpr u8 demand_zero = 8, demand_shared = 16, demand_image = 32;
+
+    [[nodiscard]] constexpr bool reservation() const
+    {
+        const auto kind = deferred & ~7;
+        return (kind == demand_zero || kind == demand_shared || kind == demand_image)
+               && (kind == demand_image) == (image != nullptr)
+               && (!image || (image_size && usize(image_start) + image_size <= page_size)) && !physical_address
+               && !flags && !copy_on_write && !shm && (deferred & 6) != 6 && virtual_address >= user_begin
+               && virtual_address < user_end && !(virtual_address % page_size);
+    }
+};
+
+// An mm writer saved the replaced slice before editing the directory.
+// Only the previous view carries this synchronous undo log.
+struct MappingChange
+{
+    const PageMapping* saved{};
+    usize first{}, removed{}, inserted{};
 };
 
 // The attribute a driver-backed user page gets on this profile for a request
@@ -72,14 +97,14 @@ struct PageMapping
 
 // Contiguous records in strictly ascending virtual-address order. A backend
 // may retain the view while the address space it created from it exists: the
-// owner neither moves nor edits published records, except one record at a time
-// through remap(), and gives the space other records through update_space().
-// Zero-flag records retain backing for PROT_NONE but must not acquire a user
-// translation.
+// owner publishes edits through remap() or update_space() under mm. Only
+// single-CPU refill backends read the records directly. Zero flags mean no
+// translation, either PROT_NONE or a reservation awaiting first touch.
 struct MappingView
 {
     const PageMapping* records{};
     usize count{};
+    const MappingChange* change{};
 
     constexpr MappingView() = default;
 

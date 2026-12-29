@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <tuple>
 #include <type_traits>
 namespace cpu = ok::arch::execution::mips64_n64_private;
 namespace hw = ok::arch::execution;
@@ -367,6 +368,51 @@ int main()
     actions.find(16)->handler = 1;
     CHECK(sn::mips64_n64_handler_gate(pending, actions, {}, ready, id, f, {}) == sn::Mips64N64HandlerGate::proceed);
     actions = saved_actions;
+    capture(hw::TrapKind::timer);
+    CHECK(ready.state() == Ready::State::interrupted_non_bd && ready.ready(id, f, tracker.capability()));
+    // An entry turned back before user mode (the turn ended during dispatch)
+    // leaves the frame and its readiness as they were, however often.
+    const auto turned_back = [&]
+    {
+        view = activate();
+        CHECK(ready.begin_entry(id, f, space, view, tracker.capability()));
+        CHECK(!ready.ready(id, f, tracker.capability()) && !ready.deferred(id, f, tracker.capability()));
+        ready.refuse(id, f);
+        deactivate();
+    };
+    for (auto [kind, cause, gate] : {
+             std::tuple{hw::TrapKind::syscall, u64{}, sn::Mips64N64HandlerGate::proceed},
+             std::tuple{hw::TrapKind::timer, u64{}, sn::Mips64N64HandlerGate::proceed},
+             std::tuple{hw::TrapKind::timer, u64{0xffffffff80008000ULL}, sn::Mips64N64HandlerGate::defer_handler},
+         })
+    {
+        capture(kind, cause);
+        const auto known = ready.state();
+        for (unsigned refusals = 0; refusals < 3; ++refusals)
+        {
+            turned_back();
+            CHECK(ready.state() == known);
+            CHECK(sn::mips64_n64_handler_gate(pending, actions, {}, ready, id, f, tracker.capability()) == gate);
+        }
+    }
+    // Another frame, a second begin or an entry that ran gain nothing from it.
+    capture(hw::TrapKind::timer);
+    view = activate();
+    CHECK(ready.begin_entry(id, f, space, view, tracker.capability()));
+    f.registers[4] ^= 1;
+    ready.refuse(id, f);
+    f.registers[4] ^= 1;
+    CHECK(ready.state() == Ready::State::unverified && !ready.ready(id, f, tracker.capability()));
+    deactivate();
+    capture(hw::TrapKind::timer);
+    view = activate();
+    CHECK(ready.begin_entry(id, f, space, view, tracker.capability()));
+    CHECK(ready.begin_entry(id, f, space, view, tracker.capability()));
+    ready.refuse(id, f);
+    CHECK(ready.state() == Ready::State::unverified && !ready.ready(id, f, tracker.capability()));
+    deactivate();
+    turned_back();
+    CHECK(ready.state() == Ready::State::unverified);
     capture(hw::TrapKind::timer);
     CHECK(ready.state() == Ready::State::interrupted_non_bd && ready.ready(id, f, tracker.capability()));
     // A resolved copy-on-write fault resumes at EPC like a timer: delay-slot faults defer, others are ready.

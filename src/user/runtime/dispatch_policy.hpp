@@ -29,7 +29,7 @@
 // (hotplug, named from its descriptor: SMP_SCALING_WP7B.md); the Linux
 // signal calls and native kill, under the signal gate (and the task table for
 // a kill's lookups) instead of the kernel lock.
-#include "ok/abi/linux_profile_data.hpp"
+#include "ok/abi/linux_dispatch.hpp"
 #include "ok/abi/linux_user.hpp"
 #include "ok/core/types.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -130,6 +130,12 @@ inline constexpr std::array converted_families{
         case O::clock_getres_time32:
         case O::clock_getres_time64:
             return Family::clock;
+        case O::preadv:
+        case O::pwritev:
+        case O::preadv2:
+        case O::pwritev2:
+            // Positioned vectors still use the locked dispatcher.
+            return Family::other;
         case O::read:
         case O::write:
         case O::pread64:
@@ -670,76 +676,24 @@ template <lu::Profile P>
            || row_requires_bkl(native_lock_modes, static_cast<usize>(number), bkl_dispatch_forced);
 }
 
-// A Linux number's operation, among the operations the profile numbers.
-// The unlocked rows are few: a linear scan over them alone decides a call.
 template <lu::Profile P>
-struct LinuxRow
-{
-    u64 number{};
-    lu::Operation operation{};
-};
+using LinuxNumbers = lu::LinuxNumbers<P>;
 
-template <lu::Profile P>
-[[nodiscard]] consteval usize unlocked_row_count()
-{
-    usize count = 0;
-    for (usize operation = 0; operation < linux_operation_count; ++operation)
-    {
-        if (linux_unlocked(static_cast<lu::Operation>(operation))
-            && lu::Codec<P>::syscall_number(static_cast<lu::Operation>(operation)))
-        {
-            ++count;
-        }
-    }
-    return count;
-}
-
-template <lu::Profile P>
-[[nodiscard]] consteval auto unlocked_rows()
-{
-    std::array<LinuxRow<P>, unlocked_row_count<P>()> rows{};
-    usize next = 0;
-    for (usize operation = 0; operation < linux_operation_count; ++operation)
-    {
-        const auto op = static_cast<lu::Operation>(operation);
-        if (const auto number = lu::Codec<P>::syscall_number(op); linux_unlocked(op) && number)
-        {
-            rows[next++] = {static_cast<u64>(*number), op};
-        }
-    }
-    return rows;
-}
-
-template <lu::Profile P>
-inline constexpr auto linux_unlocked_rows = unlocked_rows<P>();
-
-// The operation of an unlocked row that `number` names, if any.
 template <lu::Profile P>
 [[nodiscard]] constexpr std::optional<lu::Operation> unlocked_operation(u64 number) noexcept
 {
-    for (const auto& row : linux_unlocked_rows<P>)
+    const auto op = LinuxNumbers<P>::lookup(number);
+    if (row_requires_bkl(linux_lock_modes<P>, static_cast<usize>(op), false))
     {
-        if (row.number == number)
-        {
-            return row.operation;
-        }
+        return std::nullopt;
     }
-    return std::nullopt;
+    return op;
 }
 
-// The family of any Linux number (for the held-call evidence).
 template <lu::Profile P>
 [[nodiscard]] constexpr Family linux_number_family(u64 number) noexcept
 {
-    for (usize operation = 0; operation < linux_operation_count; ++operation)
-    {
-        const auto op = static_cast<lu::Operation>(operation);
-        if (const auto expected = lu::Codec<P>::syscall_number(op); expected && static_cast<u64>(*expected) == number)
-        {
-            return linux_family(op);
-        }
-    }
-    return Family::other;
+    return linux_family(LinuxNumbers<P>::lookup(number));
 }
 
 } // namespace ok::user::native::dispatch_policy

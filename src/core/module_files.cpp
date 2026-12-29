@@ -104,6 +104,11 @@ void native_module_file_wake(ModuleFile* file)
     {
         return;
     }
+    if (file->major == fs::window_major && file->minor == fs::window_minor)
+    {
+        module_file_binding.scheduler->wake_window_file(handle.value());
+        return;
+    }
     module_file_binding.scheduler->wake_waiters(
         sched::ThreadWaitReason::device_read,
         fs::module_file_wait_key(handle.value())

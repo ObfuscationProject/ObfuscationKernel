@@ -948,6 +948,19 @@ void child_events(Kernel& kernel)
         CHECK(scheduler.exit_process(watched, 0));
         CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
         resume(1);
+        const auto before_ready = native::poll_objects.accounting().allocations;
+        const auto ticket = thread.wait_registration.ticket();
+        bool immediate = true;
+        native::PollRequest timing{};
+        timing.output = hw::user_begin;
+        CHECK(
+            native::desktop_epoll_wait(kernel, pid, epoll, timing, {sched::invalid_description, 1, 12, 4}, immediate)
+            == 1
+        );
+        CHECK(
+            immediate && native::poll_objects.accounting().allocations == before_ready
+            && thread.wait_registration.ticket() == ticket
+        );
         CHECK(fds[0].revents == OK_POLLIN && collect() == static_cast<i64>(watched));
         CHECK(posix.close(epoll));
         fds = direct;

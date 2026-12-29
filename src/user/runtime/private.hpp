@@ -5,6 +5,7 @@
 #include "../native_lifecycle.hpp"
 #include "../signals/private_signal_scheduler_relocation.hpp"
 #include "futex_buckets.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/core/native_shutdown.hpp"
 #include "ok/display/seat.hpp"
 #include "ok/net/service_gate.hpp"
@@ -167,6 +168,17 @@ using Personality = sched::UserPersonality;
 void copy_bytes(void* dst, const void* src, usize size);
 using Pages = MappingPages;
 extern NativePagePool page_pool;
+#ifdef OK_KERNEL_FREESTANDING
+Status start_clock_pages();
+Status release_idle_pages();
+bool clock_pages_ready();
+Status map_clock_pages(Pages& pages, sched::MemoryMap& memory);
+#else
+inline Status release_idle_pages()
+{
+    return hw::release_idle_tables();
+}
+#endif
 extern SharedMemoryFiles shared_files;
 #ifdef OK_PRIVATE_SIGNAL_HAS_TRAMPOLINE
 using PrivateSignalCode = SignalTrampoline<lu::configured_native_profile()>;
@@ -198,7 +210,9 @@ void count_entry(std::atomic<uptr> EntryCpu::* counter);
 struct ProcessCost
 {
     void (*after_snapshot)(sched::ProcessResources&){};
-    usize owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{}, protected_pages{};
+    usize owner_batches{}, checked_frames{}, release_batches{};
+    usize fork_batches{}, owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{},
+        protected_pages{};
 };
 
 inline thread_local ProcessCost process_cost;
@@ -561,6 +575,21 @@ extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
 extern std::atomic<bool> steps_closed;
 bool any_step_active();
 bool run_step(Kernel& kernel, bool direct);
+void end_user_timer();
+bool return_window_open(smp::CpuId cpu, u64 now);
+void record_return_time(smp::CpuId cpu, u64 now);
+bool repeat_immediate(
+    Kernel& kernel,
+    const sched::CpuSlot& slot,
+    hw::UserFrame& frame,
+    const hw::Trap& trap,
+    const hw::KernelEntryStackView& view,
+    memory::KernelEntryStackHandle lease,
+    u64 pid,
+    u64 tid,
+    u64& last_trap,
+    smp::CpuId cpu
+);
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
@@ -588,6 +617,14 @@ sched::QuiesceResult quiesce_group(
     sched::ExitRequest request = {},
     std::optional<sched::ExitRequest>* owed = nullptr
 );
+// A memory-constrained spawn can give up and thaw a slow sibling.
+sched::SchedulerState::ClaimOutcome freeze_vfork(
+    sched::SchedulerState& scheduler,
+    sched::ProcessId pid,
+    sched::ThreadId caller,
+    bool wait
+);
+void wait_cache_reclaim();
 // A kill or fatal decision that never waits: pending_exit, probes, queue
 // entries for parked threads and kicks for running ones (spec 4.8).
 void request_group_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest request);
@@ -632,6 +669,7 @@ bool private_mips_initial(const sched::ThreadControlBlock& thread);
 bool private_mips_inherit(const sched::ThreadControlBlock& parent, const sched::ThreadControlBlock& child);
 bool private_mips_begin(const sched::ThreadControlBlock& thread);
 bool private_mips_capture(const sched::ThreadControlBlock& thread);
+void private_mips_refuse(const sched::ThreadControlBlock& thread);
 void private_mips_revoke(const sched::ThreadControlBlock& thread);
 #endif
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
@@ -667,6 +705,7 @@ bool private_n64_begin(
     const sched::ThreadControlBlock& thread,
     const hw::KernelEntryStackView& view
 );
+void private_n64_refuse(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 bool private_n64_capture(
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread,
@@ -769,7 +808,7 @@ struct NestedResults
 {
     struct Entry
     {
-        u16 description{};
+        u32 generation{};
         u16 events{};
         bool timer{};
     };
@@ -777,11 +816,11 @@ struct NestedResults
     std::array<Entry, sched::max_epoll_objects> entries{};
     usize count{};
 
-    [[nodiscard]] const Entry* find(u16 description) const
+    [[nodiscard]] const Entry* find(u32 generation) const
     {
         for (usize i = 0; i < count; ++i)
         {
-            if (entries[i].description == description)
+            if (entries[i].generation == generation)
             {
                 return &entries[i];
             }
@@ -790,10 +829,17 @@ struct NestedResults
     }
 };
 
-// Poll retains descriptions and copied requests. The owner rechecks every user
+// Poll retains descriptions, epoll only the instance. The owner rechecks every user
 // range on completion, including payloads that could not yet be queued.
 struct PollWait
 {
+    // Only a socket transfer or select constructs its large payload.
+    PollWait() noexcept
+    {
+    }
+
+    PollWait(PollWait&&) noexcept = default;
+
     u64 syscall{};
     uptr resume{};
     sched::ProcessId pid{};
@@ -814,8 +860,8 @@ struct PollWait
     u64 installation{};
     // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
     bool epoll{};
+    sched::EpollCursor cursor{};
     u16 epoll_description{sched::invalid_description};
-    u32 epoll_revision{};
     u32 epoll_capacity{};
     u8 epoll_record{}, epoll_data_offset{};
 
@@ -824,10 +870,16 @@ struct PollWait
         u64 data{}, edge{}, stamp_now{};
         u32 events{};
         bool timer{}; // The last readiness pass found an expiry in this entry.
+        bool timerfd{};
+        sched::EpollTicket ticket{};
     };
 
     sched::FileBuffer<Report, sched::descriptor_ceiling, 8> reports{};
-    TcpTransfer transfer{};
+
+    union
+    {
+        TcpTransfer transfer;
+    };
 
     bool reserve(usize n)
     {
@@ -847,8 +899,24 @@ struct PollWait
     // The outermost wait's.
     NestedResults results{};
     NestedResults* nested{};
-    SelectSets sets{};
-    std::array<SelectMask, 3> ready_sets{};
+
+    union
+    {
+        SelectSets sets;
+    };
+
+    union
+    {
+        std::array<SelectMask, 3> ready_sets;
+    };
+
+    void select(const SelectSets& input)
+    {
+        select_sets = true;
+        ::new (&sets) SelectSets(input);
+        ::new (&ready_sets) std::array<SelectMask, 3>{};
+    }
+
     // Earliest timerfd expiry in the last readiness pass, including nested epoll.
     u64 timer_deadline{};
 
@@ -1380,13 +1448,15 @@ void cancel_poll(Kernel& kernel, sched::ProcessId pid);
 void prune_poll_waits(Kernel& kernel);
 
 Result<usize> poll_ready(Kernel& kernel, PollWait& wait);
+i64 begin_epoll(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    const PollRequest& request,
+    bool& complete,
+    sched::PinnedDescription& pin
+);
 
 bool poll_output(const hw::AddressSpace& space, const PollWait& wait);
-// The syscall result of a completed readiness wait: the ready count, or for
-// epoll_wait the records written. epoll_reported disables EPOLLONESHOT
-// registrations that were reported.
-i64 poll_result(const PollWait& wait, usize ready);
-void epoll_reported(Kernel& kernel, const PollWait& wait);
 extern "C" int ok_platform_console_poll() __attribute__((weak));
 void emit(std::string_view text);
 void emit_number(u64 value);
@@ -1527,6 +1597,7 @@ Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners = true);
 Status retry_quarantined_retirement();
 void release(hw::AddressSpace& space, Pages& pages);
 // Teardown of an exiting process's memory: release() plus its seat0 retirement.
+void release_vfork(sched::ProcessControlBlock& process);
 void release_process_memory(sched::ProcessControlBlock& process);
 Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false, std::span<std::byte>* unpublished = nullptr);
 
@@ -1536,8 +1607,20 @@ struct ImageFrames
     uptr first{~uptr{0}}, last{};
 };
 
+Status validate_page_owners(const Pages& pages, bool creating = false, ImageFrames* range = nullptr);
 Result<hw::AddressSpace> create_page_space(const Pages& pages, ImageFrames* range = nullptr);
 bool shared_pool_page(const Pages& pages, const hw::PageMapping& page);
+
+inline constinit std::span<const std::byte> linked_archive{};
+Status prepare_image_range(Pages& pages, uptr address, usize bytes);
+Status reserve_pages(
+    Pages& pages,
+    uptr address,
+    usize count,
+    u8 mode,
+    std::span<const std::byte> image = {},
+    usize start = 0
+);
 
 Status store(Pages& pages, uptr address, const void* data, usize count);
 
@@ -1552,7 +1635,8 @@ Result<uptr> native_mmap(
     fs::Node* source = nullptr,
     usize file_size = 0,
     SharedFileHandle shared_file = {},
-    bool writable = true
+    bool writable = true,
+    std::span<const std::byte> archive = {}
 );
 
 Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size);
@@ -1736,10 +1820,45 @@ void display_poll_timeout(Kernel& kernel, u64 now);
 // Poll readiness of a display, input or seat description for `pid`; false when
 // the description is none of them.
 bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, u16 requested, u16& events);
+bool display_poll_events(sched::ProcessId pid, fs::DisplayNode node, u16 requested, u16& events);
+
 // desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
 // (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
 // instances, whose readiness wait.cpp evaluates from their registrations.
-bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& events);
+inline u16 reported_events(u16 events, u16 requested, u16 read_normal, u16 write_normal, bool epoll)
+{
+    // POLLNVAL alone must not end a scan before a later batch.
+    u16 result = events & (OK_POLLERR | OK_POLLHUP | (epoll ? 0 : OK_POLLNVAL));
+    if (events & OK_POLLIN)
+    {
+        result |= requested & (OK_POLLIN | read_normal);
+    }
+    if (events & OK_POLLOUT)
+    {
+        result |= requested & (OK_POLLOUT | write_normal);
+    }
+    return result;
+}
+
+inline u32 epoll_mask(u16 revents, u32 requested)
+{
+    // EPOLLRDHUP follows a hangup here.
+    return (revents & ~u32{OK_POLLNVAL}) | ((revents & OK_POLLHUP) ? requested & 0x2000u : 0);
+}
+
+inline std::array<u8, 16> epoll_record(u32 events, u64 data, usize offset, bool swap)
+{
+    std::array<u8, 16> record{};
+    const u32 mask = swap ? std::byteswap(events) : events;
+    const u64 value = swap ? std::byteswap(data) : data;
+    __builtin_memcpy(record.data(), &mask, sizeof(mask));
+    __builtin_memcpy(record.data() + offset, &value, sizeof(value));
+    return record;
+}
+
+Result<u64> sample_epoll_timers(sched::SchedulerState& scheduler, u16 instance, u32 generation);
+Result<sched::TimerfdTime> timerfd_sample(sched::SchedulerState& scheduler, u16 id, bool require_wall = false);
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopHandle handle, u16& events);
 bool desktop_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -1815,9 +1934,9 @@ bool module_file_mmap(
     i64& result
 );
 // The device_read channel a poll of a module file watches; 0 for another description.
-[[nodiscard]] u64 module_file_wait_key(const sched::OpenFileDescription& description);
+[[nodiscard]] u64 module_file_wait_key(sched::ModuleFileHandle handle);
 // The module's ready mask for a description; false when it names no module file.
-bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, u16& events);
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, sched::ModuleFileHandle handle, u16& events);
 // Native terminal ioctls (struct ok_termios); Linux uses TtyIoctlCodec in linux_bootstrap.hpp.
 i64 tty_terminal_control(
     Kernel& kernel,
@@ -1891,6 +2010,7 @@ void cancel_child_wait(Kernel& kernel, sched::ProcessId pid);
 void prune_child_waits(Kernel& kernel);
 i64 resume_child_wait(Kernel& kernel, sched::ProcessControlBlock& process, memory::ObjectHandle object, bool& complete);
 memory::ObjectHandle native_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid);
+memory::ObjectHandle native_udp_receive_object(const sched::ThreadControlBlock& thread);
 void retire_native_udp_receives(Kernel& kernel, sched::ProcessId pid, std::optional<sched::ThreadId> tid = {});
 Status retire_native_udp_receives_for_exec(Kernel& kernel, sched::ProcessId pid);
 // Exec's check, before it evicts siblings, that the retirement above will succeed.
@@ -1901,6 +2021,7 @@ i64 resume_native_udp_receive(
     memory::ObjectHandle object,
     bool& complete
 );
+Status service_udp_receives(Kernel& kernel, bool review = true);
 Status scan_native_udp_receives(Kernel& kernel);
 Status notify_udp_receives(Kernel& kernel);
 
@@ -2228,7 +2349,8 @@ bool private_signal_call(
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
     bool& complete,
-    i64& result
+    i64& result,
+    bool* frame_ready = nullptr
 );
 // Interval timers (timers.cpp). An expiry signal is sent, dropped as ignored
 // or by a departed target, or stays owed to the timer until a later step.
@@ -2256,6 +2378,10 @@ bool private_timer_call(
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
 bool private_timer_review_pending();
+bool private_timer_armed(usize slot);
+void private_timer_accounted(usize slot, sched::ProcessId pid);
+u64 private_timer_cpu_deadline(Kernel& kernel);
+void private_timer_unignore(sched::ProcessId pid, u32 signal);
 void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info);
 void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo& info, bool shared);
 
@@ -2689,7 +2815,18 @@ bool linux_udp_frame(
     const sched::ThreadControlBlock& thread
 );
 
-Status dispatch_linux_udp(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
+i64 dispatch_batch(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+);
+Status dispatch_linux_udp(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool* local = nullptr
+);
 
 class TcpImmediateRuntime final
 {
@@ -2703,10 +2840,15 @@ class TcpImmediateRuntime final
     using Request = TcpRequest;
 
 public:
-    Status dispatch(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+    Status dispatch(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        bool* local = nullptr
+    )
     {
         // One instance for every CPU: the network service gate serializes it.
-        const net::ServiceScope net_service{net::ServiceScope::Access::update};
+        net::ServiceScope net_service{net::ServiceScope::Access::update};
         if (busy_)
         {
             return Status::busy("TCP immediate runtime is not reentrant");
@@ -2734,6 +2876,11 @@ public:
             return admitted.status();
         }
         auto& access = admitted.value();
+        const auto call = access.operation();
+        const bool data = tcp_can_wait(call) && call != Call::connect && call != Call::accept && call != Call::accept4;
+        const SyscallOrigins::ImmediateScope proof{access.capture_, data};
+        const auto previous_deadline = kernel.native_tcp().endpoints().next_deadline();
+        local_transfer_ = false;
         // Only owned frame values and captured IDs survive copied callbacks.
         const auto saved_frame = thread.native_frame;
         const u64 pid = access.pid();
@@ -2918,6 +3065,18 @@ public:
         {
             started = false;
             return released;
+        }
+        if (operation && local_transfer_ && !thread.syscall_pending && !kernel.native_tcp().pending_closes())
+        {
+            const auto next = kernel.native_tcp().endpoints().next_deadline();
+            if (next == ~u64{0} || (previous_deadline && next >= previous_deadline && next > kernel.native_tcp().now()))
+            {
+                net_service.settled();
+                if (local)
+                {
+                    *local = true;
+                }
+            }
         }
         return operation;
     }
@@ -3461,6 +3620,8 @@ private:
         type,
         error,
         reuse_address,
+        reuse_port,
+        packet_info,
         keep_alive,
         send_buffer,
         receive_buffer,
@@ -3485,13 +3646,19 @@ private:
 
     static constexpr u32 sol_ip = 0, sol_ipv6 = 41;
 
+    template <lu::Profile Selected = lu::configured_native_profile()>
     static OptionName option_name(const Request& request, u32 protocol, net::Family family)
     {
+        constexpr usize profile = static_cast<usize>(Selected);
         const u32 level = static_cast<u32>(request.arguments[1]), option = static_cast<u32>(request.arguments[2]);
         const auto value = [&](const std::array<u32, static_cast<usize>(lu::Profile::count)>& linux_values, u32 native)
         { return request.linux ? linux_values[profile] : native; };
         if (level == value(lu::tcp_sol_socket, OK_SOL_SOCKET))
         {
+            if (request.linux && option == (lu::tcp_sol_socket[profile] == 65535 ? 0x200u : 15u))
+            {
+                return {OptionLevel::known, SocketOption::reuse_port};
+            }
             const std::array<std::pair<u32, SocketOption>, 9> names{
                 {{value(lu::tcp_so_type, OK_SO_TYPE), SocketOption::type},
                  {value(lu::tcp_so_error, OK_SO_ERROR), SocketOption::error},
@@ -3523,6 +3690,11 @@ private:
             }
             return {OptionLevel::known, SocketOption::none};
         }
+        if (request.linux && level == sol_ip && protocol == OK_IPPROTO_UDP && option == 8
+            && family == net::Family::ipv4)
+        {
+            return {OptionLevel::known, SocketOption::packet_info};
+        }
         if (level == protocol)
         {
             return {
@@ -3539,6 +3711,18 @@ private:
         return {};
     }
 
+#ifdef OK_SYSCALL_ORIGIN_MODEL
+public:
+    template <lu::Profile Selected>
+    static bool supports(u32 protocol, u32 level, u32 option)
+    {
+        return option_name<Selected>({.linux = true, .arguments = {0, level, option}}, protocol, net::Family::ipv4)
+                   .option
+               != SocketOption::none;
+    }
+
+private:
+#endif
     static u32 enoprotoopt(const Request& request)
     {
         return tcp_error(request, lu::tcp_errno_enoprotoopt, OK_ENOPROTOOPT);
@@ -3686,6 +3870,10 @@ private:
                     using Udp = std::remove_cvref_t<decltype(kernel.native_udp())>;
                     switch (option)
                     {
+                        case SocketOption::packet_info:
+                            return u32{stored.value().packet_info};
+                        case SocketOption::reuse_port:
+                            return u32{stored.value().reuse_port};
                         case SocketOption::broadcast:
                             return u32{stored.value().broadcast};
                         case SocketOption::reuse_address:
@@ -3836,7 +4024,8 @@ private:
             }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             const bool socket_level = level == (request.linux ? lu::tcp_sol_socket[profile] : OK_SOL_SOCKET);
-            if (!socket_level && level != (request.linux ? lu::tcp_sol_udp : OK_IPPROTO_UDP))
+            if (!socket_level && name.option != SocketOption::packet_info
+                && level != (request.linux ? lu::tcp_sol_udp : OK_IPPROTO_UDP))
             {
                 semantic = enoprotoopt(request);
                 return Status::fault();
@@ -3915,13 +4104,19 @@ private:
             {
                 value = std::bit_cast<i32>(raw);
             }
-            if (!socket_level)
+            if (!socket_level && name.option != SocketOption::packet_info)
             {
                 semantic = enoprotoopt(request);
                 return Status::fault();
             }
             switch (name.option)
             {
+                case SocketOption::packet_info:
+                    stored.packet_info = value != 0;
+                    break;
+                case SocketOption::reuse_port:
+                    stored.reuse_port = value != 0;
+                    break;
                 case SocketOption::broadcast:
                     stored.broadcast = value != 0;
                     break;
@@ -4065,6 +4260,73 @@ private:
         return {};
     }
 
+public:
+    struct TransferProgress
+    {
+        bool send{};
+        usize done{}, skipped{};
+        bool wait_all{}, prior_message{};
+    };
+
+    // False ends the current message. Only consume errors the caller will see.
+    static Result<bool> transfer_ready(
+        net::NativeTcpStreamService& service,
+        net::TcpStreamHandle handle,
+        const auto& t,
+        const Request& request,
+        TransferProgress io,
+        u32& semantic
+    )
+    {
+        if (t.error_pending && (io.send || t.receive_buffered <= io.skipped))
+        {
+            if (io.done)
+            {
+                return false;
+            }
+            if (io.prior_message)
+            {
+                return Status::would_block("TCP batch returns its completed prefix");
+            }
+            auto failure = service.take_error(handle);
+            if (!failure)
+            {
+                return failure.status();
+            }
+            semantic = tcp_failure_errno(request, failure.value());
+            return Status::fault();
+        }
+        using State = net::tcp::State;
+        if (t.state == State::syn_sent || t.state == State::syn_received)
+        {
+            return Status::would_block("TCP handshake pending");
+        }
+        if (io.send)
+        {
+            if (t.write_shutdown || (t.state != State::established && t.state != State::close_wait))
+            {
+                semantic = tcp_error(request, lu::tcp_errno_epipe, 32);
+                return Status::fault();
+            }
+            const auto room = t.send_capacity - t.send_buffered;
+            if (!room)
+            {
+                return Status::would_block("TCP send buffer full");
+            }
+        }
+        else if (t.receive_buffered <= io.skipped)
+        {
+            if (t.eof || t.state == State::closed || t.state == State::time_wait || (io.done && !io.wait_all)
+                || (io.skipped && !t.receive_window))
+            {
+                return false;
+            }
+            return Status::would_block("TCP receive needs more bytes");
+        }
+        return true;
+    }
+
+private:
     Result<lu::Return> transfer(Kernel& kernel, Access& access, TcpOriginalDescription& original, TcpTransfer& io)
     {
         const auto& request = io.request;
@@ -4074,19 +4336,19 @@ private:
         }
         auto& service = kernel.native_tcp();
         const auto handle = original.handle();
-        auto stream = service.snapshot(handle);
+        auto stream = service.transfer_endpoint(handle);
         if (!stream)
         {
             return translated(access, stream.status());
         }
-        if (!stream.value().endpoint || stream.value().endpoint->kind != net::tcp::HandleKind::connection)
+        if (!stream.value() || stream.value()->kind != net::tcp::HandleKind::connection)
         {
             return lu::Return{
                 0,
                 io.send ? tcp_error(request, lu::tcp_errno_epipe, 32) : tcp_error(request, lu::tcp_errno_enotconn, 107)
             };
         }
-        const auto endpoint = *stream.value().endpoint;
+        const auto endpoint = *stream.value();
         auto pump = [&]() -> Status
         {
             auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer)
@@ -4109,7 +4371,7 @@ private:
                     io.offset = 0;
                     continue;
                 }
-                const auto protocol = service.endpoints().state(endpoint);
+                const auto protocol = service.endpoints().transfer_state(endpoint);
                 if (!protocol)
                 {
                     return protocol.status();
@@ -4118,7 +4380,7 @@ private:
                 {
                     return Status::io_error("TCP endpoint retired");
                 }
-                const auto& t = protocol.value().transport;
+                const auto& t = protocol.value();
                 if (io.peek_displaced(t.receive_consumed))
                 {
                     break; // The copied prefix belongs to the old head.
@@ -4128,24 +4390,15 @@ private:
                     io.peek_head = t.receive_consumed;
                 }
                 const usize skipped = io.peek ? io.done : 0;
-                if (t.error_pending && (io.send || t.receive_buffered <= skipped))
+                const auto ready =
+                    transfer_ready(service, handle, t, request, {io.send, io.done, skipped, io.wait_all}, semantic);
+                if (!ready)
                 {
-                    if (io.done)
-                    {
-                        break;
-                    }
-                    auto failure = service.take_error(handle);
-                    if (!failure)
-                    {
-                        return failure.status();
-                    }
-                    semantic = tcp_failure_errno(request, failure.value());
-                    return Status::fault();
+                    return ready.status();
                 }
-                using State = net::tcp::State;
-                if (t.state == State::syn_sent || t.state == State::syn_received)
+                if (!ready.value())
                 {
-                    return Status::would_block("TCP handshake pending");
+                    break;
                 }
                 const auto remaining = vector.length - io.offset;
                 const auto address = vector.base + io.offset;
@@ -4156,16 +4409,6 @@ private:
                 usize moved{};
                 if (io.send)
                 {
-                    if (t.write_shutdown || (t.state != State::established && t.state != State::close_wait))
-                    {
-                        semantic = tcp_error(request, lu::tcp_errno_epipe, 32);
-                        return Status::fault();
-                    }
-                    const auto room = net::NativeTcpStreamService::Table::send_bytes - t.send_buffered;
-                    if (!room)
-                    {
-                        return Status::would_block("TCP send buffer full");
-                    }
                     const auto queued = service.endpoints().transfer<true>(
                         endpoint,
                         remaining,
@@ -4188,15 +4431,6 @@ private:
                 }
                 else
                 {
-                    if (t.receive_buffered <= skipped)
-                    {
-                        if (t.eof || t.state == State::closed || t.state == State::time_wait
-                            || (io.done && !io.wait_all) || (skipped && !t.receive_window))
-                        {
-                            break;
-                        }
-                        return Status::would_block("TCP receive needs more bytes");
-                    }
                     const auto copied = service.endpoints().transfer<false>(
                         endpoint,
                         remaining,
@@ -4237,7 +4471,8 @@ private:
                 }
                 io.offset += moved;
                 io.done += moved;
-                if (protocol.value().local.address.loopback() && !io.peek)
+                local_transfer_ = t.local;
+                if (t.local && !io.peek)
                 {
                     if (auto status = pump(); !status)
                     {
@@ -4307,8 +4542,10 @@ private:
     )
     {
         auto& io = transfer_;
-        io = {};
+        // Only the imported prefix of the vector array belongs to this call.
         io.request = request;
+        io.count = io.total = io.index = io.offset = io.done = io.peek_head = 0;
+        io.send = io.peek = io.wait_all = io.dont_wait = io.no_signal = false;
         if (auto status = import_tcp_transfer<lu::configured_native_profile()>(access, io); !status)
         {
             return publish(kernel, access, {0, mapped_error(access, status)});
@@ -4334,6 +4571,10 @@ private:
             if (request.linux && !io.dont_wait && !(original.flags() & net::TcpStreamOperations::nonblock)
                 && timeout != Timeout::immediate)
             {
+                if (!access.revalidate())
+                {
+                    return Status::denied("TCP wait lost its captured transfer");
+                }
                 syscall_origins.defer_tcp(thread);
                 access.reset();
                 return begin_tcp_wait(
@@ -4458,6 +4699,11 @@ private:
             if (auto status = kernel.activate_native_tcp(); !status)
             {
                 return translated(access, status);
+            }
+            if (request.linux && domain == 10
+                && (!kernel.network_interface().configured() || !kernel.network_interface().config().ipv6))
+            {
+                return lu::Return{0, error(request, lu::UdpErrno::e_afnosupport, 97)};
             }
             if (!access.live())
             {
@@ -4766,7 +5012,7 @@ private:
             if (request.operation == Call::getsockopt)
             {
                 // SO_ERROR takes the pending error, else a remembered soft
-                // ICMP error. The buffers are the connection's fixed ones.
+                // ICMP error.
                 auto stream = service.snapshot(handle);
                 if (!stream)
                 {
@@ -4791,7 +5037,6 @@ private:
                     semantic_error,
                     [&](SocketOption option) -> Result<u32>
                     {
-                        using Table = net::NativeTcpStreamService::Table;
                         switch (option)
                         {
                             case SocketOption::type:
@@ -4805,6 +5050,8 @@ private:
                                 }
                                 return tcp_failure_errno(request, taken.value());
                             }
+                            case SocketOption::reuse_port:
+                                return u32{current.options.reuse_port};
                             case SocketOption::reuse_address:
                                 return u32{current.options.reuse_address};
                             case SocketOption::keep_alive:
@@ -4812,9 +5059,9 @@ private:
                             case SocketOption::no_delay:
                                 return u32{current.options.no_delay};
                             case SocketOption::send_buffer:
-                                return static_cast<u32>(Table::send_bytes);
+                                return service.buffer_size(handle, true);
                             case SocketOption::receive_buffer:
-                                return static_cast<u32>(Table::receive_bytes);
+                                return service.buffer_size(handle, false);
                             case SocketOption::accept_connection:
                                 return u32{
                                     current.endpoint && current.endpoint->kind == net::tcp::HandleKind::listener
@@ -4824,6 +5071,7 @@ private:
                             case SocketOption::domain:
                                 return current.family == net::Family::ipv6 ? OK_AF_INET6 : OK_AF_INET;
                             case SocketOption::none:
+                            case SocketOption::packet_info:
                             case SocketOption::broadcast:
                             case SocketOption::bind_device:
                                 break;
@@ -4837,8 +5085,6 @@ private:
                 // sk_setsockopt and do_tcp_setsockopt check the length and copy
                 // an int before naming the option; other levels are
                 // ENOPROTOOPT without reading (ip_setsockopt, ipv6_setsockopt).
-                // SO_REUSEADDR, SO_KEEPALIVE and TCP_NODELAY are remembered;
-                // the fixed buffers ignore SO_SNDBUF and SO_RCVBUF.
                 auto stream = service.snapshot(handle);
                 if (!stream)
                 {
@@ -4898,6 +5144,9 @@ private:
                 auto options = stream.value().options;
                 switch (name.option)
                 {
+                    case SocketOption::reuse_port:
+                        options.reuse_port = value != 0;
+                        break;
                     case SocketOption::reuse_address:
                         options.reuse_address = value != 0;
                         break;
@@ -4909,7 +5158,15 @@ private:
                         break;
                     case SocketOption::send_buffer:
                     case SocketOption::receive_buffer:
+                    {
+                        const auto size = value > 0 ? static_cast<u32>(value) : 0u;
+                        if (auto status = service.set_buffer(handle, name.option == SocketOption::send_buffer, size);
+                            !status)
+                        {
+                            return status;
+                        }
                         return usize{0};
+                    }
                     default:
                         semantic_error = enoprotoopt(request);
                         return Status::fault();
@@ -4988,7 +5245,7 @@ private:
 
     static Status publish(Kernel& kernel, Access& access, lu::Return value)
     {
-        if (!access.live())
+        if (!access.live() || (access.original_ && !access.original_->live()))
         {
             return Status::denied("TCP result lost captured image authority");
         }
@@ -5010,7 +5267,7 @@ private:
 
     std::optional<net::PreparedTcpAccept> prepared_accept_{};
     TcpTransfer transfer_{};
-    bool busy_{};
+    bool busy_{}, local_transfer_{};
 };
 
 extern TcpImmediateRuntime tcp_immediate_runtime;

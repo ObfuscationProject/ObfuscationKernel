@@ -19,8 +19,11 @@ struct RcuPlatform
 {
     static constexpr bool concurrent = concurrent_locks;
 
+    static inline thread_local usize lookups{};
+
     static CpuId cpu()
     {
+        ++lookups;
         return concurrent ? current_cpu() : 0;
     }
 
@@ -468,6 +471,10 @@ void publication()
 
 int main()
 {
+    RcuPlatform::lookups = 0;
+    assert(rcu_state.enter(RcuMode::user));
+    rcu_state.resume();
+    assert(RcuPlatform::lookups == 2);
     int value = 42;
     std::atomic<int*> root{};
     rcu_publish(root, &value);

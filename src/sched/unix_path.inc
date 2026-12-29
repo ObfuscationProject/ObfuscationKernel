@@ -569,13 +569,30 @@ Status SchedulerState::connect_unix_socket(
     {
         *wait_key = 0;
     }
+    EpollWakes connected;
+    OwedWakeBatch changes{owed_wakes_};
     usize listener_slot{};
     u64 listener_generation{};
     UnixEndpoint *listener = nullptr, *client = nullptr;
     const auto full = [](const UnixEndpoint& queue)
     { return queue.pending_count >= queue.backlog || queue.pending_count == max_unix_backlog; };
     {
-        const OfdGuard table(ofd_table_);
+        std::optional<OfdGuard> table{std::in_place, ofd_table_};
+        const auto rebound = [&]
+        {
+            link_unix_channels(description, *open_description(description));
+            for (auto* node = descriptions_.watches(description); node; node = node->reverse)
+            {
+                if (!node->entry.disabled)
+                {
+                    connected.add(open_description(node->owner->description)->desktop, changes);
+                    ++node->entry.edge;
+                    node->owner->queue(*node);
+                }
+            }
+            table.reset();
+            connected.send(*this);
+        };
         client = unix_endpoint(description);
         if (!unix_socket_locked(description) || !client)
         {
@@ -611,6 +628,7 @@ Status SchedulerState::connect_unix_socket(
             {
                 client->destination = {};
                 client->peer_name.clear();
+                rebound();
                 return {};
             }
             auto handle = datagram_target(target, abstract);
@@ -625,6 +643,7 @@ Status SchedulerState::connect_unix_socket(
             }
             client->destination = handle.value();
             client->peer_name = peer.local_name;
+            rebound();
             return {};
         }
         for (auto& endpoint : unix_endpoints_)
@@ -721,7 +740,9 @@ Status SchedulerState::connect_unix_socket(
             client_open->unix_write_pipe = buffers[1];
             count_pipe_endpoints(*client_open, +1);
             owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), unix_connect_wait_key(description));
+            owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), buffers[1]);
             client->state = UnixEndpointState::connected;
+            link_unix_channels(description, *client_open);
             client->peer_credentials = listener->listen_credentials;
             client->peer_name = listener->local_name;
             for (usize i = 0; i < 2; ++i)
@@ -761,6 +782,7 @@ Status SchedulerState::connect_unix_socket(
         return Status::busy("UNIX listener or socket changed during connect");
     }
     // A poll on the listener watches this channel (its readiness: pending_count).
+    wake_waiters(ThreadWaitReason::pipe_write, buffers[1]);
     wake_waiters(ThreadWaitReason::pipe_read, unix_listener_wait_key(listener_description));
     wake_waiters(ThreadWaitReason::pipe_write, unix_connect_wait_key(description));
     return {};

@@ -43,6 +43,21 @@ stay at stable addresses until the filesystem object is destroyed.
 Allocation failure leaves existing identities intact. Creation reserves
 its slot before changing the namespace.
 
+[Inotify](inotify.md) watches use the filesystem and inode number. A watch
+does not retain an idle node. A namespace operation carries the affected
+inode numbers and basenames to the gate handoff. After successful batch
+processing it stages records before opening the gate. A failed operation
+or failed batch stages nothing. The identity lock joins a racing last
+release to the pending removal. A later last release retires the watch
+before making the detached inode available for cleanup. Publication and
+reader wakes happen after provider admission ends. A suspended write or
+truncate reports its completed change when the sync ticket settles.
+
+The separate `Ext4MountedMetadata` provider orders successful namespace
+publications and orphan retirement at the verified epoch transition.
+It takes the queue lock before the mount lock. After dropping the mount
+lock it stages the accepted change and unlocks before waking readers.
+
 ## Clean metadata cache
 
 Maintained mounts decode timestamps while validating the inode. Metadata
@@ -88,8 +103,14 @@ must have a single writer. Out-of-band changes require a new mount.
 Free slots precede round-robin replacement. File-page allocation pressure
 drops metadata before file eviction or write-back. Metadata reads and
 periodic `commit_due` also release the entire cache when free frames fall
-to the atomic reserve plus 1/32 of managed frames. Reclaim runs under the
-provider gate, never from an allocator callback.
+to the atomic reserve plus 1/32 of managed frames. These paths run under
+the provider gate. Between operations the frame allocator can also evict
+clean, unpinned data and metadata under the reclaim lock. An operation
+excludes eviction while it borrows cache pages. Pressure during this
+interval requests eviction at handoff. A suspended checkpoint retains
+its batch and scratch buffers, so clean pages are reclaimable between
+gate holds. Submitted pages stay dirty until write-back completes.
+The next operation publishes the updated cache count.
 
 Recovery treats a torn trailing descriptor as the end of the log. A device
 read error in any pass, including payload verification or the final read of
@@ -753,7 +774,8 @@ latch keeps it; a second run (`namespace-latch`) checks the
 `namespace_mutation` site in a fresh process. These are failure models, not physical power-loss tests.
 
 `python3 scripts/test_ext4_gate_concurrency.py` is a model test of the operation
-gate with host threads standing in for CPUs: concurrent read, write and fsync
+gate with host threads standing in for CPUs. It checks an overlapping writer
+by reading back both writers' bytes, concurrent read, write and fsync
 from two CPUs, a waiter marked SPINNING, busy only on same-CPU reentry, a
 release deferred to another CPU's operation, and the `fs_provider` rank. It also
 runs the VFS/ext4 callback lock control and release integration tests. Each is

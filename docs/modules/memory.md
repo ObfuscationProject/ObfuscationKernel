@@ -23,7 +23,7 @@ for a known shape; `FrameMetadataStorage<Frames, Ranges>` is a correctly aligned
 static buffer for models and fixed arenas. Storage smaller than the requirement
 returns `StatusCode::no_memory`; no usable tail is silently discarded and no
 arbitrary region is chosen. Every check precedes the first metadata write, so a
-failed initialization preserves the previous allocator. A live allocation
+failed initialization preserves the previous allocator. A live allocation or promise
 prevents reinitialization with `StatusCode::busy`.
 
 Each successful allocation returns a `PhysicalFrame` containing its address,
@@ -53,9 +53,27 @@ belong to the frame's current owner, which changes them under its own lock. The
 used count is an atomic word read without the lock. This does not enforce
 mapping references or protect against a malicious kernel caller fabricating a
 complete valid handle. Callers must retire all translations, references and I/O
-pins before releasing a physical frame. Reclamation, reserves and OOM policy
-remain required by the
-[Kernel allocation contract](../DEVELOPMENT.md#kernel-allocation-contract).
+pins before releasing a physical frame.
+
+The frame lock protects one count of outstanding user promises. A new
+promise needs both native user quota and an unpromised free frame. Commit
+exchanges one promise for one frame under that lock. Rollback reverses the
+exchange. Both single-frame and contiguous allocations leave promises
+intact, in addition to any reserve requested by the caller. The physical
+free count includes promised frames until commit.
+
+On physical pressure the allocator drops the frame lock, reclaims clean
+unpinned pages from idle file caches and retries once if it freed pages.
+For a busy cache it records a request. The provider returns eligible
+pages at its next handoff, including a checkpoint suspension. A generation
+counter lets the VM detect this pressure even if the handoff completes
+during rollback. Neither allocation nor eviction enters the filesystem or
+starts write-back. This covers
+slab and large objects, file data and metadata caches, process and thread
+storage, entry stacks and registries, retirement storage, secondary CPU
+stacks, module images, staging and module pages. Through the native pool
+it also covers table pages, kernel object runs and leases, shared memory
+files, ordinary mapped files, clock pages, user frames and private copies.
 
 `MemoryManager::initialize(map, page_size, direct_offset)` is the boot form: it
 carves the metadata from the top of the highest usable range of a normalized
@@ -64,6 +82,11 @@ The map must contain only RAM the supervisor can already access.
 `metadata_region()` reports the carve. The model form takes caller storage.
 
 ## Kernel objects
+
+An `ObjectPool` clears each new backing page before installing its metadata
+and clears each used slot after destruction. A free slot is therefore
+already clear when placement construction starts. The pool lock protects
+both transitions.
 
 `SlabAllocator` (`ok/memory/slab.hpp`) is the general kernel object allocator.
 Objects up to 1024 bytes use the power-of-two classes 16..1024 in slab pages
@@ -135,8 +158,10 @@ The native user runtime also provides a [bounded anonymous VM slice](../qualific
 and [copy-on-write fork](../qualification/NATIVE_COW_FORK.md), with eager fork copies
 behind `--native_cow_fork=n`.
 In kernel builds its page pool draws from the kernel allocator; hosted model
-builds keep a host-backed arena. The firmware pool may use free frames
-beyond the object reserve while the user quota stays fixed. Wait objects,
+builds use host storage. The firmware pool sets the user quota once to
+free frames at activation less the greater of 256 frames and one sixteenth
+of free frames. Kernel objects can borrow unused, unpromised capacity
+beyond that reserve. Wait objects,
 their leases and generation numbers share demand-allocated pages. Each
 pool keeps only a pointer index and accounting when empty. Hardware
 mappings and acceptance tests are distinct from the software VM models.
@@ -148,6 +173,18 @@ the frame lock, trim empty wait pages and retry once. Live allocations
 stay put. Fragmentation can still prevent a sufficiently long run.
 
 ## Locks and user-access windows
+
+All ten execution backends check the user interval and resolve each
+page before passing its in-page run to `ok/arch/bytes.hpp`. A failed
+lookup still stops the transfer at that page. The caller owns the
+window, fault handling and accounting for completed chunks.
+
+The freestanding memory entry points, page allocator and COW path use
+the same RAM operations. On x86 forward copies and fills use repeated
+native words and a byte tail. Backward moves keep DF clear. Other
+profiles align the destination and use naturally aligned words, assembling
+a misaligned source from bytes without reading outside the interval.
+These operations use integer registers and are unsuitable for device MMIO.
 
 Every allocator has its own lock at its global rank (`ok/smp/lock.hpp`), so
 the memory layer is safe for callers that do not hold the big kernel lock
@@ -162,14 +199,51 @@ the memory layer is safe for callers that do not hold the big kernel lock
 | 68 | `object_pool` | one `ObjectPool`'s pages, slot generations and counters |
 | 70 | `page_pool` | `NativePagePool` quotas, counters and the reference, pin, file location and flag fields of native descriptors. Object runs are reserved under it and zeroed after |
 | 72 | `slab` | the slab allocator |
+| 73 | `reclaim` | cache registration, provider exclusion and clean eviction |
 | 74 | `frame` | the frame allocator |
 
 Each process's address space has a class B gate, `ProcessResources::mm` (rank
 `mm`): VM records, the program break, the memory limits and the publication of
 `native_space` (a seqcount) change under it. Writers hold the gate during
-`remap`, `protect`, `update_space` and `destroy_space`. mmap stages its frames,
-shared-file aliases and file bytes before taking mm, then builds its candidate
-from the current records so it keeps any changes a sibling made meanwhile.
+`remap`, `protect`, `update_space` and `destroy_space`. Anonymous mmap reserves
+user quota, physical backing and directory records. A hardware fault
+commits a frame under mm, then tries up to seven contiguous neighbours
+with the same access. Kernel copies populate only pages in the requested
+transfer, including for linked images. Each
+translation is published only after zeroing. A failed table update restores
+both records and charges. Eager file fills run outside mm, followed by
+a placement and quota recheck under mm.
+
+Fork promises separate frames for deferred private pages. A shared
+anonymous reservation is backed once before sharing. Resident private
+pages shared by copy-on-write need no second charge at fork. Reserving a
+full duplicate would reject large processes that exec without writing
+most of their address space. A write reuses an exclusive anonymous frame
+or charges a new copy then. If an mmap or user fault runs out of memory
+while reclaim is deferred, it drops its VM locks and staged ownership,
+allows up to 10 ms for a handoff and tries once more against the current
+mappings. The wait also has an iteration bound. Nested heap edits that
+already hold mm cannot wait here. If a copy still cannot be funded, the
+old mapping and the other process's data remain intact. A user fault
+follows the faulting process's SIGSEGV path. A kernel copy reports a fault or the
+prefix transferred. The [hosted pressure checks](../qualification/astra-memfix.md)
+describe the limits of the 64 MiB model.
+
+Read-only segments of immutable linked archive files and their read-only
+private file mappings use a weak cache keyed by archive address and the
+portion of the page backed by file bytes. The loader borrows the immutable
+archive prefix for ELF admission. Linux exec reuses the segment list checked
+by the static or dynamic inspector. Exec backs the main and interpreter
+entry pages, initialized TLS templates and top of the stack before creating
+the space. Whole BSS pages can stay cold. A fault can install up to 16
+contiguous pages of one area with one table update. The window can extend
+backward by up to eight cache hits. On a miss, the first four pages from the
+fault forward may need a copy. All other neighbours require hits. Each copy
+zeroes padding and each hit acquires a generation-checked reference under
+the cache lock. A failed update returns each reference or restores its
+reservation before a single-page retry on memory pressure. The cache owns
+no extra frames and a private write always copies away from it. Mutable
+files, including durable ext4 files, retain eager file-byte snapshots.
 
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
@@ -186,18 +260,22 @@ to a copy-on-write page. `ok/user/uaccess.hpp` resolves the page under mm and
 retries, with a final attempt holding mm.
 
 On i386, x86_64, aarch64, arm32, rv32 and rv64, each space tracks the
-directory slots that own leaf pages. The index includes leaves added by
+directory slots that own leaf pages. Deferred mappings acquire any missing
+leaf tables at admission and leave their entries absent until touch.
+The index includes leaves added by
 mapping updates and device faults. Unmapping the last page keeps its leaf
 installed. Retirement visits these slots after translation users have left.
 ARM32 tracks a group of four coarse tables per backing page. On x86_64 each
 new zeroed PDPT receives just the present supervisor slots from boot and
 the new user directory.
 
-Exec and exit validate all exact frame owners before destroying the space.
-Once the table retires, one pass releases the references and records which
-were consumed. Private frames bypass the shared-file lookup. Failed table
-retirement still pins the borrowed directory, and a failed release keeps
-its pending record for retry. The [hosted lifecycle checks](../qualification/NATIVE_COW_FORK.md)
+Exec and exit validate exact frame tokens in runs of up to 64 before
+destroying the space. After the table drains, ordinary references retire
+in bounded runs under the pool lock. File aliases follow their provider's
+release protocol. A failed discharge records the consumed prefix and the
+owners still pending for retry. Failed table retirement still pins the
+borrowed directory. Unmap uses the same release path for its validated
+slice after the backend accepts the change. The [hosted lifecycle checks](../qualification/NATIVE_COW_FORK.md)
 bound the work for a small pipeline process.
 
 ## Verification
@@ -317,7 +395,7 @@ page. A private memfd snapshot remains independent.
 
 Writable durable ext4 mounts with a bound page cache accept MAP_SHARED
 on regular files, including read-only mappings. Other providers still
-refuse ordinary shared mappings. MAP_PRIVATE keeps its previous eager
+refuse ordinary shared mappings. On ext4 MAP_PRIVATE keeps its eager
 snapshot semantics, including its previous treatment of EOF. A descriptor
 must allow reading. Shared write permission, whether requested at mmap
 or later by mprotect, requires a writable description at mmap. Ext4

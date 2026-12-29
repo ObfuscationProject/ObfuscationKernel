@@ -34,8 +34,9 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
   out. `alarm` returns the old remainder, rounded, as an `unsigned int`.
   Eight POSIX timers per process; the next `timer_create` fails `EAGAIN`.
 - ITIMER_VIRTUAL counts process user CPU time. ITIMER_PROF adds system
-  time. Runtime housekeeping samples active CPU timers and sends SIGVTALRM
-  or SIGPROF in the profile's numbering. Periodic deadlines advance across
+  time. Runtime housekeeping samples owners running or just charged for a
+  completed slice and sends SIGVTALRM or SIGPROF in the profile's
+  numbering. Periodic deadlines advance across
   missed intervals while standard signals coalesce.
 - Bases: `ITIMER_REAL` and `CLOCK_MONOTONIC` timers run on the monotonic clock,
   as does a relative `CLOCK_REALTIME` timer (`common_hrtimer_arm`). A
@@ -51,8 +52,9 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
   stop or continue leaves the surviving threads alone. Admission is
   that of `kill` and `tgkill`: an ignored, unblocked signal is dropped, and an
   expiry no thread can take yet (every unblocked thread in a wait that does
-  not admit signals) stays owed and is retried on the next step. A SIGCONT or
-  stop expiry applies its job-control effects once (a retry only queues), and
+  not admit signals) stays owed with a retry deadline one millisecond
+  later. A SIGCONT or stop expiry applies its job-control effects once
+  (a retry only queues), and
   the opposite CONT or stop discards an owed expiry like a queued record, so
   an interval timer rearms as at a dequeue. Init drops an unblocked `SIG_DFL`
   terminating expiry, process- or thread-directed (`SIGNAL_UNKILLABLE`).
@@ -106,14 +108,23 @@ The kernel reports `OK_TIMERS scope=hardware
 armed=… expired=… signalled=… rearmed=… retried=…` with its interrupt report
 once a timer was armed.
 
-Only armed signal-producing expirations occupy scheduler process keys.
-Pending, parked and owed signals use a separate set of slots reviewed on
-each housekeeping pass. The signal gate protects this set. An atomic flag
-lets a secondary CPU try housekeeping even with an empty heap so queued
-records and retries can progress while CPU 0 sleeps.
+The process key holds the earliest armed signal-producing wall or
+monotonic expiry and any outstanding retry deadline. Other timer calls
+cannot push a retry back. Queued records wait for dequeue and parked
+intervals wait for a change of disposition. Neither asks for idle work.
 Absolute realtime timers use a paired wall and monotonic sample to project
-their next expiry and remain in that set for clock changes. Without a wall
-sample they contribute no wake target.
+their next expiry. A successful clock setting wakes CPU 0 and requests
+one review of the affected slots, including timers that lacked a wall
+sample. Without a sample those timers contribute no wake target.
+
+Setting a CPU timer interrupts unbounded entries of the owning process.
+On PC profiles user entry limits the next shot to the remaining process
+CPU budget. After a charged slice a secondary reviews the process under
+the signal gate if it holds the kernel lock or can take it immediately.
+Otherwise CPU 0 owns the deferred review. The first remote handoff posts
+return work to CPU 0 and interrupts its idle window, kicking it if needed.
+Only CPU 0 checks the deferred queue before idle. A sleeping process
+with only armed CPU timers has no wall deadline and can remain asleep.
 
 ## Limits
 

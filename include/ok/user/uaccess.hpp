@@ -206,6 +206,12 @@ template <usize Limit, typename String>
     return status ? status : detail::recover(space, destination, size, true, Attempt{once}, status);
 }
 
+// Import a buffer without touching its mappings. Empty iovecs ignore the base.
+[[nodiscard]] constexpr bool user_bounds(u64 address, u64 size)
+{
+    return !size || (address >= hw::user_begin && address < hw::user_end && size <= hw::user_end - address);
+}
+
 // Whether the range is accessible now, after resolving withheld pages for a
 // write: the check a caller makes before committing to a later copy.
 [[nodiscard]] inline bool user_range(const hw::AddressSpace& space, uptr address, usize size, bool write = false)

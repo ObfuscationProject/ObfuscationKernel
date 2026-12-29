@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/abi/linux_desktop.hpp"
+#include "ok/abi/linux_mmsg.hpp"
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_termios.hpp"
 #include "ok/abi/linux_udp_call.hpp"
@@ -90,7 +91,8 @@ struct RestartAdapter
         }
         const auto number = call.value().number;
         const auto command = static_cast<u32>(call.value().arguments[1]);
-        if (number == abi::linux_user::DesktopCodec<Selected>::flock
+        if (abi::linux_user::batch_numbers<Selected>.matches(number)
+            || number == abi::linux_user::DesktopCodec<Selected>::flock
             || ((Codec::syscall_number(abi::linux_user::Operation::fcntl) == number
                  || Codec::syscall_number(abi::linux_user::Operation::fcntl64) == number)
                 && (command == 7 || command == 14 || command == 35)))

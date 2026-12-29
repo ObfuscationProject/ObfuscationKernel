@@ -1927,35 +1927,37 @@ void description_pages()
     CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
     CHECK(pool.activate(frames, FilePages::Source::linker_reserved, 1));
     scheduler.bind_pipe_pages(pool);
-    for (u16 id = 3; id < 16; ++id)
+    constexpr u16 first = 8, end = first + 4;
+    for (u16 id = 3; id < end; ++id)
     {
         auto made = scheduler.allocate_description({});
         CHECK(made && made.value() == id);
+        CHECK(pool.object_count() == (id < first ? 0u : 1u));
     }
     CHECK(pool.object_count() == 1);
     // No frame is left: the kernel's own caller gets a system entry.
     CHECK(scheduler.allocate_description({}).value() == 4032 && pool.object_count() == 1);
     scheduler.discard_description(4032);
-    auto* held = scheduler.open_description(8);
+    auto* held = scheduler.open_description(first);
     auto* lock = scheduler.position_lock(held);
-    CHECK(lock && scheduler.retain_description(8));
-    for (u16 id = 9; id < 16; ++id)
+    CHECK(lock && scheduler.retain_description(first));
+    for (u16 id = first + 1; id < end; ++id)
     {
         scheduler.discard_description(id);
     }
     CHECK(scheduler.position_lock(held) == lock && pool.object_count() == 1);
-    CHECK(scheduler.release_description(8));
-    CHECK(!scheduler.open_description(8) && !pool.object_count());
+    CHECK(scheduler.release_description(first));
+    CHECK(!scheduler.open_description(first) && !pool.object_count());
     auto next = scheduler.allocate_description({});
-    CHECK(next && next.value() == 8 && !scheduler.open_description(8)->references);
-    for (u16 id = 3; id <= 8; ++id)
+    CHECK(next && next.value() == first && !scheduler.open_description(first)->references);
+    for (u16 id = 3; id <= first; ++id)
     {
         scheduler.discard_description(id);
     }
     CHECK(!pool.object_count() && scheduler.open_tables_usage().descriptions.used == 3);
     // An ordinary caller has the last frame: the system entries need none.
     DescriptionStore store;
-    for (u16 id = 3; id < 16; ++id)
+    for (u16 id = 3; id < end; ++id)
     {
         CHECK(store.claim(&pool, false, {}).value() == id);
     }
@@ -1969,11 +1971,11 @@ void description_pages()
     store.retire(4050);
     CHECK(store.claim(&pool, true, {}).value() == 4050);
     // A frame comes back: ordinary entries serve everybody again.
-    for (u16 id = 8; id < 16; ++id)
+    for (u16 id = first; id < end; ++id)
     {
         store.retire(id);
     }
-    CHECK(!pool.object_count() && store.claim(&pool, true, {}).value() == 8);
+    CHECK(!pool.object_count() && store.claim(&pool, true, {}).value() == first);
 }
 
 void description_capacity()
@@ -2318,6 +2320,24 @@ void retained_provider_counts()
     CHECK(ep && scheduler.install_descriptor(resources, 12, ep.value()));
     CHECK(scheduler.epoll_control(ep.value(), 1, reader, pipe.value()[0], 1, 1));
     CHECK(scheduler.epoll_control(ep.value(), 1, master, pair.value().descriptors()[0], 1, 2));
+    const auto probe = [&](usize expected)
+    {
+        EpollSnapshot entries;
+        EpollCursor cursor{.delivery = true};
+        CHECK(scheduler.epoll_registrations(ep.value(), entries, &cursor).value() == expected);
+        if (expected)
+        {
+            CHECK(entries[0].description == master && !entries.ticket(0).scan);
+            scheduler.epoll_finish(ep.value(), entries.ticket(0), entries[0].edge, false, false, 0);
+        }
+    };
+    probe(1);
+    probe(0);
+    const auto key = scheduler.pty_wait_key(scheduler.open_description(master)->pty_endpoint);
+    scheduler.wake_waiters(ThreadWaitReason::pty_write, key);
+    probe(0);
+    scheduler.wake_waiters(ThreadWaitReason::pty_read, key);
+    probe(1);
     auto child = scheduler.fork_process(pid);
     CHECK(child);
     auto& inherited = f.resources(child.value());
@@ -2358,6 +2378,337 @@ void retained_provider_counts()
     }
     CHECK(scheduler.drain_all_resources());
     expect_clean_checks();
+}
+
+void announced_description_races()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    auto& scheduler = f.scheduler;
+    auto& files = f.resources(pid);
+    auto instance = scheduler.create_desktop_object(DesktopKind::epoll);
+    CHECK(instance);
+    auto ep = scheduler.allocate_description({.desktop = instance.value()});
+    CHECK(ep && scheduler.install_descriptor(files, 12, ep.value()));
+    auto pair = scheduler.create_pipe(files);
+    CHECK(pair);
+    const i32 fd = pair.value()[0];
+    const auto reader = f.description(pid, fd);
+    const auto pipe = scheduler.open_description(reader)->pipe;
+    constexpr u32 edge = 0x80000001, once = 0x40000001;
+    const auto list = [&](EpollSnapshot& entries)
+    {
+        EpollCursor cursor{.delivery = true};
+        auto count = scheduler.epoll_registrations(ep.value(), entries, &cursor);
+        CHECK(count && !cursor.more);
+        return count.value();
+    };
+    const auto finish = [&](EpollSnapshot& entries)
+    { scheduler.epoll_finish(ep.value(), entries.ticket(0), entries[0].edge, true, false, 0); };
+    constexpr usize rounds = 128;
+    Barrier barrier{2};
+    {
+        const FreePaths free_paths;
+        std::thread sibling(
+            [&]
+            {
+                const smp::ScopedHostedCpu second{1};
+                const std::byte byte{42};
+                for (usize i = 0; i < rounds; ++i)
+                {
+                    barrier.arrive_and_wait();
+                    CHECK(scheduler.write_pipe(pipe, {&byte, 1}, true));
+                    barrier.arrive_and_wait();
+                    barrier.arrive_and_wait();
+                    CHECK(scheduler.write_pipe(pipe, {&byte, 1}, true));
+                    barrier.arrive_and_wait();
+                }
+                barrier.arrive_and_wait();
+                static_cast<void>(scheduler.write_pipe(pipe, {&byte, 1}, true));
+            }
+        );
+        for (usize i = 0; i < rounds; ++i)
+        {
+            barrier.arrive_and_wait();
+            CHECK(scheduler.epoll_control(ep.value(), 1, reader, fd, edge, i));
+            barrier.arrive_and_wait();
+            EpollSnapshot first{};
+            CHECK(list(first) == 1 && first[0].data == i);
+            CHECK(scheduler.poll_source(reader, first.ticket(0)));
+            barrier.arrive_and_wait();
+            if (i % 3 == 0)
+            {
+                finish(first);
+            }
+            else
+            {
+                if (i % 3 == 1)
+                {
+                    CHECK(scheduler.epoll_control(ep.value(), 2, reader, fd, 0, 0));
+                }
+                CHECK(scheduler.epoll_control(ep.value(), i % 3 == 1 ? 1 : 3, reader, fd, once, i + 1));
+                // A delayed commit may not disable a modified or reused slot.
+                CHECK(!scheduler.poll_source(reader, first.ticket(0)));
+                finish(first);
+            }
+            barrier.arrive_and_wait();
+            EpollSnapshot second{}, quiet{};
+            CHECK(list(second) == 1 && second[0].data == i + (i % 3 != 0));
+            finish(second);
+            CHECK(list(quiet) == 0);
+            CHECK(scheduler.epoll_control(ep.value(), 2, reader, fd, 0, 0));
+            std::array<std::byte, 2> bytes{};
+            CHECK(scheduler.read_pipe(pipe, bytes, true).value() == bytes.size());
+        }
+        CHECK(scheduler.epoll_control(ep.value(), 1, reader, fd, edge, 42));
+        barrier.arrive_and_wait();
+        CHECK(scheduler.close_descriptor(files, fd));
+        auto reused = scheduler.allocate_description({.readable = true});
+        CHECK(reused && reused.value() == reader && scheduler.install_descriptor(files, fd, reused.value()));
+        sibling.join();
+        EpollSnapshot empty{};
+        CHECK(list(empty) == 0);
+    }
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
+void close_across_delivery()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    auto& scheduler = f.scheduler;
+    auto& files = f.resources(pid);
+    const auto install = [&](DesktopKind kind, i32 fd)
+    {
+        auto object = scheduler.create_desktop_object(kind, 1);
+        CHECK(object);
+        auto id = scheduler.allocate_description({.desktop = object.value()});
+        CHECK(id && scheduler.install_descriptor(files, fd, id.value()));
+        return id.value();
+    };
+    const auto set = install(DesktopKind::epoll, 3);
+    const auto target = install(DesktopKind::eventfd, 4);
+    CHECK(scheduler.epoll_control(set, 1, target, 4, 0x40000001, 1));
+    {
+        const FreePaths free_paths;
+        EpollSnapshot old{};
+        EpollCursor cursor{.delivery = true};
+        CHECK(scheduler.epoll_registrations(set, old, &cursor).value() == 1);
+        const auto ticket = old.ticket(0);
+        CHECK(scheduler.poll_source(target, ticket));
+        Barrier start{2};
+        std::thread sibling(
+            [&]
+            {
+                const smp::ScopedHostedCpu second{1};
+                start.arrive_and_wait();
+                CHECK(scheduler.close_descriptor(files, 4));
+                CHECK(!scheduler.epoll_current(ticket));
+                CHECK(install(DesktopKind::eventfd, 4) == target);
+                // A nested instance can also retire. Its first watch reuses order and index.
+                CHECK(scheduler.close_descriptor(files, 3));
+                CHECK(install(DesktopKind::epoll, 3) == set);
+                CHECK(scheduler.epoll_control(set, 1, target, 4, 0x40000001, 2));
+            }
+        );
+        start.arrive_and_wait();
+        static_cast<void>(scheduler.poll_source(target, ticket));
+        sibling.join();
+        CHECK(!scheduler.poll_source(target, ticket));
+        scheduler.epoll_finish(set, ticket, old[0].edge, true, false, 0);
+        EpollSnapshot replacement{};
+        EpollCursor fresh{.delivery = true};
+        CHECK(scheduler.epoll_registrations(set, replacement, &fresh).value() == 1);
+        CHECK(replacement[0].data == 2 && replacement.ticket(0).generation != ticket.generation);
+        CHECK(replacement.ticket(0).index == ticket.index && replacement.ticket(0).order == ticket.order);
+    }
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
+void timer_alias_cost()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    auto& files = f.resources(f.process());
+    i32 fd = 3;
+    const auto install = [&](DesktopKind kind)
+    {
+        auto handle = scheduler.create_desktop_object(kind);
+        CHECK(handle);
+        auto id = scheduler.allocate_description({.desktop = handle.value()});
+        CHECK(id && scheduler.install_descriptor(files, fd++, id.value()));
+        return id.value();
+    };
+    const auto a = install(DesktopKind::timerfd), b = install(DesktopKind::timerfd);
+    std::array<u16, 15> sets{};
+    for (auto& set : sets)
+    {
+        set = install(DesktopKind::epoll);
+    }
+    constexpr u32 edge = 0x80000001;
+    usize registered{};
+    for (usize aliases : {1, 500})
+    {
+        for (auto set : sets)
+        {
+            for (usize i = registered; i < aliases; ++i)
+            {
+                CHECK(scheduler.epoll_control(set, 1, a, i, edge, i));
+                CHECK(scheduler.epoll_control(set, 1, b, i + 500, edge, i + 500));
+            }
+        }
+        registered = aliases;
+        CHECK(scheduler.timerfd_settime(a, 0, 10, 0));
+        epoll_node_visits = epoll_deadline_steps = 0;
+        CHECK(scheduler.timerfd_settime(b, 0, 20, 20));
+        const auto steps = sets.size() * 6;
+        CHECK(epoll_deadline_steps == steps && !epoll_node_visits);
+        CHECK(scheduler.epoll_timer(sets.front(), 0, false).description == a);
+        CHECK(scheduler.timerfd_readiness(b, 20).value().readable);
+        CHECK(epoll_deadline_steps == steps * 2 && epoll_node_visits <= sets.size() * 2);
+        std::printf(
+            "timer registrations=%zu sets=%zu deadline_steps=%zu alias_visits=%zu\n",
+            aliases,
+            sets.size(),
+            epoll_deadline_steps,
+            epoll_node_visits
+        );
+        for (auto set : sets)
+        {
+            EpollCursor cursor{.delivery = true};
+            usize emitted{};
+            do
+            {
+                EpollSnapshot entries;
+                auto count = scheduler.epoll_registrations(set, entries, &cursor);
+                CHECK(count && count.value() <= 8);
+                for (usize i = 0; i < count.value(); ++i)
+                {
+                    CHECK(entries[i].description == b && !entries.ticket(i).scan);
+                    scheduler.epoll_finish(set, entries.ticket(i), entries[i].edge, true, false, 0);
+                    ++emitted;
+                }
+            } while (cursor.more);
+            CHECK(emitted == aliases);
+        }
+    }
+    const auto set = sets.front();
+    CHECK(scheduler.timerfd_readiness(b, 40).value().readable);
+    // Drop the head and a still unnumbered alias, then cross a batch and rearm.
+    CHECK(scheduler.epoll_control(set, 2, b, 500, 0, 0));
+    CHECK(scheduler.epoll_control(set, 2, b, 750, 0, 0));
+    CHECK(scheduler.epoll_control(set, 3, b, 501, 0x40000001, 501));
+    EpollCursor cursor{.delivery = true};
+    std::array<bool, 500> delivered{};
+    do
+    {
+        EpollSnapshot entries;
+        auto count = scheduler.epoll_registrations(set, entries, &cursor);
+        CHECK(count);
+        for (usize i = 0; i < count.value(); ++i)
+        {
+            const usize index = entries[i].data - 500;
+            CHECK(index < delivered.size() && !delivered[index]);
+            delivered[index] = true;
+            scheduler.epoll_finish(set, entries.ticket(i), entries[i].edge, true, false, 0);
+        }
+    } while (cursor.more);
+    for (usize i = 0; i < delivered.size(); ++i)
+    {
+        CHECK(delivered[i] == (i != 0 && i != 250));
+    }
+    CHECK(scheduler.timerfd_settime(b, 40, 70, 0, true));
+    CHECK(scheduler.epoll_timer(set, 0, true).description == b);
+    CHECK(scheduler.timerfd_settime(a, 0, 0, 0));
+    CHECK(!scheduler.epoll_timer(set, 0, false).handle);
+    CHECK(scheduler.drain_all_resources());
+}
+
+void caller_dependent_watches()
+{
+    struct SeatNode final : fs::Node
+    {
+        fs::DisplayNodeKind kind{};
+
+        fs::DisplayNode display_node() const override
+        {
+            return {kind, 0};
+        }
+
+        std::string_view name() const override
+        {
+            return "seat";
+        }
+
+        fs::Metadata metadata() const override
+        {
+            return {.type = fs::NodeType::device};
+        }
+
+        Result<fs::FileBuffer> read(usize, usize) const override
+        {
+            return Status::unsupported();
+        }
+
+        Status write(usize, std::span<const std::byte>) override
+        {
+            return Status::unsupported();
+        }
+
+        fs::Node* lookup(std::string_view) override
+        {
+            return nullptr;
+        }
+
+        Status create(std::string_view, fs::NodeType) override
+        {
+            return Status::unsupported();
+        }
+
+        Status chmod(u32) override
+        {
+            return Status::unsupported();
+        }
+
+        Status chown(u32, u32) override
+        {
+            return Status::unsupported();
+        }
+    } display, input;
+
+    display.kind = fs::DisplayNodeKind::display;
+    input.kind = fs::DisplayNodeKind::input;
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    auto& parent = f.resources(f.process());
+    auto& child = f.resources(f.process());
+    auto instance = s.create_desktop_object(DesktopKind::epoll);
+    CHECK(instance);
+    auto ep = s.allocate_description({.desktop = instance.value()});
+    CHECK(ep && s.install_descriptor(parent, 3, ep.value()) && s.install_descriptor(child, 3, ep.value()));
+    for (auto* node : std::array<fs::Node*, 3>{nullptr, &display, &input})
+    {
+        auto target = s.allocate_description({.readable = true, .input_console = !node, .node = node});
+        CHECK(target && s.install_descriptor(parent, 4, target.value()));
+        CHECK(s.epoll_control(ep.value(), 1, target.value(), 4, 1, 1));
+        for (auto* caller : {&child, &parent})
+        {
+            const auto id = f.description(*caller, 3);
+            EpollCursor cursor{.delivery = true};
+            EpollSnapshot entries;
+            CHECK(s.epoll_registrations(id, entries, &cursor).value() == 1);
+            // A negative sample by the first process must leave the next probe eligible.
+            s.epoll_finish(id, entries.ticket(0), entries[0].edge, caller == &parent, false, 0);
+        }
+        CHECK(s.close_descriptor(parent, 4));
+    }
+    CHECK(s.drain_all_resources());
 }
 
 void watched_description_reuse()
@@ -2454,6 +2805,10 @@ int main()
     description_pages();
     rights_collection_cost();
     retained_provider_counts();
+    announced_description_races();
+    close_across_delivery();
+    timer_alias_cost();
+    caller_dependent_watches();
     watched_description_reuse();
     descriptor_reservation_versus_pty();
     shared_udp_description();

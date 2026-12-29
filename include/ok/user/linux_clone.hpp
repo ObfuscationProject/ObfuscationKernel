@@ -111,6 +111,7 @@ i64 clone_thread(
             child.native_signal_mask = caller->native_signal_mask;
             static_cast<void>(child.name.assign(process->thread_name(*caller)));
             child.named = true;
+            child.no_new_privs = caller->no_new_privs;
             child.native_active = true;
             child.tls.fs_base = frame.fs_base;
             child.tls.gs_base = frame.gs_base;
@@ -138,6 +139,7 @@ i64 clone_thread(
     {
         return -syscall::ErrnoMapper::errno_for(created.status());
     }
+    process->resources().nproc_exceeded = false;
     // The new thread started with its caller's mask (Linux copies it at
     // clone): install_thread takes it from the creating CPU's thread.
     return static_cast<i64>(created.value());

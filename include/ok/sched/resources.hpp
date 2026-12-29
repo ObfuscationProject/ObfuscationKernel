@@ -1,8 +1,10 @@
 #pragma once
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/lowest_bit.hpp"
 #include "ok/fs/control_node.hpp"
+#include "ok/fs/notice.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/memory/memory.hpp"
 #include "ok/net/tcp_stream_handle.hpp"
@@ -167,6 +169,14 @@ private:
     std::atomic<u32> value_;
 };
 
+struct RouteDump
+{
+    u32 sequence{};
+    u16 type{};
+    u8 family{};
+    bool socket{};
+};
+
 struct OpenFileDescription
 {
     bool used{false};
@@ -200,7 +210,8 @@ struct OpenFileDescription
     // A kernel control attribute this description opened; writes to a
     // cpu_online one go to the CPU hotplug service (docs/modules/sysfs.md).
     fs::ControlNode control{};
-    UnixEndpointHandle unix_endpoint{};       // One pathname endpoint owner per canonical OFD.
+    UnixEndpointHandle unix_endpoint{}; // One pathname endpoint owner per canonical OFD.
+    RouteDump route{};
     u32 native_udp_handle{0};                 // Zero is not a UDP socket; final OFD release retires the handle.
     net::TcpStreamHandle native_tcp_handle{}; // One stream owner per shared OFD.
     user::native::SharedFileHandle native_shared_file{}; // One volatile file owner per canonical OFD.
@@ -208,6 +219,7 @@ struct OpenFileDescription
     ModuleFileHandle module_file{}; // A module's file (module-files.md): its last release drops the file's reference.
     fs::Node* node{nullptr};
     usize mount_id{0};
+    fs::notify::Alias* alias{};
     FixedString<96> path{}; // For /proc/PID/fd only; empty when it was longer.
 
     [[nodiscard]] bool process_local() const
@@ -401,11 +413,16 @@ private:
     // Under files, or for a private snapshot. The slot and all maps change together.
     void assign(i32 fd, FileDescriptor value)
     {
+        assign(fd, *mutable_entry(fd), value);
+    }
+
+    void assign(i32 fd, FileDescriptor& slot, FileDescriptor value)
+    {
         const auto word = fd / 32;
         const auto bit = 1u << (fd % 32);
         count_ -= !!(used_[word] & bit);
         count_ += value.used;
-        *mutable_entry(fd) = value;
+        slot = value;
         set(used_[word], bit, value.used);
         set(reserved_[word], bit, value.reservation != 0);
         // Process-local watches close even after dup or F_SETFD clears the flag.
@@ -562,7 +579,7 @@ struct ResourceLimit
 inline constexpr u64 default_stack_limit = 8 * 1024 * 1024;
 
 // The limits a process has of its own and the kernel enforces: RLIMIT_AS,
-// RLIMIT_DATA, RLIMIT_STACK and RLIMIT_NOFILE. Mappings are eager, so every
+// RLIMIT_NPROC, RLIMIT_DATA, RLIMIT_STACK and RLIMIT_NOFILE. Mappings are eager, so every
 // mapped user page is the process's charge against the address space limit;
 // the data limit bounds the brk heap, the stack limit the growth of the
 // initial stack, and the open files limit the descriptor numbers handed out.
@@ -570,13 +587,14 @@ inline constexpr u64 default_stack_limit = 8 * 1024 * 1024;
 // holds mm (memory) or files_lock (open files); a reader holds one of them.
 struct ResourceLimits
 {
+    ResourceLimit tasks{};
     ResourceLimit address_space{};
     ResourceLimit data{};
     ResourceLimit stack{default_stack_limit, ~u64{0}};
     ResourceLimit open_files{max_process_fds, max_process_fds};
 
     // Common UAPI resource numbers (x86_64 Linux): RLIMIT_DATA 2,
-    // RLIMIT_STACK 3, RLIMIT_NOFILE 7, RLIMIT_AS 9.
+    // RLIMIT_STACK 3, RLIMIT_NPROC 6, RLIMIT_NOFILE 7, RLIMIT_AS 9.
     [[nodiscard]] ResourceLimit* find(uptr resource)
     {
         switch (resource)
@@ -585,6 +603,8 @@ struct ResourceLimits
                 return &data;
             case 3:
                 return &stack;
+            case 6:
+                return &tasks;
             case 7:
                 return &open_files;
             case 9:
@@ -731,8 +751,9 @@ private:
 
 // One process's `files` lock (class A, rank files): the descriptor table
 // (slots, reservations), cwd_node/cwd_mount_id and file_mode_mask. Held
-// for memory work only: a slot is read or written under it, and a provider
-// call, a description release or a user copy happens after it is dropped. A
+// for memory work only. A sole caller can borrow a stable slot during an
+// immediate poll. Provider calls, description releases and user copies
+// happen after the lock is dropped. A
 // spin lock on every profile, like the task locks (task_table.hpp), because
 // process records sit in the exported layout. Copying a ProcessResources
 // (fork, the record's initialization) gives the copy a fresh, free lock.
@@ -791,8 +812,23 @@ struct ProcessResources
     uptr next_mapping_address{0x2000'0000};
     u32 file_mode_mask{0022};
     ResourceLimits limits{};
+    bool nproc_exceeded{};
     AddressSpaceGate mm{};
     mutable FilesLock files_lock{};
+
+    // The scheduler keeps the lender frozen until exec or exit.
+    ProcessResources* vfork_memory{};
+    u64 vfork_claimer{};
+
+    [[nodiscard]] ProcessResources& vm() noexcept
+    {
+        return vfork_memory ? *vfork_memory : *this;
+    }
+
+    [[nodiscard]] const ProcessResources& vm() const noexcept
+    {
+        return vfork_memory ? *vfork_memory : *this;
+    }
 
     // The operation already pins the description. Check the installation as one unit.
     [[nodiscard]] bool installed(i32 fd, u16 description, u64 token) const
@@ -967,6 +1003,27 @@ struct PipeBuffer
             return data[index];
         }
         return reinterpret_cast<std::byte*>(pages[index / pipe_capacity - 1])[index % pipe_capacity];
+    }
+
+    // Growth changes capacity, never the position modulus or a page's address.
+    template <class Byte>
+    void transfer(usize offset, std::span<Byte> bytes)
+    {
+        while (!bytes.empty())
+        {
+            const usize room = pipe_capacity - position(offset) % pipe_capacity;
+            const usize length = bytes.size() < room ? bytes.size() : room;
+            if constexpr (std::is_const_v<Byte>)
+            {
+                bulk::copy(&byte(offset), bytes.data(), length);
+            }
+            else
+            {
+                bulk::copy(bytes.data(), &byte(offset), length);
+            }
+            offset += length;
+            bytes = bytes.subspan(length);
+        }
     }
 
     std::array<UnixRightsRecord, max_unix_records> rights{};

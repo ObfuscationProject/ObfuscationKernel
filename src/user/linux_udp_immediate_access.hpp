@@ -1,6 +1,7 @@
 #pragma once
 
 #include "native_syscall_origin.hpp"
+#include "socket_access.hpp"
 
 namespace ok::user::native
 {
@@ -9,6 +10,8 @@ template <abi::linux_user::Profile Selected>
 class LinuxUdpImmediateAccess final
 {
     friend class LinuxUdpReceiveCoordinator<Selected>;
+
+    friend class runtime_detail::LinuxUdpOperationRuntimeAuthority;
 
 public:
     using Origins = SyscallOriginTable<Selected>;
@@ -41,6 +44,11 @@ public:
         return capture_.live();
     }
 
+    [[nodiscard]] bool revalidate() const
+    {
+        return capture_.revalidate();
+    }
+
     [[nodiscard]] u64 raw_syscall() const
     {
         return capture_.raw_syscall();
@@ -49,6 +57,11 @@ public:
     [[nodiscard]] LinuxUdpImmediateOperation operation() const
     {
         return capture_.operation();
+    }
+
+    void delivered_locally()
+    {
+        local_ = true;
     }
 
     void reset()
@@ -63,6 +76,72 @@ public:
         {
             return lost();
         }
+        return check_range(address, bytes);
+    }
+
+    [[nodiscard]] Status read(uptr address, std::span<std::byte> output)
+    {
+        auto space = capture_.address_space();
+        if (!space)
+        {
+            return lost();
+        }
+        const auto range_status = check_range(address, output.size());
+        if (!range_status || output.empty())
+        {
+            return range_status;
+        }
+        return socket_access(
+            *this,
+            space.value(),
+            static_cast<uptr>(address),
+            output.size(),
+            false,
+            [&]
+            {
+                return arch::execution::copy_from_user(
+                    space.value(),
+                    output.data(),
+                    static_cast<uptr>(address),
+                    output.size()
+                );
+            }
+        );
+    }
+
+    [[nodiscard]] Status write(uptr address, std::span<const std::byte> input)
+    {
+        auto space = capture_.address_space();
+        if (!space)
+        {
+            return lost();
+        }
+        const auto range_status = check_range(address, input.size());
+        if (!range_status || input.empty())
+        {
+            return range_status;
+        }
+        return socket_access(
+            *this,
+            space.value(),
+            static_cast<uptr>(address),
+            input.size(),
+            true,
+            [&]
+            {
+                return arch::execution::copy_to_user(
+                    space.value(),
+                    static_cast<uptr>(address),
+                    input.data(),
+                    input.size()
+                );
+            }
+        );
+    }
+
+private:
+    static Status check_range(uptr address, usize bytes)
+    {
         constexpr u64 mask = abi::linux_user::Codec<Selected>::word_mask;
         namespace hw = arch::execution;
         if (address > mask || bytes > mask || address > hw::user_end || bytes > hw::user_end - address
@@ -73,53 +152,6 @@ public:
         return {};
     }
 
-    [[nodiscard]] Status read(uptr address, std::span<std::byte> output)
-    {
-        if (auto status = range(address, output.size(), false); !status)
-        {
-            return status;
-        }
-        if (output.empty())
-        {
-            return {};
-        }
-        auto space = capture_.address_space();
-        if (!space)
-        {
-            return lost();
-        }
-        const auto status = uaccess::copy_from_user(space.value(), output.data(), address, output.size());
-        if (!live())
-        {
-            return lost();
-        }
-        return status;
-    }
-
-    [[nodiscard]] Status write(uptr address, std::span<const std::byte> input)
-    {
-        if (auto status = range(address, input.size(), true); !status)
-        {
-            return status;
-        }
-        if (input.empty())
-        {
-            return {};
-        }
-        auto space = capture_.address_space();
-        if (!space)
-        {
-            return lost();
-        }
-        const auto status = uaccess::copy_to_user(space.value(), address, input.data(), input.size());
-        if (!live())
-        {
-            return lost();
-        }
-        return status;
-    }
-
-private:
     explicit LinuxUdpImmediateAccess(Capture&& capture)
         : capture_(std::move(capture))
     {
@@ -132,5 +164,6 @@ private:
     }
 
     Capture capture_;
+    bool local_{};
 };
 } // namespace ok::user::native

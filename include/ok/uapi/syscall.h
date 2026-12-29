@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define OK_UAPI_VERSION_MAJOR 0
-#define OK_UAPI_VERSION_MINOR 23
+#define OK_UAPI_VERSION_MINOR 24
 #define OK_UAPI_VERSION_PATCH 0
 
 #define OK_UAPI_X86_64_SYSCALL 1
@@ -386,6 +386,7 @@ typedef uint32_t ok_socklen_t; // Native accept address capacity and full output
 #define OK_MAP_PRIVATE 0x02U
 #define OK_MAP_FIXED 0x10U
 #define OK_MAP_ANONYMOUS 0x20U
+#define OK_MAP_POPULATE 0x8000U
 
 #define OK_F_DUPFD 0U
 #define OK_F_GETFD 1U

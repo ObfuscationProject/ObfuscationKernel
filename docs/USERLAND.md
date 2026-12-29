@@ -1,6 +1,6 @@
 # Userland Development
 
-This document describes the native C UAPI 0.23.0 for freestanding programs
+This document describes the native C UAPI 0.24.0 for freestanding programs
 and ABI tests. Linux personalities have separate syscall tables.
 
 ## Public UAPI
@@ -103,6 +103,10 @@ programs; internal model support does not imply native syscall support:
   `rt_sigaction`, `rt_sigprocmask`, `sched_yield`, `exit`, `exit_group`, and
   `umask`.
 
+Linux images with a usable user counter receive a versioned
+[clock helper](qualification/PC_DEADLINES_USER_CLOCK.md) through
+`AT_SYSINFO_EHDR`. The ordinary clock calls remain available on every profile.
+
 The native runtime implements `fork`, `execve`, `wait4`, `pipe` and `poll` against
 the canonical scheduler resources. Native parents can poll a process-local
 [child event descriptor](modules/process-resources.md#native-child-events).
@@ -131,9 +135,9 @@ unchanged. `fsync` and `fdatasync` synchronize mounted ext4 through device FLUSH
 RAM files have no persistent backing.
 
 The trusted-buffer `mmap` handler allocates bounded kernel memory-map records.
-The native boundary independently implements private anonymous `mmap`,
-`mprotect`, partial `munmap` and `brk` through real architecture mappings. It
-retains the static ELF loader and shares private pages copy-on-write at fork. See
+The native boundary implements demand-zero anonymous `mmap`, explicit
+`MAP_POPULATE`, `mprotect`, partial `munmap` and `brk` through the architecture
+backends. Fork shares resident private pages copy-on-write. See
 [native VM](qualification/NATIVE_VM.md) for the supported protections and resource bounds.
 
 ## What Is Still Missing

@@ -4,6 +4,7 @@
 #define OK_NATIVE_MODEL_MEMORY_BYTES 65536
 #include "hosted_extension.hpp"
 #include "native_udp_receive_model.hpp"
+#include "ok/memory/physical_map.hpp"
 #include "ok/net/native_tcp_sdk_profile.hpp"
 #include "ok/sched/idle_window.hpp"
 
@@ -49,6 +50,11 @@ class Link final : public HostedExtension
 {
 public:
     bool offline{};
+
+    Status shutdown_capability(Kernel&) override
+    {
+        return offline ? Status{} : Status::unsupported();
+    }
 
     Result<net::InterfaceConfig> network_interface(Kernel&) override
     {
@@ -222,7 +228,14 @@ void retire(Kernel& kernel, Group group)
 
 Group server_owner{}, client_owner{};
 
-i64 invoke(Kernel& kernel, Group group, u32 number, std::array<uptr, 6> arguments, bool park = false)
+i64 invoke(
+    Kernel& kernel,
+    Group group,
+    u32 number,
+    std::array<uptr, 6> arguments,
+    bool park = false,
+    std::source_location where = std::source_location::current()
+)
 {
     auto* process = kernel.scheduler().find(group.pid);
     CHECK(process);
@@ -253,7 +266,7 @@ i64 invoke(Kernel& kernel, Group group, u32 number, std::array<uptr, 6> argument
     const auto entries = mock::entries;
     expect(native::step(kernel));
     expect(mock::entries == entries + 1);
-    expect(native::runtime_status().ok() && caller->syscall_pending == park);
+    expect(native::runtime_status().ok() && caller->syscall_pending == park, where);
     expect(!native::TcpImmediateAccess<lu::Profile::x86_64>::acquire(native::syscall_origins, *process, *caller));
     return static_cast<i64>(caller->native_frame.registers[14]);
 }
@@ -1096,7 +1109,7 @@ void socket_options(Kernel& kernel, bool linux, u16 port)
     }
     else
     {
-        // Flags are remembered as booleans; the fixed buffers ignore a size.
+        // Flags are booleans. Buffer sizes are in whole pages.
         expect(
             set_option(kernel, group, f, OK_SOL_SOCKET, OK_SO_REUSEADDR, 1) == 0
             && read(OK_SOL_SOCKET, OK_SO_REUSEADDR) == 1
@@ -1115,11 +1128,11 @@ void socket_options(Kernel& kernel, bool linux, u16 port)
         );
         expect(
             set_option(kernel, group, f, OK_SOL_SOCKET, OK_SO_SNDBUF, 65536) == 0
-            && read(OK_SOL_SOCKET, OK_SO_SNDBUF) == 16384
+            && read(OK_SOL_SOCKET, OK_SO_SNDBUF) == 65536
         );
         expect(
-            set_option(kernel, group, f, OK_SOL_SOCKET, OK_SO_RCVBUF, 65536) == 0
-            && read(OK_SOL_SOCKET, OK_SO_RCVBUF) == 16384
+            set_option(kernel, group, f, OK_SOL_SOCKET, OK_SO_RCVBUF, 65537) == 0
+            && read(OK_SOL_SOCKET, OK_SO_RCVBUF) == 69632
         );
         const auto options = kernel.native_tcp().snapshot(stream(kernel, group, f)).value().options;
         expect(options.reuse_address && options.keep_alive && !options.no_delay);
@@ -1532,6 +1545,102 @@ void replaced_pipe(Kernel& kernel)
     retire(kernel, group);
 }
 
+void transfer_races(Kernel& kernel)
+{
+    enum class Change
+    {
+        shutdown_signal,
+        reinstall,
+        frame,
+        epoch
+    };
+    static Change change;
+    static net::TcpStreamHandle handle;
+    auto& ops = kernel.native_tcp_operations();
+    auto& service = kernel.native_tcp();
+    auto& table = service.endpoints();
+    auto iss = [](net::tcp::Endpoint, net::tcp::Endpoint) { return Result<u32>{77}; };
+    u16 port = 58500;
+    for (auto variant : {Change::shutdown_signal, Change::reinstall, Change::frame, Change::epoch})
+    {
+        change = variant;
+        const auto group = create(kernel, true);
+        const auto pid = group.pid;
+        auto& process = *kernel.scheduler().find(pid);
+        auto& thread = process.leader();
+        const net::tcp::Endpoint address{{127, 0, 0, 1}, port++};
+        const auto listener = ops.open(pid).value();
+        const auto fd = ops.open(pid).value();
+        CHECK(ops.bind(pid, listener, address) && ops.listen(pid, listener, 1));
+        CHECK(ops.bind(pid, fd, {address.address, port++}));
+        CHECK(ops.connect(pid, fd, address, 123, service.now()) && table.loopback(service.now(), iss));
+        const auto peer = ops.accept(pid, listener).value();
+        const auto receiver = *service.snapshot(stream(kernel, group, peer)).value().endpoint;
+        handle = stream(kernel, group, fd);
+        const auto description = process.fd_table().entry(fd)->description;
+        auto& frame = thread.native_frame;
+        frame = {};
+        frame.pc = hw::user_begin + 256;
+        frame.sp = hw::user_begin + 4096;
+        frame.registers[14] = 1;
+        frame.registers[9] = fd;
+        frame.registers[10] = payload_pointer;
+        frame.registers[11] = 1;
+        capture_trap(kernel, group);
+        thread.syscall_pending = true;
+        mock::after_usercopy = []
+        {
+            mock::after_usercopy = nullptr;
+            auto& k = *native::runtime_kernel;
+            auto& scheduler = k.scheduler();
+            auto& current = *scheduler.current_thread();
+            auto& owner = *scheduler.find(current.owner);
+            const auto number = static_cast<i32>(current.native_frame.registers[9]);
+            switch (change)
+            {
+                case Change::shutdown_signal:
+                    expect(k.native_tcp().shutdown_write(handle).code() == StatusCode::busy);
+                    expect(
+                        native::private_generate_signal(k, owner, {{13, -6, 1, 0}, current.tid, true})
+                        == native::JobSignalOutcome::accepted
+                    );
+                    break;
+                case Change::reinstall:
+                {
+                    const auto id = owner.fd_table().entry(number)->description;
+                    CHECK(scheduler.close_descriptor(owner.resources(), number));
+                    CHECK(scheduler.install_descriptor(owner.resources(), number, id, false));
+                    break;
+                }
+                case Change::frame:
+                    current.native_frame.fp_state.back() ^= 1;
+                    break;
+                case Change::epoch:
+                    CHECK(native::entry_stacks.activate_entry(current.entry_stack, {current.owner, current.tid}, 0));
+                    CHECK(native::entry_stacks.deactivate_entry(current.entry_stack, {current.owner, current.tid}, 0));
+                    break;
+            }
+        };
+        {
+            const native::SignalHold signals;
+            const auto result = native::tcp_immediate_runtime.dispatch(kernel, process, thread);
+            const bool completed = change == Change::shutdown_signal;
+            expect(!mock::after_usercopy && bool(result) == completed && thread.syscall_pending != completed);
+            expect(!native::syscall_origins.thread_ownership(thread).live);
+            expect(table.state(receiver).value().transport.receive_buffered == (completed ? 1u : 0u));
+            expect(kernel.scheduler().open_description(description)->references == 1);
+            if (completed)
+            {
+                expect(native::private_signal_pending(kernel, process, thread).pending_mask().contains(13));
+                CHECK(service.shutdown_write(handle));
+            }
+        }
+        thread.syscall_pending = false;
+        retire(kernel, group);
+        CHECK(table.loopback(service.now(), iss));
+    }
+}
+
 void original_guard_closes(Kernel& kernel)
 {
     const auto group = create(kernel, false);
@@ -1566,12 +1675,80 @@ void original_guard_closes(Kernel& kernel)
     retire(kernel, group);
 }
 
+void small_memory()
+{
+    constexpr usize pages = 64 * 1024 * 1024 / 4096;
+    alignas(4096) static std::array<std::byte, pages * 4096> ram{};
+    memory::MemoryManager manager;
+    memory::PhysicalMemoryMap map;
+    CHECK(map.add(
+        {reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable},
+        memory::MapSource::synthetic
+    ));
+    CHECK(map.normalize(4096));
+    CHECK(manager.initialize(map, 4096));
+    CHECK(manager.initialize_objects());
+    auto& slab = manager.objects();
+    std::printf(
+        "TCP 64 MiB model: managed %zu frames, object allowance %zu pages, reserve %zu frames\n",
+        manager.frames().total_frames(),
+        slab.page_account().limit(),
+        slab.reserve_frames()
+    );
+    net::NativeTcpStreamService service{net::tcp::TableIdentity{998}};
+    auto& table = service.endpoints();
+    CHECK(table.attach_storage(slab));
+    expect(!slab.accounting().pages);
+    const auto connect = [&](u16 port, u32 uid, net::tcp::BufferSizes sizes = {})
+    { return table.connect({link.local_ip, port}, {link.peer_ip, 8000}, port, 0, uid, sizes); };
+    std::array<net::tcp::Handle, 160> connections{};
+    for (usize i = 0; i < connections.size(); ++i)
+    {
+        auto handle = connect(1000 + i, i < 128 ? 1 : 2);
+        CHECK(handle);
+        connections[i] = handle.value();
+    }
+    const auto full = slab.accounting();
+    expect(full.large_pages == 1280 && full.pages == 1334);
+    for (auto h : connections)
+    {
+        CHECK(table.release(h, 0));
+    }
+    const net::tcp::BufferSizes maximum{~u32{0}, ~u32{0}};
+    auto first = connect(1000, 1, maximum);
+    auto second = connect(1001, 1, maximum);
+    CHECK(first && second);
+    expect(connect(1002, 1).status().code() == StatusCode::no_memory);
+    auto third = connect(1002, 2, maximum);
+    CHECK(third);
+    expect(connect(1003, 3).status().code() == StatusCode::no_memory);
+    const auto peak = slab.accounting();
+    expect(peak.large_pages == 1536 && peak.pages == 1538);
+    CHECK(table.release(first.value(), 0));
+    auto replacement = connect(1003, 1, maximum);
+    CHECK(replacement);
+    for (auto h : {second.value(), third.value(), replacement.value()})
+    {
+        CHECK(table.release(h, 0));
+    }
+    const auto idle = slab.accounting();
+    expect(idle.pages == 1 && !idle.large_pages && !idle.classes.back().live_objects);
+    std::printf(
+        "TCP 64 MiB model: default slots %zu pages, ring limit %zu pages including cores, idle %zu page\n",
+        full.pages,
+        peak.pages,
+        idle.pages
+    );
+}
+
 void server_capacity(Kernel& kernel)
 {
-    // Nine model pages per connection, charged from the first open.
-    constexpr usize pages = 136 * 9;
-    alignas(4096) static std::array<std::byte, pages * 4096> ram{};
-    static memory::FrameMetadataStorage<pages> metadata;
+    // Eight ring pages per connection and three control blocks per slab.
+    constexpr usize count = 136, pages = count * 8 + (count + 2) / 3;
+    // Exhaust the page allowance independently of contiguous-frame fragmentation.
+    constexpr usize backing = pages + 64;
+    alignas(4096) static std::array<std::byte, backing * 4096> ram{};
+    static memory::FrameMetadataStorage<backing> metadata;
     static memory::FrameAllocator frames;
     static memory::SlabAllocator slab;
     const memory::MemoryRegion region{reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable};
@@ -1580,6 +1757,7 @@ void server_capacity(Kernel& kernel)
     auto& service = kernel.native_tcp();
     CHECK(service.endpoints().attach_storage(slab));
     CHECK(kernel.activate_native_tcp());
+    CHECK(kernel.shutdown_preflight_producers());
     const auto server = create(kernel, true);
     auto& operations = kernel.native_tcp_operations();
     auto listener = operations.open(server.pid);
@@ -1604,7 +1782,7 @@ void server_capacity(Kernel& kernel)
         CHECK(kernel.poll_network());
     }
     expect(service.endpoints().pools().unaccepted == clients.size());
-    expect(slab.accounting().large_pages == clients.size() * 2 * 9);
+    expect(slab.accounting().large_pages == clients.size() * 2 * 8);
     for (auto& fd : children)
     {
         auto accepted = operations.prepare_accept(server.pid, listener.value());
@@ -1643,7 +1821,10 @@ void server_capacity(Kernel& kernel)
     {
         CHECK(kernel.poll_network());
     }
-    expect(service.endpoints().pools().connections == 0 && slab.accounting().pages == 0);
+    expect(
+        service.endpoints().pools().connections == 0 && slab.accounting().pages == 1
+        && !slab.accounting().classes.back().live_objects
+    );
     retire(kernel, server);
 
     std::array<net::TcpStreamHandle, 128> owners{};
@@ -1673,9 +1854,9 @@ void server_capacity(Kernel& kernel)
     auto& table = service.endpoints();
     auto start = [&](usize i, u32 uid)
     { return table.connect({{127, 0, 0, 1}, static_cast<u16>(51000 + i)}, local, 100 + i, service.now(), uid); };
-    // The UID quota leaves room for another user. Once all the model
-    // frames are charged, an allocation failure must leave the slot free.
-    std::array<net::tcp::Handle, pages / 9> pending{};
+    // The UID quota leaves room for another user. Once all the object
+    // pages are charged, an allocation failure must leave the slot free.
+    std::array<net::tcp::Handle, count> pending{};
     for (usize i = 0; i < pending.size(); ++i)
     {
         if (i == 128)
@@ -1723,7 +1904,8 @@ void server_capacity(Kernel& kernel)
         CHECK(table.release(listener, service.now()));
     }
     retire(kernel, group);
-    expect(slab.accounting().large_pages == pages);
+    expect(slab.accounting().pages == pages && slab.accounting().large_pages == count * 8);
+    CHECK(kernel.shutdown_preflight_producers().code() == StatusCode::unsupported);
     expect(start(pending.size(), 43).status().code() == StatusCode::no_memory);
     expect(table.pools().connections == pending.size());
     CHECK(table.release(pending.back(), service.now()));
@@ -1734,7 +1916,10 @@ void server_capacity(Kernel& kernel)
     {
         CHECK(table.release(connection, service.now()));
     }
-    expect(!table.pools().connections && !slab.accounting().pages);
+    expect(
+        !table.pools().connections && slab.accounting().pages == 1 && !slab.accounting().classes.back().live_objects
+    );
+    CHECK(kernel.shutdown_preflight_producers());
 }
 
 void local_sockets(Kernel& kernel, bool separate)
@@ -1761,19 +1946,12 @@ void local_sockets(Kernel& kernel, bool separate)
         invoke(kernel, server, 7, {hw::user_begin + 896, 1, ~uptr{0}}, true);
         expect(poll_wait(server.pid));
     };
-    auto resume_server = [&](bool udp, uptr result = 1)
+    auto resume_server = [&](uptr result = 1)
     {
         auto* thread = kernel.scheduler().find_thread(server.pid, server.pid);
         kernel.scheduler().find_thread(client.pid, client.pid)->native_active = false;
-        if (udp)
-        {
-            CHECK(kernel.poll_network());
-        }
-        else
-        {
-            // A TCP socket call must wake the channel before the next network pass.
-            expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
-        }
+        // Local delivery must wake the channel before the next network pass.
+        expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
         mock::entry_trap = {hw::TrapKind::timer};
         for (usize i = 0; i < 4 && thread->syscall_pending; ++i)
         {
@@ -1811,18 +1989,20 @@ void local_sockets(Kernel& kernel, bool separate)
         if (!udp)
         {
             expect(invoke(kernel, server, 50, {listener, 4096}) == 0);
+            expect(set_option(kernel, server, listener, OK_SOL_SOCKET, OK_SO_SNDBUF, 16384) == 0);
         }
         const bool nonblocking = separate && !udp;
         const auto fd = open(client, type | (nonblocking ? OK_SOCK_NONBLOCK : 0));
         if (separate && !udp)
         {
+            expect(set_option(kernel, client, fd, OK_SOL_SOCKET, OK_SO_RCVBUF, 16384) == 0);
             park_server(listener);
         }
         address(alias, port);
         expect(invoke(kernel, client, 42, {fd, address_pointer, 16}) == (nonblocking ? -115 : 0));
         if (nonblocking)
         {
-            resume_server(false);
+            resume_server();
             check_epoll(fd, OK_POLLOUT);
         }
         expect(poll_now(kernel, client, fd, OK_POLLOUT) == OK_POLLOUT);
@@ -1835,6 +2015,7 @@ void local_sockets(Kernel& kernel, bool separate)
         expect(child >= 3 && child < 64);
         if (!udp)
         {
+            expect(option_call(kernel, server, child, OK_SOL_SOCKET, OK_SO_SNDBUF).value == 16384);
             expect(name_call(kernel, server, 51, child, 16).record == peer.record);
             expect(name_call(kernel, server, 52, child, 16).record == source.record);
         }
@@ -1846,7 +2027,7 @@ void local_sockets(Kernel& kernel, bool separate)
         expect(invoke(kernel, client, 44, {fd, payload_pointer, 1, 0, 0, 0}) == 1);
         if (separate)
         {
-            resume_server(udp);
+            resume_server();
         }
         expect(poll_now(kernel, server, child, OK_POLLIN) == OK_POLLIN);
         mock::memory[128] = {};
@@ -1863,7 +2044,7 @@ void local_sockets(Kernel& kernel, bool separate)
                 CHECK(poll_wait(server.pid)->transfer.done == 2 * window);
                 expect(tcp_poll_links(kernel, server, child) == 1);
                 expect(invoke(kernel, client, 0, {fd, input, chunk}) == chunk);
-                resume_server(false, total);
+                resume_server(total);
                 for (usize i = chunk; i < total; i += chunk)
                 {
                     expect(invoke(kernel, client, 0, {fd, input, chunk}) == chunk);
@@ -1949,6 +2130,27 @@ void blocking_streams(Kernel& kernel)
         expect(invoke(kernel, group, 55, {fd, 1, option == 21 ? 67u : 66u, address_pointer, name_length_pointer}) == 0);
         expect(!std::memcmp(mock::memory.data() + 768, value, 16));
     };
+    constexpr auto batch = lu::batch_numbers<lu::Profile::x86_64>;
+    auto message = [&]
+    {
+        const u64 vector[]{payload_pointer, 4};
+        const u64 header[]{0, 0, hw::user_begin + 512, 1, 0, 0, 0, 0};
+        std::memcpy(mock::memory.data() + 512, vector, sizeof(vector));
+        std::memcpy(mock::memory.data() + 768, header, sizeof(header));
+    };
+    auto batch_timeout = [&](uptr fd, u32 number)
+    {
+        message();
+        invoke(kernel, group, number, {fd, address_pointer, 1}, true);
+        const auto deadline = mock::now + 5000000;
+        expect(thread.batch_socket_deadline == deadline);
+        mock::now += 1000000;
+        mock::entry_trap = {hw::TrapKind::timer};
+        CHECK(native::step(kernel));
+        expect(thread.syscall_pending && thread.batch_socket_deadline == deadline);
+        mock::now = deadline;
+        resume(-11);
+    };
     const auto udp = static_cast<uptr>(invoke(kernel, group, 41, {2, 2, 0}));
     address({127, 0, 0, 1}, 7202);
     expect(invoke(kernel, group, 49, {udp, address_pointer, 16}) == 0);
@@ -1962,12 +2164,25 @@ void blocking_streams(Kernel& kernel)
     mock::now += 5000001;
     resume(-11);
     expect(!native::linux_udp_receive_objects.accounting().live_objects);
+    batch_timeout(udp, batch.receive);
+    for (u64 nanos : {250000u, 9000000u})
+    {
+        const u64 duration[]{0, nanos};
+        std::memcpy(mock::memory.data() + 1024, duration, sizeof(duration));
+        message();
+        invoke(kernel, group, batch.receive, {udp, address_pointer, 1, 0, hw::user_begin + 1024}, true);
+        const bool explicit_first = nanos < 5000000;
+        expect(kernel.scheduler().earliest_deadline() == mock::now + (explicit_first ? nanos : 1000000));
+        mock::now += 10000000;
+        resume(explicit_first ? 0 : -11);
+    }
     expect(invoke(kernel, group, 3, {udp}) == 0);
 
     const auto listener = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
     address({127, 0, 0, 1}, 7203);
     expect(invoke(kernel, group, 49, {listener, address_pointer, 16}) == 0);
     expect(invoke(kernel, group, 50, {listener, 4}) == 0);
+    expect(set_option(kernel, group, listener, OK_SOL_SOCKET, OK_SO_RCVBUF, 16384) == 0);
     timeout(listener, 66, 5000);
     sched::idle_window.begin();
     invoke(kernel, group, 43, {listener}, true);
@@ -1990,6 +2205,12 @@ void blocking_streams(Kernel& kernel)
     expect(process->fd_table().entry(child)->close_on_exec);
     expect(kernel.scheduler().open_description(id)->references == 1);
     const auto accepted = stream(kernel, group, child);
+    expect(option_call(kernel, group, child, OK_SOL_SOCKET, OK_SO_RCVBUF).value == 16384);
+    expect(set_option(kernel, group, child, OK_SOL_SOCKET, OK_SO_SNDBUF, 131072) == 0);
+    expect(option_call(kernel, group, child, OK_SOL_SOCKET, OK_SO_SNDBUF).value == 131072);
+    expect(set_option(kernel, group, child, OK_SOL_SOCKET, OK_SO_SNDBUF, 16384) == 0);
+    expect(set_option(kernel, group, client, OK_SOL_SOCKET, OK_SO_RCVBUF, 16384) == 0);
+    expect(option_call(kernel, group, client, OK_SOL_SOCKET, OK_SO_RCVBUF).value == 16384);
     const auto ep = *service.snapshot(accepted).value().endpoint;
     expect(service.endpoints().state(ep).value().transport.peer_mss == 1460);
     const auto& stats = smp::free_cpus[smp::current_cpu()];
@@ -2132,6 +2353,7 @@ void blocking_streams(Kernel& kernel)
     resume(capacity);
     expect(invoke(kernel, group, 0, {child, buffer, capacity}) == capacity);
     timeout(child, 20, 5000);
+    batch_timeout(child, batch.receive);
     sched::idle_window.begin();
     invoke(kernel, group, 0, {child, payload_pointer, 4}, true);
     expect(!sched::idle_window.valid() && kernel.scheduler().earliest_deadline() == mock::now + 5000000);
@@ -2200,6 +2422,7 @@ void blocking_streams(Kernel& kernel)
     mock::now += 5000001;
     resume(partial);
     expect(invoke(kernel, group, 44, {child, input, 1, OK_MSG_DONTWAIT}) == -11);
+    batch_timeout(child, batch.send);
     invoke(kernel, group, 1, {child, input, 1}, true);
     mock::now += 5000001;
     resume(-11);
@@ -2212,7 +2435,9 @@ void blocking_streams(Kernel& kernel)
         CHECK(file && kernel.posix().unlink("/tcp-blocked"));
         const auto fd = static_cast<uptr>(file.value());
         CHECK(kernel.posix().pwrite(file.value(), bytes, 0).value() == bytes.size());
-        invoke(kernel, group, 326, {fd, 0, child, 0, bytes.size(), 0}, true);
+        // Only sendfile can park on a stream destination.
+        expect(invoke(kernel, group, 326, {fd, 0, child, 0, bytes.size(), 0}) == -22);
+        invoke(kernel, group, 40, {child, fd, 0, bytes.size()}, true);
         expect(native::file_request_count() == 1);
         std::array<std::byte, block> drained{};
         for (usize left = partial; left;)
@@ -2263,6 +2488,50 @@ void blocking_streams(Kernel& kernel)
     resume(0);
     expect(invoke(kernel, group, 3, {dup}) == 0);
     expect(invoke(kernel, group, 3, {client}) == 0);
+    {
+        // Both ends are watched. Last close must send FIN before the waiter resumes.
+        const auto writer = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
+        address({127, 0, 0, 1}, 7203);
+        expect(invoke(kernel, group, 42, {writer, address_pointer, 16}) == 0);
+        const auto reader = static_cast<uptr>(invoke(kernel, group, 43, {listener}));
+        const auto set = static_cast<uptr>(invoke(kernel, group, 291, {0}));
+        for (auto fd : {writer, reader})
+        {
+            const u32 event[3]{OK_POLLIN, static_cast<u32>(fd), 0};
+            std::memcpy(mock::memory.data() + 128, event, sizeof(event));
+            expect(invoke(kernel, group, 233, {set, 1, fd, payload_pointer}) == 0);
+        }
+        const auto handle = stream(kernel, group, writer);
+        invoke(kernel, group, 232, {set, payload_pointer, 2, ~uptr{0}}, true);
+        // The set hears from its sockets; the waiter hears from the set.
+        CHECK(poll_wait(group.pid) && !tcp_poll_links(kernel, group, writer));
+        CHECK(kernel.scheduler().close_descriptor(process->resources(), writer));
+        CHECK(!service.valid(handle));
+        resume(1);
+        u32 event[3]{};
+        std::memcpy(event, mock::memory.data() + 128, sizeof(event));
+        expect((event[0] & OK_POLLIN) && event[1] == reader);
+        expect(invoke(kernel, group, 0, {reader, payload_pointer, 1}) == 0);
+        expect(invoke(kernel, group, 3, {reader}) == 0);
+        expect(invoke(kernel, group, 3, {set}) == 0);
+    }
+    {
+        const auto writer = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
+        address({127, 0, 0, 1}, 7203);
+        expect(invoke(kernel, group, 42, {writer, address_pointer, 16}) == 0);
+        const auto reader = static_cast<uptr>(invoke(kernel, group, 43, {listener}));
+        expect(invoke(kernel, group, 48, {writer, 1}) == 0);
+        message();
+        auto* queue = native::private_signal_queue(thread);
+        expect(invoke(kernel, group, batch.send, {writer, address_pointer, 1, OK_MSG_NOSIGNAL}) == -32);
+        expect(!queue->pending_mask().contains(13));
+        expect(invoke(kernel, group, batch.send, {writer, address_pointer, 1}) == -32);
+        expect(queue->pending_mask().contains(13));
+        native::PrivateSignalQueue::Delivery pending;
+        CHECK(queue->peek({}, pending) && queue->consume(pending));
+        expect(invoke(kernel, group, 3, {writer}) == 0);
+        expect(invoke(kernel, group, 3, {reader}) == 0);
+    }
     for (bool unread : {false, true})
     {
         const auto writer = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
@@ -2531,6 +2800,7 @@ int main()
     CHECK(kernel.boot(config));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     extension.offline = true;
+    small_memory();
     server_capacity(kernel);
     local_sockets(kernel, false);
     local_sockets(kernel, true);
@@ -2541,6 +2811,7 @@ int main()
     replaced_pipe(kernel);
     native_stream_accounting(kernel);
     deferred_socket(kernel);
+    transfer_races(kernel);
     original_guard_closes(kernel);
     CHECK(kernel.activate_network());
     local_sockets(kernel, false);

@@ -199,8 +199,10 @@ stacks for double fault, NMI and machine check. Ordinary CPL3 transitions
 exchange GS with `IA32_KERNEL_GS_BASE` using `swapgs`. NMI and machine check
 halt through GS-independent diagnostics at either privilege level.
 The xAPIC page and the I/O APIC page are mapped uncached in the
-boot tables. IPIs use vector 0xF0 and each AP's local timer is the LAPIC timer
-at 0xEF, calibrated once against the TSC. Once the interrupt service starts on
+boot tables. IPIs use vector 0xF0. All CPUs use the LAPIC one-shot at
+0xEF, calibrated once against the TSC on the boot CPU. A secondary
+can remain halted without a timer. Opening admission posts to every
+secondary. Once the interrupt service starts on
 the I/O APIC, the 8259s and the boot CPU's LINT0 are masked and the PIT
 reaches the boot CPU through its GSI; without a usable I/O APIC the boot CPU
 keeps the 8259 and PIT (LINT0 ExtINT, LINT1 NMI).
@@ -264,8 +266,11 @@ names the per-CPU block. rv32 keeps its secondary harts parked.
 
 ## User TLB tags
 
-Each CPU tags the user translations it caches; tag 0 is the kernel's
-translation.
+On the three SMP backends each CPU tags the user translations it caches.
+Tag 0 is the kernel translation. The cache probes the last selected slot
+first and compares both space ID and generation on a hit. A miss uses the
+same search and rollover protocol. The [single-CPU backends](../qualification/SYSCALL_RETURN.md)
+use separate rules.
 
 - aarch64: ASIDs in TTBR0_EL1[63:48]. Each CPU sets TCR_EL1.AS from its own
   `ID_AA64MMFR0_EL1.ASIDBits`; an AP starts with 8-bit ASIDs and widens them in
@@ -434,6 +439,12 @@ reports, open-table refusals, the first ext4 latch, failed checks and hotplug
 failures remain available without it. Private signal diagnostics have their
 own fixture switch.
 
+Debug builds and builds with `--native_exit_reports=y` emit `OK_NATIVE_IMAGE`
+for Linux exec. Release evidence collectors that expect this marker need
+the option, including the musl frame checks, native signal, child, pipe and
+pthread validators, and journalled and ordered-data root probes. Ordinary
+release exits still report new entry refusals and quarantined stacks.
+
 Exit and explicit reports use the same network snapshot routine.
 The network service gate keeps TCP and UDP wait accounting stable while
 `net_stack` protects the copy of the transmit backlog counters and depth. Both locks are released before
@@ -457,6 +468,8 @@ establish post-probe activity or reclamation. The names below omit `.py`.
 | `test_desktop_clipboard` | Debug kernel checks |
 | `test_musl_userland` | `--require-runtime-frames`, also via `tools/qualify_workstation` with `--musl-runtime-frames` |
 | `test_shared_files`, `observe_shared_write_seal_qemu` | Paired frame and shared-file ledger samples |
+| `test_fork_race` | `OK_SMP_CPUS` shows user code on every online CPU |
+| `test_audio_playback` | Sound interrupts and controller errors in the IRQ reports |
 
 Also enable the option to collect exit-time lock evidence in
 `test_halt_after_udp` and `test_durable_ext4`. These scripts tolerate
@@ -568,10 +581,10 @@ released for user mode and taken again, serving its interrupts while it
 waits. Secondaries step only once the runtime admitted them, each through
 `ok_smp_secondary_step` from `ok_smp_secondary_main`, and CPU 0's kernel loop
 releases the lock around its userland step (`step_from_kernel_loop`). The
-unlocked CPU 0 step can [retain the slot](scheduler.md#bounded-return-on-cpu-0)
-for a bounded run of completed calls. Each user entry still opens and
-closes its own user window. The [CPU time counters](procfs.md) change
-mode at each entry and trap. On a secondary, returning from WFI or
+unlocked step on each admitted CPU can [retain the slot](scheduler.md#bounded-return)
+for a bounded run of completed calls. Each user entry opens and closes its
+own user window. The [CPU time counters](procfs.md) change mode at the
+boundaries of a backend invocation. On a secondary, returning from WFI or
 taking a kernel interrupt ends idle before local timer or IPI work.
 The guarded close on return from the backend also covers spurious wakes.
 
@@ -595,15 +608,28 @@ run exec and exit with siblings on modelled CPUs through the actual runtime
 (`SchedulerState::pick`), on every profile and with one CPU too (the `(pid,
 tid)` scan and its `legacy_select` option are deleted since WP6); threads are
 queued by the transitions that make them runnable, and `put_prev` queues the
-one leaving the CPU. A push to an idle CPU's queue wakes it with a
-reschedule IPI. A process stopped by job control is
+one leaving the CPU. A remote push interrupts an idle CPU or a CPU
+in a user turn with a reschedule IPI. The queue owns the work even
+if an interrupt is lost or arrives twice. A process stopped by job control is
 never queued, stolen or marked, and an entry queued before the stop is
 discarded when popped ([terminal contract](tty.md#93-stop-and-continue--landed-s2-overlay-s3-generation)).
 The entry stack pool keeps one active
 lease per CPU; the scheduler's no-argument current thread and activation act
 for the calling CPU. Activation verifies the cached stack top against the
-lease under the pool lock. Activation and deactivation each check both full
-4 KiB canaries in 64-bit chunks, once before and once after user execution.
+lease under the pool lock. Activation, deactivation, detachment, resumption
+and immediate return check both inner canary edges (32 bytes each).
+The return budget caches the expected words for the current lease.
+Every trap rereads the stack bytes. RCU entry and resumption each use one
+lookup of the local CPU record and retain the pass exchange with the coordinator.
+Immediate returns verify the CPU, owner, lease, epoch, top and captured
+stack pointer. Detachment invalidates the view. Contiguous growth crosses
+an edge first. A discontinuous overwrite can escape detection until the
+next full check, at latest on retirement before reuse. Test-point builds
+check both 4 KiB pages at every transition. Inactive epoch lookups check the owner,
+generation, state and quarantine under the pool lock. No hardware writer
+owns the detached view. Preflight, lease top checks and retirement read
+every word using the 256-byte period of the canary pattern.
+The mapped supervisor canaries are separate from the user stack guard.
 With more than one CPU started the interrupt report ends
 with `OK_SMP_CPUS scope=hardware online=N cpuK=<user entries>:<local
 ticks>:<IPIs received>:<IPIs sent>:<shootdowns waited for>`, where N and the
@@ -614,10 +640,12 @@ listed CPUs are the ones bring-up started.
 Futex user words are updated by atomic operations on the frame behind the
 word (`src/user/futex_word.hpp`). `arch::execution::user_word` resolves an
 aligned user address to its kernel pointer; a write first gets a private
-writable copy-on-write frame, as a user store would. Each operation is one
-sequentially consistent atomic: FUTEX_WAKE_OP's update of the second word is
-one read-modify-write, FUTEX_WAIT, WAIT_BITSET and CMP_REQUEUE compare with
-one load, robust-list retirement loads and compare-exchanges the owner word,
+writable copy-on-write frame, as a user store would. Word operations use
+sequentially consistent atomics. FUTEX_WAKE_OP updates the second word with
+one read-modify-write. A WAIT can reject a mismatch before taking a frame
+pin or allocating a record. A match requires a fresh load under the bucket
+before enqueue. CMP_REQUEUE compares with one load. Robust-list retirement
+loads and compare-exchanges the owner word,
 and `clear_child_tid` is one store. Futex waits queue on 64 hash buckets
 with their own locks (`futex_bucket`, smp-scaling WP4c): FUTEX_WAIT compares
 the word and queues under its bucket (through `uaccess::with_user_word`), and

@@ -271,8 +271,8 @@ Concurrent posts set one pending bit per source. The consumer exchanges
 that bit before checking the driven flag to acquire a racing first post.
 Every post also marks CPU 0's return work before the wake decision. This
 includes a coalesced post in a new turn. CPU 0 clears the mark at runtime step entry before
-checking sources and tests it again before entering idle. The periodic
-maintenance tick still services polled playback.
+checking sources and tests it again before entering idle. Polled playback
+retains a maintenance deadline.
 
 `sched::WaitRegistration` records the `WakeSource` that completed a wait:
 another thread, a timer (every timeout), an interrupt-driven device event, or
@@ -312,7 +312,7 @@ the queue lock is released. Further arms share that wake. A clock setting
 also forces a new pass for realtime projections. A kick after the final
 check stays pending for the masked wait. UP kernels omit the remote
 compare-exchange and keep local cancellation. Device waits keep their original
-watchdog and line protocol. Secondary idle ticks and user quanta are unchanged.
+watchdog and line protocol. PC secondary idle and user timers are described below.
 
 CPU 0 rechecks kernel task and RCU work after publishing the window.
 A remote RCU kick cancels admission and sends an IPI even when no
@@ -351,9 +351,34 @@ User entry and driver waits still retry missed writes until the full
 watchdog is live. Without a clock and without a deadline, idle retains
 the profile's original timer setting.
 
-On i386 and x86_64, PIT channel 0 stays in mode 2 with divisor 11,932.
-CPU 0 checks the deadline before halting. A shorter wait can last until
-the next periodic tick (about 10 ms) unless another interrupt wakes the
-CPU. Every IRQ0 counts as a tick and contributes a latency sample in the
-interrupted context. The PIC and I/O APIC acknowledgement paths and
-secondary local APIC timers are unchanged.
+### i386 and x86_64
+
+The boot CPU checks CPUID and the enabled xAPIC base before touching
+MMIO. It measures the divide-by-16 LAPIC countdown once against the
+calibrated TSC. Every CPU starts with vector 0xef disarmed, including APs
+after their TSC handshake. Relative counts avoid mixing a corrected TSC
+with a raw per-CPU comparator. CPU 0 can run on PIT channel 0 alone
+(mode 0, IRQ0 via the PIC or the MADT override). A secondary needs a
+working local APIC. Standalone execution probes still exercise IRQ0.
+
+Idle takes the earliest absolute deadline. A CPU with no work or deadline
+can halt indefinitely. User entry also checks local competitors. CPU 0
+includes the scheduler, module and storage timers, network, device and
+deferred work. Competition, polled services and device waits retain a
+10 ms service bound. A deadline already due gets another kernel pass
+before idle. User entry has a 10 µs minimum countdown for forward progress.
+
+Counts round up and saturate at the hardware limit. CPU 0 also programs
+a later PIT edge for a finite LAPIC wait, limited to 65,535 counts
+(about 54.9 ms). Long waits can therefore take several arms. A secondary
+with a finite arm requests a shared check from CPU 0 after 20 ms.
+An active owner then receives a kick. There is no periodic reload.
+The final masked check can refuse HLT. Idle and standalone probes cancel
+on return. During a managed step a syscall can keep the same absolute shot,
+including a disarmed timer with no deadline. A repeat still advertises
+user entry on the work word. A post forces reconsideration, and a changed
+target or limit replaces the shot. A relative limit runs from the first
+arm. Firing, leaving the step or taking a different trap ends reuse.
+Expiry still checks monotonic time, including after an early, duplicate,
+stale or delayed interrupt. Latency samples use elapsed TSC cycles past
+the requested interval. See [tests and limits](../qualification/PC_DEADLINES_USER_CLOCK.md).

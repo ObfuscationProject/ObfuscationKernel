@@ -30,8 +30,11 @@ without a terminating NUL. Following it preserves the remaining path.
 The kernel's own records (idle, drivers, modules) are listed in state I,
 as idle kernel threads without memory; `ps` shows their names in brackets.
 Fields the kernel has no value for are zero (page faults, the
-controlling terminal). `VmSize` and `VmRSS` are equal, since native mappings
-are eager; a page shared after a fork counts in both processes.
+controlling terminal). `VmSize` includes deferred pages. `VmRSS` counts
+resident mappings, including a shared page in each process that maps it.
+For a vfork borrower the reader releases the child's mm gate before
+checking the lender's root, slot and generation. If the loan ends between
+holds, that read keeps the child's identity and reports zero page counts.
 
 `/proc/stat` reports `btime` in whole Unix seconds. The kernel samples
 realtime and uptime together and subtracts uptime before rounding down.
@@ -125,8 +128,9 @@ A slice without a start timestamp contributes no time.
 - `PID/stat` still reports the combined slot time in `utime`. The process
   counters exclude the intervals between slots. `cutime` and `cstime` are zero.
 - `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
-  the entry attempt through trap return or refusal. Only a trapped
-  interval also contributes user time to the process and thread in
+  a backend invocation through its final trap or refusal, including any
+  intermediate immediate returns. The process and thread count through
+  the last successful trap, as described in
   [Linux CPU accounting](process-resources.md#cpu-accounting).
   Idle spans only the CPU 0 scheduler halt or
   the secondary loop's local wait, including an ongoing wait. The interrupt

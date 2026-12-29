@@ -5,6 +5,8 @@
 #include "ok/user/native_signal_info.hpp"
 #include "ok/user/native_signal_mask.hpp"
 
+#include <bit>
+
 namespace ok::user::native
 {
 // Linux x86_64 RT layout for the current FXSAVE-only native CPU contract.
@@ -71,6 +73,11 @@ struct X86SignalFrame
     static constexpr u64 get(const std::array<std::byte, N>& bytes, usize at, usize count)
     {
         u64 value{};
+        if (!std::is_constant_evaluated() && std::endian::native == std::endian::little)
+        {
+            __builtin_memcpy(&value, bytes.data() + at, count);
+            return value;
+        }
         for (usize i = 0; i < count; ++i)
         {
             value |= static_cast<u64>(bytes[at + i]) << (i * 8);
@@ -81,6 +88,11 @@ struct X86SignalFrame
     template <usize N>
     static constexpr void put(std::array<std::byte, N>& bytes, usize at, u64 value, usize count)
     {
+        if (!std::is_constant_evaluated() && std::endian::native == std::endian::little)
+        {
+            __builtin_memcpy(bytes.data() + at, &value, count);
+            return;
+        }
         for (usize i = 0; i < count; ++i)
         {
             bytes[at + i] = static_cast<std::byte>(value >> (i * 8));
@@ -187,10 +199,7 @@ struct X86SignalFrame
         {
             return {};
         }
-        for (usize i = 0; i < fp_bytes; ++i)
-        {
-            image.fp[i] = static_cast<std::byte>(frame.fp_state[i]);
-        }
+        image.fp = std::bit_cast<decltype(image.fp)>(frame.fp_state);
         scrub_fp(image.fp, mxcsr_mask ? mxcsr_mask : 0xffbf);
         return image;
     }
@@ -248,29 +257,14 @@ struct X86SignalFrame
         {
             return false;
         }
-        Restored candidate;
-        candidate.frame = current; // FS/GS bases are not fields in Linux mcontext.
-        for (usize i = 0; i < register_slots.size(); ++i)
-        {
-            candidate.frame.registers[register_slots[i]] = get(bytes, context_offset + i * 8, 8);
-        }
-        candidate.frame.pc = pc;
-        candidate.frame.sp = sp;
-        candidate.frame.flags =
-            (((current.flags & ~restored_flags_mask) | (get(bytes, context_offset + 136, 8) & restored_flags_mask))
-             & flags_mask)
-            | 0x202;
-        candidate.mask.words[0] = get(bytes, mask_offset, 8);
-        candidate.mask = MaskCodec::sanitize(candidate.mask);
-        candidate.stack = {get(bytes, 24, 8), get(bytes, 40, 8), static_cast<u32>(get(bytes, 32, 4))};
+        const Stack stack{get(bytes, 24, 8), get(bytes, 40, 8), static_cast<u32>(get(bytes, 32, 4))};
         Stack normalized;
-        if (!policy(candidate.stack, normalized))
+        if (!policy(stack, normalized))
         {
             return false;
         }
-        candidate.stack = normalized;
         const u64 fp_address = get(bytes, context_offset + 184, 8);
-        auto fp = reset_fp();
+        std::array<std::byte, fp_bytes> fp;
         if (fp_address)
         {
             if (!range(fp_address, fp_bytes, begin, end) || !read(fp_address, std::span<std::byte>{fp}))
@@ -288,11 +282,27 @@ struct X86SignalFrame
             }
             scrub_fp(fp, permitted);
         }
-        for (usize i = 0; i < fp_bytes; ++i)
+        else
         {
-            candidate.frame.fp_state[i] = static_cast<u8>(fp[i]);
+            fp = reset_fp();
         }
-        out = candidate;
+        // No fallible work remains. Preserve the non-mcontext slots and TLS.
+        out.frame.registers = current.registers;
+        for (usize i = 0; i < register_slots.size(); ++i)
+        {
+            out.frame.registers[register_slots[i]] = get(bytes, context_offset + i * 8, 8);
+        }
+        out.frame.fs_base = current.fs_base;
+        out.frame.gs_base = current.gs_base;
+        out.frame.pc = pc;
+        out.frame.sp = sp;
+        out.frame.flags =
+            (((current.flags & ~restored_flags_mask) | (get(bytes, context_offset + 136, 8) & restored_flags_mask))
+             & flags_mask)
+            | 0x202;
+        out.frame.fp_state = std::bit_cast<decltype(out.frame.fp_state)>(fp);
+        out.mask = MaskCodec::sanitize({{get(bytes, mask_offset, 8), 0}});
+        out.stack = normalized;
         return true;
     }
 };
@@ -368,20 +378,17 @@ struct X86SignalFramePolicy
         {
             return false;
         }
-        auto next = frame;
-        next.pc = action.handler;
-        next.sp = placement.address;
-        next.registers[9] = info.signal;                             // RDI.
-        next.registers[10] = placement.address + Frame::info_offset; // RSI.
-        next.registers[11] = placement.address + 8;                  // RDX: ucontext.
-        next.registers[14] = 0;                                      // RAX, including the varargs vector count.
-        next.flags = (next.flags & ~u64{0x100 | 0x400 | 0x10000}) | 0x202;
-        const auto fp = Frame::reset_fp();
-        for (usize i = 0; i < fp.size(); ++i)
-        {
-            next.fp_state[i] = static_cast<u8>(fp[i]);
-        }
-        out = next;
+        out.registers = frame.registers;
+        out.fs_base = frame.fs_base;
+        out.gs_base = frame.gs_base;
+        out.pc = action.handler;
+        out.sp = placement.address;
+        out.registers[9] = info.signal;                             // RDI.
+        out.registers[10] = placement.address + Frame::info_offset; // RSI.
+        out.registers[11] = placement.address + 8;                  // RDX: ucontext.
+        out.registers[14] = 0;                                      // RAX, including the varargs vector count.
+        out.flags = (frame.flags & ~u64{0x100 | 0x400 | 0x10000}) | 0x202;
+        out.fp_state = std::bit_cast<decltype(out.fp_state)>(Frame::reset_fp());
         return true;
     }
 };

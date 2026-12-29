@@ -239,6 +239,15 @@ public:
 
     Status push_back(Mapping mapping, memory::PhysicalFrame frame)
     {
+        if (mapping.deferred)
+        {
+            if (!exact_frames_ || !mapping.reservation() || frame.owner || frame.generation || frame.address
+                || frame.index)
+            {
+                return Status::invalid_argument("invalid deferred page");
+            }
+            return insert(mapping, {});
+        }
         if (!pool_ || !exact_frames_ || !pool_->valid(frame) || frame.address != mapping.physical_address)
         {
             return Status::invalid_argument("native mapping frame token is foreign, stale or unbound");
@@ -304,8 +313,114 @@ public:
         size_ = count;
     }
 
-    // Copy-on-write resolution is the one in-place edit of a published record:
-    // it keeps the address and swaps the frame and/or access. The caller then
+    // The mm writer excludes refill readers on UP. SMP walkers use the hardware
+    // tables, never this directory. Restore the old slice on backend refusal.
+    Status splice(
+        const arch::execution::AddressSpace& space,
+        usize first,
+        usize removed,
+        const MappingPages& replacement,
+        const MappingPages& saved
+    )
+    {
+        const usize inserted = replacement.size();
+        if (first > size_ || removed > size_ - first || saved.size() != removed
+            || inserted > reserved_ - (size_ - removed) || size_ - removed + inserted == 0 || !exact_frames_
+            || (inserted && (!replacement.exact_frames_ || replacement.pool_ != pool_)))
+        {
+            return Status::no_memory("native slice does not fit");
+        }
+        auto previous = view();
+        const arch::execution::MappingChange change{saved.begin(), first, removed, inserted};
+        previous.change = &change;
+        overwrite(first, removed, replacement);
+        auto status = arch::execution::update_space(space, previous, view());
+        if (!status)
+        {
+            overwrite(first, inserted, saved);
+        }
+        return status;
+    }
+
+    // Reservations own no frame tokens. The bounded caller supplies the
+    // added records or the undo log, so this path needs no staging runs.
+    Status splice_reservations(
+        const arch::execution::AddressSpace& space,
+        usize first,
+        std::span<const Mapping> removed,
+        std::span<const Mapping> inserted
+    )
+    {
+        if (!exact_frames_ || first > size_ || removed.size() > size_ - first
+            || inserted.size() > reserved_ - (size_ - removed.size()) || (size_ == removed.size() && inserted.empty()))
+        {
+            return Status::no_memory("reservation slice does not fit");
+        }
+        for (usize i = 0; i < removed.size(); ++i)
+        {
+            if (!records_[first + i].reservation() || !removed[i].reservation()
+                || records_[first + i].virtual_address != removed[i].virtual_address)
+            {
+                return Status::fault("reservation removal lost its record");
+            }
+        }
+        for (const auto& page : inserted)
+        {
+            if (!page.reservation())
+            {
+                return Status::fault("invalid reservation");
+            }
+        }
+        auto previous = view();
+        const arch::execution::MappingChange change{removed.data(), first, removed.size(), inserted.size()};
+        previous.change = &change;
+        auto apply = [&](usize replaced, std::span<const Mapping> entries)
+        {
+            shift_tail(first, replaced, entries.size());
+            for (usize i = 0; i < entries.size(); ++i)
+            {
+                records_[first + i] = entries[i];
+                retirement(first + i) = 0;
+                frames_[first + i] = {};
+            }
+        };
+        apply(removed.size(), inserted);
+        auto status = arch::execution::update_space(space, previous, view());
+        if (!status)
+        {
+            apply(inserted.size(), removed);
+        }
+        return status;
+    }
+
+    // Replace a contiguous slice of equal length. The caller holds mm, has
+    // acquired the new tokens and saved the original records for rollback.
+    Status publish_slice(
+        const arch::execution::AddressSpace& space,
+        usize first,
+        std::span<const Mapping> old,
+        std::span<const memory::PhysicalFrame> tokens
+    )
+    {
+        auto previous = view();
+        const arch::execution::MappingChange change{old.data(), first, old.size(), old.size()};
+        previous.change = &change;
+        auto status = arch::execution::update_space(space, previous, view());
+        for (usize i = 0; i < old.size(); ++i)
+        {
+            if (!status)
+            {
+                records_[first + i] = old[i];
+            }
+            else if (!tokens.empty())
+            {
+                frames_[first + i] = tokens[i];
+            }
+        }
+        return status;
+    }
+
+    // Copy-on-write keeps the address and swaps the frame or access. The caller then
     // re-synchronizes the live translation with execution::remap.
     Status replace(usize index, Mapping mapping, memory::PhysicalFrame frame)
     {
@@ -376,6 +491,35 @@ public:
         {
             return status;
         }
+        // A clone may outlive its source. Check generations before copying
+        // its authority, including when an address has already been reused.
+        for (usize first = 0; source.exact_frames_ && first < source.size();)
+        {
+            if (source[first].deferred)
+            {
+                const auto& token = source.frames_[first];
+                if (!source[first].reservation() || token.owner || token.address || token.generation || token.index)
+                {
+                    return Status::fault("invalid reservation in mapping clone");
+                }
+                ++first;
+                continue;
+            }
+            usize end = first;
+            while (end < source.size() && end - first < 64 && !source[end].deferred)
+            {
+                if (source[end].physical_address != source.frames_[end].address)
+                {
+                    return Status::fault("mapping frame moved before clone");
+                }
+                ++end;
+            }
+            if (auto status = pool.check_user_frames({source.frames_ + first, end - first}); !status)
+            {
+                return status;
+            }
+            first = end;
+        }
         if (auto status = result.append(source, 0, source.size()); !status)
         {
             return status;
@@ -426,6 +570,45 @@ public:
     }
 
 private:
+    void shift_tail(usize first, usize removed, usize added)
+    {
+        const auto tail = size_ - first - removed;
+        auto move = [&](usize index)
+        {
+            const usize to = first + added + index, from = first + removed + index;
+            records_[to] = records_[from];
+            frames_[to] = frames_[from];
+            retirement(to) = retirement(from);
+        };
+        if (added < removed)
+        {
+            for (usize i = 0; i < tail; ++i)
+            {
+                move(i);
+            }
+        }
+        if (added > removed)
+        {
+            for (usize i = tail; i; --i)
+            {
+                move(i - 1);
+            }
+        }
+        size_ = size_ - removed + added;
+    }
+
+    void overwrite(usize first, usize removed, const MappingPages& source)
+    {
+        const auto added = source.size();
+        shift_tail(first, removed, added);
+        for (usize i = 0; i < added; ++i)
+        {
+            records_[first + i] = source[i];
+            frames_[first + i] = source.frames_[i];
+            retirement(first + i) = 0;
+        }
+    }
+
 #if defined(OK_ENABLE_TEST_POINTS)
     friend struct MappingPagesFaultProbe;
 #endif

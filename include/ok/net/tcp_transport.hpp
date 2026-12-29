@@ -2,8 +2,9 @@
 
 #include <ok/net/address.hpp>
 #include <ok/net/icmp.hpp>
+#include <ok/net/tcp_buffers.hpp>
 #include <ok/net/tcp_congestion.hpp>
-#include <ok/net/tcp_wire.hpp>
+#include <ok/net/tcp_sack.hpp>
 
 #include <limits>
 
@@ -88,7 +89,8 @@ struct Snapshot
     Failure failure{};
     u32 send_unacknowledged{}, send_next{}, receive_next{};
     usize send_buffered{}, receive_buffered{};
-    u16 peer_window{}, receive_window{}, peer_mss{};
+    u32 peer_window{}, receive_window{};
+    u16 peer_mss{};
     u64 retransmit_deadline{}, time_wait_deadline{}, rto_ms{};
     u8 retransmissions{};
     bool flight{}, eof{}, write_shutdown{}, prepared{}, listener_armed{};
@@ -99,6 +101,7 @@ struct Snapshot
     // The failure has not been reported yet (Linux sk_err is set).
     bool error_pending{};
     u64 receive_consumed{};
+    usize send_capacity{}, receive_capacity{};
 };
 
 // One executor owns this noncopyable control block. Input and write bytes are
@@ -114,20 +117,26 @@ template <
     usize SendCapacity = 4096,
     usize ReceiveCapacity = 4096,
     usize SegmentCapacity = 536,
-    CongestionControl Congestion = NewReno>
+    CongestionControl Congestion = NewReno,
+    bool Dynamic = false>
 class Connection final
 {
-    static_assert(SendCapacity > 0 && SendCapacity <= 65535);
-    static_assert(ReceiveCapacity > 0 && ReceiveCapacity <= 65535);
+    static_assert(SendCapacity > 0 && SendCapacity <= buffer_limit);
+    static_assert(ReceiveCapacity > 0 && ReceiveCapacity <= buffer_limit);
     static_assert(SegmentCapacity > 0 && SegmentCapacity <= 1460);
 
 public:
     static constexpr u64 ack_delay_ms = 40;
     static constexpr u64 msl_ms = 120000, max_rto_ms = 60000, fin_timeout_ms = 60000;
     static constexpr u8 max_retransmissions = 8, fast_retransmit_threshold = 3;
-    static constexpr usize max_out_of_order = 4;
+    static constexpr usize max_out_of_order = 16;
+    // Leave 48 data bytes even with the full 40 bytes of TCP options.
+    static constexpr u16 minimum_mss = 88;
+    static constexpr u8 local_shift = Dynamic || ReceiveCapacity > 65535 ? 4 : 0;
     // Constant-initializable: every open path starts from reset_fields().
-    Connection() = default;
+    Connection()
+    requires(!Dynamic)
+    = default;
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
     Connection(Connection&&) = delete;
@@ -162,7 +171,9 @@ public:
             dupacks_,
             recovery_,
             failure_ != Failure::none && !error_reported_,
-            receive_consumed_
+            receive_consumed_,
+            tx_.size(),
+            rx_.size()
         };
     }
 
@@ -301,15 +312,12 @@ public:
         {
             return usize{0};
         }
-        const usize count = min(input.size(), SendCapacity - tx_size_);
+        const usize count = min(input.size(), tx_.size() - tx_size_);
         if (!count)
         {
             return Status::would_block("TCP send buffer is full");
         }
-        for (usize i = 0; i < count; ++i)
-        {
-            tx_[(tx_head_ + tx_size_ + i) % SendCapacity] = input[i];
-        }
+        copy_in(tx_, tx_head_ + tx_size_, input.first(count));
         tx_size_ += count;
         return count;
     }
@@ -339,10 +347,7 @@ public:
                                             : Result<usize>{Status::would_block("TCP receive buffer is empty")};
         }
         const usize count = min(output.size(), rx_size_ - offset);
-        for (usize i = 0; i < count; ++i)
-        {
-            output[i] = rx_[(rx_head_ + offset + i) % ReceiveCapacity];
-        }
+        copy_out(rx_, rx_head_ + offset, output.first(count));
         return count;
     }
 
@@ -370,10 +375,7 @@ public:
                                             : Result<usize>{Status::would_block("TCP receive buffer is empty")};
         }
         const usize count = min(output.size(), rx_size_);
-        for (usize i = 0; i < count; ++i)
-        {
-            output[i] = rx_[(rx_head_ + i) % ReceiveCapacity];
-        }
+        copy_out(rx_, rx_head_, output.first(count));
         consume(count);
         return count;
     }
@@ -396,13 +398,13 @@ public:
             {
                 return Status::fault("TCP stream is not writable");
             }
-            const usize count = min(size, SendCapacity - tx_size_);
+            const usize count = min(size, tx_.size() - tx_size_);
             if (!count)
             {
                 return size ? Result<usize>{Status::would_block("TCP send buffer is full")} : Result<usize>{usize{0}};
             }
-            const usize start = (tx_head_ + tx_size_) % SendCapacity;
-            const usize first = min(count, SendCapacity - start);
+            const usize start = (tx_head_ + tx_size_) % tx_.size();
+            const usize first = min(count, tx_.size() - start);
             auto ring = std::span{tx_};
             if (auto status = copy(ring.subspan(start, first), ring.first(count - first)); !status)
             {
@@ -428,8 +430,8 @@ public:
                            ? Result<usize>{usize{0}}
                            : Result<usize>{Status::would_block("TCP receive buffer is empty")};
             }
-            const usize start = (rx_head_ + offset) % ReceiveCapacity;
-            const usize first = min(count, ReceiveCapacity - start);
+            const usize start = (rx_head_ + offset) % rx_.size();
+            const usize first = min(count, rx_.size() - start);
             const Bytes ring{rx_};
             if (auto status = copy(ring.subspan(start, first), ring.first(count - first)); !status)
             {
@@ -515,6 +517,7 @@ public:
     // fields. The codecs validate IP and mandatory TCP checksums before any state.
     Result<Ingress> receive(Bytes packet, u64 now)
     {
+        constexpr auto ready = [](usize) { return true; };
         if (auto status = check_ingress(packet, now); !status)
         {
             return status;
@@ -531,7 +534,7 @@ public:
             {
                 return tcp.status();
             }
-            return ingress(ip.value().source, ip.value().destination, tcp.value(), now);
+            return ingress(ip.value().source, ip.value().destination, tcp.value(), now, ready);
         }
         auto ip = wire::ipv4(packet);
         if (!ip)
@@ -543,12 +546,17 @@ public:
         {
             return tcp.status();
         }
-        return ingress(ip.value().source, ip.value().destination, tcp.value(), now);
+        return ingress(ip.value().source, ip.value().destination, tcp.value(), now, ready);
     }
 
 private:
     template <usize, usize, usize, usize, usize, usize, usize>
     friend class EndpointTable;
+
+    // Only the owning table can publish a connection with borrowed rings.
+    Connection()
+    requires Dynamic
+    = default;
 
     Status check_ingress(Bytes packet, u64 now) const
     {
@@ -575,7 +583,7 @@ private:
 
     void consume(usize count)
     {
-        rx_head_ = (rx_head_ + count) % ReceiveCapacity;
+        rx_head_ = (rx_head_ + count) % rx_.size();
         rx_size_ -= count;
         receive_consumed_ += count;
         request_window_update();
@@ -584,13 +592,13 @@ private:
     void request_window_update()
     {
         if (!eof_ && state_ != State::closed && window() > advertised_
-            && (!can_delay_ack() || window() >= advertised_ + (ReceiveCapacity + 1) / 2))
+            && (backed_window_ || !can_delay_ack() || window() >= advertised_ + (rx_.size() + 1) / 2))
         {
             pending_ack_ = true;
         }
     }
 
-    Result<Ingress> ingress(const IpAddress& from, const IpAddress& to, const wire::Tcp& seg, u64 now)
+    Result<Ingress> ingress(const IpAddress& from, const IpAddress& to, const wire::Tcp& seg, u64 now, auto ensure)
     {
         const auto& f = seg.fields;
         if (to != local_.address || f.destination_port != local_.port || !f.source_port)
@@ -646,7 +654,7 @@ private:
             peer_window_ = f.window;
             wl1_ = f.sequence;
             wl2_ = 0;
-            negotiate_mss(seg);
+            negotiate_options(seg);
             state_ = State::syn_received;
             pending_syn_ = true;
             return Ingress::accepted;
@@ -680,7 +688,7 @@ private:
             peer_window_ = f.window;
             wl1_ = f.sequence;
             wl2_ = ack ? f.acknowledgment : 0;
-            negotiate_mss(seg);
+            negotiate_options(seg);
             if (ack)
             {
                 acknowledge(f.acknowledgment, now);
@@ -705,7 +713,7 @@ private:
         if (state_ == State::time_wait && (f.flags & tcp_fin) && !(f.flags & (tcp_rst | tcp_syn)) && (f.flags & tcp_ack)
             && f.sequence + static_cast<u32>(seg.payload.size()) + 1 == rcv_nxt_)
         {
-            if (!between(f.acknowledgment, snd_una_ - 65535u, snd_max_))
+            if (!between(f.acknowledgment, snd_una_ - max_window_, snd_max_))
             {
                 return challenge(now);
             }
@@ -776,7 +784,7 @@ private:
         {
             return Ingress::ignored;
         }
-        if (!between(f.acknowledgment, snd_una_ - 65535u, snd_max_))
+        if (!between(f.acknowledgment, snd_una_ - max_window_, snd_max_))
         {
             return challenge(now);
         }
@@ -787,13 +795,19 @@ private:
             reset_orphan(f.acknowledgment);
             return Ingress::reset;
         }
+        const u32 reported = u32{f.window} << peer_shift_;
         const u32 previous_una = snd_una_;
-        const u16 previous_window = peer_window_;
+        const u32 previous_window = peer_window_;
         if (state_ == State::syn_received)
         {
             if (f.acknowledgment != snd_max_ || snd_max_ != iss_ + 1)
             {
                 queue_reset(peer_, f.acknowledgment);
+                return Ingress::ignored;
+            }
+            // A failed promotion leaves the SYN-ACK timer and ACK data intact.
+            if (passive_ && !ensure(0))
+            {
                 return Ingress::ignored;
             }
             acknowledge(f.acknowledgment, now);
@@ -815,7 +829,11 @@ private:
         if (between(f.acknowledgment, snd_una_, snd_max_)
             && (after(f.sequence, wl1_) || (f.sequence == wl1_ && !before(f.acknowledgment, wl2_))))
         {
-            peer_window_ = f.window;
+            peer_window_ = reported;
+            if (reported > max_window_)
+            {
+                max_window_ = reported;
+            }
             wl1_ = f.sequence;
             wl2_ = f.acknowledgment;
             if (!peer_window_)
@@ -832,21 +850,47 @@ private:
         {
             persist(PersistEvent::blocked, now);
         }
-        // RFC 5681 section 2: a duplicate ACK carries no data, SYN or FIN,
-        // repeats SND.UNA with data outstanding and leaves the window alone.
-        if (peer_window_ && f.acknowledgment == previous_una && snd_una_ == previous_una && seg.payload.empty()
-            && !(f.flags & (tcp_syn | tcp_fin)) && f.window == previous_window && after(snd_max_, snd_una_)
-            && sent_data())
+        if (peer_window_ && f.acknowledgment == snd_una_ && sent_data())
         {
-            duplicate_ack();
+            // Only new SACK information counts, including on an advancing ACK.
+            if (sack_ && snd_nxt_ == snd_max_ && !seg.options.empty()
+                && score_.update(seg, snd_una_, static_cast<u32>(sent_data())))
+            {
+                duplicate_ack(true);
+            }
+            else if (
+                !sack_ && snd_una_ == previous_una && seg.payload.empty() && !(f.flags & (tcp_syn | tcp_fin))
+                && reported == previous_window
+            )
+            {
+                duplicate_ack(false);
+            }
         }
         if (state_ == State::time_wait)
         {
             return Ingress::ignored;
         }
+        if (!orphaned_ && !eof_ && (!seg.payload.empty() || (f.flags & tcp_fin)) && honored_ > rx_.size() - rx_size_)
+        {
+            // Only payload consumes backing. Include the hole, but not a duplicate prefix.
+            const u32 end = f.sequence + static_cast<u32>(seg.payload.size()) - rcv_nxt_;
+            const usize needed = rx_size_ + min(end, acceptable_window());
+            if (needed > rx_.size() && !ensure(needed))
+            {
+                // Stop offering unbacked space, but still accept the old flight.
+                backed_window_ = true;
+                pending_ack_ = true;
+                if (after(f.sequence, rcv_nxt_) || rx_size_ == rx_.size())
+                {
+                    return Ingress::ignored;
+                }
+                // Keep a fitting prefix. The cumulative ACK requests the rest.
+            }
+        }
         const auto start = rcv_nxt_;
         consume(seg, now);
         advertised_ -= min(advertised_, rcv_nxt_ - start);
+        honored_ -= min(honored_, rcv_nxt_ - start);
         return Ingress::accepted;
     }
 
@@ -910,6 +954,13 @@ public:
     // Absolute milliseconds. Zero asks for another output pass.
     [[nodiscard]] u64 next_deadline(u64 output_after = 0) const
     {
+        const auto output = output_deadline();
+        return min64(timer_deadline(), output > output_after ? output : output_after);
+    }
+
+private:
+    [[nodiscard]] u64 timer_deadline() const
+    {
         u64 next = ~u64{0};
         if (state_ == State::time_wait)
         {
@@ -927,17 +978,26 @@ public:
         {
             next = min64(next, ack_deadline_);
         }
-        Plan plan{};
-        const bool start_persist =
-            !peer_window_ && rtx_.persist == Persist::off && (tx_size_ || (write_shutdown_ && !fin_acknowledged_));
-        if (reset_pending_ || pending_syn_ || pending_ack_ || rtx_.due
-            || (sending() && (retransmit_head_ || start_persist || (peer_window_ && send_next(plan)))))
-        {
-            next = min64(next, route_.deadline > output_after ? route_.deadline : output_after);
-        }
         return next;
     }
 
+    [[nodiscard]] u64 output_deadline() const
+    {
+        if (reset_pending_ || pending_syn_ || pending_ack_ || rtx_.due)
+        {
+            return route_.deadline;
+        }
+        if (!sending() || (!tx_size_ && !write_shutdown_ && !retransmit_head_))
+        {
+            return ~u64{0};
+        }
+        Plan plan{};
+        const bool start_persist =
+            !peer_window_ && rtx_.persist == Persist::off && (tx_size_ || (write_shutdown_ && !fin_acknowledged_));
+        return retransmit_head_ || start_persist || (peer_window_ && send_next(plan)) ? route_.deadline : ~u64{0};
+    }
+
+public:
     Status tick(u64 now)
     {
         if (plan_.active)
@@ -1027,18 +1087,18 @@ public:
         next.fields.source_port = local_.port;
         next.fields.destination_port = next.destination.port;
         next.fields.acknowledgment = (next.fields.flags & tcp_ack) ? rcv_nxt_ : 0;
-        next.fields.window = window();
-        const usize start = (tx_head_ + next.offset) % SendCapacity;
-        const usize first = min(next.payload, SendCapacity - start);
+        const bool syn = next.fields.flags & tcp_syn;
+        next.fields.window = static_cast<u16>(syn ? min(rx_.size(), 65535) : window() >> receive_shift_);
+        std::array<std::byte, 40> header;
+        const auto options = output_options(header, next.fields.flags);
+        if (!syn && !options.empty() && next.payload && segment() > options.size())
+        {
+            next.payload = min(next.payload, segment() - options.size());
+        }
+        const usize start = next.payload ? (tx_head_ + next.offset) % tx_.size() : 0;
+        const usize first = min(next.payload, tx_.size() - start);
         const Bytes ring{tx_};
         const auto data = ring.subspan(start, first), tail = ring.first(next.payload - first);
-        const std::array<std::byte, 4> mss{
-            std::byte{2},
-            std::byte{4},
-            std::byte{static_cast<u8>(local_mss_ >> 8)},
-            std::byte{static_cast<u8>(local_mss_)}
-        };
-        const Bytes options = (next.fields.flags & tcp_syn) ? Bytes{mss} : Bytes{};
         auto built = local_.address.v6() ? wire::build_tcp<wire::Ipv6Family>(
                                                output,
                                                local_.address.ipv6(),
@@ -1080,8 +1140,14 @@ public:
         {
             return Status::invalid_argument("TCP clock moved backward");
         }
+        return commit_transmit(accepted, now, route_failed, false);
+    }
+
+private:
+    Status commit_transmit(bool accepted, u64 now, bool route_failed, bool local_reply)
+    {
         const Plan sent = plan_;
-        plan_ = {};
+        plan_.active = false;
         last_now_ = now;
         if (!accepted && !route_failed)
         {
@@ -1100,9 +1166,17 @@ public:
         }
         route_ = {};
         // Even a probe commits the advertised edge, but cannot retire an ACK.
-        if (sent.fields.flags & tcp_ack)
+        if (sent.fields.flags & (tcp_ack | tcp_syn))
         {
-            advertised_ = sent.fields.window;
+            advertised_ = u32{sent.fields.window} << ((sent.fields.flags & tcp_syn) ? 0 : receive_shift_);
+            if (advertised_ > honored_)
+            {
+                honored_ = advertised_;
+            }
+            if (backed_window_ && honored_ <= rx_.size() - rx_size_)
+            {
+                backed_window_ = false;
+            }
         }
         if (sent.kind == Kind::probe)
         {
@@ -1167,13 +1241,18 @@ public:
                 cc_.timeout(outstanding(), segment());
             }
             recover_ = snd_max_;
-            recovery_ = retransmit_head_ = false;
+            recovery_ = sack_recovery_ = retransmit_head_ = false;
+            score_.clear();
             dupacks_ = 0;
             snd_nxt_ = end;
             return Status::success();
         }
-        if (sent.kind == Kind::fast)
+        if (sent.kind == Kind::fast || sent.kind == Kind::rescue)
         {
+            if (sack_recovery_)
+            {
+                score_.retransmitted(sent.fields.sequence - snd_una_, end - snd_una_, sent.kind == Kind::rescue);
+            }
             retransmit_head_ = false;
             rtt_timing_ = false;
             return Status::success();
@@ -1189,7 +1268,10 @@ public:
         {
             time(end, now);
         }
-        arm(now);
+        if (!local_reply)
+        {
+            arm(now);
+        }
         if (sent.kind == Kind::fin && fresh)
         {
             state_ = state_ == State::close_wait ? State::last_ack : State::fin_wait_1;
@@ -1207,6 +1289,7 @@ private:
         retry,
         reset,
         fast,
+        rescue,
         probe
     };
 
@@ -1299,23 +1382,96 @@ private:
         {
             return false;
         }
+        if constexpr (Dynamic)
+        {
+            if (wire::tcp_detail::overlaps(input, tx_) || wire::tcp_detail::overlaps(input, rx_))
+            {
+                return true;
+            }
+        }
         const uptr destination = reinterpret_cast<uptr>(this), source = reinterpret_cast<uptr>(input.data());
         return source >= destination ? source - destination < sizeof(*this) : destination - source < input.size();
     }
 
-    u16 window() const
+    static void copy_in(Ring ring, usize at, Bytes input)
+    {
+        at %= ring.size();
+        const usize first = min(input.size(), ring.size() - at);
+        wire::ip_detail::copy(ring, at, input.first(first));
+        wire::ip_detail::copy(ring, 0, input.subspan(first));
+    }
+
+    static void copy_out(Bytes ring, usize at, Ring output)
+    {
+        at %= ring.size();
+        const usize first = min(output.size(), ring.size() - at);
+        wire::ip_detail::copy(output, 0, ring.subspan(at, first));
+        wire::ip_detail::copy(output, first, ring.first(output.size() - first));
+    }
+
+    // Retain holes at their sequence offsets across a change of ring modulus.
+    usize receive_extent() const
+    {
+        usize extent = honored_;
+        for (usize i = 0; i < ooo_count_; ++i)
+        {
+            const usize distance = ooo_[i].end - rcv_nxt_ + (ooo_[i].fin ? 1u : 0u);
+            if (distance > extent)
+            {
+                extent = distance;
+            }
+        }
+        return rx_size_ + extent;
+    }
+
+    Ring replace_ring(bool send, Ring replacement)
+    requires Dynamic
+    {
+        auto& ring = send ? tx_ : rx_;
+        auto& head = send ? tx_head_ : rx_head_;
+        const auto copy = [&](usize offset, usize length)
+        { copy_out(ring, head + offset, replacement.subspan(offset, length)); };
+        copy(0, send ? tx_size_ : rx_size_);
+        if (!send)
+        {
+            for (usize i = 0; i < ooo_count_; ++i)
+            {
+                const auto& range = ooo_[i];
+                copy(rx_size_ + (range.start - rcv_nxt_), range.end - range.start);
+            }
+        }
+        auto old = ring;
+        ring = replacement;
+        head = 0;
+        if (!send && sending())
+        {
+            request_window_update();
+        }
+        return old;
+    }
+
+    u32 window() const
     {
         // Keep the right edge fixed until the receiver can offer a useful increment.
-        const usize free = ReceiveCapacity - rx_size_;
-        const usize threshold = min(local_mss_, (ReceiveCapacity + 1) / 2);
-        return static_cast<u16>(free >= advertised_ + threshold ? free : advertised_);
+        const usize free = rx_.size() - rx_size_;
+        const usize threshold = min(local_mss_, (rx_.size() + 1) / 2);
+        const auto credit = backed_window_ || free >= honored_ + threshold ? free : honored_;
+        const auto units = min(credit >> receive_shift_, 65535);
+        return static_cast<u32>(units) << receive_shift_;
+    }
+
+    // Rounding a later advertisement down must not revoke earlier credit.
+    u32 acceptable_window() const
+    {
+        const auto current = window();
+        return current > honored_ ? current : honored_;
     }
 
     static u16 payload_limit(Endpoint local, u16 mtu)
     {
         const usize headers = local.address.v6() ? 60 : 40;
         const usize packet = local.address.loopback() ? 1500 : min(mtu, 1500);
-        return packet < headers + 4 ? 0 : static_cast<u16>(min(SegmentCapacity, packet - headers));
+        return packet < headers + minimum_mss ? 0 : static_cast<u16>(min(SegmentCapacity, packet - headers));
     }
 
     u32 segment() const
@@ -1436,6 +1592,8 @@ private:
                 cc_.exit_recovery(snd_max_ - snd_una_, segment());
                 recovery_ = false;
             }
+            score_.clear();
+            sack_recovery_ = false;
             dupacks_ = 0;
             snd_nxt_ = snd_una_;
             rtt_timing_ = retransmit_head_ = false;
@@ -1468,6 +1626,9 @@ private:
     {
         if (!rtx_.active)
         {
+#ifdef OK_NET_POINT
+            OK_NET_POINT(arms, 1);
+#endif
             rtx_ = {true, deadline(now, rto_), 0};
         }
     }
@@ -1479,7 +1640,7 @@ private:
         const usize data = min(sent, min(segment(), peer_window_));
         if (data)
         {
-            next.payload = data;
+            next.payload = next.kind == Kind::retry ? data : score_.head(static_cast<u32>(data));
             next.offset = 0;
             next.fields.flags = tcp_ack | tcp_psh;
             return true;
@@ -1598,12 +1759,45 @@ private:
         return true;
     }
 
-    // Ordinary output spends both congestion and peer credit.
     bool send_next(Plan& next) const
     {
         const usize sent = sent_data(), unsent = tx_size_ > sent ? tx_size_ - sent : 0;
-        const u32 limit = cc_.window() < peer_window_ ? cc_.window() : peer_window_;
-        const u32 usable = limit > outstanding() ? limit - outstanding() : 0;
+        const u32 credit = peer_window_ > outstanding() ? peer_window_ - outstanding() : 0;
+        const u32 space = cc_.window() > outstanding() ? cc_.window() - outstanding() : 0;
+        usize usable = min(space, credit);
+        if (sack_recovery_ || (!recovery_ && !score_.empty()))
+        {
+            const auto flight = score_.flight(static_cast<u32>(sent), segment());
+            const auto pipe = flight.pipe + (fin_in_flight() ? 1u : 0u);
+            if (cc_.window() < pipe + segment())
+            {
+                return false;
+            }
+            usable = min(cc_.window() - pipe, credit);
+            // RFC 6675 NextSeg: lost holes, fresh data, then an unsacked gap.
+            if (sack_recovery_ && (flight.lost || !unsent || !usable))
+            {
+                auto gap = flight.hole;
+                const bool rescue = !gap.end && score_.can_rescue() && !after(snd_una_ + flight.tail.end, recover_);
+                if (rescue)
+                {
+                    gap = flight.tail;
+                    if (gap.end - gap.start > segment())
+                    {
+                        gap.start = gap.end - segment();
+                    }
+                }
+                if (gap.end && gap.start < peer_window_)
+                {
+                    next.kind = rescue ? Kind::rescue : Kind::fast;
+                    next.fields.flags = tcp_ack | tcp_psh;
+                    next.fields.sequence = snd_una_ + gap.start;
+                    next.offset = gap.start;
+                    next.payload = min(segment(), min(gap.end, peer_window_) - gap.start);
+                    return true;
+                }
+            }
+        }
         next.fields.sequence = snd_nxt_;
         if (unsent && usable)
         {
@@ -1625,7 +1819,7 @@ private:
 
     bool acceptable(u32 seq, u32 length) const
     {
-        const u32 wnd = window();
+        const u32 wnd = acceptable_window();
         const auto in = [this, wnd](u32 value) { return u32{value - rcv_nxt_} < wnd; };
         if (!length)
         {
@@ -1660,8 +1854,60 @@ private:
         queue_reset(peer_, sequence);
     }
 
-    void negotiate_mss(const wire::Tcp& seg)
+    Bytes output_options(std::span<std::byte> out, u8 flags) const
     {
+        if (flags & tcp_syn)
+        {
+            out[0] = std::byte{2};
+            out[1] = std::byte{4};
+            wire::be16(out, 2, local_mss_);
+            usize n = 4;
+            if (!(flags & tcp_ack) || sack_)
+            {
+                out[n++] = std::byte{4};
+                out[n++] = std::byte{2};
+            }
+            if (!(flags & tcp_ack) || scaled_)
+            {
+                out[n++] = std::byte{1};
+                out[n++] = std::byte{3};
+                out[n++] = std::byte{3};
+                out[n++] = std::byte{offer_shift_};
+            }
+            while (n % 4)
+            {
+                out[n++] = std::byte{};
+            }
+            return out.first(n);
+        }
+        if (!(flags & tcp_ack) || !sack_ || !ooo_count_)
+        {
+            return {};
+        }
+        usize n = 4;
+        for (usize i = 0; i < ooo_count_ && n < 36; ++i)
+        {
+            const auto& range = ooo_[i];
+            if (range.start != range.end)
+            {
+                wire::tcp_detail::be32(out, n, range.start);
+                wire::tcp_detail::be32(out, n + 4, range.end);
+                n += 8;
+            }
+        }
+        if (n == 4)
+        {
+            return {};
+        }
+        out[0] = out[1] = std::byte{1};
+        out[2] = std::byte{5};
+        out[3] = std::byte{static_cast<u8>(n - 2)};
+        return out.first(n);
+    }
+
+    void negotiate_options(const wire::Tcp& seg)
+    {
+        bool mss{};
         peer_mss_ = 536;
         wire::TcpOptions cursor{seg.options, seg.fields.flags};
         for (;;)
@@ -1671,14 +1917,22 @@ private:
             {
                 break;
             }
-            if (option.value()->kind == 2)
+            const auto& o = *option.value();
+            if (!mss && o.kind == 2 && wire::be16(o.data, 0))
             {
-                const u16 value = wire::be16(option.value()->data, 0);
-                if (value)
-                {
-                    peer_mss_ = value;
-                    break;
-                }
+                const auto offered = wire::be16(o.data, 0);
+                peer_mss_ = offered < minimum_mss ? minimum_mss : offered;
+                mss = true;
+            }
+            if (!scaled_ && o.kind == 3 && o.data.size() == 1)
+            {
+                scaled_ = true;
+                peer_shift_ = static_cast<u8>(min(wire::byte(o.data, 0), 14));
+                receive_shift_ = offer_shift_;
+            }
+            if (o.kind == 4 && o.data.empty())
+            {
+                sack_ = true;
             }
         }
         cc_.start(segment());
@@ -1737,7 +1991,10 @@ private:
         const bool fin = fin_sent() && ack == fin_sequence() + 1;
         const u32 data = (ack - snd_una_) - (syn ? 1u : 0u) - (fin ? 1u : 0u);
         const usize released = min(data, tx_size_);
-        tx_head_ = (tx_head_ + released) % SendCapacity;
+        if (released)
+        {
+            tx_head_ = (tx_head_ + released) % tx_.size();
+        }
         tx_size_ -= released;
         if (rtt_timing_ && !before(ack, rtt_sequence_))
         {
@@ -1748,6 +2005,10 @@ private:
         if (!syn)
         {
             peer_window_ -= min(peer_window_, ack - snd_una_);
+        }
+        if (sack_)
+        {
+            score_.advance(ack - snd_una_);
         }
         snd_una_ = ack;
         // A late ACK can retire the last work that needed the failed route.
@@ -1775,10 +2036,11 @@ private:
             // RFC 6582 section 3.2 steps 5 and 6.
             if (!before(ack, recover_))
             {
-                recovery_ = false;
+                recovery_ = sack_recovery_ = false;
+                score_.end_recovery();
                 cc_.exit_recovery(snd_max_ - snd_una_, segment());
             }
-            else
+            else if (!sack_recovery_)
             {
                 cc_.partial(static_cast<u32>(released), segment());
                 retransmit_head_ = outstanding() != 0;
@@ -1787,6 +2049,11 @@ private:
         else if (released)
         {
             cc_.acknowledged(static_cast<u32>(released), segment());
+        }
+        // Keep the recovery guard in serial range on long transfers.
+        if (!recovery_ && after(ack, recover_))
+        {
+            recover_ = ack - 1;
         }
         rtx_.retries = 0;
         if (snd_una_ == snd_max_ || (!outstanding() && rtx_.persist == Persist::off))
@@ -1818,8 +2085,12 @@ private:
         }
     }
 
-    void duplicate_ack()
+    void duplicate_ack(bool selective)
     {
+        if (sack_recovery_)
+        {
+            return;
+        }
         if (dupacks_ != 0xff)
         {
             ++dupacks_;
@@ -1830,9 +2101,17 @@ private:
             return;
         }
         // RFC 6582 section 3.2 step 2: one recovery per window of data.
-        if (dupacks_ == fast_retransmit_threshold && after(snd_una_, recover_))
+        const bool lost = selective && score_.flight(static_cast<u32>(sent_data()), segment()).lost;
+        if ((dupacks_ >= fast_retransmit_threshold || lost) && after(snd_una_, recover_))
         {
-            cc_.enter_recovery(snd_max_ - snd_una_, segment());
+            sack_recovery_ = selective;
+            const u32 flight = snd_max_ - snd_una_;
+            cc_.enter_recovery(flight, segment());
+            if (selective)
+            {
+                // SetPipe already excludes delivered bytes. Remove Reno's inflation.
+                cc_.exit_recovery(flight, segment());
+            }
             recover_ = snd_max_;
             recovery_ = true;
             retransmit_head_ = true;
@@ -1848,8 +2127,8 @@ private:
             return;
         }
         // RFC 5681 4.2: ACK above a hole and on every partial or complete fill.
-        if (pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_ || f.sequence != rcv_nxt_
-            || seg.payload.size() < local_mss_ || !can_delay_ack(seg.payload.size())
+        if (local_.address.loopback() || pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_
+            || f.sequence != rcv_nxt_ || seg.payload.size() < local_mss_ || !can_delay_ack(seg.payload.size())
             || seg.payload.size() >= 2u * local_mss_)
         {
             pending_ack_ = true;
@@ -1874,16 +2153,19 @@ private:
             data = data.subspan(skip);
             sequence = rcv_nxt_;
         }
-        const usize free = window(), offset = u32{sequence - rcv_nxt_};
+        const usize free = acceptable_window(), offset = u32{sequence - rcv_nxt_};
         if (offset >= free)
         {
             return;
         }
-        const usize count = min(data.size(), free - offset);
-        for (usize i = 0; i < count; ++i)
+        // A trimmed receiver may still owe more credit than it can store.
+        const usize backed = rx_.size() - rx_size_;
+        if (offset > backed || (offset == backed && !data.empty()))
         {
-            rx_[(rx_head_ + rx_size_ + offset + i) % ReceiveCapacity] = data[i];
+            return;
         }
+        const usize count = min(data.size(), min(free, backed) - offset);
+        copy_in(rx_, rx_head_ + rx_size_ + offset, data.first(count));
         const bool closes = fin && count == data.size() && offset + count < free;
         if (offset)
         {
@@ -1914,7 +2196,7 @@ private:
                 {
                     final = true;
                 }
-                ooo_[i] = ooo_[--ooo_count_];
+                forget(i);
                 joined = true;
                 break;
             }
@@ -1939,6 +2221,15 @@ private:
         }
     }
 
+    void forget(usize index)
+    {
+        --ooo_count_;
+        for (usize i = index; i < ooo_count_; ++i)
+        {
+            ooo_[i] = ooo_[i + 1];
+        }
+    }
+
     // Keeps an out-of-order range, merged with those it overlaps or touches.
     // Without a free record the bytes stay unclaimed and are resent by the peer.
     void remember(u32 start, u32 end, bool fin)
@@ -1959,11 +2250,16 @@ private:
             fin = (fin && end == last) || (r.fin && r.end == last);
             start = first;
             end = last;
-            ooo_[i] = ooo_[--ooo_count_];
+            forget(i);
         }
         if (ooo_count_ < max_out_of_order)
         {
-            ooo_[ooo_count_++] = {start, end, fin};
+            // RFC 2018 puts the triggering block first, even on a duplicate.
+            for (usize i = ooo_count_++; i; --i)
+            {
+                ooo_[i] = ooo_[i - 1];
+            }
+            ooo_[0] = {start, end, fin};
         }
     }
 
@@ -2002,7 +2298,11 @@ private:
         local_mss_ = limit;
         data_sent_ = false;
         route_ = {};
-        advertised_ = 0;
+        advertised_ = honored_ = 0;
+        score_.clear();
+        scaled_ = sack_ = sack_recovery_ = backed_window_ = false;
+        peer_shift_ = receive_shift_ = 0;
+        max_window_ = 65535;
         receive_consumed_ = 0;
         timed_.reset();
         correction_.reset();
@@ -2039,12 +2339,13 @@ private:
     Endpoint local_{}, peer_{}, reset_peer_{};
     bool error_reported_{}, data_sent_{};
     u16 local_mss_{SegmentCapacity}, path_mss_{};
-    std::array<std::byte, SendCapacity> tx_{};
-    std::array<std::byte, ReceiveCapacity> rx_{};
+    std::conditional_t<Dynamic, Ring, std::array<std::byte, SendCapacity>> tx_{};
+    std::conditional_t<Dynamic, Ring, std::array<std::byte, ReceiveCapacity>> rx_{};
     usize tx_head_{}, tx_size_{}, rx_head_{}, rx_size_{};
     u32 snd_una_{}, snd_nxt_{}, snd_max_{}, rcv_nxt_{}, iss_{}, irs_{}, wl1_{}, wl2_{}, reset_seq_{}, recover_{},
         rtt_sequence_{};
-    u16 peer_window_{}, peer_mss_{536};
+    u32 peer_window_{};
+    u16 peer_mss_{536};
     Timer rtx_{};
     RouteRetry route_{};
     Plan plan_{};
@@ -2052,7 +2353,10 @@ private:
         challenge_deadline_{};
     std::optional<u64> timed_{};
     std::optional<u32> correction_{};
-    usize advertised_{};
+    u32 advertised_{}, honored_{}, max_window_{65535};
+    u8 offer_shift_{local_shift}, receive_shift_{}, peer_shift_{};
+    bool scaled_{}, sack_{}, sack_recovery_{}, backed_window_{};
+    Scoreboard score_{};
     u64 receive_consumed_{};
     u64 rtt_sent_at_{}, ack_deadline_{};
     bool read_shutdown_{}, orphaned_{};

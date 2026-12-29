@@ -98,7 +98,10 @@ window, `NTty<4096, 512>` ldisc, session, foreground, console lease epoch, an
 slot = PTY slave), `TerminalSide`, `TerminalSubject` (keyed by the open file
 description) and `TerminalJobFacts`. The scheduler owns the console terminal
 and queues terminal signals in its outbox. A new entry posts CPU 0 under
-the tty lock. The runtime sends outside that lock during housekeeping,
+the tty lock and marks the outboxes pending. A drain skips the terminal
+scan on a clear mark. Otherwise it clears the mark under the same lock
+and snapshots which outboxes need service. A send that queues more work
+sets the mark again. The runtime sends outside that lock during housekeeping,
 after locked terminal paths and in the exit commit (before orphaned-group
 signals). An unlocked write must leave the retained turn for the drain. Lease claim, revoke and retirement reset
 the whole console terminal: compat termios, wiped ldisc, 24×80 window, no
@@ -115,6 +118,13 @@ after each PTY write. `TerminalSubject` admits PTY descriptions: a master
 names its slave's terminal with side `pty_master`. On the x86_64 host build the
 `SchedulerState` grows by 14848 bytes (8 × 1856: each pair holds a 5968-byte
 terminal instead of its 4 KiB slave queue).
+
+Raw input without translation, flow control, signals, canonical editing,
+echo or pending literal input can fill the slave ring in contiguous runs.
+The master queue also uses contiguous runs for output without OPOST.
+Read previews split at wrap, and consumption clears only the committed
+bytes and their line markers. Character processing still handles editing,
+echo, signal budgets, output transformations and overrun reporting.
 
 ### PTY input for a window field
 

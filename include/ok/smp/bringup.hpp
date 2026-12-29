@@ -3,6 +3,7 @@
 #include "ok/arch/arch.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "ok/arch/kernel_mapping_sync.hpp"
+#include "ok/core/lowest_bit.hpp"
 #include "ok/core/types.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -198,6 +199,28 @@ inline void send_ipi(CpuId cpu, u32 reasons) noexcept
     record.ipi_pending.fetch_or(reasons, std::memory_order_release);
     cpu_record(current_cpu()).ipis_sent.fetch_add(1, std::memory_order_relaxed);
     detail::ipi_sender(cpu, record.hardware_id);
+}
+
+// Before parking without a tick, retry an unacknowledged notification.
+// Never re-publish a reason that raced with receive_ipi().
+inline bool retry_wakes() noexcept
+{
+    const auto self = current_cpu();
+    u32 others = online_mask() & ~(1u << self);
+    bool pending = false;
+    while (others && detail::ipi_sender)
+    {
+        const auto cpu = static_cast<CpuId>(lowest_bit(others));
+        others &= others - 1;
+        auto& peer = cpu_record(cpu);
+        if (peer.ipi_pending.load(std::memory_order_acquire) & (ipi_reschedule | ipi_kick | ipi_device))
+        {
+            cpu_record(self).ipis_sent.fetch_add(1, std::memory_order_relaxed);
+            detail::ipi_sender(cpu, peer.hardware_id);
+            pending = true;
+        }
+    }
+    return pending;
 }
 
 inline void local_interrupt_wake() noexcept

@@ -1,3 +1,4 @@
+#include "../fs/inotify.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/posix/posix.hpp"
 
@@ -9,7 +10,26 @@ namespace
 inline constexpr u32 at_REMOVEDIR = 0x0200;
 inline constexpr u32 rename_NOREPLACE = 1;
 
-FileStatus file_status(const fs::Metadata& metadata)
+void attributes(fs::Node& node, fs::notify::PathAlias& alias)
+{
+    if (!fs::notify::watches.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    if (!alias.self.filesystem)
+    {
+        auto metadata = node.query_metadata();
+        if (!metadata)
+        {
+            return;
+        }
+        alias.self = fs::notify::identify(node, metadata.value());
+        alias.directory = metadata.value().type == fs::NodeType::directory;
+    }
+    fs::notify::report(alias, fs::notify::attrib);
+}
+
+FileStatus file_status(const fs::Metadata& metadata, usize mount_id)
 {
     return FileStatus{
         .type = metadata.type,
@@ -21,6 +41,7 @@ FileStatus file_status(const fs::Metadata& metadata)
         .block_size = metadata.block_size,
         .blocks = metadata.blocks,
         .attributes = metadata.attributes,
+        .mount_id = mount_id,
     };
 }
 
@@ -440,7 +461,8 @@ Status PosixService::faccessat(Fd dirfd, std::string_view path, u32 mode, u32 fl
 
 Status PosixService::chmod(std::string_view path, u32 mode)
 {
-    auto resolved = resolve_node(at_FDCWD, path);
+    fs::notify::PathName alias;
+    auto resolved = resolve_node(at_FDCWD, path, fs::FinalComponent::follow, &alias);
     if (!resolved)
     {
         return resolved.status();
@@ -460,6 +482,7 @@ Status PosixService::chmod(std::string_view path, u32 mode)
     {
         return status;
     }
+    attributes(*resolved.value().node(), alias);
     return resolved.value().release();
 }
 
@@ -484,7 +507,12 @@ fs::ModeChangeResult PosixService::change_mode_fd(Fd fd, u32 mode)
         return fs::ModeChangeResult::unavailable();
     }
     // The pin keeps the description, and so its node, across the call.
-    return entry->node->change_mode(mode, user_credentials());
+    auto result = entry->node->change_mode(mode, user_credentials());
+    if (result.ok())
+    {
+        fs::notify::io(*entry, fs::notify::attrib);
+    }
+    return result;
 }
 
 fs::ModeChangeResult PosixService::change_mode_at(Fd dirfd, std::string_view path, u32 mode, u32 flags)
@@ -511,14 +539,23 @@ fs::ModeChangeResult PosixService::change_mode_at(Fd dirfd, std::string_view pat
         }
         if (auto* cwd = held.value().start.node)
         {
-            return cwd->change_mode(mode, user_credentials());
+            auto result = cwd->change_mode(mode, user_credentials());
+            if (result.ok())
+            {
+                fs::notify::PathName alias;
+                vfs_->name_directory(held.value().start, alias);
+                attributes(*cwd, alias);
+            }
+            return result;
         }
         path = "/";
     }
+    fs::notify::PathName alias;
     auto resolved = resolve_node(
         dirfd,
         path,
-        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow
+        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow,
+        &alias
     );
     if (!resolved)
     {
@@ -531,6 +568,10 @@ fs::ModeChangeResult PosixService::change_mode_at(Fd dirfd, std::string_view pat
         terminal.kind == fs::TerminalNodeKind::pts_slave
             ? fs::ModeChangeResult::failure(scheduler_->change_pts_mode(terminal, mode, user_credentials()))
             : node->change_mode(mode, user_credentials());
+    if (result.ok())
+    {
+        attributes(*node, alias);
+    }
     const auto released = resolved.value().release();
     if (result.ok() && !released)
     {
@@ -563,7 +604,12 @@ fs::ModeChangeResult PosixService::change_owner_fd(Fd fd, u32 uid, u32 gid)
     {
         return fs::ModeChangeResult::unavailable();
     }
-    return entry->node->change_owner(uid, gid, user_credentials());
+    auto result = entry->node->change_owner(uid, gid, user_credentials());
+    if (result.ok())
+    {
+        fs::notify::io(*entry, fs::notify::attrib);
+    }
+    return result;
 }
 
 fs::ModeChangeResult PosixService::change_owner_at(Fd dirfd, std::string_view path, u32 uid, u32 gid, u32 flags)
@@ -593,14 +639,23 @@ fs::ModeChangeResult PosixService::change_owner_at(Fd dirfd, std::string_view pa
             {
                 return fs::ModeChangeResult::failure(Status::permission("ownership change requires root"));
             }
-            return cwd->change_owner(uid, gid, user_credentials());
+            auto result = cwd->change_owner(uid, gid, user_credentials());
+            if (result.ok())
+            {
+                fs::notify::PathName alias;
+                vfs_->name_directory(held.value().start, alias);
+                attributes(*cwd, alias);
+            }
+            return result;
         }
         path = "/";
     }
+    fs::notify::PathName alias;
     auto resolved = resolve_node(
         dirfd,
         path,
-        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow
+        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow,
+        &alias
     );
     if (!resolved)
     {
@@ -614,6 +669,10 @@ fs::ModeChangeResult PosixService::change_owner_at(Fd dirfd, std::string_view pa
         : terminal.kind == fs::TerminalNodeKind::pts_slave
             ? fs::ModeChangeResult::failure(scheduler_->change_pts_owner(terminal, uid, gid, user_credentials()))
             : node->change_owner(uid, gid, user_credentials());
+    if (result.ok())
+    {
+        attributes(*node, alias);
+    }
     const auto released = resolved.value().release();
     if (result.ok() && !released)
     {
@@ -672,18 +731,29 @@ Status PosixService::utimensat(
         {
             return Status::bad_descriptor("timestamp change needs an open file");
         }
-        return apply(*description->node);
+        auto status = apply(*description->node);
+        if (status)
+        {
+            fs::notify::io(*description, fs::notify::attrib);
+        }
+        return status;
     }
+    fs::notify::PathName alias;
     auto resolved = resolve_node(
         dirfd,
         path,
-        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow
+        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow,
+        &alias
     );
     if (!resolved)
     {
         return resolved.status();
     }
     const auto status = apply(*resolved.value().node());
+    if (status)
+    {
+        attributes(*resolved.value().node(), alias);
+    }
     const auto released = resolved.value().release();
     return status ? released : status;
 }
@@ -724,7 +794,8 @@ Status PosixService::chown(std::string_view path, u32 uid, u32 gid)
     {
         return Status::denied("only root can chown a filesystem node");
     }
-    auto resolved = resolve_node(at_FDCWD, path);
+    fs::notify::PathName alias;
+    auto resolved = resolve_node(at_FDCWD, path, fs::FinalComponent::follow, &alias);
     if (!resolved)
     {
         return resolved.status();
@@ -733,6 +804,7 @@ Status PosixService::chown(std::string_view path, u32 uid, u32 gid)
     {
         return status;
     }
+    attributes(*resolved.value().node(), alias);
     return resolved.value().release();
 }
 
@@ -771,7 +843,7 @@ Result<FileStatus> PosixService::statat(Fd dirfd, std::string_view path, u32 fla
             {
                 return queried.status();
             }
-            return file_status(queried.value());
+            return file_status(queried.value(), held.value().start.mount_id);
         }
         // A process without an explicit cwd pin still uses the namespace root.
         path = "/";
@@ -781,16 +853,23 @@ Result<FileStatus> PosixService::statat(Fd dirfd, std::string_view path, u32 fla
     {
         return context.status();
     }
+    usize mount{};
     auto queried = vfs_->stat_at(
         context.value(),
         path,
-        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow
+        (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow,
+        &mount
     );
     if (!queried)
     {
         return queried.status();
     }
-    return file_status(queried.value());
+    return file_status(queried.value(), mount);
+}
+
+void PosixService::directory_access(const FileDescriptor& entry)
+{
+    fs::notify::io(entry, fs::notify::access);
 }
 
 Result<usize> PosixService::getdents64(Fd fd, std::span<std::byte> out)

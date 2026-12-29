@@ -1,5 +1,6 @@
 #include "ok/posix/posix.hpp"
 
+#include "../fs/inotify.hpp"
 #include "../fs/path_metrics.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/syscall/syscall.hpp"
@@ -480,14 +481,53 @@ Result<HeldResolveContext> PosixService::path_context(Fd dirfd, std::string_view
     return HeldResolveContext{context, entry->node};
 }
 
-Result<fs::PathReference> PosixService::resolve_node(Fd dirfd, std::string_view path, fs::FinalComponent policy)
+Result<fs::PathReference> PosixService::resolve_node(
+    Fd dirfd,
+    std::string_view path,
+    fs::FinalComponent policy,
+    fs::notify::PathAlias* alias
+)
 {
     auto context = path_context(dirfd, path);
     if (!context)
     {
         return context.status();
     }
-    return vfs_->resolve(context.value(), path, policy);
+    context.value().alias = alias;
+    for (usize attempt = 0;; ++attempt)
+    {
+        auto resolved = vfs_->resolve(context.value(), path, policy);
+        if (!resolved || !alias || !fs::notify::watches.load(std::memory_order_acquire))
+        {
+            return resolved;
+        }
+        // A move finds the name by the file's identity. "." and ".." end
+        // without one, and nobody may write it once the name is listed.
+        if (!alias->self.filesystem)
+        {
+            const auto metadata = resolved.value().node()->query_metadata();
+            if (!metadata)
+            {
+                alias->reset(); // The call itself decides what this means.
+                return resolved;
+            }
+            alias->self = fs::notify::identify(*resolved.value().node(), metadata.value());
+            alias->directory = metadata.value().type == fs::NodeType::directory;
+        }
+        if (fs::notify::follow(*alias))
+        {
+            return resolved;
+        }
+        alias->reset();
+        if (attempt == 16)
+        {
+            return resolved; // No name rather than a wrong one.
+        }
+        if (auto status = resolved.value().release(); !status)
+        {
+            return status;
+        }
+    }
 }
 
 Status PosixService::copy_descriptor(Fd source, Fd target, u32 flags)

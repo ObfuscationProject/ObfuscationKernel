@@ -70,6 +70,7 @@ int main()
     // A cancelled registration's delayed runtime cleanup must not complete a
     // replacement sleep, change its frame or retain the old description pin.
     CHECK(kernel.scheduler().complete_wait(first, WaitCompletion::cancelled));
+    static_cast<void>(kernel.scheduler().take_wait_reviews());
     CHECK(kernel.posix().activate(pid));
     thread.native_frame.registers[0] = 0xabc;
     CHECK(native::begin_sleep(kernel, pid, mock::now, {0, 100}, false, complete));

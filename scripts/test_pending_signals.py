@@ -18,7 +18,7 @@ source = out / 'source'
 sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
 record = dict(status='preparing', scope='Hosted pending queue model only',
               guest_execution=False, files={}, commands=[], tools={})
-for name in ('include/ok/core/types.hpp', 'include/ok/sched/signal_mask.hpp',
+for name in ('include/ok/core/types.hpp', 'include/ok/core/lowest_bit.hpp', 'include/ok/sched/signal_mask.hpp',
              'include/ok/sched/pending_signals.hpp', 'include/ok/sched/child_exit.hpp', 'tests/host/pending_signal_tests.cpp',
              'scripts/test_pending_signals.py'):
     target = source / name

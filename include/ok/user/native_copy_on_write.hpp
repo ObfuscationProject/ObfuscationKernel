@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/bytes.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/user/native_mapping_pages.hpp"
 
@@ -34,6 +35,10 @@ inline constinit CopyOnWriteStats copy_on_write_stats{};
 
 [[nodiscard]] constexpr u8 intended_access(const arch::execution::PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.deferred & 7;
+    }
     return static_cast<u8>(page.flags | (page.copy_on_write ? arch::execution::page_write : 0));
 }
 
@@ -78,38 +83,73 @@ inline Status share_private_page(
     return status;
 }
 
-// After the child space exists, withhold write access from every parent record
-// whose private frame is now shared, then re-synchronize the records from the
-// first to the last one changed with one protect (one quiesce, the parent's
-// mm held). A failed protect leaves a writable translation of a shared frame,
-// so the caller must stop the runtime.
+// Collect sparse changes while building the child. Large sets fall back
+// to the parent's contiguous directory, still with a single quiesce.
+struct ForkWrites
+{
+    static constexpr usize capacity = 32;
+    usize indices[capacity];
+    usize count{};
+
+    void add(usize index)
+    {
+        if (count < capacity)
+        {
+            indices[count] = index;
+        }
+        ++count;
+    }
+};
+
+// The child table exists but is not runnable. Failure leaves a writable
+// translation of a shared frame, so the caller must stop the runtime.
 inline Status withhold_shared_writes(
     MappingPages& pages,
     const arch::execution::AddressSpace& space,
-    const NativePagePool& pool
+    const NativePagePool& pool,
+    const MappingPages* inherited = nullptr,
+    const ForkWrites* writes = nullptr
 )
 {
+    using namespace arch::execution;
     usize first = pages.size(), last = 0, withheld = 0;
-    for (usize index = 0; index < pages.size(); ++index)
+    const bool sparse = writes && writes->count <= ForkWrites::capacity;
+    const auto limit = sparse ? writes->count : pages.size();
+    for (usize i = 0; i < limit; ++i)
     {
+        const auto index = sparse ? writes->indices[i] : i;
         auto& page = pages[index];
-        if (!(page.flags & arch::execution::page_write) || exclusive_frame(pool, page.physical_address))
+        if (!sparse
+            && (!(page.flags & page_write)
+                || (inherited ? !(*inherited)[index].copy_on_write : exclusive_frame(pool, page.physical_address))))
         {
             continue;
         }
         settle_access(page, page.flags, false);
-        if (first == pages.size())
+        if (!withheld)
         {
             first = index;
         }
         last = index;
         ++withheld;
     }
-    if (first == pages.size())
+    if (!withheld)
     {
-        return Status::success();
+        return {};
     }
-    auto status = arch::execution::protect(space, arch::execution::MappingView{&pages[first], last - first + 1});
+    auto status = [&]() -> Status
+    {
+        if (!sparse || last - first + 1 == withheld)
+        {
+            return protect(space, MappingView{&pages[first], last - first + 1});
+        }
+        std::array<PageMapping, ForkWrites::capacity> changed;
+        for (usize i = 0; i < withheld; ++i)
+        {
+            changed[i] = pages[writes->indices[i]];
+        }
+        return protect(space, MappingView{changed.data(), withheld});
+    }();
     if (status)
     {
         if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)
@@ -130,7 +170,8 @@ inline Result<bool> resolve_copy_on_write_at(
     NativePagePool& pool
 )
 {
-    auto page = pages[index];
+    const auto original = pages[index];
+    auto page = original;
     if (!page.copy_on_write || !page.flags)
     {
         return false;
@@ -141,7 +182,7 @@ inline Result<bool> resolve_copy_on_write_at(
         return Status::fault("copy-on-write page lost its exact frame token");
     }
     const auto previous = *owner;
-    const bool exclusive = exclusive_frame(pool, previous.address);
+    const bool exclusive = !page.image && exclusive_frame(pool, previous.address);
     auto frame = previous;
     if (!exclusive)
     {
@@ -153,11 +194,9 @@ inline Result<bool> resolve_copy_on_write_at(
         frame = copied.value();
         auto* destination = reinterpret_cast<uptr*>(frame.address);
         const auto* source = reinterpret_cast<const uptr*>(previous.address);
-        for (usize word = 0; word < arch::execution::page_size / sizeof(uptr); ++word)
-        {
-            destination[word] = source[word];
-        }
+        bulk::copy(destination, source, arch::execution::page_size);
         page.physical_address = frame.address;
+        page.image = nullptr;
     }
     settle_access(page, intended_access(page), true);
     if (auto status = pages.replace(index, page, frame); !status)
@@ -168,19 +207,24 @@ inline Result<bool> resolve_copy_on_write_at(
         }
         return status;
     }
-    // The record no longer names `previous`, so its reference goes even if
-    // the remap fails; another owner still holds that frame.
-    const auto mapped = arch::execution::remap(space, pages[index]);
+    if (auto status = arch::execution::remap(space, pages[index]); !status)
+    {
+        if (auto restored = pages.replace(index, original, previous); !restored)
+        {
+            return restored;
+        }
+        if (!exclusive)
+        {
+            static_cast<void>(pool.release_reference(frame));
+        }
+        return status;
+    }
     if (!exclusive)
     {
         if (auto status = pool.release_reference(previous); !status)
         {
             return status;
         }
-    }
-    if (!mapped)
-    {
-        return mapped;
     }
     CopyOnWriteStats::bump(exclusive ? copy_on_write_stats.reused : copy_on_write_stats.copied);
     if (const auto cpu = smp::current_cpu(); cpu < smp::max_cpus)

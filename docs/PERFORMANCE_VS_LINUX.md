@@ -1,5 +1,98 @@
 # Performance against Linux 6.12
 
+The rankings and code references below describe the baseline. The
+[timer and clock changes](qualification/PC_DEADLINES_USER_CLOCK.md) replace
+the notification of idle CPUs only, the periodic PC timers, the 200 ms
+calibration and the clocks that needed a system call (sections 3 and 11).
+
+**Baseline and follow-up.** The study below describes the original release
+snapshot. The caller's one-vCPU x86_64 icount run at `968292c4` measured
+30,924 virtual ns per getpid versus 342 on Linux. The
+[syscall return follow-up](qualification/SYSCALL_RETURN.md) supersedes the
+entry, canary, FP and translation descriptions in §1 for the current tree.
+It separates hosted operation counts and projected costs from measurements.
+
+## Measured on 2026-12-29
+
+Kernel `f977283b` (module ABI 107), x86_64 release, one CPU, QEMU icount,
+rounded median virtual nanoseconds per operation, beside Linux 6.12 in the
+same run. The first column is `968292c4` where it was measured. These are
+instruction counts, not times on hardware. Rows whose Linux samples were
+spread too far to compare are left out.
+
+| Operation | `968292c4` | `f977283b` | Linux |
+|---|---:|---:|---:|
+| `getpid` | 30,924 | 1,271 | 342 |
+| `poll1` | - | 2,120 | 797 |
+| `epoll16` | - | 2,711 | 867 |
+| `open_close` | - | 12,615 | 9,302 |
+| `stat` | - | 8,648 | 7,323 |
+| `stat_missing` | - | 7,135 | 8,105 |
+| `create_unlink` | - | 90,429 | 27,233 |
+| `pread4k` | - | 10,891 | 5,379 |
+| `pwrite4k` | - | 11,736 | 5,743 |
+| `pwrite_fsync` | - | 17,891 | 6,115 |
+| `map_unmap1` | 96,730 | 19,570 | 9,957 |
+| `map_unmap16` | - | 25,136 | 10,833 |
+| `map_touch16` | - | 77,789 | 179,430 |
+| `protect16` | - | 28,207 | 12,919 |
+| `malloc64` | - | 2,089 | 1,924 |
+| `file_map_touch` | - | 30,348 | 14,541 |
+| `fork_dirty16` | - | 590,551 | 421,128 |
+
+Creating and unlinking a file, small calls and synchronous writes are the
+largest remaining gaps.
+
+## VM and program-start update
+
+The original ranking and source references below describe the integration
+baseline. The current VM paths are described in [Native VM](qualification/NATIVE_VM.md),
+[COW fork](qualification/NATIVE_COW_FORK.md) and [process resources](modules/process-resources.md).
+Use the table here in place of the original VM estimates in sections 4–5.
+
+**M before, E after.** The baseline is the supplied 2026-12-29 run of
+`968292c4`, x86_64 release, one CPU, QEMU icount, rounded median virtual
+nanoseconds per operation (roughly guest instructions). The projections
+assume a warm process, COW fork and unchanged syscall entry. They are
+predictions for the next paired run. No post-change guest timings are available.
+
+| Operation | Before | Expected after |
+|---|---:|---:|
+| `map_unmap1` | 96,730 | 73–87k |
+| `map_unmap16` | 154,511 | 77–99k |
+| `map_touch16` | 154,627 | 175–225k |
+| `protect16` | 154,310 | 78–102k |
+| `thread_join` | 1,073,575 | 500–740k |
+| `fork_wait` | 1,165,670 | 580–840k |
+| `fork_dirty16` | 1,830,731 | 1.22–1.55M |
+| `fork_exec_wait` | 2,114,371 | 1.30–1.95M |
+
+**E.** Two trips at the baseline getpid cost already account for about
+62k in the map/unmap and protect pairs. Untouched mappings avoid the
+roughly 58k increase from one to sixteen eager pages. The remaining work
+includes area edits and moving an ordered suffix when the record count
+changes. Writing all sixteen pages still pays for sixteen zeroes, plus two
+first-touch traps, so this case can regress. Compare it separately after
+entry changes. The wider lifecycle ranges assume a scrubbed kernel stack
+is reused, a small fraction of the thread stack is touched, and ordinary
+fork still builds an independent set of tables. Sixteen individual child
+writes still incur COW traps. Exec depends heavily on how many code pages
+are touched and whether a live immutable archive mapping can supply them.
+
+**Hosted model counts.** `native_vm_tests` checks a 16-page cold pair
+with zero pool allocations in existing capacity, an eight-page first
+touch and one update per 16-page protection change. In
+`native_exec_eviction_tests` the 18-record parent needs two private
+retain batches and one parent protect. The old 36 individual frame
+ownership checks disappear. Borrowed vfork constructs no child directory
+or root. The small exec fixture zeros 8 KiB of initial stack instead of
+64 KiB. Two executions and a private file mapping share one cold text
+fill while the next code page stays absent. On a warm kernel stack,
+release still scrubs the complete run. Reserve skips the old 72 KiB clear
+and rewrites both guards. Hosted tests exercise counts and failure paths.
+Guest runs must check trap delivery, cache maintenance, cross-CPU invalidation
+and actual costs.
+
 ## Summary and order of work
 
 **Estimated.** Start with the cost paid even by an empty system call. On this branch, one successful trip through user mode reads **16 KiB of stack canaries under a shared lock**, even if the same thread runs again. Next investigate work that grows with the size of a process or holds up unrelated CPUs. For a large build, synchronous storage could move to first place. For a saturated server, socket serialization could do the same. These were hypotheses for the release build; the measurements below support the first.

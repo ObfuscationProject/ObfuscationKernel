@@ -26,7 +26,8 @@ i64 unix_message(
     CopyOut&& copy_out,
     Writable&& writable,
     Peer&& peer,
-    u64* wait_key = nullptr
+    u64* wait_key = nullptr,
+    bool* short_write = nullptr
 )
 {
     using C = abi::linux_user::UnixMessageCodec<Profile, Native>;
@@ -96,6 +97,7 @@ i64 unix_message(
         }
     }
     usize payload_length{};
+    bool clipped = false;
     for (usize index = 0; index < header.vector_count; ++index)
     {
         auto vector =
@@ -106,13 +108,14 @@ i64 unix_message(
         }
         vectors[index] = vector.value();
         const auto room = sched::pipe_capacity - payload_length;
+        clipped |= vector.value().length > room;
         if (datagram && !receive && vector.value().length > room)
         {
             return -90;
         }
         payload_length += static_cast<usize>(vector.value().length < room ? vector.value().length : room);
     }
-    std::array<std::byte, sched::pipe_capacity> payload{};
+    std::array<std::byte, sched::pipe_capacity> payload;
     constexpr usize credential_length = C::cmsg_header_bytes + 12;
     constexpr usize credential_space = (credential_length + C::word_bytes - 1) & ~(C::word_bytes - 1);
     std::array<u8, C::max_control_bytes + credential_space> control{};
@@ -184,6 +187,10 @@ i64 unix_message(
             {
                 return -91;
             }
+        }
+        if (short_write && result)
+        {
+            *short_write = clipped || result.value() < payload_length;
         }
         return result ? static_cast<i64>(result.value()) : error(result.status());
     }

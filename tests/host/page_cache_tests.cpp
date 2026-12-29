@@ -1,5 +1,6 @@
 #include "ok/fs/page_cache.hpp"
 #include "ok/memory/physical_map.hpp"
+#include "ok/user/native_page_pool.hpp"
 
 #include <array>
 #include <cstdio>
@@ -117,6 +118,34 @@ void lifecycle()
     CHECK(memory().frames().free_frames() + (slab_after - slab_before) == free_before);
 }
 
+void pressure()
+{
+    using user::native::NativePagePool;
+    auto& manager = memory();
+    auto& frames = manager.frames();
+    NativePagePool pool;
+    ChargeAccount pages;
+    bool busy = true;
+    FilePageCache cache;
+    CHECK(cache.bind(manager, pages, &busy));
+    CHECK(cache.obtain(0) && cache.mark_uptodate(0) && cache.mark_dirty(0));
+    CHECK(cache.obtain(1) && cache.pin(1) && cache.obtain(2) && cache.mark_uptodate(2));
+    CHECK(pool.activate(frames, NativePagePool::Source::qualified_firmware, 0, frames.total_frames(), true));
+    const auto free = frames.free_frames();
+    CHECK(!pool.reserve_user(free + 1) && !pool.charged());
+    CHECK(cache.lookup(2) && pages.used() == 3);
+    frames.set_cache_busy(busy, false);
+    CHECK(!cache.lookup(2) && pages.used() == 2 && frames.free_frames() == free + 1);
+    CHECK(pool.reserve_user(free + 1));
+    CHECK(!cache.lookup(2) && cache.lookup(0) && cache.lookup(1) && pages.used() == 2);
+    CHECK(!cache.obtain(3, AllocationContext::atomic) && !frames.allocate());
+    CHECK(cache.unpin(1));
+    auto object = pool.allocate_kernel_page();
+    CHECK(object && !cache.lookup(1) && pages.used() == 1 && !frames.allocate());
+    CHECK(pool.release_kernel_page(object.value()) && pool.cancel_user(free + 1));
+    CHECK(cache.mark_clean(0) && cache.clear() && !pages.used());
+}
+
 void limits()
 {
     FilePageCache cache;
@@ -134,6 +163,7 @@ int main()
     binding();
     lifecycle();
     limits();
+    pressure();
     std::puts("OK_HOST page_cache index=pass dirty=pass pins=pass evict=pass truncate=pass clear=pass limits=pass");
     return 0;
 }

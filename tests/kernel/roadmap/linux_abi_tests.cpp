@@ -1,3 +1,4 @@
+#include "../../../src/fs/inotify.hpp"
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_sleep.hpp"
 #include "ok/abi/linux_stat.hpp"
@@ -15,7 +16,7 @@
 namespace ok
 {
 static_assert(OK_UAPI_VERSION_MAJOR == 0);
-static_assert(OK_UAPI_VERSION_MINOR == 23);
+static_assert(OK_UAPI_VERSION_MINOR == 24);
 static_assert(OK_UAPI_X86_64_SYSCALL == 1);
 static_assert(OK_SYS_READ == static_cast<u64>(syscall::Number::read));
 static_assert(OK_SYS_WRITE == static_cast<u64>(syscall::Number::write));
@@ -258,8 +259,23 @@ Status verify_linux_abi_decode_and_errno()
     {
         return Status::fault("software clock model permission ordering failed");
     }
-    // Deadline arithmetic is a model gate; actual sleeping is a separate guest test.
     namespace lu = abi::linux_user;
+    using Profile = lu::Codec<lu::configured_native_profile()>;
+    static_assert(Profile::syscall_number(lu::Operation::inotify_init1));
+    static_assert(Profile::syscall_number(lu::Operation::inotify_add_watch));
+    static_assert(Profile::syscall_number(lu::Operation::inotify_rm_watch));
+    constexpr bool big = Profile::profile.big_endian;
+    const fs::notify::Event moved{7, fs::notify::moved_to, 0x11223344, "new"};
+    std::array<std::byte, 272> bytes{};
+    moved.encode(bytes, big);
+    if (moved.size() != 32 || bytes[big ? 3 : 0] != std::byte{7}
+        || bytes[8] != (big ? std::byte{0x11} : std::byte{0x44}) || bytes[big ? 15 : 12] != std::byte{16}
+        || bytes[18] != std::byte{'w'} || bytes[19] != std::byte{})
+    {
+        return Status::fault("Linux inotify record model failed");
+    }
+
+    // Deadline arithmetic is a model gate; actual sleeping is a separate guest test.
     if (lu::linux_sleep_deadline(42, {1, 2}, false) != 1000000044 || lu::linux_sleep_deadline(42, {0, 0}, true) != 0
         || lu::linux_sleep_deadline(42, {9223372036LL, 0}, false) != lu::ktime_maximum
         || lu::linux_sleep_deadline(lu::ktime_maximum - 1, {0, 2}, false) != lu::ktime_maximum)

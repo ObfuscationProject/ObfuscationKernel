@@ -53,6 +53,14 @@
     pop %rax
 .endm
 
+.global ok_spill_user_fp
+.type ok_spill_user_fp, @function
+ok_spill_user_fp:
+    fxsave64 FRAME_FP(%rdi)
+    fxrstor64 %gs:CPU_KERNEL_FP
+    ret
+.size ok_spill_user_fp, . - ok_spill_user_fp
+
 .global ok_x86_execution_enter
 .type ok_x86_execution_enter, @function
 ok_x86_execution_enter:
@@ -64,10 +72,17 @@ ok_x86_execution_enter:
     push %r13
     push %r14
     push %r15
+    push %rsi
     mov %rsp, %gs:CPU_RESUME_RSP
     mov %rdi, %gs:CPU_ACTIVE_FRAME
+    test %rsi, %rsi
+    jz .Lload_fp
+    cmpl $0, (%rsi)
+    jne .Lfp_ready
+.Lload_fp:
     fxsave64 %gs:CPU_KERNEL_FP
     fxrstor64 FRAME_FP(%rdi)
+.Lfp_ready:
 
     mov $0x1b, %ax
     mov %ax, %ds
@@ -227,9 +242,20 @@ ok_x86_trap_user:
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
+    mov %gs:CPU_RESUME_RSP, %rdx
+    mov (%rdx), %rdx
+    test %rdx, %rdx
+    jz .Lspill_fp
+    cmpq $256, 120(%rsp)
+    sete %cl
+    movzbl %cl, %ecx
+    mov %ecx, (%rdx)
+    je .Lfp_saved
+.Lspill_fp:
     mov %gs:CPU_ACTIVE_FRAME, %rax
     fxsave64 FRAME_FP(%rax)
     fxrstor64 %gs:CPU_KERNEL_FP
+.Lfp_saved:
     mov $0xc0000100, %ecx
     mov %gs:CPU_KERNEL_FS, %rax
     mov %rax, %rdx
@@ -239,6 +265,7 @@ ok_x86_trap_user:
     and $-16, %rsp
     call ok_x86_execution_trap
     mov %gs:CPU_RESUME_RSP, %rsp
+    add $8, %rsp
     pop %r15
     pop %r14
     pop %r13

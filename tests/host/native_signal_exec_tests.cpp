@@ -33,6 +33,7 @@ struct Space
 std::array<Space, 16> spaces; // Fixed model slot table.
 bool fail_create{};
 uptr expect_clear{};
+usize word_misses{};
 
 struct Event
 {
@@ -276,6 +277,7 @@ Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
     }
     if (!user_range(s, address, sizeof(u32), write))
     {
+        ++mock::word_misses;
         return Status::fault();
     }
     // Aligned futex updates resolve the word directly instead of copying out.
@@ -658,6 +660,38 @@ int main(int argc, char** argv)
     CHECK(kernel.posix().activate(pid));
     const auto old_space = process->resources().native_space;
     const uptr scratch = process->leader().native_frame.sp - 4096;
+    {
+        native::runtime_kernel = &kernel;
+        // The stack below the frame is a promise; the cases write there directly.
+        const u8 touch{};
+        CHECK(user::uaccess::copy_to_user(old_space, scratch, &touch, 1));
+        CHECK(user::uaccess::copy_to_user(old_space, scratch + 2048, &touch, 1));
+        const auto charged = native::page_pool.charged();
+        auto& r = process->resources();
+        const auto mapped =
+            native::native_mmap(r, 0, 18 * hw::page_size, 3, posix::map_ANONYMOUS | posix::map_PRIVATE, ~uptr{0}, 0);
+        CHECK(mapped && !mock::page(old_space, mapped.value()));
+        const uptr first = mapped.value() + hw::page_size - 1;
+        const uptr last = mapped.value() + 17 * hw::page_size - 1;
+        u32 value = 1;
+        CHECK(user::uaccess::copy_from_user(old_space, &value, first, sizeof(value)) && value == 0);
+        CHECK(!mock::page(old_space, last));
+        value = 0xdeadbeef;
+        CHECK(user::uaccess::copy_to_user(old_space, last, &value, sizeof(value)));
+        value = 0;
+        CHECK(hw::copy_from_user(old_space, &value, last, sizeof(value)) && value == 0xdeadbeef);
+        const auto word = mapped.value() + 8 * hw::page_size;
+        CHECK(!mock::page(old_space, word));
+        bool done = true;
+        const auto misses = mock::word_misses;
+        CHECK(native::futex(kernel, pid, {.address = word, .value = 1}, done) == -11 && done);
+        // The quick comparison may miss once; the wait then brings the page in.
+        CHECK(mock::page(old_space, word) && mock::word_misses <= misses + 1);
+        CHECK(native::native_mprotect(r, word, hw::page_size, 1));
+        CHECK(!user::uaccess::copy_to_user(old_space, mapped.value() + 8 * hw::page_size, &value, 1));
+        CHECK(native::native_munmap(r, mapped.value(), 18 * hw::page_size) && native::page_pool.charged() == charged);
+        native::runtime_kernel = nullptr;
+    }
     if (std::strcmp(argv[2], "lookup") == 0)
     {
         mock::observe = true;
@@ -697,7 +731,10 @@ int main(int argc, char** argv)
     std::vector<uptr> old_pages;
     for (const auto& page : process->resources().native_pages)
     {
-        old_pages.push_back(page.physical_address);
+        if (!page.deferred)
+        {
+            old_pages.push_back(page.physical_address);
+        }
     }
     const auto old_frames = mock::frames();
     const uptr head0 = scratch + 256, head1 = scratch + 512, head2 = scratch + 768;
@@ -817,7 +854,10 @@ int main(int argc, char** argv)
             if (held.space.root)
             {
                 ++held_count;
-                held_pages += held.pages.size();
+                for (const auto& page : held.pages)
+                {
+                    held_pages += !page.deferred;
+                }
                 CHECK(!native::same_space(held.space, old_space));
             }
         }

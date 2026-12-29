@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/bytes.hpp"
 #include "ok/core/types.hpp"
 #include "ok/smp/lock.hpp"
 
@@ -161,10 +162,7 @@ public:
                 }
                 return fault_;
             }
-            for (auto& byte : bytes)
-            {
-                byte = std::byte{};
-            }
+            bulk::fill(bytes.data(), 0, bytes.size());
             if constexpr (InPage)
             {
                 static_assert(sizeof(Page) + slots_per_page * sizeof(T) <= P::page_size);
@@ -184,10 +182,7 @@ public:
             if (record.generations[slot] == 0)
             {
                 auto* storage = record.lease.bytes.data() + slot * sizeof(T);
-                for (usize i = 0; i < sizeof(T); ++i)
-                {
-                    storage[i] = std::byte{};
-                }
+                // Fresh pages and destroyed slots are already clean.
                 ::new (static_cast<void*>(storage)) T(std::forward<Args>(arguments)...);
                 const u64 generation = ++generation_;
                 record.generations[slot] = generation;
@@ -238,10 +233,7 @@ public:
         record.generations[handle.object_slot] = 0;
         value->~T();
         auto* bytes = record.lease.bytes.data() + handle.object_slot * sizeof(T);
-        for (usize i = 0; i < sizeof(T); ++i)
-        {
-            bytes[i] = std::byte{};
-        }
+        bulk::fill(bytes, 0, sizeof(T));
         --record.live;
         --live_;
         ++destructions_;

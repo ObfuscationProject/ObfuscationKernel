@@ -3,7 +3,8 @@
 Slice of `feat/mm-general` (WT1.1). Native `fork` shares private pages
 copy-on-write. The xmake option `native_cow_fork` (default on, defines
 `OK_NATIVE_COW_FORK`) selects this; `--native_cow_fork=n` keeps the eager
-fallback, where fork copies every private page as before.
+fallback, where fork copies resident private pages. Both builds inherit
+private reservations without copying bytes.
 
 ## Contract
 
@@ -11,35 +12,42 @@ fallback, where fork copies every private page as before.
   to while its `flags` withhold `page_write` from the translation. Backends
   ignore the bit. `intended_access()` is the access reported to `MemoryMap`
   (and so to quota and access checks); `settle_access()` withholds write only
-  while a private frame has more than one reference.
+  while a private frame has more than one reference or belongs to the
+  immutable file cache.
 - Frames: fork gives the child one more reference on each private frame
-  (`NativePagePool::retain_copy`). Such a frame is never classified shared, so
+  (`NativePagePool::fork_private` batches up to 64 tokens). Such a frame is never classified shared, so
   `retain_shared` refuses it and shared anonymous or shared-file frames keep
   their existing alias path. After the child's address space exists, the parent
   withholds write from every private writable record whose frame is now shared
-  and issues one `execution::protect` over the affected span. Fork skips
-  protection if no parent translation changes. Eager fork copies each
+  and issues one `execution::protect`. Fork remembers up to 32 changed
+  indices while copying the child records and sends only these translations.
+  Larger sets use the span from the first to the last changed record.
+  Fork skips protection when all parent translations stay unchanged.
+  Eager fork copies each
   private page directly into an unpublished frame, overwriting every byte.
 - Resolution: a write to a withheld page either regains write access in place,
   when the faulting space holds the last reference, or moves the record to a
   private copy of the frame (`MappingPages::replace`) and drops one reference
-  on the original. Both cases call `remap` for that one record. Resolution runs
+  on the original. Single-page faults use `remap`. Kernel writes resolve
+  adjacent private COW pages in groups of up to eight with one table
+  update and drain per group. Resolution runs
   for
   - user write faults: the native loop resolves a `page_fault` trap at the
     fault address and re-enters the thread at the faulting instruction;
-  - kernel writes: every backend's `user_range(..., write)` consults the write
-    resolver for a readable page that fails the write check, so
+  - kernel writes: the checked user-copy wrapper consults the write
+    resolver after a failed backend access, so
     `copy_to_user`, signal frames, robust lists, futex keys and entry stack
     checks see a writable page after resolution.
 - `mprotect` settles each changed record against its frame's reference count,
   so adding write to a shared private frame withholds it, and removing write
   clears the withheld state.
-- Charges are unchanged: a process is charged for every page it maps, shared
-  or not. A frame is only allocated when a write resolves, so frame exhaustion
-  appears there: a user fault is then contained as `SIGSEGV`, a kernel write as
-  `EFAULT`. There is no reclaim or OOM policy.
-- A failed `remap` leaves a translation that disagrees with its record. Both
-  fork and resolution treat it as a runtime failure and stop native execution.
+- The process limit counts every mapped page. Untouched private reservations
+  consume pool quota in each process. A COW copy needs an additional frame
+  at write time. Exhaustion during a user fault leads to `SIGSEGV` and a
+  checked kernel write fails with `EFAULT`. There is no reclaim or OOM policy.
+- A refused COW `remap` restores the old record and token and drops the
+  unpublished copy. A backend error other than memory exhaustion still
+  stops native execution. A failed parent protect during fork is fatal.
 
 `remap` per backend: x86_64/i386 rewrite the PTE (native entry reloads CR3);
 AArch64 performs break-before-make (entry invalidates the TLB); ARM32 and
@@ -77,19 +85,29 @@ SDK 31 receipts: they require an ABI 31 SDK and already reject the
   translations. Each pair shows the previous count and the count checked
   today. Timing and hardware shootdowns require a guest.
 
-  | Operation | Exact owner checks | Retirement byte accesses | Image bytes read |
+  | Operation | Individual owner lookups | Retirement byte accesses | Image bytes read |
   | --- | ---: | ---: | ---: |
-  | Fork | 72 → 36 | 0 → 0 | 0 → 0 |
-  | Exec static | 72 → 36 | 108 → 18 | 131,072 → 528 |
-  | Exec dynamic | 96 → 38 | 108 → 18 | 196,608 → 1,056 |
-  | Exit static | 36 → 18 | 144 → 18 | 0 → 0 |
-  | Exit dynamic | 40 → 20 | 160 → 20 | 0 → 0 |
+  | COW fork | 0 → 0 | 0 → 0 | 0 → 0 |
+  | Eager fork | 4 → 3 | 0 → 0 | 0 → 0 |
+  | Exec static | 8 → 0 | 18 → 0 | 528 → 528 |
+  | Exec dynamic | 10 → 0 | 18 → 0 | 1,056 → 1,056 |
+  | Exit static | 4 → 0 | 18 → 0 | 0 → 0 |
+  | Exit dynamic | 6 → 0 | 20 → 0 | 0 → 0 |
 
-  Fork descriptor slot probes fell from fourteen to six, including a drop
-  from eight leaf probes to zero. Eager fork previously cleared 73,728 bytes
-  before copying. Both modes now skip that clearing. Exec still clears
-  sixteen stack pages. Neither operation
-  reconstructs areas from individual pages. The model also compares
+  These small images now back one stack page and reserve fifteen. COW fork
+  retains three resident frames in two batches and protects two records in
+  one call, previously 17 records. Fork probes six descriptor slots and no
+  leaves. Static and dynamic exec validate six and eight exact frame tokens
+  respectively in four batches across the two spaces. Exit validates three
+  and five tokens in two batches. Successful retirement needs no retry log.
+  The model also checks repeated forks with 16 and 40 dirty pages.
+
+  A separate fixture shares immutable archive text between two processes and
+  through a private file mapping. A cold fault commits four pages. A warm
+  fault reuses 16 pages in one translation update and copies no image bytes.
+  The fixture checks mixed hit and miss rollback, protection boundaries,
+  partial-page padding and a private write with one or two references.
+  The model also compares
   intended access against the resulting records, injects a mapping change
   between the scheduler snapshot and fork copy, and exercises group exit
   and exec with a sibling on a second model CPU.

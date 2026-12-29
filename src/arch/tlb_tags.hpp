@@ -121,14 +121,17 @@ public:
     // Only for a tagged CPU, right before it enters `space`.
     [[nodiscard]] constexpr TlbSelection select(const TlbSpaceTag& space) noexcept
     {
+        // A returning thread normally wants the last selection. Still
+        // compare its generation, including on the first entry after an IPI.
+        if (used_ && matches(last_, space))
+        {
+            return reuse(last_, space);
+        }
         for (u32 index = 0; index < used_; ++index)
         {
-            if (slots_[index].id == space.id)
+            if (index != last_ && matches(index, space))
             {
-                const bool stale = slots_[index].generation != space.generation;
-                slots_[index].generation = space.generation;
-                invalidations_ += stale;
-                return {index + 1, stale};
+                return reuse(index, space);
             }
         }
         if (used_ == limit_)
@@ -136,12 +139,30 @@ public:
             used_ = 0;
             ++rollovers_;
         }
+        last_ = used_;
         slots_[used_] = {space.id, space.generation};
         ++invalidations_;
         return {++used_, true};
     }
 
 private:
+    constexpr bool matches(u32 index, const TlbSpaceTag& space) const noexcept
+    {
+#ifdef OK_TLB_PROBE
+        OK_TLB_PROBE();
+#endif
+        return slots_[index].id == space.id;
+    }
+
+    constexpr TlbSelection reuse(u32 index, const TlbSpaceTag& space) noexcept
+    {
+        last_ = index;
+        const bool stale = slots_[index].generation != space.generation;
+        slots_[index].generation = space.generation;
+        invalidations_ += stale;
+        return {index + 1, stale};
+    }
+
     struct Slot
     {
         u64 id{};
@@ -149,7 +170,7 @@ private:
     };
 
     std::array<Slot, Slots> slots_{};
-    u32 used_{}, limit_{}, bits_{};
+    u32 used_{}, limit_{}, bits_{}, last_{};
     u64 rollovers_{}, invalidations_{};
 };
 

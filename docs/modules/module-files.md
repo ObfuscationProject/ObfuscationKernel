@@ -178,8 +178,12 @@ sees it.
 ### Locking: off the big kernel lock
 
 GPU ioctls can sleep for milliseconds. With unlocked dispatch enabled,
-fresh module transfers and ioctls run without the big kernel lock
-(`locking.md`).
+module transfers, ioctls and the driver mmap callback run without the big
+kernel lock (`locking.md`). A continuation or a slot replaced with a module
+file can enter a handler with the lock held. The handler drops it around
+the driver call and reacquires it before updating kernel state. The file
+reference survives the call. A resumed read validates its original module
+handle and binds the retained description to dispatch.
 
 - **The route.** Fresh `ioctl`, `read`, `write`, `pread64`, `pwrite64`,
   `readv` and `writev` calls run free even beside sibling threads. The route
@@ -191,7 +195,10 @@ fresh module transfers and ioctls run without the big kernel lock
   forwarding and native handlers borrow the route pin through
   `PosixService::FileBinding`. A parked poll retains its own references and
   links channels before checking readiness. Epoll waits enter under the
-  kernel lock because the set can change.
+  kernel lock because the set can change. Each epoll probe copies the
+  module file handle under the description lock and acquires the file
+  for the callback by slot and generation. The registration and waiter
+  hold no reference to the watched description.
 - **The handlers** take a reference on the file (under `module_files`), drop
   the lock and call the module with no kernel lock held: no BKL, no class A
   lock, no class B gate. The module serializes itself with its own mutexes
@@ -230,7 +237,10 @@ fresh module transfers and ioctls run without the big kernel lock
 - **The poll audit** (spec 4.10) cannot see a module's commit, so a wait that
   watches a module file is exempt from the exact audit (its channel still
   wakes it; its readiness is re-read on every wake). EPOLLET uses the
-  channel's wake stamp like every watched source.
+  channel's wake stamp for generic module files. The native window service
+  wakes the specific connection after releasing its lock. Its wake can
+  therefore queue the matching epoll watches under `ofd_table`. Generic
+  module wakes retain the existing lock order and scan behavior.
 
 ### Signals
 

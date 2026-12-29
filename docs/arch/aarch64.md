@@ -26,7 +26,8 @@ with GICv2, in addition to the architecture-neutral model tests.
 - Saved `x0` through `x30`, SP, PC, NZCV, all 32 SIMD registers, FPCR/FPSR,
   TPIDR_EL0 and TPIDRRO_EL0. The shared frame's register slot 31 stores FPCR
   in its low 32 bits and FPSR in its high 32 bits; `fs_base`/`gs_base` store
-  the two thread-ID registers.
+  the two thread-ID registers. [Repeated identity calls](../qualification/SYSCALL_RETURN.md)
+  can retain Q registers. FPCR and FPSR still switch on every entry.
 - Fault classification from ESR_EL1/FAR_EL1, safe user-copy validation across
   every requested page, and stable generation-checked address-space handles.
 

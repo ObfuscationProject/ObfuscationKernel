@@ -482,8 +482,9 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
         }
         else
         {
-            const u32 expected =
-                result == -38 ? *lu::Codec<P>::errno_number(lu::Error::e_nosys) : static_cast<u32>(-result);
+            const u32 expected = result == -38   ? *lu::Codec<P>::errno_number(lu::Error::e_nosys)
+                                 : result == -95 ? *lu::Codec<P>::errno_number(lu::Error::e_opnotsupp)
+                                                 : static_cast<u32>(-result);
             CHECK(returned.value().error == lu::OpenCodec<P>::pathname_errno(expected));
         }
         return result;
@@ -508,7 +509,7 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
         == 1
     );
     CHECK(kernel.posix().close(3));
-    CHECK(raw(Memfd::number, {name, 6, 0, 0}) == -22);
+    CHECK(raw(Memfd::number, {name, 6, 0, 0}) == -95); // Huge pages
     CHECK(raw(Memfd::number, {hw::user_end, 2, 0, 0}) == -14);
     const auto fd = raw(Memfd::number, {name, 3, 0, 0});
     CHECK(fd == 3);
@@ -679,12 +680,24 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
             && resources.native_pages.frame(0)->generation == frame.generation
         );
     };
+    // Most of the 16 stack pages are promises until the program touches them.
+    const auto resident = [](const native::Pages& pages)
+    {
+        usize count{};
+        for (usize index = 0; index < pages.size(); ++index)
+        {
+            count += native::page_pool.valid(*pages.frame(index));
+        }
+        return count;
+    };
     install_initial();
     {
         auto previous = native::ImageRetirementReservation::reserve();
         CHECK(previous);
         auto replacement = load();
         CHECK(replacement && replacement.value().pages.size() == 17);
+        const auto held = resident(resources.native_pages);
+        CHECK(held >= 2);
         const auto old_space = resources.native_space;
         const auto new_frame = *replacement.value().pages.frame(0);
         mock::fail_destroy_root = old_space.root;
@@ -703,8 +716,8 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
             == StatusCode::busy
         );
         CHECK(!calls && resources.native_pages.empty() && !resources.native_space.root);
-        CHECK(!native::page_pool.valid(new_frame) && native::page_pool.pending_count() == 17);
-        CHECK(mock::live_spaces() == 1 && native::page_pool.pinned_count() == 17);
+        CHECK(!native::page_pool.valid(new_frame) && native::page_pool.pending_count() == held);
+        CHECK(mock::live_spaces() == 1 && native::page_pool.pinned_count() == held);
         mock::fail_destroy_root = 0;
         retire(old_space);
         CHECK(!native::page_pool.used_count() && !mock::live_spaces());
@@ -716,6 +729,7 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
         auto replacement = load();
         CHECK(replacement && replacement.value().pages.size() == 17);
         const auto identity = replacement.value().space;
+        const auto touched = resident(replacement.value().pages);
         std::array<memory::PhysicalFrame, 17> frames;
         for (usize index = 0; index < frames.size(); ++index)
         {
@@ -834,9 +848,7 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
                 saved = &row;
             }
         }
-        CHECK(
-            saved && saved->pages.size() == frames.size() && saved->pin_complete && saved->pinned_count == frames.size()
-        );
+        CHECK(saved && saved->pages.size() == frames.size() && saved->pin_complete && saved->pinned_count == touched);
         for (usize index = 0; index < frames.size(); ++index)
         {
             const auto* token = saved->pages.frame(index);
@@ -845,11 +857,16 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
                 token->owner == frames[index].owner && token->address == frames[index].address
                 && token->index == frames[index].index && token->generation == frames[index].generation
             );
-            CHECK(saved->pin_held(index) && saved->ownership(index) == native::QuarantinedSpace::Ownership::discharged);
+            // A promise has no frame to pin or give back.
+            CHECK(
+                !token->owner
+                || (saved->pin_held(index)
+                    && saved->ownership(index) == native::QuarantinedSpace::Ownership::discharged)
+            );
         }
         CHECK(
-            native::page_pool.allocations() == allocations && native::page_pool.pending_count() == 17
-            && native::page_pool.pinned_count() == 17 && mock::live_spaces() == 1
+            native::page_pool.allocations() == allocations && native::page_pool.pending_count() == touched
+            && native::page_pool.pinned_count() == touched && mock::live_spaces() == 1
         );
         mock::fail_destroy_root = 0;
         retire(identity);
@@ -867,6 +884,7 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
         auto replacement = load();
         CHECK(replacement);
         const auto identity = replacement.value().space;
+        const auto touched = resident(replacement.value().pages);
         std::array<memory::PhysicalFrame, 17> frames;
         for (usize index = 0; index < frames.size(); ++index)
         {
@@ -916,9 +934,7 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
                 saved = &row;
             }
         }
-        CHECK(
-            saved && saved->pages.size() == frames.size() && saved->pin_complete && saved->pinned_count == frames.size()
-        );
+        CHECK(saved && saved->pages.size() == frames.size() && saved->pin_complete && saved->pinned_count == touched);
         for (usize index = 0; index < frames.size(); ++index)
         {
             const auto* token = saved->pages.frame(index);
@@ -927,10 +943,15 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
                 token->owner == frames[index].owner && token->address == frames[index].address
                 && token->generation == frames[index].generation
             );
-            CHECK(saved->pin_held(index) && saved->ownership(index) == native::QuarantinedSpace::Ownership::discharged);
+            // A promise has no frame to pin or give back.
+            CHECK(
+                !token->owner
+                || (saved->pin_held(index)
+                    && saved->ownership(index) == native::QuarantinedSpace::Ownership::discharged)
+            );
         }
         CHECK(
-            native::page_pool.allocations() == allocations && native::page_pool.pending_count() == 17
+            native::page_pool.allocations() == allocations && native::page_pool.pending_count() == touched
             && mock::live_spaces() == 1
         );
         mock::fail_destroy_root = 0;

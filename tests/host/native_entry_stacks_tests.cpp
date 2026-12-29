@@ -382,14 +382,20 @@ static void charged_runs()
     }
     CHECK(pool.accounting().backing_bytes == runs.charged() * 4096);
     CHECK(!pool.reserve({1, 129}));
+    const auto before = runs.charged();
+    const auto top = pool.top(held[128], {1, 129}).value();
+    reinterpret_cast<std::byte*>(top)[-1] = std::byte{42};
     auto view = pool.activate_entry(held[128], {1, 129}, 0);
     CHECK(view && pool.deactivate_entry(held[128], {1, 129}, 0));
     CHECK(!pool.release(held[128], {2, 129}));
     CHECK(pool.release(held[128], {1, 129}));
     CHECK(!view.value().valid() && !state.present(128));
+    CHECK(runs.charged() == before && pool.accounting().backing_bytes == before * 4096);
+    CHECK(reinterpret_cast<std::byte*>(top)[-1] == std::byte{});
     auto again = pool.reserve({1, 129});
     CHECK(again && again.value().slot == 128 && state[128] == 0 && !pool.release(held[128], {1, 129}));
     held[128] = again.value();
+    CHECK(pool.top(held[128], {1, 129}).value() == top && runs.charged() == before);
     for (u32 i = 0; i < held.size(); ++i)
     {
         CHECK(pool.release(held[i], {1, i + 1}));

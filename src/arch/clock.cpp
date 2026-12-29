@@ -3,6 +3,10 @@
 #include "clock_counter.hpp"
 #include "ok/smp/lock.hpp"
 #include "second_reference.hpp"
+#include "user_clock.hpp"
+#if defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_I386)
+#include "x86_common/frequency.hpp"
+#endif
 
 #include <atomic>
 
@@ -47,6 +51,7 @@ void fail_clock(Status reason) noexcept
     {
         return;
     }
+    vclock::disable();
     clock_failure = reason;
     clock_invalidated.store(true, std::memory_order_release);
 }
@@ -121,24 +126,25 @@ struct PlatformClock
 
     static Result<u64> frequency()
     {
-        u32 a = 1, b, c, d;
-        asm volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d) : : "memory");
-        if ((d & (1u << 4)) == 0)
+        if ((x86::cpuid(1).d & (1u << 4)) == 0)
         {
             return Status::unsupported("PC monotonic clock requires TSC");
         }
-        constexpr u64 pit_frequency = 1193182;
-        constexpr u32 window = 238636;    // About 200 ms at the PIT input rate.
-        constexpr u64 wrap_ticks = 65536; // Mode 0 keeps counting down through zero.
+        const auto hint = x86::advertised_rate(x86::cpuid);
+        if (hint.hz && !hint.verify)
+        {
+            x86::report_rate("OK_TSC", hint);
+            return hint.hz;
+        }
+        constexpr auto window = x86::calibration_window;
         const auto saved = in8(0x61);
         // Gate on, speaker off; the count free-runs from 0xffff.
         out8(0x61, static_cast<u8>((saved & ~u8{2}) | 1));
         out8(0x43, 0xb0); // Channel 2, low/high byte, mode 0, binary.
         out8(0x42, 0xff);
         out8(0x42, 0xff);
-        // Elapsed ticks are summed from successive reads, which must come
-        // more often than one 55 ms wrap; a longer gap between two reads
-        // could hide a wrap, so that attempt is repeated.
+        // A vCPU stall can hide wraps. Reject a large gap even if the
+        // two endpoints happened to fall in the same reference period.
         Status failure = Status::io_error("PIT reference did not calibrate the TSC");
         for (unsigned attempt = 0; attempt < 4; ++attempt)
         {
@@ -170,18 +176,14 @@ struct PlatformClock
             widest_gap = end.after - last > widest_gap ? end.after - last : widest_gap;
             const u64 start_mid = start.before + (start.after - start.before) / 2;
             const u64 end_mid = end.before + (end.after - end.before) / 2;
-            if (end_mid <= start_mid || !elapsed || end_mid - start_mid > (~u64{0}) / pit_frequency)
+            const u64 spans = (start.after - start.before) + (end.after - end.before);
+            auto rate = x86::measured_rate(end_mid - start_mid, elapsed, widest_gap, spans, hint);
+            if (rate.hz)
             {
-                continue;
+                out8(0x61, saved);
+                x86::report_rate("OK_TSC", rate);
+                return rate.hz;
             }
-            const u64 cycles = end_mid - start_mid;
-            // A gap of 3/4 of a wrap or more may have hidden one.
-            if (widest_gap * 4 * window >= cycles * 3 * wrap_ticks)
-            {
-                continue;
-            }
-            out8(0x61, saved);
-            return cycles * pit_frequency / elapsed;
         }
         out8(0x61, saved);
         return failure;
@@ -390,7 +392,8 @@ Status initialize_clock()
     {
         return clock_failure = frequency.status();
     }
-    return clock_failure = clock_state.initialize(frequency.value(), PlatformClock::read(), PlatformClock::width);
+    vclock::boot_counter = PlatformClock::read();
+    return clock_failure = clock_state.initialize(frequency.value(), vclock::boot_counter, PlatformClock::width);
 }
 
 u64 detail::read_clock_counter()
@@ -420,6 +423,13 @@ static Result<u64> sample_clock(u64* origin)
         {
             fail_clock(result.status());
         }
+#if defined(OK_ARCH_TARGET_MIPS) || defined(OK_ARCH_TARGET_MIPS64)
+        else if (auto* page = vclock::published.load(std::memory_order_acquire))
+        {
+            // Count wraps in seconds. Carry the fractional numerator too.
+            page->base(counter, clock_state.frequency(), result.value(), clock_state.remainder());
+        }
+#endif
         return result;
     };
     if constexpr (lock_free_samples)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/core/lowest_bit.hpp"
 #include "ok/sched/child_exit.hpp"
 #include "ok/sched/signal_mask.hpp"
 
@@ -214,14 +215,11 @@ public:
         {
             eligible &= synchronous;
         }
-        for (u32 signal = 1; signal < 32; ++signal)
+        if (eligible)
         {
-            if (eligible & (u64{1} << (signal - 1)))
-            {
-                const auto& entry = normal_[signal - 1];
-                out = {owner_, entry.sequence, entry.info, this};
-                return true;
-            }
+            const auto& entry = normal_[lowest_bit(static_cast<u32>(eligible))];
+            out = {owner_, entry.sequence, entry.info, this};
+            return true;
         }
         usize chosen = realtime_count_;
         for (usize i = 0; i < realtime_count_; ++i)

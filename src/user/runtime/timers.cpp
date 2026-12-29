@@ -2,6 +2,8 @@
 // and the timer_create family. Housekeeping queues expiry signals and
 // the consuming CPU rearms an interval timer at dequeue.
 #include "ok/abi/linux_timer.hpp"
+#include "ok/sched/idle_window.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/time/interval_timer.hpp"
 #include "private.hpp"
 
@@ -56,6 +58,8 @@ struct ProcessTimers
     sched::ProcessId pid{};
     time::IntervalTimer real{};
     bool real_owed{};
+    bool accounted{};
+    u64 retry{};
     std::array<CpuTimer, 2> cpu{};
     i32 next_id{};
     std::array<PosixTimer, posix_timers_per_process> posix{};
@@ -374,17 +378,34 @@ void service_posix(Kernel& kernel, sched::ProcessControlBlock& process, PosixTim
     }
 }
 
-// The signal lock protects both the records and this per-pass work set.
-// A pending signal must not hide another timer's hardware deadline.
-constinit sched::TaskBits<sched::max_processes> timer_reviews{};
-// Secondary CPUs decide whether to try housekeeping outside the signal gate.
+// The signal gate serializes changes. A review is consumed once.
+constinit sched::TaskBits<sched::max_processes> timer_reviews{}, wall_timers{};
 constinit std::atomic<bool> review_pending{};
+constinit std::array<std::atomic<bool>, sched::max_processes> cpu_armed{};
+constexpr u64 timer_retry_ns = 1'000'000;
 
-u64 timers_next(const ProcessTimers& timers, bool& review)
+void request_timer_review(usize index, bool requested)
+{
+    timer_reviews.set(index, requested);
+    const auto reviews = timer_reviews.indices();
+    const bool pending = reviews != reviews.end();
+    const bool wake = pending && !review_pending.load(std::memory_order_relaxed);
+    review_pending.store(pending, std::memory_order_release);
+    if (wake && smp::current_cpu() != 0)
+    {
+        // CPU timers have no wall deadline to interrupt CPU 0's wait.
+        smp::return_work[0].post_before_wake();
+        if (sched::idle_window.interrupt())
+        {
+            smp::send_ipi(0, smp::ipi_kick);
+        }
+    }
+}
+
+u64 timers_next(ProcessTimers& timers, usize index, std::optional<u64> serviced)
 {
     constexpr u64 never = sched::DeadlineHeap<sched::deadline_keys>::never;
-    review = timers.cpu[0].active() || timers.cpu[1].active() || timers.real_owed
-             || timers.real.state() == TimerState::signalled;
+    bool owed = timers.real_owed || timers.cpu[0].owed || timers.cpu[1].owed;
     u64 next = timers.real.state() == TimerState::armed ? timers.real.expiry() : never;
     u64 wall = never;
     for (const auto& timer : timers.posix)
@@ -393,7 +414,7 @@ u64 timers_next(const ProcessTimers& timers, bool& review)
         {
             continue;
         }
-        review |= timer.owed || timer.parked || (timer.timer.state() == TimerState::signalled && !timer.stalled);
+        owed |= timer.owed;
         if (timer.timer.state() != TimerState::armed || timer.timer.quiet())
         {
             continue;
@@ -404,10 +425,9 @@ u64 timers_next(const ProcessTimers& timers, bool& review)
             target = timer.timer.expiry();
         }
     }
+    wall_timers.set(index, wall != never);
     if (wall != never)
     {
-        // Reproject on every pass, including after a wall-clock adjustment.
-        review = true;
         if (const auto current = arch::realtime_sample(); current)
         {
             const auto epoch = wall_ns(current.value().value);
@@ -419,12 +439,28 @@ u64 timers_next(const ProcessTimers& timers, bool& review)
             }
         }
     }
+    if (!owed)
+    {
+        timers.retry = 0;
+    }
+    else
+    {
+        // Other calls and earlier expirations must not postpone an owed signal.
+        if (serviced && timers.retry <= *serviced)
+        {
+            timers.retry = *serviced < never - timer_retry_ns ? *serviced + timer_retry_ns : never;
+        }
+        if (timers.retry < next)
+        {
+            next = timers.retry;
+        }
+    }
     return next;
 }
 
 // Publishes the entry's next service time as its process key: the entry at
 // index i is key deadline_thread_keys + i (an entry sits at its process's slot).
-void schedule_timers(const ProcessTimers& timers)
+void schedule_timers(ProcessTimers& timers, std::optional<u64> serviced = {})
 {
     if (!runtime_kernel)
     {
@@ -440,17 +476,23 @@ void schedule_timers(const ProcessTimers& timers)
 #else
     const auto index = static_cast<usize>(&timers - process_timers.data());
 #endif
-    bool review = false;
-    const auto deadline = timers_next(timers, review);
-    timer_reviews.set(index, review);
-    const auto reviews = timer_reviews.indices();
-    review_pending.store(reviews != reviews.end(), std::memory_order_release);
-    runtime_kernel->scheduler().set_process_deadline(index, deadline);
+    auto& scheduler = runtime_kernel->scheduler();
+    const auto deadline = timers_next(timers, index, serviced);
+    const bool cpu =
+        timers.cpu[0].timer.state() == TimerState::armed || timers.cpu[1].timer.state() == TimerState::armed;
+    cpu_armed[index].store(cpu, std::memory_order_release);
+    // The deadline publisher already wakes CPU 0 for an earlier head.
+    scheduler.set_process_deadline(index, deadline);
+    if (!serviced && !cpu)
+    {
+        timers.accounted = false;
+        request_timer_review(index, deadline == 0);
+    }
 }
 
 void schedule_timers(sched::ProcessId pid)
 {
-    if (const auto* timers = find_timers(pid))
+    if (auto* timers = find_timers(pid))
     {
         schedule_timers(*timers);
     }
@@ -470,12 +512,19 @@ bool service_timers(Kernel& kernel, ProcessTimers& timers, u64 now)
     service_real(kernel, *process, timers, now);
     if (timers.cpu[0].active() || timers.cpu[1].active())
     {
-        const auto usage = kernel.scheduler().cpu_usage(*process, 0);
+        auto& scheduler = kernel.scheduler();
+        bool ran = timers.accounted;
+        timers.accounted = false;
+        for (smp::CpuId id = 0; !ran && id < scheduler.cpu_count(); ++id)
+        {
+            ran = scheduler.current_pid(id) == timers.pid;
+        }
+        const auto usage = ran ? scheduler.cpu_usage(*process, 0) : sched::CpuUsage{};
         using Info = SignalInfoCodec<private_signal_profile>;
         for (usize i = 0; i < timers.cpu.size(); ++i)
         {
             auto& cpu = timers.cpu[i];
-            if (cpu.timer.expire(usage.user + (i ? usage.system : 0)))
+            if (ran && cpu.timer.expire(usage.user + (i ? usage.system : 0)))
             {
                 ++timer_counters.expired;
                 cpu.owed = true;
@@ -512,7 +561,7 @@ bool service_timers(Kernel& kernel, ProcessTimers& timers, u64 now)
         }
         service_posix(kernel, *process, timer, base.value());
     }
-    schedule_timers(timers);
+    schedule_timers(timers, now);
     return true;
 }
 
@@ -731,7 +780,7 @@ i64 get_timer(
     return uaccess::copy_to_user(process.resources().native_space, a[1], bytes.data(), size) ? 0 : -14;
 }
 
-i64 set_itimer(sched::ProcessControlBlock& process, const std::array<u64, 6>& a, u64 now)
+i64 set_itimer(Kernel& kernel, sched::ProcessControlBlock& process, const std::array<u64, 6>& a, u64 now)
 {
     auto& space = process.resources().native_space;
     lu::TimerValue next{};
@@ -766,6 +815,12 @@ i64 set_itimer(sched::ProcessControlBlock& process, const std::array<u64, 6>& a,
     auto& timer = which ? timers->cpu[which - 1].timer : timers->real;
     const auto old = timer.itimer(now);
     timer.set(now, {next.value, next.interval}, false);
+    if (which)
+    {
+        // A sibling may already be in an unbounded user entry.
+        schedule_timers(*timers);
+        kernel.scheduler().post_group_work(process);
+    }
     if (next.value)
     {
         ++timer_counters.armed;
@@ -880,7 +935,7 @@ bool private_timer_call(
             const auto usage = kernel.scheduler().cpu_usage(process, 0);
             base = usage.user + (which == 2 ? usage.system : 0);
         }
-        result = is(Operation::getitimer) ? get_itimer(process, a, base) : set_itimer(process, a, base);
+        result = is(Operation::getitimer) ? get_itimer(process, a, base) : set_itimer(kernel, process, a, base);
     }
     else if (is(Operation::alarm))
     {
@@ -919,13 +974,97 @@ bool private_timer_call(
         }
     }
     // Whatever the call changed, the process key follows (spec 4.6).
-    schedule_timers(process.pid());
+    if (!is(Operation::setitimer) || !static_cast<u32>(a[0]))
+    {
+        schedule_timers(process.pid());
+    }
     return true;
 }
 
 bool private_timer_review_pending()
 {
-    return review_pending.load(std::memory_order_acquire);
+    const auto cpu = smp::current_cpu();
+    const auto* current = runtime_kernel ? runtime_kernel->scheduler().cpu_slot(cpu).process : nullptr;
+    return (!cpu && review_pending.load(std::memory_order_acquire))
+           || (current && private_timer_armed(current->process_slot()));
+}
+
+bool private_timer_armed(usize slot)
+{
+    return cpu_armed[slot].load(std::memory_order_acquire);
+}
+
+u64 private_timer_cpu_deadline(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    const auto& current = scheduler.cpu_slot(smp::current_cpu());
+    u64 next = ~u64{0};
+    if (!current.thread || !current.process
+        || !cpu_armed[current.process->process_slot()].load(std::memory_order_acquire))
+    {
+        return next;
+    }
+    const SignalHold hold;
+    const auto& timers = process_timers[current.process->process_slot()];
+    const auto usage = scheduler.cpu_usage(*current.process, 0);
+    // The scheduler classifies this user interval only on return from the backend.
+    const auto start = current.thread->user_since_ns;
+    for (usize i = 0; i < timers.cpu.size(); ++i)
+    {
+        const auto& timer = timers.cpu[i].timer;
+        const auto used = usage.user + (i ? usage.system : 0);
+        const auto left = timer.expiry() > used ? timer.expiry() - used : 0;
+        if (timer.state() == TimerState::armed && next > start && left < next - start)
+        {
+            next = start + left;
+        }
+    }
+    return next;
+}
+
+// put_prev has folded the last slice into process time. Only CPU 0 owns deferred reviews.
+void private_timer_accounted(usize slot, sched::ProcessId pid)
+{
+    const SignalHold hold;
+    auto& timers = process_timers[slot];
+    if (!cpu_armed[slot].load(std::memory_order_relaxed) || timers.pid != pid)
+    {
+        return;
+    }
+    timers.accounted = true;
+    if (smp::current_cpu() && smp::kernel_lock.owned_by_current_cpu() && runtime_kernel)
+    {
+        if (const auto now = arch::monotonic_nanoseconds())
+        {
+            request_timer_review(slot, false);
+            static_cast<void>(service_timers(*runtime_kernel, timers, now.value()));
+            return;
+        }
+    }
+    request_timer_review(slot, true);
+}
+
+void private_timer_unignore(sched::ProcessId pid, u32 signal)
+{
+    if (auto* timers = find_timers(pid))
+    {
+        bool changed = false;
+        for (auto& timer : timers->posix)
+        {
+            if (timer.used && timer.parked && timer.signal == signal)
+            {
+                timer.parked = false;
+                timer.owed = true;
+                timer.replay = false;
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            timers->retry = 0;
+            schedule_timers(*timers);
+        }
+    }
 }
 
 // The signal gate spans selection, frame preparation and commit. Keep the
@@ -1010,9 +1149,26 @@ void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slo
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     sched::TaskBits<sched::max_processes> pending;
-    for (auto slot : timer_reviews.indices())
+    if (!smp::current_cpu())
     {
-        pending.set(slot, true);
+        for (auto slot : timer_reviews.indices())
+        {
+            pending.set(slot, true);
+            timer_reviews.set(slot, false);
+        }
+        review_pending.store(false, std::memory_order_release);
+    }
+    if (const auto* current = kernel.scheduler().cpu_slot(smp::current_cpu()).process;
+        current && cpu_armed[current->process_slot()].load(std::memory_order_acquire))
+    {
+        pending.set(current->process_slot(), true);
+    }
+    if (sched::idle_window.take_timer_change())
+    {
+        for (auto slot : wall_timers.indices())
+        {
+            pending.set(slot, true);
+        }
     }
     for (const auto slot : slots)
     {

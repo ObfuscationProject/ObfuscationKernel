@@ -83,6 +83,7 @@ has them all.
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists and the hard link entry pool of its RAM trees, index construction and locked lookup fallback |
 | 40 | `page_cache` | A | 1 | Mapped file reverse links, dirty lists and deferred retirement. The ext4 storage cache itself stays under `fs_provider` |
+| 41 | `inotify` | A | 1 | Weak watches, staged records and instance queues. Never nested with the window lock. Copies and wakes run outside. |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it a file reference (`module_files`) or the lock deadline sample (`monotonic_clock` on UP) |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
 | 43 | `futex_bucket_second` | A (via `lock_as`) | | The higher-index bucket of WAKE_OP or CMP_REQUEUE |
@@ -111,7 +112,8 @@ has them all.
 | 70 | `page_pool` | A | 1 | Native page pool quotas, counters, descriptors, pins |
 | 71 | `module_pages` | A | 1 | Native modules' page-run reference counts (`module-services.md`) |
 | 72 | `slab` | A | 1 | Slab allocator |
-| 74 | `frame` | A | 1 | Frame bitmap, counts, generation |
+| 73 | `reclaim` | A | per allocator | Idle file caches, provider exclusion and clean eviction. Drop the frame lock before taking this lock |
+| 74 | `frame` | A | 1 | Frame bitmap, counts, promises, generation |
 | 80 | `irq_router` | A | 3 | Separate locks for routing, timer histograms and seat posts, the lowest rank a top half takes |
 | 82 | `realtime_clock` | A | 1 | Realtime anchors |
 | 84 | `monotonic_clock` | A | 1 | Clock initialization; every sample on the UP profiles |
@@ -552,6 +554,21 @@ the durable report, journal sequence, staged block count and cache state
 under `identity_lock_` before releasing the gate. `durable_report()` takes
 only that leaf lock and returns the last published snapshot. A diagnostic
 can read it during a device wait without entering the gate.
+
+**Inotify.** The RAM topology owner stages changes after dropping RAM
+node locks. The ext4 provider takes `inotify` before the identity leaf at
+gate handoff and releases it before opening the gate. Neither the
+notification service nor the watch index enters a provider. Descriptor
+installation and retirement can stage open and close under `files` and
+`ofd_table`. Batches publish outside these locks. A blocking read takes
+the task and wait locks for registration while holding `inotify`. The
+queue head stays reserved during an unlocked user copy. An open lists its
+name before it can wait, a creation under its provider's lock, and takes
+`inotify` for it only if a watch may match. Event pages are taken and given
+back under `inotify` (inner lock `page_pool`), for ext4 also inside the
+identity lock. The allocator's reclaim skips the cache of a busy provider
+and takes no provider lock. Publication
+marks the owed device wake before unlocking and settles it after wakeup.
 
 **Seat wake.** The BKL holder publishes leased input device pointers.
 A bottom half on its own line can report newly staged records for one

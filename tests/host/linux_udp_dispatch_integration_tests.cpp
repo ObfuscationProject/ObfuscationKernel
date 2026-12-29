@@ -434,6 +434,35 @@ memory::ObjectHandle copy_object{};
 hw::UserFrame copy_frame{};
 uptr copy_root{};
 
+void reuse_during_send(Kernel& kernel)
+{
+    auto g = create(kernel, 56110);
+    socket(kernel, g);
+    auto& udp = kernel.native_udp();
+    const net::IpAddress local{127, 0, 0, 1};
+    const auto receiver = udp.open().value();
+    CHECK(udp.bind(receiver, local, 56111) && udp.connect(g.endpoint, local, 56111));
+    capture(kernel, g, lu::UdpCall::sendto, {static_cast<uptr>(g.fd), input, 1});
+    copy_kernel = &kernel;
+    copy_group = g;
+    mock::after_usercopy = []
+    {
+        mock::after_usercopy = nullptr;
+        auto& k = *copy_kernel;
+        CHECK(k.posix().close(copy_group.fd));
+        auto other = k.native_udp().open();
+        CHECK(other);
+        auto fd = k.posix().install_native_udp(other.value(), false, false);
+        CHECK(fd && fd.value() == copy_group.fd);
+        expect(k.native_udp().binding(copy_group.endpoint).ok());
+    };
+    CHECK(native::dispatch_linux_udp(kernel, process(kernel, g), thread(kernel, g)));
+    expect(!mock::after_usercopy && result(kernel, g) == 1 && !thread(kernel, g).syscall_pending);
+    expect(udp.peek(receiver).value().source_port == g.port && !udp.binding(g.endpoint));
+    CHECK(udp.consume(receiver) && !udp.peek(receiver) && udp.close(receiver));
+    release(kernel, g);
+}
+
 void release_during_copy()
 {
     mock::after_usercopy = nullptr;
@@ -532,6 +561,7 @@ int main()
     original_close_reuse_and_shared_flags(kernel);
     group_and_release_retirement(kernel);
     exec_transaction_retirement(kernel);
+    reuse_during_send(kernel);
     first_failure_containment(kernel);
     expect(native::entry_stacks.accounting().leased_slots == 0 && kernel.native_udp().active_sockets() == 0);
     const auto owners = native::linux_udp_receive_objects.accounting();

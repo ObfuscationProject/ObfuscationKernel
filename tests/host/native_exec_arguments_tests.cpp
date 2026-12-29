@@ -380,7 +380,9 @@ void image_reads(Kernel& kernel)
     );
     CHECK(root.lookups == 1 && file.queries == 2 && file.heads == 1 && file.reads == 5);
     CHECK(file.bytes_read == file_bytes && file.direct == file_bytes - native::ElfPrefix::initial_bytes);
-    for (usize i = 0; i < 52 * hw::page_size; ++i)
+    const auto bss = hw::user_begin + 51 * hw::page_size;
+    CHECK(image.value().pages.view().find(bss)->reservation());
+    for (usize i = 0; i < 51 * hw::page_size; ++i)
     {
         auto* page = image.value().pages.view().find(hw::user_begin + i);
         CHECK(page);

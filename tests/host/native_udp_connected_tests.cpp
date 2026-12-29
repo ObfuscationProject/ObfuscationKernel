@@ -152,6 +152,36 @@ void local_datagrams()
     CHECK(!service.binding(client.value()).value().bound);
 }
 
+void exchange_slots()
+{
+    NativeUdpService service;
+    const IpAddress local{127, 0, 0, 1};
+    const auto sender = service.open().value(), reader = service.open().value();
+    CHECK(service.bind(reader, local, 8000));
+    NativeUdpService::Transfer::Buffer scratch{}, nested{};
+    for (usize i = 0; i < 300; ++i)
+    {
+        const std::byte* sent{};
+        {
+            NativeUdpService::Transfer tx(service, scratch);
+            auto data = tx.send_buffer().first(64);
+            sent = data.data();
+            data[63] = std::byte{static_cast<u8>(i)};
+            CHECK(!tx.send(sender, local, 8000, NativeUdpService::datagram_capacity + 1, {}));
+            CHECK(tx.send(sender, local, 8000, data.size(), {}));
+            CHECK(service.peek(reader).value().payload.data() == sent);
+        }
+        NativeUdpService::Transfer rx(service, scratch);
+        const auto packet = rx.receive(reader, false);
+        CHECK(packet && packet.value().payload.data() == sent && !service.peek(reader));
+        NativeUdpService::Transfer other(service, nested);
+        CHECK(other.send_buffer().data() == nested.data());
+        CHECK(other.send(sender, local, 8000, nested.size(), {}).status().code() == StatusCode::ok);
+        CHECK(service.consume(reader));
+        CHECK(packet.value().payload[63] == std::byte{static_cast<u8>(i)});
+    }
+}
+
 void wildcard_reservation()
 {
     NativeUdpService service;
@@ -359,6 +389,7 @@ int main()
 {
     bindings();
     local_datagrams();
+    exchange_slots();
     wildcard_reservation();
     shared_port();
     writable_changes();

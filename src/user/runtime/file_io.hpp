@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../fs/inotify.hpp"
 #include "../../fs/split_sync.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -223,7 +224,7 @@ inline bool prepare_stop(sched::SchedulerState& scheduler, sched::ProcessControl
     {
         const Lock::Guard guard(lock);
         stops[process.process_slot()].store(signal, std::memory_order_release);
-        smp::return_work[0].post();
+        scheduler.post_group_work(process);
         for (auto* item = owners; item;)
         {
             auto* next = item->next;
@@ -277,6 +278,7 @@ inline void unpublish(Request& request)
 using PollGate = smp::ServingGate<smp::LockRank::storage_poll>;
 inline constinit PollGate poll_gate{};
 inline constinit Request* polling{};
+inline constinit std::atomic<bool> poll_pending{};
 
 inline bool complete_storage(sched::SchedulerState& scheduler, Request& request)
 {
@@ -291,10 +293,13 @@ inline bool complete_storage(sched::SchedulerState& scheduler, Request& request)
 
 inline void poll_storage(sched::SchedulerState& scheduler)
 {
-    if (!poll_gate.try_enter())
+    if (!poll_pending.load(std::memory_order_acquire) || !poll_gate.try_enter())
     {
         return;
     }
+#ifdef OK_SERVICE_POINT
+    OK_SERVICE_POINT(storage);
+#endif
     auto** link = &polling;
     while (auto* item = *link)
     {
@@ -307,7 +312,25 @@ inline void poll_storage(sched::SchedulerState& scheduler)
             link = &item->polling_next;
         }
     }
+    poll_pending.store(polling != nullptr, std::memory_order_release);
     poll_gate.leave();
+}
+
+inline void watch(sched::SchedulerState& scheduler, Request& request)
+{
+    const PollGate::Guard guard(poll_gate);
+    request.polling_next = polling;
+    polling = &request;
+    // Completion may have beaten wait registration.
+    if (complete_storage(scheduler, request))
+    {
+        polling = std::exchange(request.polling_next, nullptr);
+    }
+    else
+    {
+        poll_pending.store(true, std::memory_order_release);
+        smp::return_work[0].post();
+    }
 }
 
 inline void unwatch(Request& request)
@@ -323,6 +346,7 @@ inline void unwatch(Request& request)
         if (*link)
         {
             *link = std::exchange(request.polling_next, nullptr);
+            poll_pending.store(polling != nullptr, std::memory_order_release);
         }
     }
 }
@@ -336,15 +360,34 @@ inline void publish_write(sched::SchedulerState& scheduler, Request& request)
         const sched::DescriptionPositionGuard position(scheduler.position_lock(open));
         open->offset = sync.offset + sync.accepted;
     }
+    if (sync.accepted)
+    {
+        fs::notify::io(*scheduler.open_description(request.description), fs::notify::modify);
+    }
     request.progress.done += sync.accepted;
 }
 
 inline void release(sched::SchedulerState& scheduler, Request& request)
 {
     unwatch(request);
-    if (request.sync.mount && !request.sync.retry && request.sync.poll(true) && request.sync.length)
+    if (request.sync.mount && !request.sync.retry && request.sync.poll(true))
     {
-        publish_write(scheduler, request);
+        if (request.sync.length)
+        {
+            publish_write(scheduler, request);
+        }
+        else if (request.sync.mutation)
+        {
+            // A cancelled opener can still have committed the truncate.
+            if (request.truncation.node)
+            {
+                fs::notify::report(request.truncation.alias, fs::notify::modify);
+            }
+            else if (request.description != sched::invalid_description)
+            {
+                fs::notify::io(*scheduler.open_description(request.description), fs::notify::modify);
+            }
+        }
     }
     if (request.source != sched::invalid_description)
     {
@@ -367,6 +410,7 @@ inline void release(sched::SchedulerState& scheduler, Request& request)
     {
         scheduler.cancel_descriptor_slot(scheduler.find(request.caller.pid)->resources(), pending.slot);
     }
+    fs::notify::unfollow(pending.alias);
     if (pending.node)
     {
         static_cast<void>(pending.node->release());
@@ -447,14 +491,7 @@ inline i64 park_sync(sched::SchedulerState& scheduler, Request& request, bool& c
                 }
                 else if (request.sync.ready)
                 {
-                    const PollGate::Guard guard(poll_gate);
-                    request.polling_next = polling;
-                    polling = &request;
-                    // Completion may have beaten wait registration.
-                    if (complete_storage(scheduler, request))
-                    {
-                        polling = std::exchange(request.polling_next, nullptr);
-                    }
+                    watch(scheduler, request);
                 }
             }
         }
@@ -490,7 +527,12 @@ struct Slice
     sched::SchedulerState& scheduler;
     Request& request;
     linux_file_io::Progress& progress{request.progress};
-    Result<u64> start{arch::monotonic_nanoseconds()};
+    // A scalar transfer fitting one buffer never asks for another slice.
+    Result<u64> start{
+        request.call.size > sched::pipe_capacity || request.call.vectors.count || request.call.kind == Kind::copy
+            ? arch::monotonic_nanoseconds()
+            : Result<u64>{u64{0}}
+    };
     bool yielded{};
 
     bool stop()
@@ -606,6 +648,10 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         if (!sync.retry && (call.kind == Kind::truncate || call.kind == Kind::ftruncate))
         {
             // The mount completed the shrink. Only descriptor publication remains.
+            if (call.kind == Kind::ftruncate)
+            {
+                fs::notify::io(*scheduler.open_description(request.description), fs::notify::modify);
+            }
             const auto result =
                 call.kind == Kind::truncate ? kernel.posix().publish_truncate(pending) : Result<posix::Fd>{0};
             release(scheduler, request);
@@ -788,9 +834,10 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
                     const fs::SyncScope reading(source.node, sync);
                     return kernel.posix().pread(source, bytes, at);
                 };
+                const sched::PinnedDescription source_pin{scheduler, request.source, &source, false};
                 return linux_file_io::copy_files(
                     kernel.posix(),
-                    source,
+                    source_pin,
                     *open,
                     request.call.copy,
                     request.call.size,

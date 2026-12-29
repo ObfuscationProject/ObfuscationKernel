@@ -44,10 +44,22 @@
     ldp q30, q31, [\base, #480]
 .endm
 
+.global ok_spill_user_fp
+.type ok_spill_user_fp, %function
+ok_spill_user_fp:
+    add x1, x0, #304
+    SAVE_SIMD x1
+    mrs x1, tpidr_el1
+    add x1, x1, #CPU_KERNEL_FP
+    RESTORE_SIMD x1
+    ret
+.size ok_spill_user_fp, . - ok_spill_user_fp
+
 .global ok_arm_execution_enter
 .type ok_arm_execution_enter, %function
 ok_arm_execution_enter:
-    sub sp, sp, #128
+    sub sp, sp, #144
+    str x1, [sp, #128]
     stp x19, x20, [sp, #0]
     stp x21, x22, [sp, #16]
     stp x23, x24, [sp, #32]
@@ -64,12 +76,18 @@ ok_arm_execution_enter:
     mov x2, sp
     str x2, [x1, #CPU_RESUME_SP]
     str x0, [x1, #CPU_ACTIVE_FRAME]
+    mov x9, x0
+    ldr x2, [sp, #128]
+    cbz x2, .Lload_fp
+    ldr w2, [x2]
+    cbnz w2, .Lfp_ready
+.Lload_fp:
     add x1, x1, #CPU_KERNEL_FP
     SAVE_SIMD x1
 
-    mov x9, x0
     add x1, x9, #304
     RESTORE_SIMD x1
+.Lfp_ready:
     ldr x1, [x9, #248]
     lsr x2, x1, #32
     msr fpcr, x1
@@ -140,7 +158,7 @@ ok_arm_execution_vectors:
 .size ok_arm_execution_vectors, . - ok_arm_execution_vectors
 
 ok_arm_user_trap:
-    // All register and SIMD state is captured before entering compiled code.
+    // A repeated SVC may retain Q registers in general-register kernel code.
     // SP_EL1 is kernel-owned; an invalid user SP never becomes a kernel stack.
     mrs x1, tpidr_el1
     ldr x1, [x1, #CPU_ACTIVE_FRAME]
@@ -174,11 +192,24 @@ ok_arm_user_trap:
     mrs x2, tpidr_el0
     mrs x3, tpidrro_el0
     stp x2, x3, [x1, #280]
+    mrs x2, tpidr_el1
+    ldr x2, [x2, #CPU_RESUME_SP]
+    ldr x2, [x2, #128]
+    cbz x2, .Lspill_fp
+    mrs x3, esr_el1
+    ubfx x3, x3, #26, #6
+    cmp x10, #8
+    ccmp x3, #0x15, #0, eq
+    cset w3, eq
+    str w3, [x2]
+    b.eq .Lfp_saved
+.Lspill_fp:
     add x2, x1, #304
     SAVE_SIMD x2
     mrs x2, tpidr_el1
     add x2, x2, #CPU_KERNEL_FP
     RESTORE_SIMD x2
+.Lfp_saved:
     mrs x1, tpidr_el1
     ldr x1, [x1, #CPU_RESUME_SP]
     ldp x2, x3, [x1, #96]
@@ -199,7 +230,7 @@ ok_arm_user_trap:
     ldp x25, x26, [sp, #48]
     ldp x27, x28, [sp, #64]
     ldp x29, x30, [sp, #80]
-    add sp, sp, #128
+    add sp, sp, #144
     ret
 
 .section .note.GNU-stack,"",%progbits

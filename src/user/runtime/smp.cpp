@@ -3,7 +3,15 @@
 // A group transition (exec, exit_group) freezes the other threads of its
 // process and waits, with the kernel lock released, until each left its CPU
 // through its own put_prev (spec 4.8).
+#include "../../arch/entry_fp.hpp"
 #include "dispatch_policy.hpp"
+#if defined(OK_KERNEL_FREESTANDING) && (defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64))
+#include "../../arch/x86_common/timer.hpp"
+#include "ok/sched/kernel_task_loop.hpp"
+#include "ok/smp/hotplug.hpp"
+#include "pc_service.hpp"
+#define OK_PC_USER_TIMER 1
+#endif
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/group_quiesce.hpp"
@@ -135,13 +143,59 @@ bool any_step_active()
     return false;
 }
 
+#if defined(OK_PC_USER_TIMER)
+static void prepare_user_timer(Kernel& kernel, smp::CpuId cpu)
+{
+    using arch::x86::Shot;
+    auto& scheduler = kernel.scheduler();
+    auto& timer = arch::x86::pc_timer();
+    timer.managed = true;
+    if (timer.retained.live && smp::return_work[cpu].try_user())
+    {
+        return;
+    }
+    Shot shot{};
+    bool service = !scheduler.run_queue(cpu).empty() || interrupt::platform_irq_pending();
+#if defined(OK_NATIVE_SIGNAL_RUNTIME)
+    service |= private_timer_review_pending();
+    shot.earlier(private_timer_cpu_deadline(kernel));
+#endif
+    if (!cpu)
+    {
+        shot.earlier(scheduler.earliest_deadline());
+        shot.earlier(sched::kernel_timer_deadline());
+        shot.earlier(kernel.network_deadline());
+        service |= sched::kernel_tasks_pending() || interrupt::events_posted() || pc_poll_due()
+                   || smp::hotplug::pending() || audio::drain_pending();
+    }
+    // Last, after any serving waits. A prior post vetoes an unbounded run.
+    if (!smp::return_work[cpu].try_user() || service)
+    {
+        shot.limit = Shot::slice;
+    }
+    timer.user = shot;
+}
+#endif
+
+void end_user_timer()
+{
+#if defined(OK_PC_USER_TIMER)
+    auto& timer = arch::x86::pc_timer();
+    if (timer.managed)
+    {
+        timer.cancel();
+        timer.managed = false;
+    }
+#endif
+}
+
 Result<hw::Trap> enter_unlocked(
     hw::AddressSpace& space,
     hw::UserFrame& frame,
     const hw::KernelEntryStackView& view,
-    memory::KernelEntryStackHandle,
-    u64,
-    u64
+    memory::KernelEntryStackHandle lease,
+    u64 pid,
+    u64 tid
 )
 {
 #ifdef OK_RETURN_POINT
@@ -162,36 +216,80 @@ Result<hw::Trap> enter_unlocked(
     {
         smp::bkl_unlock();
     }
-#ifdef OK_RETURN_POINT
-    OK_RETURN_POINT(account);
+    const auto cpu = smp::current_cpu();
+    auto& scheduler = runtime_kernel->scheduler();
+    const auto& slot = scheduler.cpu_slot(cpu);
+#ifdef OK_GPR_ENTRY
+    hw::EntryFp fp(frame);
 #endif
-    runtime_kernel->scheduler().account_user_mode(Entry::begin);
-#ifdef OK_RETURN_POINT
-    OK_RETURN_POINT(space);
-#endif
-    smp::begin_user(space.root);
-    // Trap handlers can resume earlier. Always close failed entries here.
-#ifdef OK_RETURN_POINT
-    OK_RETURN_POINT(rcu);
-#endif
-    const bool entered = smp::rcu_enter(smp::RcuMode::user);
-#ifdef OK_RETURN_POINT
-    OK_RETURN_POINT(enter);
-#endif
-    auto trap = entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
-    if (entered)
+    // A run of immediate traps is one measured backend interval.
+    u64 last_trap{};
+    const auto begin = scheduler.account_user_mode(Entry::begin);
+    // Dispatch itself can consume the rest of a turn.
+    if (!return_window_open(cpu, begin))
     {
-        smp::rcu_resume();
+        scheduler.account_user_mode(Entry::refused);
+        if (held)
+        {
+            interrupt::lock_kernel_serving_interrupts();
+            smp::bkl_mark_work();
+        }
+        return Status::would_block("return slice elapsed during dispatch");
     }
-    smp::end_user();
-    runtime_kernel->scheduler().account_user_mode(trap ? Entry::trapped : Entry::refused);
-    if (held)
+    for (;;)
     {
-        interrupt::lock_kernel_serving_interrupts();
-        // This stretch serves the trap.
-        smp::bkl_mark_work();
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(account);
+#endif
+#if defined(OK_PC_USER_TIMER)
+        prepare_user_timer(*runtime_kernel, cpu);
+#endif
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(space);
+#endif
+        smp::begin_user(space.root);
+        // SMP trap handlers resume before servicing interrupts. Refusals
+        // and the other backends still need the wrapper to close the window.
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(rcu);
+#endif
+        const bool entered = smp::rcu_enter(smp::RcuMode::user);
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(enter);
+#endif
+#ifdef OK_GPR_ENTRY
+        auto trap = entered ? fp.enter(space, view) : Result<hw::Trap>{Status::denied("nested user entry")};
+#else
+        auto trap =
+            entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
+#endif
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START)
+        if (entered && !trap)
+#else
+        if (entered)
+#endif
+        {
+            smp::rcu_resume();
+        }
+        smp::end_user();
+#if defined(OK_PC_USER_TIMER)
+        // Before the repeat looks at the word: a post has to stay visible.
+        smp::return_work[cpu].leave_user();
+#endif
+        if (!held && trap
+            && repeat_immediate(*runtime_kernel, slot, frame, trap.value(), view, lease, pid, tid, last_trap, cpu))
+        {
+            continue;
+        }
+        record_return_time(cpu, scheduler.account_user_mode(trap ? Entry::trapped : Entry::refused, last_trap));
+        if (held)
+        {
+            interrupt::lock_kernel_serving_interrupts();
+            // This stretch serves the trap.
+            smp::bkl_mark_work();
+        }
+        return trap;
     }
-    return trap;
 }
 
 bool group_frozen(u64 pid) noexcept
@@ -210,6 +308,62 @@ sched::QuiesceResult quiesce_group(
 {
     RuntimeQuiesceHost host;
     return sched::quiesce_group(kernel.scheduler(), pid, claimer, kind, host, request, owed);
+}
+
+static void wait_for_progress(u64 timeout_ns, auto pending)
+{
+    if (!pending())
+    {
+        return;
+    }
+    RuntimeQuiesceHost host;
+    smp::require_class_wait("waiting for VM progress under a spin lock");
+    host.release_kernel_lock();
+    {
+        const smp::SpinningScope spinning;
+        const auto start = host.now_ns();
+        // The iteration limit also bounds a stopped clock.
+        for (usize i = 0; i < 1'000'000 && pending(); ++i)
+        {
+            smp::rcu_checkpoint();
+            host.serve();
+            arch::ArchOperations::spin_pause();
+            if ((i & 255) == 255 && host.now_ns() - start >= timeout_ns)
+            {
+                break;
+            }
+        }
+    }
+    host.retake_kernel_lock();
+}
+
+void wait_cache_reclaim()
+{
+    wait_for_progress(10'000'000, [] { return page_pool.reclaim_pending(); });
+}
+
+sched::SchedulerState::ClaimOutcome freeze_vfork(
+    sched::SchedulerState& scheduler,
+    sched::ProcessId pid,
+    sched::ThreadId caller,
+    bool wait
+)
+{
+    using Outcome = sched::SchedulerState::ClaimOutcome;
+    const auto claim = scheduler.claim_transition(pid, caller, sched::GroupTransition::exec, {}, !wait);
+    if (claim.outcome != Outcome::claimed || !claim.kick)
+    {
+        return claim.outcome;
+    }
+    // Freeze before kicking so a preempted spinner cannot be picked again.
+    kick(claim.kick);
+    wait_for_progress(50'000'000, [&] { return !scheduler.group_quiesced(pid, caller); });
+    if (scheduler.group_quiesced(pid, caller))
+    {
+        return Outcome::claimed;
+    }
+    scheduler.unfreeze(pid, caller);
+    return Outcome::busy;
 }
 
 void request_group_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest request)
@@ -492,7 +646,7 @@ extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
     {
         ok::interrupt::lock_kernel_serving_interrupts();
     }
-    const bool stepped = step(*runtime_kernel);
+    const bool stepped = run_step(*runtime_kernel, !dispatch_policy::bkl_dispatch_forced);
     if constexpr (dispatch_policy::bkl_dispatch_forced)
     {
         ok::smp::bkl_unlock();

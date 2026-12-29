@@ -10,9 +10,11 @@ struct PathMetrics
     unsigned clears{}, nodes{}, buffers{};
     unsigned duplicate_slots{}, description_slots{}, detached_slots{};
     unsigned metadata{}, hits{}, evictions{}, crc_bytes{};
+    unsigned ram_retains{}, ram_releases{}, ram_searches{};
     unsigned ram_metadata{}, credentials{}, admissions{}, wait_slots{}, mount_slots{};
     unsigned path_copies{}, separators{}, output_bytes{};
-    unsigned description_retains{}, desktop_purges{};
+    unsigned description_retains{}, desktop_purges{}, retired_copies{};
+    unsigned notify_checks{}, notify_locks{}, notify_pages{};
     unsigned node_locks{}, directory_searches{}, cache_bytes{}, time_decodes{};
 };
 

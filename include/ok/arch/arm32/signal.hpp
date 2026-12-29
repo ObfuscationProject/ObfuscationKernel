@@ -38,7 +38,7 @@ struct Arm32SignalFrame
     static constexpr usize fpexc_offset = extension_offset + 272, end_offset = extension_offset + 288;
     static constexpr u32 vfp_magic = 0x56465001, legacy_uc_flags = 0x5ac3c35a;
     static constexpr u32 thumb_bit = 0x20, it_mask = 0x0600fc00, user_mode = 0x10;
-    static constexpr u32 allowed_cpsr = 0xfe0ffc30, ignored_cpsr = 0x140;
+    static constexpr u32 allowed_cpsr = 0xfe0ffc30, ignored_cpsr = 0x340;
     static constexpr u32 fp_enable = 0x40000000, fp_discard = 0x90000000;
     static constexpr u32 fpscr_function_clear = 0x00370000;
     static constexpr u64 word_max = 0xffffffffULL;
@@ -108,7 +108,7 @@ struct Arm32SignalFrame
 
     static constexpr bool cpsr(u32 raw, u32& normalized)
     {
-        const u32 value = raw & ~ignored_cpsr; // Linux always clears FIQ/abort masks.
+        const u32 value = raw & ~ignored_cpsr; // FIQ/abort masks as in Linux; every entry is little endian.
         if ((value & 31) != user_mode || (value & ~allowed_cpsr) || (!(value & thumb_bit) && (value & it_mask)))
         {
             return false;

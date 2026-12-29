@@ -65,6 +65,54 @@ struct Fixture
     }
 };
 
+void colliding_ports()
+{
+    Fixture f;
+    auto& udp = f.udp;
+    const auto first = udp.open().value(), second = udp.open().value();
+    CHECK(udp.bind(first, self4, 7000) && udp.bind(second, self4, 7016));
+    const auto arrive = [&](u16 port) { return udp.deliver(udp4(router4, self4, port)).value(); };
+    CHECK(arrive(7000).queued_handle == first && arrive(7016).queued_handle == second);
+    CHECK(udp.close(first));
+    const auto replacement = udp.open().value();
+    CHECK(first != replacement && udp.bind(replacement, self4, 7001));
+    CHECK(arrive(7000).kind == net::NativeUdpFrameKind::unbound);
+    CHECK(arrive(7016).queued_handle == second && arrive(7001).queued_handle == replacement);
+}
+
+void reuse_port()
+{
+    Fixture f;
+    auto& udp = f.udp;
+    auto receiver = [&](IpAddress local)
+    {
+        auto socket = udp.open();
+        CHECK(socket && udp.set_options(socket.value(), {.reuse_port = true}));
+        CHECK(udp.bind(socket.value(), local, 9000));
+        return socket.value();
+    };
+    const auto wildcard = receiver({}), a = receiver(self4), b = receiver(self4);
+    auto deliver = [&](wire::Ipv4 source, u16 port)
+    {
+        std::array<std::byte, 64> packet{};
+        auto length = wire::build_udp(packet, source, self4, port, 9000, 7, 64, payload);
+        CHECK(length);
+        auto queued = udp.deliver(std::span{packet}.first(length.value()));
+        CHECK(queued && (queued.value().queued_handle == a || queued.value().queued_handle == b));
+        CHECK(udp.consume(queued.value().queued_handle));
+        return queued.value().queued_handle;
+    };
+    const auto peer = deliver(router4, 4000);
+    bool by_address{}, by_port{};
+    for (u8 i = 1; i <= 16; ++i)
+    {
+        CHECK(deliver(router4, 4000) == peer);
+        by_address |= deliver({192, 0, 2, i}, 4000) != peer;
+        by_port |= deliver(router4, 4000 + i) != peer;
+    }
+    CHECK(by_address && by_port && !udp.peek(wildcard));
+}
+
 void bursts()
 {
     Fixture f;
@@ -311,6 +359,8 @@ void icmp_refusal()
 
 int main()
 {
+    colliding_ports();
+    reuse_port();
     bursts();
     ipv6_sockets();
     ipv4_through_interface();

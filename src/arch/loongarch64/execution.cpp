@@ -1,3 +1,5 @@
+#include "../single_user_tlb.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -21,6 +23,7 @@ struct Space
 };
 
 constinit SpaceTable<Space> spaces;
+constinit arch::detail::SingleUserTlb user_tlb;
 // Driver-backed pages (execution.hpp), keyed by their space's root: refill
 // and user copies look here when no record names the page.
 constinit DevicePageCache<device_page_cache_entries> device_pages;
@@ -62,6 +65,10 @@ const PageMapping* page_at(const Space& space, uptr address)
 
 bool admissible(const PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.reservation();
+    }
     return page.virtual_address >= user_begin && page.virtual_address < user_end && !(page.virtual_address & 4095)
            && !(page.physical_address & 4095) && page.physical_address != 0 && page.physical_address < (uptr{1} << 48)
            && (page.flags == 0 || (page.flags & page_read)) && !(page.flags & ~7)
@@ -228,14 +235,13 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::invalid_argument("invalid native remap");
     }
-    // Refill reads the runtime-owned records, and native entry runs INVTLB
-    // before ERTN, so a present record needs no further synchronization.
+    // Refill reads the runtime-owned records. Revoke the old translations.
+    user_tlb.changed();
     return page_at(*storage, mapping.virtual_address) ? Status::success()
                                                       : Status::not_found("native user page has no translation");
 }
 
-// Pages that appear, go or change (execution.hpp). Refill reads the records, and native
-// entry runs INVTLB, so the new records are the new translations.
+// Refill sees the published records on the next miss.
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
 {
     auto* stored = lookup(space);
@@ -274,14 +280,13 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     );
     if (admitted)
     {
+        user_tlb.changed();
         stored->pages = next;
     }
     return admitted;
 }
 
-// Driver-backed pages (execution.hpp): refill reads the cache after the records, and native entry runs INVTLB, so the
-// cache entry is the translation. The attribute selects MAT: 1 coherent cached, 2 weakly ordered uncached
-// (write-combining), 0 strongly ordered uncached.
+// Insertion may evict a cached page belonging to another space.
 Status insert_device_page(const AddressSpace& space, const PageMapping& page)
 {
     auto* stored = lookup(space);
@@ -301,6 +306,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
+    user_tlb.changed();
     static_cast<void>(device_pages.insert(stored->key, page));
     return Status::success();
 }
@@ -312,6 +318,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     {
         return usize{0};
     }
+    user_tlb.changed();
     return device_pages.clear(stored->key, address, pages, [](const auto&) {});
 }
 
@@ -326,6 +333,7 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::busy("native execution is active");
     }
+    user_tlb.changed();
     device_pages.clear(storage->key, 0, 0, [](const auto&) {});
     const auto retired = spaces.release(*storage);
     space = {};
@@ -407,10 +415,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
             count = size;
         }
         const auto* in = reinterpret_cast<const u8*>(page_at(*storage, source)->physical_address + offset);
-        for (usize i = 0; i < count; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, count);
         source += count;
         out += count;
         size -= count;
@@ -435,10 +440,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
             count = size;
         }
         auto* out = reinterpret_cast<u8*>(page_at(*storage, destination)->physical_address + offset);
-        for (usize i = 0; i < count; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, count);
         destination += count;
         in += count;
         size -= count;
@@ -514,7 +516,11 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     }
     const auto saved_crmd = read_csr<0>();
     write_csr<0>(saved_crmd & ~uptr(4));
-    asm volatile("invtlb 0, $zero, $zero; dbar 0; ibar 0" : : : "memory");
+    if (user_tlb.select(space))
+    {
+        asm volatile("invtlb 0, $zero, $zero" : : : "memory");
+    }
+    asm volatile("dbar 0; ibar 0" : : : "memory");
     executing = true;
     ok_loong_execution_active_frame = &frame;
     write_csr<0x44>(1);
@@ -566,14 +572,13 @@ Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 
 Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
-        || stack.top() - stack.lower() < 4096)
+    const auto top = stack.entry_top();
+    if (!top)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top());
-    if (result && result.value().kernel_stack_pointer
-        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    auto result = enter_impl(space, frame, top);
+    if (result && result.value().kernel_stack_pointer && !stack.contains(result.value().kernel_stack_pointer))
     {
         return Status::fault("privileged capture escaped the owned kernel stack");
     }

@@ -1,5 +1,10 @@
 # CPU 0 between native entries
 
+The [bounded return](SYSCALL_RETURN.md) now keeps the activation for
+ordinary completed calls on every admitted CPU. Immediate calls can also
+retain the hardware view and backend frame. The line audit below
+describes the original path.
+
 ## Before the change
 
 Line numbers refer to a22833b58e7a5808e45a9c7a2ab978fa9718f8c9.
@@ -71,17 +76,28 @@ the hosted resume check. The clock handler itself runs unlocked.
 
 | Work | Passes before → after | Picks | Big kernel lock acquisitions | Monotonic reads |
 | --- | ---: | ---: | ---: | ---: |
-| 8 completed clock_gettime calls | 8 → 1 | 8 → 1 | 32 → 4 | 56 → 36 |
+| 8 completed clock_gettime calls | 8 → 1 | 8 → 1 | 32 → 4 | 56 → 14 |
+| 8 getpid or gettid calls, either personality | 8 → 1 | 8 → 1 | 32 → 4 | 48 → 14 |
+| 8 resident Linux mask changes | 1 bounded | 1 | 4 | 14 |
+| 4 self-signals with handler and sigreturn | 1 bounded | 1 | 4 | 20 |
 | Blocking nanosleep | 1 → 1 | 1 → 1 | 4 → 4 | 7 → 7 |
 | Computing thread, timer trap | 1 → 1 | 1 → 1 | 4 → 4 | 6 → 6 |
 | Empty queue, idle decision | 1 → 1 | 0 → 0 | 3 → 3 | 3 → 3 |
 
-Each synthetic entry advances time by 250 µs, giving exactly 2 ms in
-the clock row. Both produce eight user outputs. Per clock call, picks
+The eight-entry samples advance time by 250 µs per entry, giving exactly
+2 ms in the clock row. Both clock runs produce eight user outputs. Per clock call, picks
 fall from 1 to 0.125, acquisitions from 4 to 0.5 and clock reads from
-7 to 4.5. Each pass includes the sample after display service that
-bounds timer expiry. Each repeat attempt includes an admission sample.
-These are selected operation counts. The control shares the new split CPU accounting.
+7 to 1.75. Each pass includes the sample after display service that
+bounds timer expiry. Immediate repeats use one sample for admission and
+any monotonic result. Eight ordinary getuid calls also take one pass and
+one activation. They use 20 reads, including both edges of each user
+interval for separate system and user accounting. The mask cases use one
+capture, including with a blocked pending signal. At 1 µs per entry, 256
+Linux getpid calls used one pass, one activation, one capture and 261
+clock reads. Handler entry and return each use a fresh activation and
+capture. The [entry cost follow-up](ASTRA_ENTRY_COST.md)
+describes the longer turn and the stalled-clock bound.
+These are selected operation counts. The control shares the split CPU accounting.
 The bounded step also resets a work word per pass, checks old work once
 and reads the word on each successful repeat. Posters write the word even
 when a repeat is impossible.

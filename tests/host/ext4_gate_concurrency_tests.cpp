@@ -513,8 +513,16 @@ void owner_and_waiter(const Bytes& image)
         [&]
         {
             const smp::ScopedHostedCpu cpu(4);
+            const std::array<std::byte, 1> tail{std::byte{9}};
+            auto written = file->write(100, tail);
+            CHECK(written);
             auto metadata = file->query_metadata();
-            CHECK(metadata && metadata.value().size == 100);
+            CHECK(metadata && metadata.value().size == 101);
+            auto bytes = file->read(99, 2);
+            CHECK(
+                bytes && bytes.value().size == 2 && bytes.value().data[0] == std::byte{7}
+                && bytes.value().data[1] == tail[0]
+            );
             served = true;
         }
     );

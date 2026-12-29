@@ -273,6 +273,11 @@ struct Ext4DurableReport
 struct SyncTicket;
 class Ext4FileSystem;
 
+namespace notify
+{
+struct Change;
+} // namespace notify
+
 class Ext4Node final : public Node
 {
 public:
@@ -292,6 +297,7 @@ public:
     Result<Node*> lookup_child(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
     Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
@@ -375,7 +381,7 @@ private:
         tombstone
     };
     Result<Metadata> query_metadata_active() const;
-    Result<FileBuffer> read_active(usize offset, usize count) const;
+    Result<usize> read_active(usize offset, std::span<std::byte> out) const;
 
     struct WritePrefix
     {
@@ -410,15 +416,22 @@ private:
     );
     Status link_active(std::string_view name, Node& target, const ResolveContext& context);
     template <typename Action>
-    auto name_operation(Action action, bool retained = false) -> decltype(action());
+    auto name_operation(notify::Change& change, Action action, bool retained = false) -> decltype(action());
     Result<bool> rename_active(
         std::string_view old_name,
         Node& new_parent,
         std::string_view new_name,
+        notify::Change& change,
         const RenameCheck* check = nullptr
     );
     Result<PathString> directory_path_active(const Node& root) const;
-    Status remove_active(std::string_view name, bool directory, const ResolveContext& context, RemovalCheck* check);
+    Status remove_active(
+        std::string_view name,
+        bool directory,
+        const ResolveContext& context,
+        RemovalCheck* check,
+        notify::Change& change
+    );
     Status chmod_active(u32 mode);
     ModeChangeResult change_mode_active(u32 mode, user::Credentials caller);
     Status chown_active(u32 uid, u32 gid, bool clear_set_id = false);
@@ -499,15 +512,26 @@ private:
     Status prepare_mapped(const Ext4Node* node);
     Status begin_operation(const Ext4Node* node, bool mounting = false);
     // Drop the provider gate even when a ticket keeps the batch frozen.
-    Status finish_operation(bool succeeded = true, SyncTicket* ticket = nullptr, bool keep_gate = false);
+    Status finish_operation(
+        bool succeeded = true,
+        SyncTicket* ticket = nullptr,
+        bool keep_gate = false,
+        notify::Change* change = nullptr
+    );
     Status drain_detached();
     Status seal_admission();
-    void detach(Ext4Node& node);
+    void detach(Ext4Node& node, notify::Change& change);
+    notify::Change* pending_removal_{};
     [[nodiscard]] bool owns(const Node& node) const;
 
     template <typename Action>
-    auto operation(const Ext4Node* node, Action&& action, bool mounting = false, bool retained_result = false)
-        -> decltype(action())
+    auto operation(
+        const Ext4Node* node,
+        Action&& action,
+        bool mounting = false,
+        bool retained_result = false,
+        notify::Change* change = nullptr
+    ) -> decltype(action())
     {
         using Value = decltype(action());
         const auto failure = [](Status status) -> Value
@@ -537,7 +561,7 @@ private:
                 return static_cast<bool>(value);
             }
         }();
-        const auto status = finish_operation(succeeded);
+        const auto status = finish_operation(succeeded, nullptr, false, change);
         if (!status && succeeded)
         {
             if constexpr (std::is_same_v<Value, Result<Node*>>)
@@ -940,6 +964,16 @@ private:
     u32 blocks_left_{0}, undo_allocated_{0};
     std::array<u16, 8> block_groups_{};
     memory::MemoryManager* cache_memory_{nullptr};
+    bool cache_busy_{true};
+
+    void set_cache_busy(bool busy)
+    {
+        if (cache_memory_)
+        {
+            cache_memory_->frames().set_cache_busy(cache_busy_, busy);
+        }
+    }
+
     memory::ChargeAccount cache_account_{};
     MountedRootRetentionDomain root_retention_{};
     Ext4DurableReport report_{};

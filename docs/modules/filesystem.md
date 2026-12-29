@@ -143,18 +143,21 @@ encoder refuses times of unknown origin.
 
 The built-in RAM tree and owned RAM mounts, including `/dev/shm`, support
 an optional positive directory index. DeviceFileSystem has its own implementation.
-Namespace admission, parent retention, mount crossing, permissions and
-child references are unchanged. Direct borrowed `RamNode::lookup()`, dot
-components, symlinks, misses and failed validation use the locked path.
+Namespace admission protects the built-in RAM root. A walk can borrow
+it until the first step, retaining it if the walk returns the root itself.
+Direct borrowed `RamNode::lookup()`, dot components, symlinks, misses and failed validation use the locked path.
 The borrowed `VirtualFileSystem::lookup()` walks retained components that
 can use the index before exposing the final identity.
 
 A retained lookup in the local RAM pool returns the child type under the
-child lock on both paths. Ordinary walks query full metadata once per
-parent for search permission and once on the final file for stat or open.
-POSIX stat holds one namespace admission through resolution, final metadata
-and release. Each access decision takes both effective IDs from one snapshot.
-Ordinary RAM stat and open use 2, 4 and 7 queries at depths 1, 3 and 6.
+child lock on both paths. With the default locked lookup, ordinary stat
+and open check search permission inside the directory lookup and query
+full metadata once on the final file. The final parent also supplies the
+inotify rename count before looking up the name. The indexed path checks
+parent metadata separately before the optimistic lookup. It uses 2, 4
+and 7 full queries at depths 1, 3 and 6. POSIX stat holds one namespace
+admission through resolution, final metadata and release. Each access
+decision takes both effective IDs from one snapshot.
 Symlinks still need a size check. Other providers keep their checked child metadata query.
 
 The first build takes eight successful non-symlink component lookups without
@@ -316,8 +319,13 @@ accepts names through 255 bytes in its namespace plans.
 
 Overwrites preserve bytes beyond the written range, zero-length writes preserve
 file size, reads beyond EOF return zero, and extension fills holes with zeros.
-`O_TRUNC` and whole-file replacement explicitly truncate. Native `readv`/`writev`
-use checked user buffers; `pread`/`pwrite` preserve the shared open-file offset.
+`O_TRUNC` and whole-file replacement explicitly truncate. File vector I/O
+checks the array, aggregate size and address bounds up front. Reads touch
+only the returned bytes. Writes gather at most one staging buffer per step.
+A fault at a vector or page boundary returns the transferred prefix, or
+EFAULT before progress. Only that prefix advances the shared offset.
+Positioned transfers preserve it unless the v2 caller selects the shared
+position.
 `fsync` and `fdatasync` reach the node's synchronization operation. RAM nodes
 have no persistent backing. Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
 and waits for device FLUSH. Long file transfers use [scheduler
@@ -346,7 +354,11 @@ only an uptodate page can become dirty; `next_dirty()` walks dirty pages in file
 order for write-back, which then marks them clean. `evict_clean()` releases
 unpinned clean pages, `truncate()` drops pages past a new end and refuses while
 one of them is pinned, and `clear()` (node retirement) refuses while any page is
-pinned or dirty. Calls are serialized like the allocators underneath. The hosted
+pinned or dirty. The allocator can evict clean, unpinned pages under
+pressure. During an ext4 operation the allocator records a request for
+the provider to evict eligible pages at handoff. Clean pages remain
+reclaimable between checkpoint steps. Standalone serialized users pin
+a page to keep it across an allocation. The hosted
 suite is `scripts/test_page_cache.py`; the debug test point
 `memory/discovered-ram-frames-and-objects` also drives a cache over real guest
 RAM on every profile.
@@ -408,6 +420,12 @@ directory. Shutdown detaches the mount after draining process resources.
 
 ## Contents of RAM files
 
+For file reads `Node::read_chunk` takes a caller-owned kernel span. RAM and
+ext4 nodes fill it directly, including on cache hits. Other providers can
+use the default adapter for a by-value `FileBuffer`. On an error the caller
+discards the chunk. A user copy can fault, so positional I/O stages a chunk
+before committing a write or publishing a read.
+
 When the native runtime mounts /dev/shm, it also binds the storage of every
 RAM filesystem of the VFS. From then on each new regular file, in `/tmp` and
 `/run` as well as in `/dev/shm`, gets a shared-memory file from the native
@@ -437,4 +455,25 @@ against the mount until the pool frees it. Recreating the name creates a
 different file. Shutdown detaches the mount and releases the contents of all
 RAM files (`retire_ram_contents`) before checking the shared file ledger.
 
+Shared-file reads check all frames in the published interval before
+copying. While a sizing owner builds the extension, readers may still
+use the old extent. An overwrite of published bytes runs under the
+shared-file lock or sets `writing` while outside it. Readers in `settled`
+wait for that flag to clear. Writers wait for `sizing`.
+
+A writable mapping can still race a file operation. Aligned, complete
+native words in the shared view use relaxed atomic accesses. Short edges
+use atomic bytes. Each word stays within one frame and the requested
+interval, so a store never reads and rewrites adjacent mapped bytes.
+The lock publishes file state. Sampling a word together is compatible
+with the byte view, which promises no snapshot across a racing mapping.
+Shared mapped cache pages use the same access rules.
+
 Standalone VFS users keep the 48 buffers for writable regular files.
+
+## Directory watches
+
+Linux [inotify](inotify.md) watches inodes and directory entries. The
+VFS carries the resolved parent and basename into an open description.
+Providers stage successful namespace changes in commit order and publish
+outside their locks. A watch holds no node or mount reference.

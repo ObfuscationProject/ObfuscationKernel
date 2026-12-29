@@ -1,5 +1,8 @@
 // ELF admission, the initial stack (argv/envp/auxv), image installation and exec.
 #include "private.hpp"
+#ifdef OK_KERNEL_FREESTANDING
+#include "../../arch/user_clock_elf.hpp"
+#endif
 
 namespace ok::user::native
 {
@@ -37,9 +40,20 @@ public:
         release();
     }
 
-    [[nodiscard]] std::byte* data() const
+    // Immutable archive bytes stay valid through admission and all later faults.
+    void borrow(std::span<const std::byte> bytes)
     {
-        return buffered_ ? elf_buffer.bytes.data() : reinterpret_cast<std::byte*>(run_);
+        archive_ = bytes;
+    }
+
+    [[nodiscard]] std::span<const std::byte> archive() const
+    {
+        return archive_;
+    }
+
+    [[nodiscard]] const std::byte* data() const
+    {
+        return archive_.empty() ? storage() : archive_.data();
     }
 
     [[nodiscard]] usize size() const
@@ -63,6 +77,7 @@ public:
         {
             elf_buffer.claimed.clear(std::memory_order_release);
         }
+        archive_ = {};
         run_ = 0;
         pages_ = size_ = 0;
         buffered_ = false;
@@ -70,12 +85,24 @@ public:
 
     [[nodiscard]] Status read(fs::Node& node, usize size)
     {
+        if (size > max_bytes)
+        {
+            return Status::no_memory("ELF metadata prefix exceeds the admission bound");
+        }
+        if (!archive_.empty())
+        {
+            if (size > archive_.size())
+            {
+                return Status::invalid_argument("ELF prefix exceeds archive member");
+            }
+            if (size > size_)
+            {
+                size_ = size;
+            }
+            return {};
+        }
         if (size > capacity())
         {
-            if (size > max_bytes)
-            {
-                return Status::no_memory("ELF metadata prefix exceeds the admission bound");
-            }
             if (!run_ && !buffered_ && size <= elf_buffer_bytes
                 && !elf_buffer.claimed.test_and_set(std::memory_order_acquire))
             {
@@ -108,7 +135,7 @@ public:
         {
             smp::rcu_checkpoint();
             constexpr usize limit = image_batch_pages * hw::page_size;
-            std::span part{data() + size_, size - size_ < limit ? size - size_ : limit};
+            std::span part{storage() + size_, size - size_ < limit ? size - size_ : limit};
             if (auto status = node.read_image(size_, {&part, 1}); !status)
             {
                 return status;
@@ -122,11 +149,17 @@ public:
     }
 
 private:
+    [[nodiscard]] std::byte* storage() const
+    {
+        return buffered_ ? elf_buffer.bytes.data() : reinterpret_cast<std::byte*>(run_);
+    }
+
     [[nodiscard]] usize capacity() const
     {
         return buffered_ ? elf_buffer_bytes : pages_ * hw::page_size;
     }
 
+    std::span<const std::byte> archive_{};
     uptr run_{};
     usize pages_{}, size_{};
     bool buffered_{};
@@ -298,7 +331,9 @@ public:
     {
         if (!run_)
         {
-            copy_bytes(inline_.data(), other.inline_.data(), inline_.size());
+            copy_bytes(entries(false), other.entries(false), argc_ * sizeof(Entry));
+            copy_bytes(entries(true), other.entries(true), envc_ * sizeof(Entry));
+            copy_bytes(strings(), other.strings(), used_);
         }
     }
 
@@ -503,7 +538,7 @@ private:
         {
             return status;
         }
-        auto run = page_pool.allocate_object_run(pages);
+        auto run = page_pool.allocate_object_run(pages, hw::page_size, false);
         if (!run)
         {
             return run.status();
@@ -523,7 +558,7 @@ private:
         return Status::success();
     }
 
-    alignas(alignof(Entry)) std::array<std::byte, 4096> inline_{};
+    alignas(alignof(Entry)) std::array<std::byte, 4096> inline_;
     uptr run_{};
     usize pages_{}, capacity_{inline_capacity}, string_capacity_{inline_string_capacity};
     usize argc_{}, envc_{}, used_{};
@@ -613,14 +648,10 @@ private:
     // The caller claimed `saved`, which names `table`.
     static Status transfer_claimed(QuarantinedSpace& saved, hw::AddressSpace table, bool destroy_table)
     {
-        for (const auto& page : saved.pages)
+        if (auto status = validate_page_owners(saved.pages); !status)
         {
-            smp::rcu_checkpoint();
-            if (!owned_frame(saved.pages, page))
-            {
-                saved.reset(QuarantinedSpace::Ownership::pending);
-                return Status::fault("native image retirement lost an exact owner token");
-            }
+            saved.reset(QuarantinedSpace::Ownership::pending);
+            return status;
         }
         Status result{};
         bool retired = table.root == 0;
@@ -642,6 +673,10 @@ private:
         for (usize index = 0; index < saved.pages.size(); ++index)
         {
             smp::rcu_checkpoint();
+            if (saved.pages[index].reservation())
+            {
+                continue;
+            }
             const auto* frame = owned_frame(saved.pages, saved.pages[index]);
             if (!frame)
             {
@@ -785,6 +820,11 @@ struct Executable
         {
             return status;
         }
+        const auto archive = kernel.vfs().archive_bytes(resolved.value().node(), linked_archive);
+        if (archive.size() == metadata.size)
+        {
+            prefix.borrow(archive);
+        }
         reference.emplace(std::move(resolved.value()));
         return {};
     }
@@ -795,6 +835,7 @@ Status populate_segment(
     Pages& pages,
     fs::Node& source,
     std::span<const std::byte> prefix,
+    std::span<const std::byte> archive,
     uptr begin,
     uptr end,
     uptr address,
@@ -803,11 +844,41 @@ Status populate_segment(
     u8 flags
 )
 {
+    if (!(flags & hw::page_write) && !archive.empty() && offset <= archive.size()
+        && file_size <= archive.size() - offset)
+    {
+        const usize start = address - begin;
+        const usize count = file_size ? (start + file_size + hw::page_size - 1) / hw::page_size : 0;
+        if (count)
+        {
+            if (auto status = reserve_pages(
+                    pages,
+                    begin,
+                    count,
+                    hw::PageMapping::demand_image | flags,
+                    archive.subspan(offset, file_size),
+                    start
+                );
+                !status)
+            {
+                return status;
+            }
+            begin += count * hw::page_size;
+        }
+        return begin == end
+                   ? Status{}
+                   : reserve_pages(pages, begin, (end - begin) / hw::page_size, hw::PageMapping::demand_zero | flags);
+    }
     std::array<std::span<std::byte>, image_batch_pages> batch;
     usize count = 0;
     usize next = offset;
     for (uptr page = begin; page < end; page += hw::page_size)
     {
+        // Whole BSS pages have no file snapshot to preserve.
+        if (!file_size)
+        {
+            return reserve_pages(pages, page, (end - page) / hw::page_size, hw::PageMapping::demand_zero | flags);
+        }
         smp::rcu_checkpoint();
         std::span<std::byte> bytes;
         if (auto status = allocate(pages, page, flags, false, &bytes); !status)
@@ -817,14 +888,8 @@ Status populate_segment(
         const usize first = page < address ? address - page : 0;
         const usize available = hw::page_size - first;
         const usize take = file_size < available ? file_size : available;
-        for (auto& byte : bytes.first(first))
-        {
-            byte = {};
-        }
-        for (auto& byte : bytes.subspan(first + take))
-        {
-            byte = {};
-        }
+        __builtin_memset(bytes.data(), 0, first);
+        __builtin_memset(bytes.data() + first + take, 0, available - take);
         auto target = bytes.subspan(first, take);
         if (offset < prefix.size() && take)
         {
@@ -881,7 +946,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         return status;
     }
     const usize prefix_size = prefix.size();
-    std::byte* const image_bytes = prefix.data();
+    const auto* image_bytes = prefix.data();
     constexpr u8 native_encoding = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ ? 2 : 1;
     if (metadata.size < 4 || image_bytes[0] != std::byte{0x7f} || image_bytes[1] != std::byte{'E'}
         || image_bytes[2] != std::byte{'L'} || image_bytes[3] != std::byte{'F'})
@@ -916,11 +981,6 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         return Status::unsupported("private MIPS signal ELF profile is not admitted");
     }
 #endif
-    auto elf = sched::ElfLoader{}.load_prefix({image_bytes, prefix_size}, metadata.size, kernel.arch().architecture());
-    if (!elf)
-    {
-        return elf.status();
-    }
     auto retained = ImageRetirementReservation::reserve();
     if (!retained)
     {
@@ -939,8 +999,17 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     uptr main_bias = 0;
     PathString interpreter_path;
     const auto osabi = std::to_integer<u8>(image_bytes[7]);
-    if (osabi == 3)
+    // Both Linux inspectors already run the architecture's ELF loader.
+    auto elf = [&]() -> Result<sched::LoadedElf>
     {
+        if (osabi == 0)
+        {
+            return sched::ElfLoader{}.load_prefix(prefix.bytes(), metadata.size, kernel.arch().architecture());
+        }
+        if (osabi != 3 || LinuxExec::architecture != kernel.arch().architecture())
+        {
+            return Status::unsupported("unsupported ELF syscall personality");
+        }
         constexpr u8 abi_version =
             LinuxExec::architecture == arch::Architecture::mips || LinuxExec::architecture == arch::Architecture::mips64
                 ? 1
@@ -949,9 +1018,10 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return Status::unsupported("Linux ELF ABI version differs from configured profile");
         }
+        image.personality = Personality::linux;
         const usize linux_prefix =
             prefix_size < LinuxExec::max_prefix_bytes ? prefix_size : LinuxExec::max_prefix_bytes;
-        if (elf.value().static_executable)
+        if (!dynamic_linkage)
         {
             auto inspected = LinuxExec::inspect({image_bytes, linux_prefix}, metadata.size);
             if (!inspected)
@@ -959,39 +1029,36 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
                 return inspected.status();
             }
             linux_metadata = inspected.value().metadata;
+            return std::move(inspected.value().loaded);
         }
-        else
+        auto inspected = LinuxDynamicExec::inspect({image_bytes, linux_prefix}, metadata.size, lu::DynamicRole::main);
+        if (!inspected)
         {
-            auto inspected =
-                LinuxDynamicExec::inspect({image_bytes, linux_prefix}, metadata.size, lu::DynamicRole::main);
-            if (!inspected)
-            {
-                return inspected.status();
-            }
-            if (auto status = interpreter_path.assign(
-                    LinuxDynamicExec::interpreter_path({image_bytes, linux_prefix}, inspected.value())
-                );
-                !status)
-            {
-                return status;
-            }
-            dynamic = true;
-            main_bias = inspected.value().position_independent ? dynamic_main_bias : 0;
-            linux_metadata = inspected.value().metadata;
-            if (linux_metadata.program_headers > ~uptr{0} - main_bias || linux_metadata.entry > ~uptr{0} - main_bias)
-            {
-                return Status::overflow("dynamic main metadata relocation wraps");
-            }
-            linux_metadata.program_headers += main_bias;
-            linux_metadata.entry += main_bias;
+            return inspected.status();
         }
-        image.personality = Personality::linux;
-    }
-    else if (osabi != 0)
+        if (auto status = interpreter_path.assign(
+                LinuxDynamicExec::interpreter_path({image_bytes, linux_prefix}, inspected.value())
+            );
+            !status)
+        {
+            return status;
+        }
+        dynamic = true;
+        main_bias = inspected.value().position_independent ? dynamic_main_bias : 0;
+        linux_metadata = inspected.value().metadata;
+        if (linux_metadata.program_headers > ~uptr{0} - main_bias || linux_metadata.entry > ~uptr{0} - main_bias)
+        {
+            return Status::overflow("dynamic main metadata relocation wraps");
+        }
+        linux_metadata.program_headers += main_bias;
+        linux_metadata.entry += main_bias;
+        return std::move(inspected.value().loaded);
+    }();
+    if (!elf)
     {
-        return Status::unsupported("unsupported ELF syscall personality");
+        return elf.status();
     }
-    else if (!elf.value().static_executable)
+    if (osabi == 0 && !elf.value().static_executable)
     {
         return Status::unsupported("native dynamic ELF images are unsupported");
     }
@@ -1015,16 +1082,18 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     constexpr uptr stack_top = hw::user_end - 0x100000;
     // Arguments up to 16 KiB share the 64 KiB initial stack, as before; larger
     // ones get their own pages above it.
-    const usize argument_bytes = args.string_bytes() + (args.argc() + args.envc() + 3) * sizeof(uptr);
+    const usize string_bytes = args.string_bytes();
+    const usize argument_bytes = string_bytes + (args.argc() + args.envc() + 3) * sizeof(uptr);
     const usize stack_size =
         16 * hw::page_size
         + (argument_bytes > 4 * hw::page_size ? (argument_bytes + hw::page_size - 1) & ~(hw::page_size - 1) : 0);
     auto map_loaded = [&](const sched::LoadedElf& loaded,
                           fs::Node* source,
-                          std::span<const std::byte> head,
+                          const ElfPrefix& head,
                           usize file_size,
                           uptr bias,
-                          bool main_program) -> Status
+                          bool main_program,
+                          const std::optional<lu::TlsTemplate>& tls) -> Status
     {
         bool entry_executable = false;
         const uptr load_limit = stack_top - stack_size - hw::page_size;
@@ -1079,7 +1148,8 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             if (auto status = populate_segment(
                     image.pages,
                     *source,
-                    head,
+                    head.bytes(),
+                    head.archive(),
                     begin,
                     end,
                     address,
@@ -1092,9 +1162,23 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
                 return status;
             }
         }
-        return entry_executable ? Status::success() : Status::invalid_argument("ELF entry is not executable");
+        if (!entry_executable)
+        {
+            return Status::invalid_argument("ELF entry is not executable");
+        }
+        if (auto status = prepare_image_range(image.pages, entry, 1); !status)
+        {
+            return status;
+        }
+        // User space establishes TP. Only the initialized template is file-backed.
+        if (tls && tls->file_size)
+        {
+            return prepare_image_range(image.pages, bias + tls->virtual_address, tls->file_size);
+        }
+        return {};
     };
-    if (auto status = map_loaded(elf.value(), node, prefix.bytes(), metadata.size, main_bias, true); !status.ok())
+    if (auto status = map_loaded(elf.value(), node, prefix, metadata.size, main_bias, true, linux_metadata.tls);
+        !status.ok())
     {
         return fail(status);
     }
@@ -1164,10 +1248,11 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         if (auto status = map_loaded(
                 inspected.value().loaded,
                 interpreter_node,
-                interpreter_bytes.bytes(),
+                interpreter_bytes,
                 interpreter_metadata.size,
                 interpreter_bias,
-                false
+                false,
+                inspected.value().metadata.tls
             );
             !status.ok())
         {
@@ -1185,7 +1270,25 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     {
         return fail(status);
     }
-    for (uptr address = stack_top - stack_size; address < stack_top; address += hw::page_size)
+    // Keep the first call's working space above the lazy part of the stack.
+    constexpr usize auxv_capacity = LinuxExec::max_auxv_bytes + 2 * sizeof(uptr);
+    const usize needed = argument_bytes + path.size() + 1 + 16 + auxv_capacity + 15;
+    const usize hot = (needed + hw::page_size / 2 + hw::page_size - 1) / hw::page_size;
+    const usize cold = hot < stack_size / hw::page_size ? stack_size / hw::page_size - hot : 0;
+    if (cold)
+    {
+        if (auto status = reserve_pages(
+                image.pages,
+                stack_top - stack_size,
+                cold,
+                hw::PageMapping::demand_zero | hw::page_read | hw::page_write
+            );
+            !status)
+        {
+            return fail(status);
+        }
+    }
+    for (uptr address = stack_top - stack_size + cold * hw::page_size; address < stack_top; address += hw::page_size)
     {
         if (auto status = allocate(image.pages, address, hw::page_read | hw::page_write); !status.ok())
         {
@@ -1202,7 +1305,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         return fail(status);
     }
     // Strings ascend from argv[0] to the last environment string, as on Linux.
-    const uptr strings_begin = stack_top - args.string_bytes();
+    const uptr strings_begin = stack_top - string_bytes;
     uptr sp = strings_begin;
     {
         uptr cursor = strings_begin;
@@ -1211,12 +1314,8 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             for (usize i = 0; i < count; ++i)
             {
                 const auto text = environment ? args.envp(i) : args.argv(i);
-                const char terminator = 0;
-                if (auto status = store(image.pages, cursor, text.data(), text.size()); !status.ok())
-                {
-                    return status;
-                }
-                if (auto status = store(image.pages, cursor + text.size(), &terminator, 1); !status.ok())
+                // Arguments owns the trailing NUL as well.
+                if (auto status = store(image.pages, cursor, text.data(), text.size() + 1); !status.ok())
                 {
                     return status;
                 }
@@ -1235,7 +1334,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     }
     // argc, the argv and envp pointer vectors (each NULL-terminated) and the
     // auxiliary vector form one record that starts 16-byte aligned.
-    std::array<u8, LinuxExec::max_auxv_bytes> auxv{};
+    std::array<u8, auxv_capacity> auxv{};
     usize auxv_bytes = 0;
     if (image.personality == Personality::linux)
     {
@@ -1282,6 +1381,20 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             return fail(encoded.status());
         }
         auxv_bytes = encoded.value();
+#ifdef OK_KERNEL_FREESTANDING
+        if (clock_pages_ready())
+        {
+            if (auto status = map_clock_pages(image.pages, image.memory); !status)
+            {
+                return fail(status);
+            }
+            auxv_bytes = arch::vclock::append_aux(auxv, auxv_bytes);
+            if (!auxv_bytes)
+            {
+                return fail(Status::overflow("clock auxiliary vector exceeds capacity"));
+            }
+        }
+#endif
     }
     else
     {
@@ -1357,9 +1470,16 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         // before this new page executes on the serialized boot CPU.
     }
 #endif
-    // All image pages are private. The admitted ranges already describe their final access.
+    // The admitted ranges describe intended access, including cold pages.
     image.memory.merge_neighbours();
-    auto space = create_page_space(image.pages, image.personality == Personality::linux ? &image.frames : nullptr);
+    ImageFrames* range = nullptr;
+#if defined(OK_NATIVE_EXIT_REPORTS) || defined(OK_ENABLE_TEST_POINTS)
+    if (image.personality == Personality::linux)
+    {
+        range = &image.frames;
+    }
+#endif
+    auto space = create_page_space(image.pages, range);
     if (!space)
     {
         return fail(space.status());
@@ -1512,6 +1632,7 @@ Status install(
     };
     // Native threads run on every online CPU; the scheduler places them.
     process.set_cpu_affinity_mask(sched::cpu_affinity_any);
+#if defined(OK_NATIVE_EXIT_REPORTS) || defined(OK_ENABLE_TEST_POINTS)
     if (image.personality == Personality::linux)
     {
         emit("\nOK_NATIVE_IMAGE personality=linux source=");
@@ -1524,6 +1645,7 @@ Status install(
         emit_hex(image.frames.last);
         emit(" owner=retained\n");
     }
+#endif
     resources.personality = image.personality;
     sched::publish_native_space(resources, image.space);
     resources.program_break_base = image.program_break;
@@ -2332,6 +2454,7 @@ i64 exec_image(
         return 0;
     }
     std::array<char, sched::max_command_line> command_line;
+    release_vfork(*process);
     if (auto status = retire_then_install(
             process->resources(),
             image.value(),
@@ -2385,6 +2508,7 @@ Result<sched::ProcessId> install_init(Kernel& kernel, const fs::BootArchive& arc
     {
         return status;
     }
+    linked_archive = {archive.data, archive.size};
     auto image = load(kernel, archive.initial_program, arguments);
     const auto restored = kernel.posix().set_credentials(user::root_credentials());
     if (!restored)

@@ -10,7 +10,10 @@ Layers:
 - Wire codecs (`ok/net/wire.hpp`, `tcp_wire.hpp`, `ip.hpp`, `icmp.hpp`):
   Ethernet, ARP, IPv4, IPv6 with skippable extension headers, UDP and TCP for
   both families, ICMPv4/ICMPv6 echo and errors, neighbour discovery. Families
-  are selected statically through the `AddressFamily` concept.
+  are selected statically through the `AddressFamily` concept. UDP and TCP
+  packet builders sum native words with end-around carry as they copy the
+  payload. A wrapped TCP send ring carries byte parity into the second run.
+  Receivers validate the wire checksum before changing a receive queue.
 - Neighbours and routes (`neighbour.hpp`, `route.hpp`): one RFC 4861 cache
   type for ARP and neighbour discovery, and a longest-prefix routing table
   per family.
@@ -58,18 +61,29 @@ Layers:
   sockets only sleeps on their wait queues.
 - IPv4 loopback routes all of `127.0.0.0/8` locally. A wildcard listener
   accepts on the addressed alias. An unbound client uses `127.0.0.1` and
-  a free ephemeral port. UDP copies a datagram into the receive queue.
+  a free ephemeral port. A UDP sender gathers directly into a spare slot.
+  Local delivery exchanges its index with a free queue slot. A destructive
+  Linux receive detaches the head by exchanging it with the spare before
+  publishing bytes. Reentrant sends cannot overwrite that view. Peeks
+  and nested transfers use private scratch. Native receives retain the
+  head until successful publication. NIC ingress copies borrowed bytes.
   TCP runs the ordinary handshake, data, reset and FIN state machines
-  through a bounded delivery loop. Reads can reopen a small window. The
-  socket call wakes waiters on changed endpoints before it returns or
-  sleeps, even when the CPU running the link poller is idle.
-  Neither path needs NIC credit.
+  through a bounded delivery loop. Established, synchronized pairs can
+  pass a segment from the send ring directly into transport ingress and
+  acknowledge it in the same pass. Both packets count against the budget.
+  Reads can reopen a small window. Local data requests an immediate ACK.
+  UDP and TCP publish changed channels under the service gate before
+  returning, including when the link poller is idle. Epoll uses these
+  same `take_changed` notifications to queue interested registrations.
+  A TCP endpoint change rebinds the watch under the service gate.
+  Neither local path needs NIC credit. See [local socket calls](../qualification/NETPATH.md).
 - UDP reserves the bound address and port within the socket family. A
   wildcard covers every address in that family even while connected.
-  Distinct specific addresses can share a port. Delivery chooses the most
-  specific matching local address and peer. Changes in local writability
+  Distinct specific addresses can share a port. A port-indexed bitmap
+  selects candidates in slot order. Delivery checks the full port and
+  chooses the most specific matching local address and peer. Changes in local writability
   wake poll waiters even when the NIC has no transmit credit. Only output
-  watches link the shared transmit-credit channel, including EPOLLWRNORM
+  watches receive shared transmit-credit notifications, including EPOLLWRNORM
   inside an epoll descriptor watched by select or poll. A datagram is
   writable with NIC credit or room in the four-frame backlog. A return
   to writable wakes the channel even if the final flush spent the last
@@ -83,18 +97,27 @@ Layers:
   personalities. Consume and last close return the charges. Exhaustion
   drops the incoming datagram. The kernel embeds the pool even at rest.
   The extra 32 slots cost 46 KiB of permanent payload storage (94,208
-  bytes total, up from 47,104), plus metadata. Closing every socket
+  queue bytes total, up from 47,104), plus metadata. A further 1,472
+  payload bytes in either configuration belong to the spare slot and
+  never count towards a queue's capacity. Closing every socket
   leaves that memory allocated.
   For small-memory images configure xmake with `--small_udp_pool=y`.
   This removes the extra slots and keeps two per socket (2,944 bytes
   reported by SO_RCVBUF). Use the matching SDK. Including metadata the
-  service takes 98,728 bytes by default or 50,568 with the smaller pool
+  service takes 101,312 bytes by default or 52,640 with the smaller pool
   on hosted x86-64. Alignment and pointer widths depend on the profile.
+- A single UDP poll pins the description once. A ready result or a
+  zero-timeout miss publishes revents without allocating a wait object.
+  A sleeper retains the pin through registration and checks readiness
+  again after linking its channels.
 - UDP receive wait queues retain only tickets. Under the task lock, notification
   and pruning check the live process slot and PID before reading the thread
   registration. Exec resets the leader's wait under the same lock. Linux
   receive membership lookups and exec preflight take the network service
-  gate, which also protects publication and retirement. If a Linux receive
+  gate, which also protects publication and retirement. A changed socket
+  selects tickets from its queue. Each owner with a stack lease uses
+  that slot for membership lookup. Close, nonblocking flag changes and
+  owner retirement request a scan separately. If a Linux receive
   deadline and packet arrival race, the same ready ticket permits one retry
   for queued data. Overflow rescans stop once both personalities have
   retired their last receive owner, even if stale tickets remain.
@@ -146,21 +169,23 @@ Layers:
 - An empty blocking Linux UDP receive reserves the caller’s stack lease
   slot. The pending bitmap lists occupied slots only. Reservations count
   during allocation, and poll notifications continue with no receivers.
-- `SO_RCVTIMEO` limits Linux TCP receives, accept and UDP recvfrom.
+- `SO_RCVTIMEO` limits Linux TCP receives, accept and UDP receives.
   `SO_SNDTIMEO` also limits TCP sends. Zero disables the deadline.
   With no progress, expiry gives EAGAIN and a caught signal gives EINTR.
   Only untimed calls can restart with `SA_RESTART`. A signal, timeout or
   stream error after progress returns the count. A reset leaves queued
   data readable before the pending error is reported once.
-- TCP delays an ACK only while the peer can still send
-  another full segment within the last window advertised. The sender
+- Loopback data gets an immediate ACK. On the link, TCP delays an ACK
+  only while the peer can still send another full segment within the
+  last window advertised. The sender
   gets a prompt ACK for a short segment, a second segment, a gap or gap
   fill, a FIN or a zero-window probe. Other in-order data waits at most
   40 ms. Full segments and receive-window updates use the current
   local MSS, independent of the peer and path send limits. Reads
   accumulate space until the smaller of one local MSS and half the
   buffer is free beyond the last advertised edge (RFC 9293
-  §3.8.6.2.2). Until then even an immediate ACK holds that edge fixed.
+  §3.8.6.2.2). Until then an immediate ACK holds that edge fixed,
+  subject to rounding down to a whole window unit.
   A blocking peek returns its contiguous prefix if the window stays
   closed. Reads request a standalone update when the old window is
   small or half a buffer has opened. An MTU decrease can reopen a
@@ -217,19 +242,24 @@ Layers:
   peer data triggers a reset. After the peer consumes the pending reset
   error, further writes fail with EPIPE.
 - An orphan can wait 60 seconds in FIN-WAIT-2 from the later of last close
-  and acknowledgment of its FIN. A full table can reuse an unpinned orphan
-  in this state. Live half-closed connections keep their slots.
+  and acknowledgment of its FIN. Connection or memory pressure can evict
+  the oldest unpinned orphan in this state. Live half-closed connections
+  and TIME-WAIT tuples keep their slots.
 - TCP has 192 stream slots, 160 connection slots, 32 listeners and up to
   64 queued children per listener. An effective UID can hold 128 streams,
   128 connections and 16 listeners. The process descriptor limit remains
   64 including standard I/O, the listener and any other open files.
-  Each connection takes 16 KiB per direction on demand. TCP advertises
+  Established connections default to 16 KiB per direction. TCP advertises
   a 1460-byte MSS for IPv4 and 1440 for IPv6 on a 1500-byte MTU.
   Active and passive opens derive the local MSS from the interface MTU
   less 40 bytes for IPv4 or 60 for IPv6. IPv6 follows changes to the
   router-advertised MTU. IPv4 loopback keeps its 1460-byte MSS.
   TCP offers the local MSS and uses the smallest of that value, the
   peer's offer and any learned path limit for NewReno, data and retries.
+  A nonzero peer offer below 88 bytes counts as 88, leaving at least 48
+  bytes for data even with 40 bytes of options. A missing or zero offer
+  retains the 536-byte default. The path MTU floors of 576 bytes for IPv4
+  and 1280 for IPv6 already leave more than 88 bytes after headers.
   Frame overflow spends no routing retries.
 - `NetworkStack`/`SocketTable` (`net.hpp`) remain the loopback debug stack of
   the rescue shell and task manager.
@@ -286,10 +316,109 @@ Layers:
   A valid late completion leaves the COMMIT count unchanged.
 
 Limits: no dual-stack (IPv4-mapped addresses are refused), no IPv6 flow
-labels or scope selection (one interface), no fragmentation, no forwarding. TCP sends a sliding window
-under NewReno congestion control, reassembles out-of-order segments and
-probes zero windows; it has no window scaling, timestamps or SACK. Design notes and evidence:
-[NET_CORE](../qualification/NET_CORE.md).
+labels or scope selection (one interface), no fragmentation, no forwarding.
+TCP sends a sliding window under NewReno congestion control, reassembles
+out-of-order segments and probes zero windows.
+See [NET_CORE](../qualification/NET_CORE.md) and
+[the TCP window models](../qualification/astra-tcpwin.md).
+
+## TCP buffers and wire options
+
+The native table allocates a control block and two separate rings from the
+kernel object allocator on active open or receipt of a listener's SYN.
+Each half-open child uses two 4 KiB rings. Its SYN-ACK advertises 4096
+unscaled bytes and chooses the shift for the receive size in force at
+the SYN. A valid final ACK obtains both requested rings before any ACK
+payload is accepted. If either allocation fails, the child keeps its
+small rings and the SYN-ACK retransmission timer. The listener's opening
+effective UID pays for its children, including queued children.
+
+The base accounts allow 4 MiB per UID and 6 MiB per table for default
+and explicitly sized rings. All 128 default pairs for one UID consume
+exactly 4 MiB. The 160 table slots need 5 MiB. Automatic growth above
+the default sizes shares a separate 2 MiB allowance, capped at 1 MiB
+per UID. Growth stops if the combined charge would cross either base
+limit. Subsequent default pairs can still use the full base accounts.
+Explicit settings can exhaust those accounts. The maximum combined
+commitment is 5 MiB per UID and 8 MiB per table. A serialized replacement
+can temporarily take another 1 MiB. Control blocks have a separate charge.
+Physical allocation can fail earlier, including from fragmentation.
+
+TCP doubles the send ring on ACK progress when at least half the ring was
+queued and the congestion window reaches half its size. It doubles the
+receive ring when the application drains half a ring within a measured
+RTT (100 ms before a nonzero sample). Without scaling, automatic growth
+stops at 64 KiB. With scaling a ring can reach 1 MiB. The old allocation
+stays live until the new one holds the retained data and all receive gaps
+at their original sequence offsets.
+Failed growth leaves the size and bytes intact. Automatic retries wait
+one second. Standalone transport models can still use fixed in-object rings.
+
+Empty automatic rings return to their default size after ten seconds
+idle. Last close also trims empty pinned rings, waiting for ACKs before
+trimming any retained output. Under allocation pressure the table first
+trims empty automatic rings and then reclaims eligible FIN-WAIT-2 orphans.
+When a UID's own growth limit blocks restoration, only its rings are
+trimmed. Further segments can try an allocation immediately. The same
+receiver waits one second before another reclaim sweep unless a ring of
+its UID becomes idle in the meantime.
+Trimming returns the growth charge immediately. The old advertised
+right edge remains valid. An in-order FIN needs no storage. Payload
+that fits the current ring, including any preceding hole, uses it directly.
+Direct loopback tests the planned payload against the receiver's free
+space. Only a transfer that needs more room requires ordinary ingress.
+For a segment extending further into the offered window, TCP tries to
+restore the full ring with reclaim. A quota or allocation failure leads
+to a bounded search for the largest available page multiple that covers
+the arriving bytes. Only the installed ring retains a charge.
+If even the minimum fails, TCP can keep an in-order prefix and ACKs up
+to the first missing byte. Unstored bytes receive no SACK and can be
+retransmitted. After a failed restore, ACKs offer only the free space
+in the current ring, down to zero when full. Each read that opens another
+wire window unit requests an update until the old credit is backed again.
+The sender can use persist while the reader is paused. Segments already
+in flight remain eligible up to the earlier right edge.
+
+Out-of-order ranges prevent trimming. TIME-WAIT needs
+only the control block for duplicate FINs and the final ACK. A live
+reader after SHUT_WR keeps its unread receive data until the last read
+or close.
+
+Linux `SO_SNDBUF` and `SO_RCVBUF` pin the selected direction to the
+requested payload capacity rounded up to 4 KiB pages, clamped to 4 KiB
+through 1 MiB. They do not include a bookkeeping multiplier. Before open,
+reads return the configured initial sizes. Listener changes apply to future
+SYNs. On a live stream getsockopt reports the current allocation, including
+automatic growth. A resize that would discard queued data or revoke
+receive credit fails. The native ABI still has no setsockopt call.
+
+TCP offers Window Scale and SACK-Permitted on SYN and answers each
+independently on SYN-ACK. The SYN and SYN-ACK fields always count bytes.
+With scaling negotiated, the native receive shift is four by default.
+A receive size pinned at or below 65,535 bytes before open selects
+shift zero for byte precision. The shift stays fixed even on a later
+resize. The peer's shift is capped at 14. The largest local advertisement
+is 1 MiB less 16 bytes. A receiver honors earlier credit after rounding
+down a later advertisement. An unscaled peer sees at most 65,535 bytes.
+
+The receive ring holds up to 16 disjoint ranges beyond the readable
+prefix. Each range occupies its actual position in the window. Overlaps
+count once. The advertised right edge already includes this space.
+ACKs report up to four merged SACK blocks in most-recent-first order.
+A full range table drops additional disjoint data for retransmission.
+SACK bytes share the segment's MTU budget with data.
+
+The sender tracks up to 32 SACK ranges within submitted data. It uses
+new reports to detect loss, estimate remaining data in flight and select
+holes for retransmission before the timeout. Only cumulative ACKs release
+send bytes. Timeout or entry to persist clears the reports. Without SACK,
+three duplicate ACKs and NewReno partial ACKs drive fast recovery.
+
+TCP retains the RFC 6298 RTT estimator and Karn's retransmission rule.
+It does not negotiate timestamps or provide PAWS. At 100 Mbit/s even
+a continuous payload takes over 343 seconds to reuse sequence numbers,
+longer than the 120-second maximum segment lifetime. Faster links that
+can wrap within that lifetime lack protection against old duplicates.
 
 ## Idle and packet work
 
@@ -300,6 +429,10 @@ wait. The network deadline covers TCP retransmit, persist, delayed ACK,
 route retry, orphan retirement, FIN-WAIT-2 and TIME-WAIT. It also covers
 ARP and IPv6 neighbour probes, address and route lifetimes, duplicate
 address detection, router solicitations and the optional link diagnostic.
+The TCP endpoint table maintains separate minima for timers, local output
+and Ethernet output. Only Ethernet output is gated by transmit credit.
+A slot update repairs the affected path in a binary tree. A deadline
+query reads the root, and timer and output selection skip idle subtrees.
 
 Linux receive and send timeouts, poll and nested epoll timers use the
 scheduler heap. DNS resolution runs outside this stack. A resolver waiting
@@ -309,10 +442,70 @@ A nonempty UDP FIFO or TCP output with credit, loopback work, deferred
 closes and undelivered readiness changes require another pass. CPU 0 also checks the network
 deadline before repeating a syscall and keeps it as a limit for the turn.
 A socket update on any CPU posts CPU 0 and cancels its published idle
-window. The first remote cancellation sends one kick. The first link
+window unless local delivery settled its readiness work and left no
+earlier deadline. A wake still posts independently. The first remote
+cancellation sends one kick. The first link
 pass samples the NIC even if activation already published FIFO space.
 A driven link then uses device posts for RX and can retry a blocked FIFO
 without one. A full control queue defers new solicitations until
 space returns, while expiry still runs. A link without a bound line
 requests a poll within 10 ms. RX budget exhaustion reposts the device
 immediately.
+
+## Linux interface enumeration and socket options
+
+The musl 1.2.5 paths in `src/network/if_nameindex.c`, `getifaddrs.c`
+and `netlink.c` use a raw NETLINK_ROUTE socket. Each description can
+hold one request. A direct sendto of RTM_GETLINK or RTM_GETADDR with
+REQUEST and DUMP queues the selection and sequence. One recvfrom returns
+the multipart records and NLMSG_DONE in target byte order. There are no
+subscriptions or routing updates. A second outstanding dump gives EBUSY,
+an empty queue EAGAIN. Link records supply names, indices, types, flags
+and link addresses. Address records include prefix, scope, address and
+IPv4 labels and broadcasts where applicable. Ethernet is eth0 at 1 when
+configured. IPv4 loopback is lo at 2. SIOCGIFINDEX and SIOCGIFNAME on
+the Unix datagram socket used by musl also recognize these links.
+
+A Linux IPv6 socket requires IPv6 configured on the interface after the
+activation attempt. Otherwise creation returns EAFNOSUPPORT. IPv4 UDP
+IP_PKTINFO supplies the receiving index, local address and packet
+destination on recvmsg, with MSG_CTRUNC for insufficient control space.
+Sendmsg accepts a single IP_PKTINFO, checks the interface against the
+route and checks a requested source against local addresses.
+
+Set SO_REUSEPORT before binding. Each overlapping owner must opt in and
+have the same effective UID at socket creation. UDP hashes the source
+address and port among equally specific receivers. A peer keeps the same
+receiver while the eligible group stays unchanged. TCP rotates new SYNs
+among listeners with backlog space in the most specific group. When all
+are full the SYN is dropped for retransmission. Further segments follow
+the connection tuple. An outgoing TCP connection retains port sharing
+after an explicit bind. A port assigned by connect stays exclusive and
+each four-tuple remains unique. There is no BPF selection.
+
+TCP_QUICKACK, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT
+and SO_LINGER return ENOPROTOOPT. No per-socket probe schedule, user
+timeout, delayed ACK override or close-time wait is offered. SO_KEEPALIVE
+stores a preference.
+
+The Linux sendmmsg and recvmmsg adapters use the target msghdr stride,
+write each completed length and return the completed prefix on a later
+failure. A batch processes at most 1024 messages. UDP shares the immediate
+message path. Unix sockets use their existing message handler. A short
+Unix or TCP stream send ends the batch after publishing its length.
+TCP copies bounded chunks and uses the ordinary stream state checks.
+An incomplete handshake can block. A write after shutdown gives EPIPE
+and queues SIGPIPE unless MSG_NOSIGNAL is set. A receive drains buffered
+data before reporting ECONNRESET once, even across a batch boundary.
+
+A blocking first operation retries on the scheduler clock, checking the
+descriptor installation after a wait. It can still wait without a
+restart origin. SO_RCVTIMEO bounds TCP and UDP receives and SO_SNDTIMEO
+bounds TCP sends. Socket timeout expiry without progress gives EAGAIN.
+With a restart origin and a socket timeout, a caught signal interrupts
+the wait with EINTR even under SA_RESTART.
+Recvmmsg also accepts relative legacy and time64 timeouts where numbered.
+If that deadline comes first, expiry returns zero messages.
+After progress it returns on backpressure, including with MSG_WAITFORONE.
+The adapter does not implement a separate blocking wait to fill the rest
+of a partially received batch. It refuses a MIPS delay slot.

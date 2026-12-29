@@ -1,4 +1,6 @@
 // Real step, scheduler and Linux dispatch with synthetic entries and a stepped clock.
+#include "net_cost.hpp"
+
 #include <functional>
 #include <memory>
 
@@ -27,8 +29,17 @@ enum class Point : unsigned
     count
 };
 void return_point(Point);
+bool copy_callback();
+
+struct
+{
+    unsigned tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
+} services;
 } // namespace
 
+#define OK_NET_COPY_CALLBACK() ::copy_callback()
+#define OK_GPR_ENTRY 1
+#define OK_SERVICE_POINT(name) ++::services.name
 #define OK_RETURN_POINT(point) ::return_point(::Point::point)
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
@@ -40,7 +51,39 @@ void return_point(Point);
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
+#include "tcp_test_storage.hpp"
 #undef OK_RETURN_POINT
+#undef OK_SERVICE_POINT
+
+namespace ok::arch::execution
+{
+usize loads{}, spills{};
+bool live{};
+
+void ok_spill_user_fp(UserFrame*)
+{
+    CHECK(live);
+    live = false;
+    ++spills;
+}
+
+Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view, u32* resident)
+{
+    CHECK(live == bool(resident && *resident));
+    loads += !live;
+    live = true;
+    auto trap = enter_owned(space, frame, view);
+    if (!resident || !trap || trap.value().kind != TrapKind::syscall)
+    {
+        ok_spill_user_fp(&frame);
+    }
+    if (resident)
+    {
+        *resident = live;
+    }
+    return trap;
+}
+} // namespace ok::arch::execution
 
 namespace
 {
@@ -48,23 +91,124 @@ Kernel kernel;
 constexpr u64 quantum = 250'000;
 u64 cost = quantum;
 usize calls{};
+usize captures{};
 u64 number{228}; // x86_64 clock_gettime
 void (*post)(){};
+i32 pipe_fd{};
+i32 poll_timeout{};
+uptr select_mask{};
+bool mismatch{};
+uptr mask_how{1}, mask_out{};
+bool bad_return{};
+std::array<i32, 2> sockets{};
+
+bool copy_callback()
+{
+    return mock::input_hook != nullptr;
+}
 
 void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
 {
     return_point(Point::hardware);
     CHECK(!smp::kernel_lock.owned_by_current_cpu());
-    CHECK(native::runtime_step_active[0] && native::entry_stacks.active_on(0));
-    CHECK(kernel.scheduler().cpu_slot(0).occupied());
+    const auto cpu = smp::current_cpu();
+    CHECK(native::runtime_step_active[cpu] && native::entry_stacks.active_on(cpu));
+    CHECK(kernel.scheduler().cpu_slot(cpu).occupied());
     mock::now += cost;
     if (mock::entry_trap.kind == hw::TrapKind::syscall)
     {
-        CHECK(++calls <= 128);
+        CHECK(++calls <= 256);
         f.pc = site + 2;
+        if (number == 44 && calls > 1)
+        {
+            CHECK(f.registers[14] == 64);
+        }
+        if (number == 257 && calls > 1)
+        {
+            CHECK(f.registers[14] == (calls % 2 ? 0u : 4u));
+        }
         f.registers[14] = number;
         f.registers[9] = number == 35 || number == 99 ? info_address : 1;
         f.registers[10] = number == 35 ? 0 : info_address;
+        if (number == 44)
+        {
+            f.registers[14] = calls % 2 ? 44 : 45;
+            f.registers[9] = sockets[calls % 4 == 2 || calls % 4 == 3];
+            f.registers[10] = info_address + (calls % 2 ? 0 : 64);
+            f.registers[11] = 64;
+            f.registers[5] = f.registers[7] = f.registers[6] = 0;
+        }
+        if (number == 232 || number == 281 || number == 7 || number == 271)
+        {
+            const bool epoll = number == 232 || number == 281;
+            f.registers[9] = epoll ? pipe_fd : info_address;
+            f.registers[10] = epoll ? info_address : 1;
+            f.registers[11] = epoll ? 1 : number == 271 ? info_address + 64 : poll_timeout;
+            f.registers[5] = epoll ? poll_timeout : 0;
+            f.registers[7] = 0;
+            f.registers[6] = 8;
+        }
+        if (number == 23 || number == 270)
+        {
+            f.registers[9] = pipe_fd + 1;
+            f.registers[10] = select_mask;
+            f.registers[11] = f.registers[5] = f.registers[6] = 0;
+            f.registers[7] = info_address + 64;
+        }
+        if (number == 257)
+        {
+            f.registers[14] = calls % 2 ? 257 : 3;
+            f.registers[9] = calls % 2 ? -100 : 4;
+            f.registers[10] = info_address;
+            f.registers[11] = f.registers[5] = 0;
+        }
+        if (number == 202)
+        {
+            f.registers[9] = info_address;
+            f.registers[10] = mismatch ? 128 : 129;
+            f.registers[11] = 1;
+            f.registers[5] = 0;
+        }
+        if (number == 14)
+        {
+            f.registers[9] = mask_how;
+            f.registers[11] = mask_out;
+            f.registers[5] = 8;
+        }
+        if (number == 62)
+        {
+            const auto& slot = kernel.scheduler().cpu_slot(cpu);
+            if (mock::last_frame.pc == handler)
+            {
+                using Frame = native::X86SignalFrame;
+                CHECK(slot.thread->native_signal_mask.contains(sigchld));
+                CHECK(
+                    mock::last_frame.registers[9] == sigchld
+                    && mock::last_frame.registers[10] == f.sp + Frame::info_offset
+                );
+                CHECK(mock::last_frame.registers[11] == f.sp + 8 && !mock::last_frame.fp_state[160]);
+                auto* bytes = mock::memory.data() + (f.sp - hw::user_begin);
+                u32 sender{};
+                std::memcpy(&sender, bytes + Frame::info_offset + Frame::InfoCodec::pid_offset, sizeof(sender));
+                CHECK(sender == slot.pid);
+                // Edit the saved RAX, or refuse the return through a bad CS.
+                const u64 edited = 0x1234;
+                std::memcpy(bytes + Frame::context_offset + (bad_return ? 144 : 13 * 8), &edited, sizeof(edited));
+                f.sp += 8;
+                f.registers[14] = 15;
+            }
+            else
+            {
+                CHECK(!slot.thread->native_signal_mask.contains(sigchld) && f.fp_state[160] == 0x58);
+                f.registers[9] = slot.pid;
+                f.registers[10] = sigchld;
+            }
+        }
+        if (number <= 1)
+        {
+            f.registers[9] = pipe_fd;
+            f.registers[11] = 1;
+        }
     }
     if (post)
     {
@@ -90,6 +234,7 @@ void pass(bool direct = true)
     CHECK(smp::kernel_lock.owned_by_current_cpu());
     smp::bkl_unlock();
     CHECK(native::runtime_status() && !native::any_step_active() && !native::entry_stacks.active_on(0));
+    CHECK(!hw::live && hw::loads == hw::spills);
     CHECK(!kernel.scheduler().cpu_slot(0).occupied());
 }
 
@@ -137,7 +282,13 @@ void costs(bool direct)
     mock::entry_trap = {hw::TrapKind::syscall, 256};
     const auto outputs = mock::outputs;
     const auto queued = t.queue_sequence;
+    const auto fast_clocks = services.clock;
+    const auto activations = native::entry_stacks.accounting().activations;
+    const auto reads = mock::clock_reads;
     measure("clock", 8, direct);
+    CHECK(!direct || mock::clock_reads - reads <= 14);
+    CHECK(native::entry_stacks.accounting().activations - activations == (direct ? 1 : 8));
+    CHECK(services.clock == fast_clocks + 8);
     CHECK(t.queue_sequence == queued + (direct ? 1 : 8) && t.queued_cpu == 0);
     CHECK(t.fair_lag_ns == (direct ? 8 : 1) * static_cast<i64>(quantum));
     u64 result[2]{};
@@ -155,6 +306,581 @@ void costs(bool direct)
     CHECK(t.syscall_pending && t.wait_registration.active() && t.state == sched::ProcessState::blocked);
     release(kernel, pid);
     number = 228;
+}
+
+void identities(bool direct)
+{
+    auto& scheduler = kernel.scheduler();
+    for (const auto personality : {sched::UserPersonality::linux, sched::UserPersonality::native})
+    {
+        const auto pid = create(kernel);
+        auto& owner = *scheduler.find(pid);
+        auto& t = owner.leader();
+        owner.resources().personality = personality;
+        mock::entry_trap = {hw::TrapKind::syscall, 256};
+        for (const auto call : {39u, 186u})
+        {
+            calls = captures = 0;
+            number = call;
+            const auto before = native::entry_stacks.accounting().activations;
+            const auto entries = native::entry_total();
+            const auto total = smp::free_cpus[0].free_syscalls.load();
+            const auto time = t.user_ns;
+            const auto fp = t.native_frame.fp_state;
+            const auto loads = hw::loads;
+            measure(call == 39 ? "getpid" : "gettid", 8, direct);
+            CHECK(captures == (direct ? 1u : 8u));
+            CHECK(hw::loads - loads == (direct ? 2u : 8u));
+            CHECK(native::entry_stacks.accounting().activations == before + captures);
+            CHECK(native::entry_total() == entries + 8 && smp::free_cpus[0].free_syscalls.load() == total + 8);
+            CHECK(t.user_ns == time + 8 * quantum && t.native_frame.fp_state == fp);
+            CHECK(
+                !t.syscall_pending
+                && t.native_frame.registers[personality == sched::UserPersonality::linux ? 14 : 0]
+                       == (call == 39 ? pid : t.tid)
+            );
+        }
+        if (direct)
+        {
+            calls = captures = 0;
+            number = 39;
+            const auto loads = hw::loads;
+            post = []
+            {
+                if (calls == 2)
+                {
+                    mock::entry_trap = {hw::TrapKind::timer};
+                }
+            };
+            pass();
+            CHECK(calls == 2 && captures == 1 && hw::loads == loads + 2);
+            mock::entry_trap = {hw::TrapKind::syscall, 256};
+            // The last trap alone reaches the observers, even when it blocks.
+            calls = captures = 0;
+            number = 39;
+            post = [] { number = 35; };
+            pass();
+            post = nullptr;
+            CHECK(calls == 2 && captures == 1 && t.syscall_pending && t.wait_registration.active());
+        }
+        release(kernel, pid);
+    }
+    number = 228;
+    calls = 0;
+}
+
+void ordinary()
+{
+    const auto pid = create(kernel);
+    auto& s = kernel.scheduler();
+    auto& t = s.find(pid)->leader();
+    CHECK(kernel.posix().activate(pid));
+    const auto pipes = kernel.posix().pipe(posix::o_NONBLOCK);
+    CHECK(pipes && kernel.posix().activate(0));
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    const auto run = [&](u64 n, const char* name)
+    {
+        number = n;
+        calls = captures = 0;
+        const auto before = native::entry_stacks.accounting().activations;
+        const auto time = t.user_ns;
+        measure(name, 8, true);
+        CHECK(native::entry_stacks.accounting().activations == before + 1);
+        CHECK(t.user_ns == time + 8 * quantum && !t.syscall_pending);
+        CHECK(static_cast<i64>(t.native_frame.registers[14]) == (mismatch ? -11 : n <= 1 ? 1 : 0));
+        CHECK(captures == (n <= 1 || n == 202 || n == 14 ? 1 : 8));
+    };
+    run(102, "getuid");
+    run(202, "futex-wake");
+    mismatch = true;
+    std::memset(mock::memory.data() + info_address - hw::user_begin, 0, sizeof(u32));
+    run(202, "futex-mismatch");
+    mismatch = false;
+    const auto clocks = mock::clock_reads;
+    run(14, "sigprocmask");
+    CHECK(mock::clock_reads - clocks <= 14);
+    mock::input_hook = [](uptr, usize) { mock::now += 2'000'000; };
+    calls = 0;
+    pass();
+    CHECK(calls == 1 && !t.syscall_pending);
+    mock::input_hook = nullptr;
+    s.find(pid)->resources().personality = sched::UserPersonality::native;
+    number = 102;
+    calls = captures = 0;
+    const auto native_turn = native::entry_stacks.accounting().activations;
+    measure("native-getuid", 8, true);
+    CHECK(captures == 8 && native::entry_stacks.accounting().activations == native_turn + 1);
+    CHECK(!t.native_frame.registers[0] && !t.syscall_pending);
+    s.find(pid)->resources().personality = sched::UserPersonality::linux;
+    pipe_fd = pipes.value()[1];
+    auto& byte = mock::memory[info_address - hw::user_begin];
+    byte = std::byte{67};
+    run(1, "write");
+    pipe_fd = pipes.value()[0];
+    byte = std::byte{};
+    run(0, "read");
+    CHECK(byte == std::byte{67});
+    // A post during a transfer cannot dispatch or defer the same byte again.
+    mock::input_hook = [](uptr, usize) { smp::return_work[0].post(); };
+    pipe_fd = pipes.value()[1];
+    number = 1;
+    calls = 0;
+    pass();
+    CHECK(calls == 1 && !t.syscall_pending && t.native_frame.registers[14] == 1);
+    mock::input_hook = nullptr;
+    pipe_fd = pipes.value()[0];
+    CHECK(kernel.posix().activate(pid));
+    CHECK(kernel.posix().read(pipe_fd, {&byte, 1}).value() == 1);
+    CHECK(kernel.posix().read(pipe_fd, {&byte, 1}).status().code() == StatusCode::would_block);
+    CHECK(kernel.posix().activate(0));
+    release(kernel, pid);
+    number = 228;
+}
+
+void mask_changes()
+{
+    const auto pid = create(kernel);
+    auto& p = *kernel.scheduler().find(pid);
+    auto& t = p.leader();
+    action(kernel, pid, handler);
+    number = 14;
+    mask_how = 0;
+    mask_out = info_address + 16;
+    auto* input = mock::memory.data() + (info_address - hw::user_begin);
+    const u64 block = (u64{1} << (sigchld - 1)) | (u64{1} << 8) | (u64{1} << 18);
+    std::memcpy(input, &block, sizeof(block));
+    calls = captures = 0;
+    const auto outputs = mock::outputs;
+    measure("mask-old", 8, true);
+    u64 old{};
+    std::memcpy(&old, input + 16, sizeof(old));
+    CHECK(captures == 1 && mock::outputs - outputs == 8 && old == (u64{1} << (sigchld - 1)));
+    CHECK(t.native_signal_mask.words[0] == old);
+    CHECK(
+        native::private_generate_signal(kernel, p, {{sigchld, 0, 1, 0}, pid, false})
+        == native::JobSignalOutcome::accepted
+    );
+    // The pending signal stays blocked through an unrelated change.
+    const u64 extra = 2;
+    std::memcpy(input, &extra, sizeof(extra));
+    calls = captures = 0;
+    measure("mask-blocked", 8, true);
+    CHECK(captures == 1 && t.native_signal_mask.contains(2));
+    std::memcpy(input, &block, sizeof(block));
+    mask_how = 1;
+    calls = captures = 0;
+    pass();
+    CHECK(calls == 1 && captures == 1 && !t.native_signal_mask.contains(sigchld));
+    mock::entry_trap = {hw::TrapKind::timer};
+    pass();
+    CHECK(mock::last_frame.pc == handler);
+    release(kernel, pid);
+
+    const auto other = create(kernel);
+    auto& thread = kernel.scheduler().find(other)->leader();
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    mask_how = 0;
+    mock::write_forbidden = mask_out;
+    calls = 0;
+    pass();
+    CHECK(calls == 1 && thread.native_signal_mask.contains(sigchld));
+    CHECK(static_cast<i64>(thread.native_frame.registers[14]) == -14);
+    mock::write_forbidden = mask_out = 0;
+    mask_how = 1;
+    release(kernel, other);
+    number = 228;
+}
+
+void self_signals()
+{
+    number = 62;
+    for (bool corrupt : {false, true})
+    {
+        const auto pid = create(kernel);
+        auto& p = *kernel.scheduler().find(pid);
+        auto& t = p.leader();
+        action(kernel, pid, handler, native::X86SignalDelivery::restart);
+        t.native_frame.fp_state[160] = 0x58;
+        bad_return = corrupt;
+        calls = captures = services.signal_scans = 0;
+        const auto before = native::entry_stacks.accounting().activations;
+        const auto outputs = mock::outputs;
+        const auto expected = corrupt ? 2u : 8u;
+        measure(corrupt ? "bad-sigreturn" : "signal-self", expected, true);
+        CHECK(captures == expected && !services.signal_scans && mock::outputs - outputs == expected);
+        CHECK(native::entry_stacks.accounting().activations - before == expected);
+        CHECK(kernel.scheduler().exit_pending(pid) == corrupt);
+        if (!corrupt)
+        {
+            CHECK(!t.syscall_pending && !native::private_signal_maybe_pending(kernel, p, t));
+            CHECK(!t.native_signal_mask.contains(sigchld) && t.native_frame.fp_state[160] == 0x58);
+            CHECK(t.native_frame.registers[14] == 0x1234 && t.native_frame.pc == site + 2);
+        }
+        release(kernel, pid);
+    }
+    bad_return = false;
+    number = 228;
+}
+
+void network_turns(bool direct)
+{
+    auto& tcp = kernel.native_tcp();
+    auto& udp = kernel.native_udp();
+    HostedTcpStorage storage{tcp};
+    auto& table = tcp.endpoints();
+    auto& ops = kernel.native_tcp_operations();
+    auto iss = [](net::tcp::Endpoint, net::tcp::Endpoint) { return Result<u32>{77}; };
+    const auto pump = [&]
+    {
+        CHECK(table.loopback(tcp.now(), iss));
+        CHECK(kernel.native_tcp_waits().notify_changed());
+    };
+    constexpr net::IpAddress address{127, 0, 0, 1};
+    for (bool stream : {false, true})
+    {
+        for (usize count : {2u, 128u})
+        {
+            const auto pid = create(kernel);
+            auto& process = *kernel.scheduler().find(pid);
+            CHECK(kernel.posix().activate(pid));
+            std::array<net::TcpStreamHandle, 126> peers{};
+            std::array<u32, 14> extra{};
+            const usize datagrams = stream ? 0 : count == 2 ? 2 : udp.socket_capacity;
+            usize used{};
+            {
+                const net::ServiceScope service;
+                // Put the measured pair last. UDP has 16 slots in this SDK.
+                for (usize i = 2; i < datagrams; ++i)
+                {
+                    auto handle = udp.open();
+                    CHECK(handle && udp.bind(handle.value(), address, static_cast<u16>(8000 + i)));
+                    extra[i - 2] = handle.value();
+                }
+                if (count > 2)
+                {
+                    auto listener = tcp.open(net::Family::ipv4, 42);
+                    CHECK(listener && tcp.bind(listener.value(), {address, 8300}) && tcp.listen(listener.value(), 1));
+                    while (used < count - (stream ? 2 : datagrams))
+                    {
+                        auto client = tcp.open(net::Family::ipv4, 43);
+                        CHECK(client && tcp.bind(client.value(), {address, static_cast<u16>(8500 + used)}));
+                        CHECK(tcp.connect(client.value(), {address, 8300}, 42, tcp.now()));
+                        pump();
+                        auto server = tcp.accept(listener.value());
+                        CHECK(server);
+                        peers[used++] = client.value();
+                        peers[used++] = server.value();
+                    }
+                    CHECK(tcp.close(listener.value()));
+                }
+                if (stream)
+                {
+                    const auto listener = ops.open(pid);
+                    const auto sender = ops.open(pid);
+                    CHECK(listener && sender);
+                    const auto ep = native::desktop_epoll_create(kernel, pid, false);
+                    CHECK(ep >= 0 && native::desktop_epoll_control(kernel, pid, ep, 1, listener.value(), 1, 1) == 0);
+                    const auto scan = [&]
+                    {
+                        sched::EpollSnapshot entries;
+                        sched::EpollCursor cursor{.delivery = true};
+                        const auto id = process.fd_table().entry(ep)->description;
+                        CHECK(kernel.scheduler().epoll_registrations(id, entries, &cursor).value() == 1);
+                        return entries.ticket(0).scan;
+                    };
+                    CHECK(scan());
+                    CHECK(ops.bind(pid, listener.value(), {address, 8000}) && ops.listen(pid, listener.value(), 1));
+                    CHECK(!scan() && kernel.posix().close(ep));
+                    CHECK(ops.bind(pid, sender.value(), {address, 8001}));
+                    CHECK(ops.connect(pid, sender.value(), {address, 8000}, 11, tcp.now()));
+                    pump();
+                    auto accepted = ops.accept(pid, listener.value());
+                    CHECK(accepted && kernel.posix().close(listener.value()));
+                    sockets = {sender.value(), accepted.value()};
+                }
+                else
+                {
+                    for (usize i = 0; i < 2; ++i)
+                    {
+                        const auto socket = udp.open();
+                        CHECK(socket && udp.bind(socket.value(), address, 8000 + i));
+                        CHECK(udp.connect(socket.value(), address, 8001 - i));
+                        auto fd = kernel.posix().install_native_udp(socket.value(), false, false);
+                        CHECK(fd);
+                        sockets[i] = fd.value();
+                    }
+                }
+                CHECK(tcp.active_streams() + udp.active_sockets() == count);
+                CHECK(native::notify_udp_receives(kernel));
+                pump();
+            }
+            i32 watch = -1;
+            if (direct && count == 2)
+            {
+                watch = native::desktop_epoll_create(kernel, pid, false);
+                CHECK(watch >= 0 && native::desktop_epoll_control(kernel, pid, watch, 1, sockets[1], 1, 42) == 0);
+                const auto id = process.fd_table().entry(watch)->description;
+                sched::EpollSnapshot entries;
+                sched::EpollCursor cursor{.delivery = true};
+                CHECK(
+                    kernel.scheduler().epoll_registrations(id, entries, &cursor).value() == 1 && !entries.ticket(0).scan
+                );
+                kernel.scheduler().epoll_finish(id, entries.ticket(0), entries[0].edge, false, false, 0);
+            }
+            CHECK(kernel.posix().activate(0));
+            CHECK(kernel.network_deadline() == ~u64{0});
+            std::memset(mock::memory.data() + 512, 0x5b, 64);
+            std::memset(mock::memory.data() + 576, 0, 64);
+            mock::entry_trap = {hw::TrapKind::syscall, 256};
+            number = 44;
+            calls = captures = 0;
+            cost = 2 * quantum;
+            const auto locks = []
+            {
+                u64 total{};
+                for (usize i = 0; i < smp::lock_stat_count; ++i)
+                {
+                    total += smp::lock_stat_total(static_cast<smp::LockStat>(i), false);
+                }
+                return total;
+            };
+            const auto acquired = locks();
+            const auto gate = smp::lock_stat_total(smp::LockStat::net_stack, false);
+            const auto before = native::entry_stacks.accounting().activations;
+            net_cost::counts = {};
+            measure(stream ? "tcp64" : "udp64", 4, direct);
+            const auto stats = net_cost::counts;
+            const auto total = locks() - acquired;
+            const auto network = smp::lock_stat_total(smp::LockStat::net_stack, false) - gate;
+            std::printf(
+                "%s sockets=%zu units=2 validations=%lu frames=%lu scans=%lu locks=%llu network=%llu cleared=%lu "
+                "arms=%lu pairs=%lu\n",
+                stream ? "segments" : "datagrams",
+                count,
+                stats.validations,
+                stats.comparisons,
+                stats.scans,
+                static_cast<unsigned long long>(total),
+                static_cast<unsigned long long>(network),
+                stats.cleared,
+                stats.arms,
+                stats.pairs
+            );
+            std::fflush(stdout);
+            CHECK(calls == 4 && captures == 4 && process.leader().native_frame.registers[14] == 64);
+            CHECK(!std::memcmp(mock::memory.data() + 512, mock::memory.data() + 576, 64));
+            CHECK(native::entry_stacks.accounting().activations - before == (direct ? 1 : 4));
+            CHECK(stats.validations == 4 && stats.comparisons == 4 && stats.scans == (stream ? 0u : 2u));
+            CHECK(!stats.cleared && !stats.arms && stats.pairs == (stream ? 2u : 0u));
+            CHECK(network <= (direct ? 14u : 21u) && total <= (watch >= 0 ? 94u : direct ? 88u : 119u));
+            if (watch >= 0)
+            {
+                const auto id = process.fd_table().entry(watch)->description;
+                sched::EpollSnapshot entries;
+                sched::EpollCursor cursor{.delivery = true};
+                CHECK(kernel.scheduler().epoll_registrations(id, entries, &cursor).value() == 1);
+                CHECK(!entries.ticket(0).scan && entries[0].edge);
+            }
+            CHECK(kernel.network_deadline() == ~u64{0});
+            release(kernel, pid);
+            {
+                const net::ServiceScope service;
+                for (usize i = 0; i < used; ++i)
+                {
+                    CHECK(tcp.close(peers[i]));
+                }
+                for (auto socket : extra)
+                {
+                    if (socket)
+                    {
+                        CHECK(udp.close(socket));
+                    }
+                }
+                for (usize i = 0; table.pools().connections && i < 16; ++i)
+                {
+                    pump();
+                }
+                CHECK(!table.pools().connections && !tcp.active_streams() && !udp.active_sockets());
+                CHECK(native::notify_udp_receives(kernel));
+            }
+            number = 228;
+            cost = quantum;
+            calls = 0;
+        }
+    }
+}
+
+void polling_costs()
+{
+    const auto pid = create(kernel);
+    auto& s = kernel.scheduler();
+    auto& p = *s.find(pid);
+    auto& t = p.leader();
+    CHECK(kernel.posix().activate(pid));
+    const auto held = kernel.posix().open("/cost", posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(held && held.value() == 3 && kernel.posix().activate(0));
+    auto* bytes = mock::memory.data() + info_address - hw::user_begin;
+    std::memcpy(bytes, "/cost", 6);
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    number = 257;
+    calls = captures = 0;
+    const auto pages_before = smp::lock_stat_total(smp::LockStat::page_pool, false);
+    measure("open-close", 8, true);
+    CHECK(!t.native_frame.registers[14] && captures == 5 && !t.syscall_pending);
+    CHECK(smp::lock_stat_total(smp::LockStat::page_pool, false) == pages_before);
+    CHECK(kernel.posix().activate(pid) && kernel.posix().close(held.value()));
+    auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);
+    const auto epfd = native::desktop_epoll_create(kernel, pid, false);
+    CHECK(pipe && epfd >= 0 && kernel.posix().activate(0));
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    const auto ep = p.fd_table().entry(epfd)->description;
+    const auto reader = p.fd_table().entry(pipe.value()[0])->description;
+    const auto writer = p.fd_table().entry(pipe.value()[1])->description;
+    const auto run = [&](const char* name, usize size, usize visits, u64 result, usize entries = 1)
+    {
+        calls = captures = services.descriptions = 0;
+        const auto allocations = native::poll_objects.accounting().allocations;
+        const auto ofd = smp::lock_stat_total(smp::LockStat::ofd_table, false);
+        const auto locks = smp::bkl_cpus[0].acquired.load();
+        const auto pages = smp::lock_stat_total(smp::LockStat::page_pool, false);
+        measure(name, 8, true);
+        const auto delta = smp::lock_stat_total(smp::LockStat::ofd_table, false) - ofd;
+        const auto pool = smp::lock_stat_total(smp::LockStat::page_pool, false) - pages;
+        std::printf(
+            "set=%zu captures=%zu visits=%u ofd=%llu pool=%llu\n",
+            size,
+            captures,
+            services.descriptions,
+            static_cast<unsigned long long>(delta),
+            static_cast<unsigned long long>(pool)
+        );
+        std::fflush(stdout);
+        CHECK(t.native_frame.registers[14] == result && !t.syscall_pending);
+        CHECK(captures == entries && services.descriptions == visits);
+        CHECK(native::poll_objects.accounting().allocations == allocations);
+        return std::array<u64, 3>{delta, pool, smp::bkl_cpus[0].acquired.load() - locks};
+    };
+    const ok_pollfd poll{pipe.value()[0], OK_POLLIN, 0};
+    std::memcpy(mock::memory.data() + info_address - hw::user_begin, &poll, sizeof(poll));
+    number = 7;
+    run("poll1", 1, 8, 0);
+    std::memset(bytes + 64, 0, 16);
+    number = 271;
+    run("ppoll-idle", 1, 8, 0);
+    CHECK(kernel.posix().activate(pid));
+    const auto set = native::desktop_epoll_create(kernel, pid, false);
+    i32 last{};
+    for (int i = 0; i < 16; ++i)
+    {
+        last = native::desktop_eventfd(kernel, pid, i == 15, false, true, false);
+        CHECK(last >= 0 && native::desktop_epoll_control(kernel, pid, set, 1, last, 1, i) == 0);
+    }
+    CHECK(kernel.posix().activate(0));
+    const ok_pollfd counter{last, OK_POLLIN, 0};
+    std::memcpy(bytes, &counter, sizeof(counter));
+    number = 7;
+    poll_timeout = -1;
+    const auto slots = smp::lock_stat_total(smp::LockStat::files, false);
+    const auto direct = run("poll-eventfd", 1, 8, 1);
+    const auto files = smp::lock_stat_total(smp::LockStat::files, false) - slots;
+    CHECK(direct[0] < 8 && files < 8 && !direct[1]);
+    std::printf("poll-eventfd files=%llu\n", static_cast<unsigned long long>(files));
+    number = 271;
+    CHECK(run("ppoll-ready", 1, 8, 1)[0] < 8);
+    const auto event = p.fd_table().entry(last)->description;
+    CHECK(s.eventfd_read(event, false).value() == 1);
+    CHECK(run("ppoll-eventfd-idle", 1, 8, 0)[0] < 8);
+    CHECK(s.eventfd_write(event, sched::eventfd_counter_max, false));
+    const ok_pollfd output{last, OK_POLLOUT, 0};
+    std::memcpy(bytes, &output, sizeof(output));
+    CHECK(run("ppoll-eventfd-full", 1, 8, 0)[0] < 8);
+    CHECK(s.eventfd_read(event, false).value() == sched::eventfd_counter_max);
+    CHECK(run("ppoll-eventfd-space", 1, 8, 1)[0] < 8);
+    CHECK(s.eventfd_write(event, 1, false));
+    pipe_fd = last;
+    const u64 bits = u64{1} << last;
+    std::memcpy(bytes, &bits, sizeof(bits));
+    number = 23;
+    select_mask = info_address;
+    run("select-ready", 1, 8, 1);
+    // A result over two pages could stop half way: the restartable path takes it.
+    select_mask = (info_address / hw::page_size + 1) * hw::page_size - 4;
+    std::memcpy(mock::memory.data() + select_mask - hw::user_begin, &bits, sizeof(bits));
+    run("select-two-pages", 1, 8, 1, 8);
+    select_mask = info_address;
+    number = 270;
+    run("pselect-ready", 1, 8, 1);
+    number = 232;
+    pipe_fd = set;
+    const auto counters = run("epoll16", 16, 8, 1);
+    CHECK(counters[0] <= 32 && !counters[1]);
+    u64 data{};
+    std::memcpy(&data, bytes + 4, 8);
+    CHECK(data == 15);
+    number = 281;
+    run("epoll-pwait", 16, 8, 1);
+    poll_timeout = 0;
+    number = 232;
+    pipe_fd = static_cast<i32>(epfd);
+    std::array<u64, 3> idle{}, ready{};
+    i32 registered{};
+    // Distinct dup keys keep the test independent of the pipe and fd quotas.
+    for (i32 size : {16, 64, 1024})
+    {
+        while (registered < size)
+        {
+            CHECK(s.epoll_control(ep, 1, reader, registered, 1, registered));
+            ++registered;
+        }
+        auto quiet = run("epoll-idle", size, 0, 0);
+        CHECK(s.epoll_control(ep, 2, reader, 0, 0, 0));
+        CHECK(s.epoll_control(ep, 1, writer, 0, 4, 42));
+        auto busy = run("epoll-ready", size, 8, 1);
+        CHECK(s.epoll_control(ep, 2, writer, 0, 0, 0));
+        CHECK(s.epoll_control(ep, 1, reader, 0, 1, 0));
+        if (size == 16)
+        {
+            idle = quiet;
+            ready = busy;
+        }
+        CHECK(quiet == idle && busy == ready);
+    }
+    release(kernel, pid);
+    calls = captures = 0;
+    number = 228;
+}
+
+void secondary()
+{
+    auto& s = kernel.scheduler();
+    CHECK(s.configure_cpus(2) && s.set_online_cpus(3));
+    const auto pid = create(kernel);
+    CHECK(s.set_cpu_affinity(pid, 2));
+    native::secondary_admission = true;
+    {
+        const smp::ScopedHostedCpu other{1};
+        mock::entry_trap = {hw::TrapKind::syscall, 256};
+        for (const auto n : {102, 228, 202})
+        {
+            calls = captures = 0;
+            number = n;
+            smp::return_work[1].begin();
+            const auto before = native::entry_stacks.accounting().activations;
+            const auto picks = s.cpu_slot(1).times.read().dispatches;
+            CHECK(ok_smp_secondary_step(1));
+            CHECK(calls == 8 && captures == (n == 102 ? 8 : 1));
+            CHECK(native::entry_stacks.accounting().activations == before + 1);
+            CHECK(!native::entry_stacks.active_on(1) && s.cpu_slot(1).times.read().dispatches == picks + 1);
+        }
+        post = [] { smp::return_work[1].post(); };
+        calls = 0;
+        smp::return_work[1].begin();
+        CHECK(ok_smp_secondary_step(1) && calls == 1);
+        post = nullptr;
+    }
+    native::secondary_admission = false;
+    release(kernel, pid);
+    CHECK(!smp::lock_violation_count(1));
 }
 
 void bounds()
@@ -300,6 +1026,26 @@ void bounds()
     mock::entry_trap = {hw::TrapKind::syscall, 256};
     cost = 0;
     expect_entries(32);
+    number = 39;
+    cost = 1'000;
+    captures = 0;
+    const auto clocks = mock::clock_reads;
+    const auto user = p.leader().user_ns;
+    const auto activations = native::entry_stacks.accounting().activations;
+    expect_entries(256);
+    CHECK(captures == 1 && native::entry_stacks.accounting().activations == activations + 1);
+    CHECK(mock::clock_reads - clocks <= 262 && p.leader().user_ns == user + 256 * cost);
+    std::printf("bounded getpid entries=256 captures=%zu clocks=%zu\n", captures, mock::clock_reads - clocks);
+    post = []
+    {
+        if (calls == 2)
+        {
+            mock::now -= cost + 1;
+        }
+    };
+    expect_entries(2);
+    post = nullptr;
+    number = 228;
     cost = quantum;
     static const auto other = create(kernel);
     CHECK(s.block_process(other));
@@ -407,6 +1153,75 @@ void acquire_display()
     smp::bkl_unlock();
 }
 
+void service_turn()
+{
+    auto& s = kernel.scheduler();
+    pass();
+    services = {};
+    pass();
+    CHECK(
+        !services.tty && !services.udp && !services.display && !services.storage && !services.owners && !services.polls
+    );
+    s.request_wait_review(sched::SchedulerState::review_tcp);
+    pass();
+    CHECK(!services.owners && services.polls == 1);
+    s.request_wait_review(sched::SchedulerState::review_owners);
+    pass();
+    pass();
+    CHECK(services.owners == 1 && services.polls == 2);
+    {
+        const sched::TtyLock::Guard guard(s.tty_lock());
+        CHECK(s.terminal_storage(0).owe(12345, tty::TerminalSignal::winch, true));
+        CHECK(sched::terminal_outbox_pending.load());
+    }
+    {
+        const net::ServiceScope net{net::ServiceScope::Access::update};
+        auto socket = kernel.native_udp().open();
+        CHECK(socket && kernel.native_udp().close(socket.value()));
+        CHECK(kernel.native_udp().changes_pending());
+    }
+    pass();
+    CHECK(services.tty == 1 && services.udp == 1 && !services.display && !services.storage);
+    CHECK(!sched::terminal_outbox_pending.load());
+    pass();
+    CHECK(services.tty == 1 && services.udp == 1 && !services.display && !services.storage);
+}
+
+void seat_post()
+{
+    struct Input final : display::InputDevice
+    {
+        u32 capabilities() const override
+        {
+            return 0;
+        }
+
+        usize poll(std::span<display::InputSample>) override
+        {
+            return 0;
+        }
+    } input;
+
+    interrupt::InputArm::Lock lock;
+    const auto noop = +[](interrupt::InputIrq&) {};
+    interrupt::InputIrq irq(input, [](interrupt::InputIrq&) { return interrupt::InputCount{1, 0}; });
+    smp::bkl_lock();
+    CHECK(interrupt::bind_input_irq(irq, 8, interrupt::IrqTrigger::edge, {lock, *noop, *noop}));
+    for (bool active : {false, true})
+    {
+        interrupt::seat_inputs[0] = active ? &input : nullptr;
+        ok_interrupt_top_half(8);
+        // Isolate the bottom half's post from the earlier IRQ notification.
+        smp::return_work[0].begin();
+        CHECK(interrupt::drain_platform_irqs() == 1);
+        CHECK(smp::return_work[0].pending() == active);
+        CHECK(interrupt::seat_work_pending.exchange(0) == unsigned(active));
+    }
+    interrupt::seat_inputs[0] = nullptr;
+    CHECK(interrupt::unbind_input_irq(irq));
+    smp::bkl_unlock();
+}
+
 void display_turn()
 {
     const auto pid = create(kernel);
@@ -423,7 +1238,7 @@ void display_turn()
     CHECK(calls == 2 && display::seat().holds(pid));
     post = nullptr;
     pass();
-    CHECK(calls == 3 && native::display_service_due());
+    CHECK(calls == 3 && native::display_service_due() && services.display);
     CHECK(kernel.scheduler().block_process(pid));
     pass();
     CHECK(kernel.scheduler().cpu_idle(0) && !smp::return_work[0].pending());
@@ -442,13 +1257,24 @@ void display_turn()
 unsigned target{}, seen{}, cases{};
 std::function<void()> publish;
 
+unsigned point_index(Point point)
+{
+    const auto index = static_cast<unsigned>(point);
+    if ((number == 39 || number == 228) && point >= Point::account)
+    {
+        return index - static_cast<unsigned>(Point::account) + 2;
+    }
+    return index;
+}
+
 void return_point(Point point)
 {
+    captures += point == Point::capture;
     if (!publish || calls != 1)
     {
         return;
     }
-    CHECK(static_cast<unsigned>(point) == seen);
+    CHECK(point_index(point) == seen);
     CHECK(smp::return_work[0].pending() == (seen > target));
     if (seen++ == target)
     {
@@ -465,7 +1291,7 @@ void late(std::function<void()> producer)
     publish = {};
     const bool admitted = target != static_cast<unsigned>(Point::checking);
     CHECK(calls == (admitted ? 2u : 1u));
-    CHECK(seen == (admitted ? static_cast<unsigned>(Point::count) : 1u));
+    CHECK(seen == (admitted ? point_index(Point::count) : 1u));
     ++cases;
 }
 
@@ -638,6 +1464,44 @@ void service_posts()
         CHECK(interrupt::take_event(source));
     }
     late([] { ok_interrupt_tick(); });
+    late(
+        []
+        {
+            native::disk::post_drain();
+            CHECK(native::mapped_files_pending());
+            native::disk::pending.store(false);
+        }
+    );
+    late(
+        []
+        {
+            const native::SignalHold hold;
+            auto& timers = native::process_timers[0];
+            CHECK(!timers.real_owed);
+            timers.real_owed = true;
+            native::schedule_timers(timers);
+            CHECK(native::private_timer_review_pending());
+            timers.real_owed = false;
+            native::schedule_timers(timers);
+        }
+    );
+    late(
+        []
+        {
+            auto& scheduler = kernel.scheduler();
+            native::file_io::Request request{};
+            request.ticket = {1, 1, 1};
+            request.sync.mount = &request;
+            request.sync.ready = [](void*, u64, u64) { return false; };
+            native::file_io::watch(scheduler, request);
+            CHECK(native::file_io::poll_pending.load());
+            const auto before = services.storage;
+            native::file_io::poll_storage(scheduler);
+            native::file_io::unwatch(request);
+            native::file_io::poll_storage(scheduler);
+            CHECK(!native::file_io::poll_pending.load() && services.storage == before + 1);
+        }
+    );
     late([] { const net::ServiceScope update{net::ServiceScope::Access::update}; });
     late(
         []
@@ -698,7 +1562,8 @@ void service_posts()
 void late_posts()
 {
     auto& s = kernel.scheduler();
-    for (target = 0; target < static_cast<unsigned>(Point::count); ++target)
+    cases = 0;
+    for (target = 0; target < point_index(Point::count); ++target)
     {
         auto pid = create(kernel);
         queue_posts();
@@ -793,7 +1658,7 @@ void uptime()
     number = 228;
     u64 seconds{};
     std::memcpy(&seconds, mock::memory.data() + info_address - hw::user_begin, sizeof(seconds));
-    CHECK(calls == 2 && seconds == 10);
+    CHECK(calls == 8 && seconds == 10);
     activate(kernel, pid, pid);
     mock::now = 11'000'000'000;
     bool complete = true;
@@ -860,14 +1725,28 @@ int main(int argc, char** argv)
     const auto violations = smp::lock_violation_count(0);
     signals();
     costs(direct);
+    identities(direct);
+    network_turns(direct);
     if (direct)
     {
+        ordinary();
+        mask_changes();
+        self_signals();
+        polling_costs();
         bounds();
         interrupt_return();
         proc_snapshot();
+        service_turn();
+        seat_post();
         display_turn();
         uptime();
         late_posts();
+        number = 39;
+        interrupt_return();
+        late_posts();
+        number = 102;
+        late_posts();
+        secondary();
     }
     CHECK(smp::lock_violation_count(0) == violations);
     std::puts("OK_LOOP_COST scope=model guest=0");

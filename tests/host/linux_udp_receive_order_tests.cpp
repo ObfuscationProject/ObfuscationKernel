@@ -585,7 +585,7 @@ void messages()
     CHECK(decode(memory, false, 0).status().code() == StatusCode::invalid_argument);
     layout(memory, 0, 0);
     put(memory, header_at + Message::control_length_offset, 16);
-    CHECK(decode(memory, false, 0).status().code() == StatusCode::unsupported);
+    CHECK(decode(memory, false, 0).value().control_length == 16);
     CHECK(decode(memory, true, 0));
     put(memory, header_at + Message::vector_count_offset, 1025);
     CHECK(decode(memory, true, 0).status().code() == StatusCode::message_size);

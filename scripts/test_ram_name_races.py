@@ -15,7 +15,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 VFS = 'src/fs/vfs.cpp'
-SOURCES = (VFS, 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp', 'src/arch/x86_64/ops.cpp')
+SOURCES = (VFS, 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp', 'src/arch/x86_64/ops.cpp',
+           'src/memory/memory.cpp')
 # The test that covers a fix, and the edits (text, replacement) that take the fix out.
 CONTROLS = (
     ('created', (

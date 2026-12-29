@@ -241,11 +241,11 @@ private:
         sched::ThreadId tid
     )
     {
-        if (!access.live() || !admission.issuer_ || admission.issuer_ != access.capture_.owner_
+        if (!access.revalidate() || !admission.issuer_ || admission.issuer_ != access.capture_.owner_
             || admission.identity_ != access.capture_.identity_ || admission.identity_.pid != pid
             || admission.identity_.tid != tid
             || !exact_original(original, admission.issuer_, admission.description_, admission.endpoint_)
-            || admission.issuer_->resolve_linux_udp_immediate(access.capture_)->scheduler != &original.scheduler_)
+            || admission.issuer_->records_[admission.identity_.lease.slot].scheduler != &original.scheduler_)
         {
             return Status::denied("Linux UDP receive admission no longer owns its exact immediate capture");
         }
@@ -260,13 +260,13 @@ private:
         const Owner& owner
     )
     {
-        if (!access.live() || !admission.issuer_ || admission.issuer_ != access.capture_.owner_
+        if (!access.revalidate() || !admission.issuer_ || admission.issuer_ != access.capture_.owner_
             || admission.identity_ != access.capture_.identity_ || !object.pool || !object.generation
             || owner.pid != admission.identity_.pid || owner.tid != admission.identity_.tid
             || owner.phase != LinuxUdpReceivePhase::object_staged || owner.capture || owner.binding
             || owner.retained_description != sched::invalid_description || owner.ticket.generation
             || !exact_original(original, admission.issuer_, admission.description_, admission.endpoint_)
-            || admission.issuer_->resolve_linux_udp_immediate(access.capture_)->scheduler != &original.scheduler_)
+            || admission.issuer_->records_[admission.identity_.lease.slot].scheduler != &original.scheduler_)
         {
             return Status::denied("Linux UDP receive transfer has no exact staged admission");
         }
@@ -376,10 +376,12 @@ private:
         const abi::linux_user::UdpRequest& request
     )
     {
-        if (!access.live() || kernel.scheduler().find(process.pid()) != &process
-            || kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread
-            || kernel.scheduler().current_thread() != &thread || process.pid() != thread.owner
-            || &original.scheduler_ != &kernel.scheduler())
+        if (!access.live()
+            || (!access.capture_.scoped()
+                && (kernel.scheduler().find(process.pid()) != &process
+                    || kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread
+                    || kernel.scheduler().current_thread() != &thread))
+            || process.pid() != thread.owner || &original.scheduler_ != &kernel.scheduler())
         {
             return Status::denied("Linux UDP receive decoded admission has no concrete current capture");
         }
@@ -436,7 +438,9 @@ private:
              .flags = request.flags,
              .message = request.message,
              .vectors = request.vectors,
-             .vector_count = request.vector_count}
+             .vector_count = request.vector_count,
+             .control = request.control,
+             .control_length = request.control_length}
         );
         if (!access.live())
         {

@@ -1,3 +1,5 @@
+#include "../fs/inotify.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/net/native_tcp_stream.hpp"
 #include "ok/net/service_gate.hpp"
@@ -50,14 +52,20 @@ public:
         return id_;
     }
 
-    Status publish(sched::ProcessResources& resources, sched::SchedulerState::DescriptorSlot& slot, bool close_on_exec)
+    Status publish(
+        sched::ProcessResources& resources,
+        sched::SchedulerState::DescriptorSlot& slot,
+        bool close_on_exec,
+        const sched::SchedulerState::FileOpen* opening
+    )
     {
         auto status = owner_->install_reserved_descriptor(
             resources,
             slot,
             id_,
             close_on_exec,
-            sched::SchedulerState::DescriptorReference::transfer
+            sched::SchedulerState::DescriptorReference::transfer,
+            opening
         );
         if (status)
         {
@@ -88,6 +96,11 @@ public:
         owner_.cancel_descriptor_slot(resources_, slot_);
     }
 
+    [[nodiscard]] Result<u16> reserve_open(bool window_service)
+    {
+        return owner_.reserve_open(resources_, slot_, window_service);
+    }
+
     [[nodiscard]] Status reserve(Fd minimum = 0)
     {
         auto reserved = owner_.reserve_descriptor_slot(resources_, minimum);
@@ -109,9 +122,13 @@ public:
         return slot_.fd;
     }
 
-    [[nodiscard]] Status publish(PendingDescription& pending, bool close_on_exec)
+    [[nodiscard]] Status publish(
+        PendingDescription& pending,
+        bool close_on_exec,
+        const sched::SchedulerState::FileOpen* opening = nullptr
+    )
     {
-        return pending.publish(resources_, slot_, close_on_exec);
+        return pending.publish(resources_, slot_, close_on_exec, opening);
     }
 
     [[nodiscard]] Status publish(u16 description, bool close_on_exec)
@@ -203,28 +220,37 @@ Result<Fd> PosixService::openat_limited(
         return context.status();
     }
     ReservedSlot fd(*scheduler_, resources());
-    if (auto status = fd.reserve(); !status)
-    {
-        return status;
-    }
     const bool service_open = path == "/dev/windows" && !(flags & o_CREAT) && window::reserved_open
                               && window::reserved_open(static_cast<u32>(getpid()), euid());
-    auto description = scheduler_->allocate_description({}, service_open);
+    auto description = fd.reserve_open(service_open);
     if (!description)
     {
         return description.status();
     }
     auto* reserved = scheduler_->open_description(description.value());
-    if (auto status = scheduler_->retain_description(description.value()); !status.ok())
-    {
-        scheduler_->discard_description(description.value());
-        return status;
-    }
     PendingDescription pending(*scheduler_, description.value());
     bool created = false;
     const bool exclusive = (flags & (o_CREAT | o_EXCL)) == (o_CREAT | o_EXCL);
     const auto policy = (flags & o_NOFOLLOW) || exclusive ? fs::FinalComponent::no_follow : fs::FinalComponent::follow;
     context.value().for_change = (flags & o_CREAT) != 0;
+    auto* alias = path_only ? nullptr : scheduler_->name_description(description.value());
+    context.value().alias = alias;
+    // A rename or unlink finds the name from here on, however long the open
+    // takes. False if one came between the lookup and this.
+    const auto named = [&](fs::PathReference& file) -> Result<bool>
+    {
+        if (!alias->self.filesystem)
+        {
+            const auto info = file.node()->query_metadata();
+            if (!info)
+            {
+                return info.status();
+            }
+            alias->self = fs::notify::identify(*file.node(), info.value());
+            alias->directory = info.value().type == fs::NodeType::directory;
+        }
+        return fs::notify::track(*alias);
+    };
     fs::ModuleDevice walked{};
     auto open_node = [&]() -> Result<fs::PathReference>
     {
@@ -235,6 +261,10 @@ Result<Fd> PosixService::openat_limited(
         // before the next one. Bounded, should a provider contradict itself.
         for (usize attempt = 0;; ++attempt)
         {
+            if (attempt && alias)
+            {
+                alias->reset();
+            }
             if (look)
             {
                 auto existing = vfs_->resolve(context.value(), path, policy, &walked);
@@ -244,7 +274,32 @@ Result<Fd> PosixService::openat_limited(
                     {
                         return Status::already_exists("exclusive open path exists");
                     }
-                    return existing;
+                    if (path_only)
+                    {
+                        return existing;
+                    }
+                    const auto current = named(existing.value());
+                    if (!current)
+                    {
+                        return current.status();
+                    }
+                    if (current.value())
+                    {
+                        return existing;
+                    }
+                    // Nothing was done to the file yet: look again.
+                    fs::notify::withdraw(*alias);
+                    if (attempt == 16)
+                    {
+                        alias->reset(); // No name rather than a wrong one.
+                        const auto listed = named(existing.value());
+                        return listed ? std::move(existing) : Result<fs::PathReference>{listed.status()};
+                    }
+                    if (auto status = existing.value().release(); !status)
+                    {
+                        return status;
+                    }
+                    continue;
                 }
                 if (existing.status().code() != StatusCode::not_found || !(flags & o_CREAT) || attempt == 16)
                 {
@@ -267,6 +322,14 @@ Result<Fd> PosixService::openat_limited(
             if (fresh)
             {
                 created = true;
+                // The provider lists the name together with the entry.
+                if (!path_only && !fs::notify::tracked(*alias))
+                {
+                    if (const auto current = named(fresh.value()); !current)
+                    {
+                        return current.status();
+                    }
+                }
                 return fresh;
             }
             if (fresh.status().code() != StatusCode::already_exists || exclusive)
@@ -307,6 +370,8 @@ Result<Fd> PosixService::openat_limited(
     if (device)
     {
         // The slot could have changed between lookup and the first generation read.
+        // Moves may write the listed name by now: this lookup must not.
+        context.value().alias = nullptr;
         auto again = vfs_->resolve(context.value(), path, policy);
         if (!again)
         {
@@ -347,7 +412,7 @@ Result<Fd> PosixService::openat_limited(
     }
     if (!path_only && !created)
     {
-        if (auto status = fs::require_access(metadata, credentials(), required_access); !status.ok())
+        if (auto status = fs::require_access(metadata, context.value().credentials, required_access); !status.ok())
         {
             return status;
         }
@@ -364,6 +429,9 @@ Result<Fd> PosixService::openat_limited(
     // ignored and the open-only flags are not kept (Linux do_dentry_open).
     if (!path_only && terminal.kind != fs::TerminalNodeKind::none)
     {
+        // Terminals report no events.
+        fs::notify::withdraw(*alias);
+        reserved->alias = nullptr;
         if (auto status = resolved.value().release(); !status.ok())
         {
             return status;
@@ -395,13 +463,19 @@ Result<Fd> PosixService::openat_limited(
     {
         return Status::overflow("regular file exceeds selected open size policy");
     }
-    // Acquire the only node reference owned by this pending description before
-    // truncation. The retained path independently protects namespace traversal.
-    if (auto status = node->retain(); !status.ok())
+    // A RAM lookup already owns the node. Other providers can fail path cleanup.
+    if (node->ram_node())
     {
-        return status;
+        reserved->node = resolved.value().take_node();
     }
-    reserved->node = node;
+    else
+    {
+        if (auto status = node->retain(); !status.ok())
+        {
+            return status;
+        }
+        reserved->node = node;
+    }
     // A native module's character device node: the module opens a file for
     // this description (docs/modules/module-files.md). Recorded at once, so
     // that a failure below releases it with the description.
@@ -455,12 +529,16 @@ Result<Fd> PosixService::openat_limited(
         return status;
     }
 
-    FileDescriptor entry{};
+    sched::SchedulerState::FileOpen entry{};
     entry.readable = !path_only && is_readable(flags);
     entry.writable = is_writable(flags);
     entry.large_file = !path_only && max_regular_size > 0x7fff'ffffu;
     entry.flags = flags & ~(o_CLOEXEC | o_NOCTTY);
     entry.node = node;
+    if (!path_only)
+    {
+        alias->truncated = truncating;
+    }
     entry.mount_id = mount_id;
     entry.control = control; // A cpu_online write goes to the hotplug service.
     // Diagnostic only: identity is carried by the retained node and mount.
@@ -490,11 +568,20 @@ Result<Fd> PosixService::openat_limited(
     {
         entry.path.clear();
     }
+    // Only a FIFO or deferred truncation needs the finished file before publication.
+    const auto number = fd.fd();
+    if ((metadata.type != fs::NodeType::fifo || path_only) && !(truncating && deferred))
+    {
+        if (auto status = fd.publish(pending, flags & o_CLOEXEC, &entry); !status)
+        {
+            return status;
+        }
+        return number;
+    }
     if (auto status = scheduler_->finish_file_description(description.value(), entry); !status)
     {
         return status;
     }
-    const auto number = fd.fd();
     if (metadata.type == fs::NodeType::fifo && !path_only)
     {
         if (auto status = scheduler_->attach_fifo(description.value(), flags & o_NONBLOCK, euid(), egid()); !status)
@@ -804,8 +891,8 @@ Result<Fd> PosixService::install_desktop(sched::DesktopHandle handle, bool close
         sched::OpenFileDescription{
             .used = true,
             .readable = true,
-            .writable = true,
-            .flags = o_RDWR | (nonblocking ? o_NONBLOCK : 0U),
+            .writable = handle.kind != sched::DesktopKind::inotify,
+            .flags = (handle.kind == sched::DesktopKind::inotify ? o_RDONLY : o_RDWR) | (nonblocking ? o_NONBLOCK : 0U),
             .desktop = handle
         }
     );
@@ -960,23 +1047,21 @@ Result<DescriptorReadiness> PosixService::ready_description(u16 id, ReadyEvents 
     return poll_description<ReadinessPolicy::native>(id, requested);
 }
 
-template <ReadinessPolicy Policy>
-Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents requested) const
+namespace
 {
-    if (!scheduler_)
-    {
-        return Status::not_initialized("POSIX service not initialized");
-    }
-    const auto* entry = scheduler_->referenced_description(id);
-    if (!entry)
-    {
-        return DescriptorReadiness{.events = ReadyEvents::invalid};
-    }
+template <ReadinessPolicy Policy, typename Source>
+Result<DescriptorReadiness> provider_readiness(
+    sched::SchedulerState& scheduler,
+    u16 id,
+    const Source* entry,
+    ReadyEvents requested
+)
+{
     DescriptorReadiness ready{};
     if (entry->pty_endpoint)
     {
         // Both personalities share the terminal mapping (docs/modules/tty.md section 10).
-        auto state = scheduler_->pty_description_readiness(id);
+        auto state = scheduler.pty_readiness(entry->pty_endpoint);
         if (!state)
         {
             return state.status();
@@ -1001,7 +1086,7 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
     }
     if (entry->native_shared_file)
     {
-        auto* service = scheduler_->shared_memory_files();
+        auto* service = scheduler.shared_memory_files();
         if (!service || !service->valid(entry->native_shared_file))
         {
             return Status::bad_descriptor("shared file readiness lost its owner");
@@ -1011,7 +1096,7 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
     }
     if (entry->unix_endpoint || entry->unix_write_pipe != sched::invalid_description)
     {
-        auto state = scheduler_->unix_socket_readiness(id, Policy == ReadinessPolicy::linux);
+        auto state = scheduler.unix_socket_readiness(id, Policy == ReadinessPolicy::linux);
         if (!state)
         {
             return state.status();
@@ -1036,7 +1121,7 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
     }
     if (entry->pipe != sched::invalid_description)
     {
-        auto incoming = scheduler_->pipe_readiness(entry->pipe);
+        auto incoming = scheduler.pipe_readiness(entry->pipe);
         if (!incoming)
         {
             return incoming.status();
@@ -1078,23 +1163,53 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
         ready.events = requested & ReadyEvents::writable;
         return ready;
     }
-    if (entry->node)
+    // epoll_ctl rejects regular files and directories. Only a pin protects a node lookup.
+    if constexpr (std::same_as<Source, sched::OpenFileDescription>)
     {
-        auto metadata = entry->node->query_metadata();
-        if (!metadata)
+        if (entry->node)
         {
-            return metadata.status();
-        }
-        const auto type = metadata.value().type;
-        if (type == fs::NodeType::regular || type == fs::NodeType::directory)
-        {
-            // Regular filesystem I/O completes synchronously, including EOF
-            // and access-mode errors; poll readiness does not grant access.
-            ready.events = requested & (ReadyEvents::readable | ReadyEvents::writable);
-            return ready;
+            auto metadata = entry->node->query_metadata();
+            if (!metadata)
+            {
+                return metadata.status();
+            }
+            const auto type = metadata.value().type;
+            if (type == fs::NodeType::regular || type == fs::NodeType::directory)
+            {
+                // Regular filesystem I/O completes synchronously, including EOF
+                // and access-mode errors; poll readiness does not grant access.
+                ready.events = requested & (ReadyEvents::readable | ReadyEvents::writable);
+                return ready;
+            }
         }
     }
     return Status::unsupported("descriptor has no readiness provider");
+}
+
+} // namespace
+
+template <ReadinessPolicy Policy>
+Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents requested) const
+{
+    if (!scheduler_)
+    {
+        return Status::not_initialized("POSIX service not initialized");
+    }
+    const auto* entry = scheduler_->referenced_description(id);
+    if (!entry)
+    {
+        return DescriptorReadiness{.events = ReadyEvents::invalid};
+    }
+    return provider_readiness<Policy>(*scheduler_, id, entry, requested);
+}
+
+Result<DescriptorReadiness> PosixService::epoll_readiness(
+    u16 id,
+    const sched::PollSource& source,
+    ReadyEvents requested
+) const
+{
+    return provider_readiness<ReadinessPolicy::linux>(*scheduler_, id, &source, requested);
 }
 
 template Result<DescriptorReadiness> PosixService::poll_description<ReadinessPolicy::native>(u16, ReadyEvents) const;
@@ -1316,7 +1431,7 @@ Result<usize> PosixService::read_node(const FileDescriptor& entry, std::span<std
     while (count < out.size())
     {
         const usize wanted = out.size() - count;
-        auto data = entry.node->read(entry.offset + count, wanted);
+        auto data = entry.node->read_chunk(entry.offset + count, out.subspan(count));
         if (!data)
         {
             if (count)
@@ -1325,10 +1440,10 @@ Result<usize> PosixService::read_node(const FileDescriptor& entry, std::span<std
             }
             return data.status();
         }
-        const auto chunk = data.value().size < wanted ? data.value().size : wanted;
-        for (usize i = 0; i < chunk; ++i)
+        const auto chunk = data.value();
+        if (chunk > wanted)
         {
-            out[count + i] = data.value().data[i];
+            return Status::io_error("provider exceeded read capacity");
         }
         count += chunk;
         if (chunk < (wanted < fs::max_file_data ? wanted : fs::max_file_data))
@@ -1336,7 +1451,7 @@ Result<usize> PosixService::read_node(const FileDescriptor& entry, std::span<std
             break;
         }
     }
-    return count;
+    return fs::notify::transferred(entry, fs::notify::access, count);
 }
 
 Result<usize> PosixService::copy_to_stream(const sched::OpenFileDescription& target, std::span<const std::byte> data)
@@ -1422,7 +1537,7 @@ Result<usize> PosixService::write_node(FileDescriptor& entry, std::span<const st
     {
         entry.offset = offset + count.value();
     }
-    return count;
+    return fs::notify::transferred(entry, fs::notify::modify, count);
 }
 
 Status PosixService::fsync(Fd fd)
@@ -1480,7 +1595,12 @@ Status PosixService::ftruncate(Fd fd, usize size)
     {
         return Status::invalid_argument("file descriptor cannot be truncated");
     }
-    return entry->node->truncate(size);
+    auto status = entry->node->truncate(size);
+    if (status)
+    {
+        fs::notify::io(*entry, fs::notify::modify);
+    }
+    return status;
 }
 
 Status PosixService::truncate(std::string_view path, usize size, Truncation* pending)
@@ -1490,12 +1610,24 @@ Status PosixService::truncate(std::string_view path, usize size, Truncation* pen
     {
         return Status::not_initialized("POSIX service not initialized");
     }
-    auto context = path_context(at_FDCWD, path);
-    if (!context)
+    fs::notify::PathAlias local;
+    auto& alias = pending ? pending->alias : local;
+    alias = {};
+
+    struct Guard
     {
-        return context.status();
-    }
-    auto resolved = vfs_->resolve(context.value(), path, fs::FinalComponent::follow);
+        fs::notify::PathAlias* alias;
+
+        ~Guard()
+        {
+            if (alias)
+            {
+                fs::notify::unfollow(*alias);
+            }
+        }
+    } guard{&alias};
+
+    auto resolved = resolve_node(at_FDCWD, path, fs::FinalComponent::follow, &alias);
     if (!resolved)
     {
         return resolved.status();
@@ -1522,6 +1654,10 @@ Status PosixService::truncate(std::string_view path, usize size, Truncation* pen
     {
         return Status::denied("kernel attribute is read-only");
     }
+    if (!alias.self.filesystem)
+    {
+        alias.self = fs::notify::identify(*node, metadata.value());
+    }
     if (pending)
     {
         if (auto status = node->retain(); !status)
@@ -1533,10 +1669,20 @@ Status PosixService::truncate(std::string_view path, usize size, Truncation* pen
             static_cast<void>(node->release());
             return status;
         }
+        // The wait can outlast the first watch.
+        if (!alias.followed && !fs::notify::follow(alias))
+        {
+            alias.name.clear();
+        }
+        guard.alias = nullptr;
         pending->node = node;
         return Status::would_block("path awaits truncation");
     }
     const auto status = node->truncate(size);
+    if (status)
+    {
+        fs::notify::report(alias, fs::notify::modify);
+    }
     const auto released = resolved.value().release();
     return status ? released : status;
 }
@@ -1583,6 +1729,8 @@ Result<Fd> PosixService::publish_truncate(Truncation& pending)
         {
             return Status::bad_descriptor("lost truncation target");
         }
+        fs::notify::report(pending.alias, fs::notify::modify);
+        fs::notify::unfollow(pending.alias);
         auto status = std::exchange(pending.node, nullptr)->release();
         return status ? Result<Fd>{0} : Result<Fd>{status};
     }
@@ -1615,7 +1763,7 @@ Result<usize> PosixService::pread(const FileDescriptor& entry, std::span<std::by
             return Status::bad_descriptor("shared file descriptor is not readable");
         }
         auto* service = scheduler_->shared_memory_files();
-        return service ? service->read(handle, offset, out)
+        return service ? fs::notify::transferred(entry, fs::notify::access, service->read(handle, offset, out))
                        : Result<usize>{Status::not_initialized("shared file owner is unavailable")};
     }
     if (entry.pty_endpoint || !entry.node || entry.pipe != sched::invalid_description || entry.input_console
@@ -1640,17 +1788,8 @@ Result<usize> PosixService::pread(const FileDescriptor& entry, std::span<std::by
     {
         return usize{0};
     }
-    auto result = entry.node->read(offset, out.size());
-    if (!result)
-    {
-        return result.status();
-    }
-    const auto count = result.value().size < out.size() ? result.value().size : out.size();
-    for (usize i = 0; i < count; ++i)
-    {
-        out[i] = result.value().data[i];
-    }
-    return count;
+    auto count = entry.node->read_chunk(offset, out);
+    return count ? fs::notify::transferred(entry, fs::notify::access, count.value()) : count;
 }
 
 Result<usize> PosixService::pwrite(Fd fd, std::span<const std::byte> in, usize offset)
@@ -1757,7 +1896,7 @@ Result<usize> PosixService::pwrite_held(
             {
                 return Status::overflow("positioned write exceeds native offset capacity");
             }
-            return entry.node->write_some(offset, in, true);
+            return fs::notify::transferred(entry, fs::notify::modify, entry.node->write_some(offset, in, true));
         }
         if (offset > maximum_offset || in.size() > maximum_offset - offset)
         {
@@ -1768,7 +1907,7 @@ Result<usize> PosixService::pwrite_held(
     {
         return Status::overflow("positioned write offset overflow");
     }
-    return entry.node->write_some(offset, in, false);
+    return fs::notify::transferred(entry, fs::notify::modify, entry.node->write_some(offset, in, false));
 }
 
 template Result<usize> PosixService::pwrite_held<
@@ -1826,10 +1965,7 @@ Result<usize> PosixService::readv(Fd fd, std::span<const IoVector> vectors)
             const auto remaining = result.value() - copied;
             const auto count = vector.length < remaining ? vector.length : remaining;
             auto* output = reinterpret_cast<std::byte*>(vector.base);
-            for (usize index = 0; index < count; ++index)
-            {
-                output[index] = gathered[copied + index];
-            }
+            bulk::copy(output, gathered.data() + copied, count);
             copied += count;
             if (copied == result.value())
             {
@@ -1867,10 +2003,7 @@ Result<usize> PosixService::readv(Fd fd, std::span<const IoVector> vectors)
             const auto remaining = result.value() - position;
             const auto count = vector.length < remaining ? vector.length : remaining;
             auto* output = reinterpret_cast<std::byte*>(vector.base);
-            for (usize index = 0; index < count; ++index)
-            {
-                output[index] = gathered[position + index];
-            }
+            bulk::copy(output, gathered.data() + position, count);
             position += count;
             if (position == result.value())
             {
@@ -1944,10 +2077,7 @@ Result<usize> PosixService::writev(Fd fd, std::span<const IoVector> vectors)
             const auto remaining = requested - position;
             const auto count = vector.length < remaining ? vector.length : remaining;
             const auto* input = reinterpret_cast<const std::byte*>(vector.base);
-            for (usize index = 0; index < count; ++index)
-            {
-                gathered[position + index] = input[index];
-            }
+            bulk::copy(gathered.data() + position, input, count);
             position += count;
             if (position == requested)
             {
@@ -1971,10 +2101,7 @@ Result<usize> PosixService::writev(Fd fd, std::span<const IoVector> vectors)
             const auto remaining = gathered.size() - size;
             const auto count = vector.length < remaining ? vector.length : remaining;
             const auto* source = reinterpret_cast<const std::byte*>(vector.base);
-            for (usize i = 0; i < count; ++i)
-            {
-                gathered[size + i] = source[i];
-            }
+            bulk::copy(gathered.data() + size, source, count);
             size += count;
         }
         return write(fd, {gathered.data(), size});
@@ -2205,6 +2332,10 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
             // Keep append changes serialized with position-dependent writes.
             const sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
             entry->flags.update(o_APPEND | o_NONBLOCK, static_cast<u32>(argument));
+            if (entry->native_udp_handle)
+            {
+                scheduler_->request_wait_review(sched::SchedulerState::review_udp);
+            }
             return 0;
         }
         default:
@@ -2354,7 +2485,7 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
     // open description is the socket here, so its slot tells sockets apart, and
     // dup and fork keep the number.
     if (scheduler_->is_unix_socket(pinned.id()) || entry->unix_write_pipe != sched::invalid_description
-        || entry->native_udp_handle || entry->native_tcp_handle)
+        || entry->route.socket || entry->native_udp_handle || entry->native_tcp_handle)
     {
         fs::FileAttributes attributes{};
         attributes.inode = socket_inode_base + pinned.id();
@@ -2433,6 +2564,7 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
         .block_size = metadata.block_size,
         .blocks = metadata.blocks,
         .attributes = metadata.attributes,
+        .mount_id = entry->mount_id,
     };
 }
 

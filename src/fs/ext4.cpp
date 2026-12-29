@@ -1,3 +1,4 @@
+#include "ok/arch/bytes.hpp"
 #include "ok/fs/ext4/layout.hpp"
 
 namespace ok::fs
@@ -18,10 +19,7 @@ u32 read_le32(std::span<const std::byte> image, usize offset)
 void copy_bytes(std::span<std::byte> destination, std::span<const std::byte> source)
 {
     const auto count = destination.size() < source.size() ? destination.size() : source.size();
-    for (usize i = 0; i < count; ++i)
-    {
-        destination[i] = source[i];
-    }
+    bulk::move(destination.data(), source.data(), count);
 }
 
 } // namespace

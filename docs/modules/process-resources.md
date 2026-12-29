@@ -17,6 +17,45 @@ Fork copies the ordered memory areas with the scheduler snapshot. The native
 copy takes the parent's `mm` gate and refreshes that snapshot if the translation
 sequence changed, for example during sibling stack growth. The areas describe
 intended permissions even while copy-on-write withholds write access.
+Private reservations pass to the child with their own quota charge. A
+shared anonymous reservation acquires its common backing before normal
+fork. Each batch of up to 64 resident private frames uses one pool hold
+and one allocator hold to validate exact tokens and take references.
+
+Linux vfork and the shared-VM spawn clone borrow the live root and VM
+directory when the reversible exec claim can freeze the lender immediately.
+With a running sibling the call first tries an ordinary fork snapshot
+under the parent's mm gate. If the copy runs out of memory or encounters
+a deferred shared anonymous page, the kernel rolls back the embryo and
+retries once as a borrower. It freezes the group before kicking siblings
+so a preempted sibling cannot run again during the wait. The caller drops
+the kernel and signal locks and serves interrupts for up to 50 ms, with
+an iteration bound for a stopped clock. After retaking the locks the
+caller checks again for a decided stop or a queued default stop. A stop
+thaws the group and discards the unpublished child, leaving the call
+incomplete. The retry preserves the requested child stack.
+
+A successful loan leaves untouched shared mappings cold. A timeout
+thaws the group. If a shortage forced the retry, it returns EAGAIN.
+If the retry was to avoid populating shared pages, the caller makes
+one final copy with common backing for those pages. That copy can still
+fail with ENOMEM.
+
+A copied vfork child parks only its caller and has a separate address
+space. Writes to private memory, including a stack variable used by a C
+library to report an exec error, are invisible to the parent. A spawn
+wrapper relying on that variable can return success even when exec failed.
+Use a close-on-exec error pipe or an explicitly shared mapping if the
+parent needs the child's error. Ordinary MAP_SHARED semantics still apply.
+
+Descriptors and signal state belong to the child in either case. Failed
+exec keeps the wait. Committed exec, exit and publication rollback release
+it. A borrower clears its handle before thawing the group and never retires
+the lender's frames, aliases or tables.
+
+Procfs snapshots the child before taking the lender's mm gate separately.
+If the loan ends or the generation changes between holds, the child
+remains visible in that snapshot with both page counts zero.
 
 The scheduler allocates one process block before publishing the PID.
 The kernel binds native signal actions, owed signals, timers, file requests
@@ -43,12 +82,24 @@ Higher numbers use 128-slot leaves allocated before taking the files lock
 and published after a recheck. Leaves survive close and are returned at
 resource teardown. Used, reserved and close-on-exec bitmaps let allocation,
 range close and exec skip whole words. Lowering NOFILE affects new numbers
-only. The ceiling stays at 64. Hosted models can compile all translation
-units with `-DOK_HOSTED_MAX_PROCESS_FDS=1024` to exercise the wider table.
+only. The ceiling is 1024. A hosted build may set
+`OK_HOSTED_MAX_PROCESS_FDS` to a value from 64 through 1024 in all units.
 
 Descriptor slots hold a stable pointer and ID in the scheduler's open-file-description pool.
-A bootstrap page holds stdio. Further groups of eight descriptions and their
-position locks use native object frames, returned when the last slot retires.
+Two bootstrap pages cover slots 0 through 7, including stdio. Each additional native object frame holds
+four descriptions, their position locks and their [inotify](inotify.md)
+parent and basename records and the reverse epoll links. The last slot to retire returns the frame.
+An open holds the files lock and `ofd_table` together while reserving the
+descriptor number, issuing its installation token and claiming the description
+with its initial pin. It prepares the basename in its private slot.
+RAM opens transfer the lookup reference. Ordinary opens finish the file
+during the validation for publication. A FIFO or deferred truncation
+needs the finished record earlier.
+Other providers retain their fallible path cleanup. Publication orders
+truncation and open notices before the descriptor becomes visible. A
+sole RAM reference with no watches or locks can retire in the slot removal
+pass. It publishes the close notice before reuse and releases the node
+after dropping the table locks.
 Of 4096 slots, 64 are reserved for system callers. Their pages are always resident:
 a system caller that finds no frame for an ordinary page takes a reserved slot, so
 ordinary users who hold every object frame cannot refuse it one. Each class has a
@@ -155,7 +206,17 @@ competing collector. Native parents receive no SIGCHLD. See
 `ok/uapi/job_control.h` for the wait flags.
 
 Threads share the process's descriptor table. Separate opens and duplicates
-observe the same level. Each ready poll entry counts once. Closing one leaves
+observe the same level. Each ready poll entry counts once. The immediate
+backend reads a sole caller's stable slots directly, with no temporary
+pin or files lock. The ordinary first poll probe
+holds descriptor references in local storage. An
+[epoll wait](desktop-abi.md#epoll_wait) holds only its instance and checks
+each registration against its ticket. A ready result
+or immediate timeout publishes no wait, consumes no ticket generation and
+needs no poll object. Wide poll requests may need scratch pages.
+A blocking call moves the probe into an owned object before linking and
+rechecking. Select masks and TCP transfer storage are initialized only for
+calls that use them. Closing one descriptor leaves
 the others intact. An armed poll pins its original descriptions across close
 and fd reuse. Polling an epoll descriptor also takes the kernel lock before
 probing its registrations, which can include a child event source.
@@ -210,16 +271,31 @@ execution stub and verifies that selected or blocked process identities survive.
 
 `ProcessResources::limits` holds the process's own soft and hard values:
 `RLIMIT_AS` and `RLIMIT_DATA` in bytes (default unlimited), `RLIMIT_STACK`
-(8 MiB soft, no maximum) and `RLIMIT_NOFILE` (64, the size of the descriptor
+(8 MiB soft, no maximum), `RLIMIT_NPROC` (default unlimited) and `RLIMIT_NOFILE` (1024, the size of the descriptor
 table, which no request may exceed). Fork copies them and exec keeps them.
+
+Fork and thread creation count tasks of the real UID, including staged
+children and unreaped process leaders. An addition above the soft limit
+returns `EAGAIN`. Zero is a limit. Real UID zero is exempt. A Linux change
+of real UID succeeds even above the limit and marks the process for a
+second check at execve or execveat. If still above it, exec returns
+`EAGAIN` before replacing the image. Returning within the limit at exec
+or successfully creating a child clears the mark. Lowering the limit alone
+does not mark a process. See [execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html).
+
+The global table has 4096 open file descriptions. Each nonzero effective
+UID can hold at most 2048. A claim at that ceiling returns `EMFILE`.
+The charge follows the creator until the last reference or reservation
+goes away. Duplicates, forked slots and transferred references share the
+original charge. A credential change does not transfer it.
 
 A new descriptor takes a number below the soft open-file limit, whichever call
 makes it: open, pipe, socket, accept, `SCM_RIGHTS`, `dup2`, `fcntl(F_DUPFD)`.
 It is the lowest free number, 0 to 2 included. Lowering the limit closes
 nothing, and what needs no new number still works at it: `dup2` of a descriptor
 to itself, `truncate` of a path. Linux `poll` takes at most as many records as
-the soft limit. Native mappings are eager, so the process's
-charge is its mapped user page count: `native_mmap` (and therefore brk), growth
+the soft limit. The charge includes reserved and resident user pages.
+`native_mmap` (and therefore brk), growth
 of the main stack, and the replacement image at exec, are admitted only while
 the result fits the soft address-space limit and the backend's per-space mapping
 capacity. brk growth
@@ -227,7 +303,9 @@ must also stay within the data limit. A failed admission returns `ENOMEM` and
 leaves the existing mappings unchanged. Lowering a soft limit below current
 usage is allowed; only later growth fails.
 
-The main stack starts with the 16 pages exec gives it and grows down when a
+Exec reserves at least 16 pages for the main stack. It populates enough for
+the initial arguments, path, auxiliary vector and one working page. The
+remaining pages start cold. The stack grows down when a
 thread, or a kernel copy for one, touches an address below it. One step adds 16
 pages, or only what the touch needs where a limit has no room for more. The stack may reach `RLIMIT_STACK` below its end, and at most an
 eighth of the user window (`stack_floor`); 256 pages (`stack_gap`) stay free
@@ -240,9 +318,9 @@ program maps for its own threads do not grow. As on Linux, exec takes argument
 and environment strings with their pointers up to a quarter of the soft stack
 limit, 128 KiB at least and 256 KiB of strings at most (`E2BIG`).
 
-Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set the four
+Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set the five
 resources with the common UAPI numbers (`RLIMIT_DATA` 2, `RLIMIT_STACK` 3,
-`RLIMIT_NOFILE` 7, `RLIMIT_AS` 9) and the `ok_rlimit` layout. A soft value above
+`RLIMIT_NPROC` 6, `RLIMIT_NOFILE` 7, `RLIMIT_AS` 9) and the `ok_rlimit` layout. A soft value above
 its maximum is `EINVAL`; raising a maximum requires effective UID 0 (`EPERM`).
 Other resources keep the static service values and remain read-only.
 
@@ -271,10 +349,10 @@ in the caller's timespec layout. The [scheduler](scheduler.md) measures
 CPU residency and tracks user entry separately. Total process CPU time
 includes live residency. For getrusage and times, each thread contributes
 only through the start of any pending entry. Under the task lock, a
-returned trap commits the interval as user time and a refusal leaves it
-as system time. Neither figure includes a tentative charge. The measured
-interval includes the backend's entry and return work, with task-lock
-waits outside it. Parked time is excluded.
+returned trap commits the backend interval as user time. A refused entry
+charges the thread only through the last successful immediate trap, if any.
+The rest counts as system time. The interval includes entry and immediate
+return work. Ordinary dispatch and task-lock waits stay outside it. Parked time is excluded.
 A process clock includes the last slice of an exiting thread until the
 scheduler adds it to the process total. On exec the executing thread keeps
 its own CPU time, including when it takes the leader's identity. The process

@@ -69,25 +69,41 @@ void walk_cost()
     {
         assert(fs->create(path, NodeType::regular));
         const auto depth = std::string_view(path).size() / 2;
+#if defined(OK_RAM_DIRECTORY_INDEX)
+        const auto metadata = depth + 1, combined = usize{0};
+#else
+        const auto metadata = usize{1}, combined = depth;
+#endif
         // Include the first lookup and hits after the index has warmed.
         for (usize i = 0; i < 16; ++i)
         {
             path_metrics = {};
             auto stat = service->stat(path);
-            assert(stat && path_metrics.ram_metadata == depth + 1);
+            assert(stat && path_metrics.ram_metadata == metadata && path_metrics.ram_searches == combined);
+            assert(path_metrics.ram_retains == depth && path_metrics.ram_releases == depth);
             assert(path_metrics.admissions == 1 && path_metrics.credentials == 1);
             assert(!path_metrics.path_copies && path_metrics.separators == depth);
             assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
             path_metrics = {};
+            sched::lookup_counts = {};
+            const auto tables = lock_stat_total(LockStat::ofd_table, false);
             auto opened = service->open(path, posix::o_RDONLY);
-            assert(opened && path_metrics.ram_metadata == depth + 1);
-            assert(path_metrics.description_retains == 1);
-            assert(path_metrics.admissions == 1 && path_metrics.credentials == 2);
+            assert(opened && path_metrics.ram_metadata == metadata && path_metrics.ram_searches == combined);
+            assert(path_metrics.ram_retains == depth && path_metrics.ram_releases == depth - 1);
+            assert(sched::lookup_counts.slots == 2);
+            assert(lock_stat_total(LockStat::ofd_table, false) - tables == 2);
+            assert(!path_metrics.description_retains && path_metrics.description_slots == 1);
+            assert(path_metrics.admissions == 1 && path_metrics.credentials == 1 && path_metrics.walks == 1);
             assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
+            sched::lookup_counts = {};
             assert(service->close(opened.value()));
-            assert(!path_metrics.desktop_purges);
+            assert(path_metrics.ram_releases == depth);
+            assert(sched::lookup_counts.slots == 1 && sched::lookup_counts.descriptions == 0);
+            assert(lock_stat_total(LockStat::ofd_table, false) - tables == 3);
+            assert(!path_metrics.desktop_purges && !path_metrics.retired_copies);
+            assert(path_metrics.notify_checks == 3); // Track the name, publish open, close.
         }
-        std::printf("RAM stat/open depth=%zu metadata=%zu per call\n", depth, depth + 1);
+        std::printf("RAM stat/open depth=%zu metadata=%zu open-close slots=3 ofd=3\n", depth, metadata);
     }
     {
         VirtualFileSystem::OperationGuard operation(*fs);
@@ -98,6 +114,8 @@ void walk_cost()
         path_metrics = {};
     }
     assert(path_metrics.wait_slots == 1 && fs->take_ready_operation_wait().value().thread == 2);
+    assert(service->stat("/") && service->stat("/.") && service->stat("/a/.."));
+    assert(service->stat("/f/b").status().code() == StatusCode::not_directory);
     auto mount = fs->mount_ram_owned("/a");
     assert(mount && !service->stat("/a/b/f") && path_metrics.crossings == 1);
     assert(fs->detach(mount.value()));

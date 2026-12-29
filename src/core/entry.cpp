@@ -1,5 +1,10 @@
 #include "ok/core/entry.hpp"
 
+#include "ok/arch/clock.hpp"
+#if defined(OK_KERNEL_FREESTANDING) && (defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64))
+#include "../user/runtime/pc_service.hpp"
+#endif
+
 #include "ok/core/native_shutdown.hpp"
 #include "ok/user/runtime.hpp"
 #include "ok/window/node.hpp"
@@ -561,7 +566,18 @@ bool ok_userland_idle()
 
 u64 ok_userland_deadline()
 {
-    return kernel_instance().scheduler().earliest_deadline();
+    const auto deadline = kernel_instance().scheduler().earliest_deadline();
+#if defined(OK_KERNEL_FREESTANDING) && (defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64))
+    if (user::native::pc_poll_due())
+    {
+        const auto now = arch::monotonic_nanoseconds();
+        if (now && now.value() < deadline && deadline - now.value() > 10'000'000)
+        {
+            return now.value() + 10'000'000;
+        }
+    }
+#endif
+    return deadline;
 }
 
 Status ok_userland_status()

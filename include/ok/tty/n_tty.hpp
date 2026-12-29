@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/core/byte_ring.hpp"
 #include "ok/tty/termios.hpp"
 
 #include <array>
@@ -84,6 +85,26 @@ public:
         const bool readable = poll_readable(termios);
         const usize budget = signal_budget < max_signals ? signal_budget : max_signals;
         const u64 echoed = echo_written_;
+        if !consteval
+        {
+            constexpr u32 translate = iflag::istrip | iflag::igncr | iflag::icrnl | iflag::inlcr | iflag::ixon;
+            if (!drop_when_full && !lnext_ && !(termios.iflag & translate)
+                && !(termios.lflag & (lflag::icanon | lflag::isig | lflag::echo)))
+            {
+                const auto space = ReadCapacity - (read_head_ - read_tail_);
+                const auto count = input.size() < space ? input.size() : space;
+                if (count && read_head_ == canon_head_)
+                {
+                    settle_line();
+                }
+                // Discard clears the line markers before these slots can be reused.
+                bulk::ring_write(read_, mask(read_head_), input.data(), count);
+                read_head_ += count;
+                received_ += count;
+                result.consumed = result.stored = count;
+                input = {};
+            }
+        }
         for (const std::byte value : input)
         {
             if (!receive_byte(termios, static_cast<u8>(value), budget, drop_when_full, result))
@@ -103,6 +124,12 @@ public:
         result.echoed = echo_written_ != echoed;
         result.became_readable = !readable && poll_readable(termios);
         return result;
+    }
+
+    // Unprocessed output leaves the cursor unchanged. Pending echo was drained.
+    constexpr void raw_output()
+    {
+        disturb_line();
     }
 
     // OPOST output of program data into `out`. A byte is consumed only when its
@@ -290,9 +317,16 @@ public:
             return 0;
         }
         const usize count = plan.copy - offset < out.size() ? plan.copy - offset : out.size();
-        for (usize index = 0; index < count; ++index)
+        if consteval
         {
-            out[index] = std::byte{at(read_tail_ + offset + index)};
+            for (usize index = 0; index < count; ++index)
+            {
+                out[index] = std::byte{at(read_tail_ + offset + index)};
+            }
+        }
+        else
+        {
+            bulk::ring_read(read_, mask(read_tail_ + offset), out.data(), count);
         }
         return count;
     }
@@ -304,11 +338,29 @@ public:
         {
             return false;
         }
-        for (usize index = 0; index < plan.consume; ++index)
+        if consteval
         {
-            set_line_end(read_tail_, false);
-            erase(read_[mask(read_tail_)]);
-            ++read_tail_;
+            for (usize index = 0; index < plan.consume; ++index)
+            {
+                set_line_end(read_tail_, false);
+                erase(read_[mask(read_tail_++)]);
+            }
+        }
+        else
+        {
+            bulk::ring_zero(read_, mask(read_tail_), plan.consume);
+            usize left = plan.consume;
+            while (left && read_tail_ % 8)
+            {
+                set_line_end(read_tail_++, false);
+                --left;
+            }
+            bulk::ring_zero(line_end_, mask(read_tail_) / 8, left / 8);
+            read_tail_ += left - left % 8;
+            for (usize i = 0; i < left % 8; ++i)
+            {
+                set_line_end(read_tail_++, false);
+            }
         }
         if (canon_head_ - read_tail_ > read_head_ - read_tail_)
         {
@@ -352,9 +404,16 @@ public:
     // pending LNEXT survives, as with Linux reset_buffer_flags.
     constexpr void flush_input()
     {
-        for (; read_tail_ != read_head_; ++read_tail_)
+        if consteval
         {
-            erase(read_[mask(read_tail_)]);
+            for (; read_tail_ != read_head_; ++read_tail_)
+            {
+                erase(read_[mask(read_tail_)]);
+            }
+        }
+        else
+        {
+            bulk::ring_zero(read_, mask(read_tail_), read_head_ - read_tail_);
         }
         line_end_ = {};
         read_head_ = read_tail_ = canon_head_ = 0;
@@ -841,9 +900,13 @@ private:
 
     constexpr void clear_echo()
     {
-        for (auto& byte : echo_)
+        if consteval
         {
-            erase(byte);
+            echo_ = {};
+        }
+        else
+        {
+            bulk::fill(echo_.data(), 0, echo_.size());
         }
         echo_effect_ = {};
         echo_head_ = echo_size_ = 0;

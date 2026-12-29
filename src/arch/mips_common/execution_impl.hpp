@@ -1,4 +1,6 @@
+#include "../single_user_tlb.hpp"
 #include "compare.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -38,6 +40,7 @@ struct Space
 };
 
 constinit SpaceTable<Space> spaces;
+constinit arch::detail::SingleUserTlb user_tlb;
 // Driver-backed pages (execution.hpp), keyed by their space's root: refill
 // and user copies look here when no record names the page.
 constinit DevicePageCache<device_page_cache_entries> device_pages;
@@ -95,6 +98,10 @@ const PageMapping* page_at(const Space& space, uptr address)
 
 bool admissible(const PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.reservation();
+    }
     const auto segment = page.physical_address & segment_mask;
     return page.virtual_address >= user_begin && page.virtual_address < user_end && !(page.virtual_address & 4095)
            && !(page.physical_address & 4095) && (segment == kseg0 || segment == kseg1)
@@ -129,7 +136,7 @@ void flush_tlb()
 void fill_tlb(const Space& space, uptr address)
 {
     const uptr pair = address & ~uptr(8191);
-    write_cp0<10>(pair);
+    write_cp0<10>(pair | 1);
     write_cp0<2>(entry_lo(page_at(space, pair)));
     write_cp0<3>(entry_lo(page_at(space, pair + page_size)));
     asm volatile("tlbwr; ehb" ::: "memory");
@@ -523,15 +530,13 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::invalid_argument("invalid native remap");
     }
-    // Refill reads the runtime-owned records, and native entry flushes the TLB
-    // and synchronizes executable pages, so the record is the translation.
+    // Refill reads the runtime-owned records. Revoke the old translations.
+    user_tlb.changed();
     return page_at(*storage, mapping.virtual_address) ? Status::success()
                                                       : Status::not_found("native user page has no translation");
 }
 
-// Pages that appear, go or change (execution.hpp). Refill reads the records, and native
-// entry flushes the TLB and synchronizes executable pages, so the new records are
-// the new translations.
+// Refill sees the published records on the next miss.
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
 {
     auto* stored = lookup(space);
@@ -570,13 +575,13 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     );
     if (admitted)
     {
+        user_tlb.changed();
         stored->pages = next;
     }
     return admitted;
 }
 
-// Driver-backed pages (execution.hpp): refill reads the cache after the records, and native entry flushes the TLB, so
-// the cache entry is the translation. Uncached pages use cache attribute 2 in EntryLo.
+// Insertion may evict a cached page belonging to another space.
 Status insert_device_page(const AddressSpace& space, const PageMapping& page)
 {
     auto* stored = lookup(space);
@@ -596,6 +601,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
+    user_tlb.changed();
     static_cast<void>(device_pages.insert(stored->key, page));
     return Status::success();
 }
@@ -607,6 +613,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     {
         return usize{0};
     }
+    user_tlb.changed();
     return device_pages.clear(stored->key, address, pages, [](const auto&) {});
 }
 
@@ -624,6 +631,7 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::busy("native execution is active");
     }
+    user_tlb.changed();
     device_pages.clear(storage->key, 0, 0, [](const auto&) {});
     const auto retired = spaces.release(*storage);
     space = {};
@@ -718,10 +726,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
             count = size;
         }
         const auto* in = reinterpret_cast<const u8*>(page_at(*storage, source)->physical_address + offset);
-        for (usize i = 0; i < count; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, count);
         source += count;
         out += count;
         size -= count;
@@ -746,10 +751,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
             count = size;
         }
         auto* out = reinterpret_cast<u8*>(page_at(*storage, destination)->physical_address + offset);
-        for (usize i = 0; i < count; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, count);
         destination += count;
         in += count;
         size -= count;
@@ -794,7 +796,11 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     const auto saved_status = read_cp0<12>();
     write_cp0<12>(saved_status & ~uptr(1));
     synchronize_code(*storage);
-    flush_tlb();
+    if (user_tlb.select(space))
+    {
+        flush_tlb();
+    }
+    write_cp0<10>(1); // Non-global user entries use ASID 1.
     executing = true;
     ok_mips_execution_active_frame = &frame;
     const u32 user_compare = arch::mips::arm_compare(timer_period);
@@ -867,7 +873,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     {
         interrupt::claim_platform_irq();
     }
-    flush_tlb();
+    write_cp0<10>(0);
     ok_mips_execution_active_frame = nullptr;
     ok_mips_execution_resume_sp = 0;
     executing = false;
@@ -902,14 +908,13 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 #ifdef OK_PRIVATE_MIPS_O32_ADMISSION
     private_signal_capture.invalidate();
 #endif
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
-        || stack.top() - stack.lower() < 4096)
+    const auto top = stack.entry_top();
+    if (!top)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top());
-    if (result && result.value().kernel_stack_pointer
-        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    auto result = enter_impl(space, frame, top);
+    if (result && result.value().kernel_stack_pointer && !stack.contains(result.value().kernel_stack_pointer))
     {
 #ifdef OK_PRIVATE_MIPS_O32_ADMISSION
         private_signal_capture.invalidate();

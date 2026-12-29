@@ -4,6 +4,10 @@
 
 namespace ok::fs
 {
+namespace notify
+{
+struct Change;
+} // namespace notify
 class FatFileSystem;
 
 // Borrowed identities remain stable; unexposed retired nodes can be recycled.
@@ -38,6 +42,11 @@ public:
     Status create(std::string_view name, NodeType type) override;
     Result<Node*> create_child(std::string_view name, const InitialNodeAttributes& attributes) override;
     Result<Node*> create_child_retained(std::string_view name, const InitialNodeAttributes& attributes) override;
+    Result<Node*> create_child_checked(
+        std::string_view name,
+        const InitialNodeAttributes& attributes,
+        const ResolveContext& context
+    ) override;
     Status remove(std::string_view name, bool directory) override;
     Status remove_checked(
         std::string_view name,
@@ -134,7 +143,13 @@ private:
     Status extend(FatNode& node, usize clusters);
     Status publish(FatNode& node);
     Result<Node*> create(FatNode& directory, std::string_view name, const InitialNodeAttributes& attributes);
-    Status remove(FatNode& directory, std::string_view name, bool is_directory, RemovalCheck* check);
+    Status remove(
+        FatNode& directory,
+        std::string_view name,
+        bool is_directory,
+        RemovalCheck* check,
+        notify::Change& change
+    );
     Status resize(FatNode& node, u64 size);
     Status write(FatNode& node, u64 offset, std::span<const std::byte> bytes);
     Status zero(FatNode& node, u64 begin, u64 end);

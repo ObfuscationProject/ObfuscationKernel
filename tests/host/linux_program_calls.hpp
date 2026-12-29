@@ -1,0 +1,474 @@
+#pragma once
+
+// Uses the register and memory model of linux_file_io_equivalence_tests.
+struct BlockingDriver final : ModuleFileOperations
+{
+    void release(ModuleFile&) override
+    {
+    }
+
+    i64 read(ModuleFile&, const ModuleCall&, uptr, usize, u64&) override
+    {
+        CHECK(!smp::kernel_lock.owned_by_current_cpu());
+        return 1;
+    }
+
+    i64 ioctl(ModuleFile&, const ModuleCall&, u32, uptr) override
+    {
+        CHECK(!smp::kernel_lock.owned_by_current_cpu());
+        return 37;
+    }
+
+    i64 mmap(ModuleFile&, const ModuleCall&, const ModuleMapRequest&, ModuleMapping&) override
+    {
+        CHECK(!smp::kernel_lock.owned_by_current_cpu());
+        return -19;
+    }
+};
+
+template <lu::Profile P>
+void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
+{
+    using O = lu::Operation;
+    using C = lu::Codec<P>;
+    using M = lu::UnixMessageCodec<P>;
+    using U = lu::UdpConstants<P>;
+    constexpr bool mips = P == lu::Profile::mips || P == lu::Profile::mips64;
+    auto& kernel = model.kernel;
+    auto& scheduler = kernel.scheduler();
+    auto& service = kernel.posix();
+    auto& t = model.thread();
+    const auto pid = model.pid;
+    const auto call = [&](O op, std::array<u64, 6> args) { return model.locked(model.frame(op, args)); };
+    const auto raw = [&](u32 number, std::array<u64, 6> args)
+    {
+        auto frame = model.frame(O::read, args);
+        frame.registers[model.number_slot] = number;
+        return frame;
+    };
+    const auto bytes = [&](uptr at, usize length)
+    { return std::span<u8>{reinterpret_cast<u8*>(mock::memory.data() + at - hw::user_begin), length}; };
+    const auto put = [&](uptr at, u64 value, usize length = M::word_bytes) { M::store(bytes(at, length), value); };
+    const auto get = [&](uptr at, usize length = M::word_bytes) { return M::load(bytes(at, length)); };
+    const auto saved = process.credentials();
+    const auto limits = process.resources().limits;
+    process.set_credentials(user::root_credentials());
+    const auto resource = mips ? 8u : 6u;
+    put(record, 0, 8);
+    put(record + 8, 32, 8);
+    CHECK(call(O::prlimit64, {0, resource, record, output}) == 0 && !process.resources().limits.tasks.current);
+    CHECK(!scheduler.exceeds_nproc(process, true));
+    CHECK(call(C::syscall_number(O::setuid32) ? O::setuid32 : O::setuid, {19001}) == 0);
+    CHECK(scheduler.fork_process(pid).status().code() == StatusCode::would_block);
+    if (C::syscall_number(O::fork))
+    {
+        CHECK(call(O::fork, {}) == -11);
+    }
+    CHECK(call(O::clone, {mips ? 18u : 17u}) == -11);
+    CHECK(call(O::clone, {user::linux_bootstrap::clone_flags::shared_group}) == -11);
+    CHECK(call(O::execve, {0, 0, 0}) == -11);
+    CHECK(call(O::execveat, {0, 0, 0, 0, 0}) == -11);
+    put(record, 1, 8);
+    CHECK(call(O::prlimit64, {0, resource, record, output}) == 0 && !get(output, 8));
+    CHECK(call(O::execve, {0, 0, 0}) != -11 && !process.resources().nproc_exceeded);
+    put(record, 0, 8);
+    CHECK(call(O::prlimit64, {0, resource, record}) == 0);
+    CHECK(call(O::execve, {0, 0, 0}) != -11);
+    put(record, 2, 8);
+    CHECK(call(O::prlimit64, {0, resource, record}) == 0);
+    const auto peer = scheduler.create_thread(pid, t.context);
+    CHECK(peer && scheduler.fork_process(pid).status().code() == StatusCode::would_block);
+    CHECK(scheduler.exit_thread(pid, peer.value()));
+    CHECK(!scheduler.exceeds_nproc(process, true));
+
+    const auto flags = t.no_new_privs;
+    CHECK(!call(O::prctl, {39}));
+    CHECK(call(O::prctl, {38, 1, 0, 0, 1}) == -22);
+    CHECK(!call(O::prctl, {38, 1}) && call(O::prctl, {39}) == 1 && call(O::prctl, {38, 0}) == -22);
+    const auto child = scheduler.fork_process(pid, false);
+    CHECK(child && scheduler.staged_fork(pid, child.value())->leader().no_new_privs);
+    CHECK(scheduler.discard_fork(pid, child.value()));
+    t.no_new_privs = flags;
+    CHECK(call(O::set_tid_address, {input}) > 0 && !call(O::prctl, {40, output}) && get(output) == input);
+    t.tls.clear_tid_address = 0;
+    process.resources().limits = limits;
+
+    std::array<u16, sched::descriptions_per_uid> held{};
+    for (auto& id : held)
+    {
+        const auto claim = scheduler.allocate_description({});
+        CHECK(claim);
+        id = claim.value();
+    }
+    CHECK(scheduler.allocate_description({}).status().code() == StatusCode::process_file_limit);
+    process.set_credentials({.uid = 19002, .euid = 19002});
+    auto other = scheduler.allocate_description({});
+    CHECK(other);
+    scheduler.discard_description(other.value());
+    process.set_credentials({.uid = 19001, .euid = 19001});
+    for (const auto id : held)
+    {
+        scheduler.discard_description(id);
+    }
+    auto restored = scheduler.allocate_description({});
+    CHECK(restored);
+    scheduler.discard_description(restored.value());
+    process.set_credentials(saved);
+
+    constexpr u32 close_range = P == lu::Profile::mips ? 4436 : P == lu::Profile::mips64 ? 5436 : 436;
+    auto file = service.open("/program-call", posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(file);
+    const u64 fd = file.value();
+    put(record, 0, 1);
+    CHECK(call(O::statx, {fd, record, posix::at_EMPTY_PATH, 0x17ff, output}) == 0);
+    CHECK((get(output, 4) & 0x17ff) == 0x17ff && get(output + 144, 8) == process.fd_table().entry(fd)->open->mount_id);
+    CHECK(call(O::statx, {fd, record, posix::at_EMPTY_PATH, 0x80000000, output}) == -22);
+    auto directory = service.open("/", posix::o_RDONLY, 0);
+    CHECK(directory && call(O::copy_file_range, {static_cast<u64>(directory.value()), 0, fd, 0, 1, 0}) == -21);
+    CHECK(service.close(directory.value()));
+    CHECK(call(O::faccessat2, {fd, record, 4, 0x1200}) == 0);
+    CHECK(call(O::faccessat2, {fd, record, 8, 0x1000}) == -22);
+    CHECK(call(O::faccessat2, {fd, record, 0, 0x8000}) == -22);
+    CHECK(call(O::renameat2, {0, record, 0, record, 2}) == -22);
+    CHECK(call(O::renameat2, {0, record, 0, record, 4}) == -22);
+    CHECK(model.locked(raw(close_range, {fd + 1, fd, 0})) == -22);
+    CHECK(model.locked(raw(close_range, {fd, ~0u, 8})) == -22);
+    CHECK(model.locked(raw(close_range, {fd, ~0u, 4})) == 0 && process.fd_table().entry(fd)->close_on_exec);
+    CHECK(model.locked(raw(close_range, {fd, ~0u, 2})) == 0 && !service.pin(fd));
+    CHECK(model.locked(raw(close_range, {~0u, ~0u, 0})) == 0);
+    CHECK(service.unlink("/program-call"));
+    std::memset(bytes(input, 251).data(), 'x', 250);
+    put(input + 250, 0, 1);
+    CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, 0})) == -22);
+    put(input + 249, 0, 1);
+    for (u32 flag : {8u, 16u, 24u})
+    {
+        CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, flag | 3})) == -22);
+    }
+    CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, 4})) == -95);
+    const auto memfd = model.locked(raw(lu::MemfdCodec<P>::number, {input, 3}));
+    CHECK(memfd >= 0 && process.fd_table().entry(memfd)->close_on_exec);
+    const auto shared_fd = static_cast<u64>(memfd);
+    CHECK(service.pwrite(memfd, std::as_bytes(bytes(input, 4)), 0).value() == 4);
+    put(record, 0, 8);
+    put(record + 8, 2, 8);
+    CHECK(call(O::copy_file_range, {shared_fd, record, shared_fd, record + 8, 4, 0}) == -22);
+    put(record + 8, 4, 8);
+    CHECK(call(O::copy_file_range, {shared_fd, record, shared_fd, record + 8, 8, 0}) == 4);
+    CHECK(get(record, 8) == 4 && get(record + 8, 8) == 8 && service.close(memfd));
+    CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, 4})) == -95);
+    CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, 0x18})) == -22);
+
+    BlockingDriver driver;
+    auto module = fs::kernel_module_files.create_anonymous(0, driver, nullptr, OK_O_RDWR, "m");
+    CHECK(module);
+    const auto handle = fs::kernel_module_files.handle_of(module.value());
+    CHECK(handle);
+    auto installed = service.install_module_file(handle.value(), posix::o_RDWR, false);
+    CHECK(installed);
+    const u64 module_fd = installed.value();
+    {
+        const smp::BklGuard guard;
+        t.module_read = handle.value();
+        t.module_fd = installed.value();
+        native::SyscallRoute route{};
+        CHECK(native::resume_module_read(kernel, process, t, route) && native::binds_route_pin(route));
+        const posix::PosixService::FileBinding binding(service, module_fd, &*route.pinned);
+        CHECK(call(O::read, {module_fd, input, 1}) == 1);
+        CHECK(call(O::ioctl, {module_fd, 1}) == 37);
+        CHECK(call(C::syscall_number(O::mmap2) ? O::mmap2 : O::mmap, {0, 4096, 1, 1, module_fd, 0}) == -19);
+        CHECK(smp::kernel_lock.owned_by_current_cpu());
+        t.module_read = {};
+    }
+    const auto sibling = scheduler.create_thread(pid, t.context);
+    CHECK(sibling);
+    {
+        auto io = model.route(model.frame(O::ioctl, {module_fd, 1}));
+        CHECK(io.free && native::binds_route_pin(io));
+        auto socket = kernel.native_tcp_operations().open(pid);
+        CHECK(socket);
+        const u64 replaced = socket.value();
+        auto waiting = model.route(model.frame(O::read, {replaced, input, 1}));
+        CHECK(!waiting.free && waiting.family == smp::KernelFamily::net);
+        CHECK(service.duplicate_to(installed.value(), socket.value()));
+        {
+            const smp::BklGuard guard;
+            native::recheck_socket_route(kernel, process, waiting);
+            CHECK(waiting.family == smp::KernelFamily::fd && native::binds_route_pin(waiting));
+            const posix::PosixService::FileBinding binding(service, replaced, &*waiting.pinned);
+            CHECK(call(O::read, {replaced, input, 1}) == 1);
+        }
+        CHECK(service.close(socket.value()));
+        CHECK(service.close(installed.value()));
+        const posix::PosixService::FileBinding binding(service, module_fd, &*io.pinned);
+        CHECK(call(O::ioctl, {module_fd, 1}) == 37);
+    }
+    CHECK(scheduler.exit_thread(pid, sibling.value()));
+
+    constexpr usize profile = static_cast<usize>(P);
+    const auto supports = native::TcpImmediateRuntime::supports<P>;
+    for (auto option : {4u, 5u, 6u, 12u, 18u})
+    {
+        CHECK(!supports(6, 6, option));
+    }
+    for (auto protocol : {6u, 17u})
+    {
+        CHECK(!supports(protocol, lu::tcp_sol_socket[profile], mips ? 0x80 : 13));
+        CHECK(supports(protocol, lu::tcp_sol_socket[profile], mips ? 0x200 : 15));
+    }
+    CHECK(supports(17, 0, 8));
+    const auto socket = [&](u32 domain, u32 type)
+    { return model.locked(raw(lu::tcp_socket_numbers[profile], {domain, type | U::sock_cloexec, 0})); };
+    auto unix_fd = socket(1, U::sock_dgram);
+    CHECK(unix_fd >= 0);
+    std::memcpy(bytes(record, 3).data(), "lo", 3);
+    CHECK(!call(O::ioctl, {static_cast<u64>(unix_fd), 0x8933, record}) && get(record + 16, 4) == 2);
+    CHECK(!call(O::ioctl, {static_cast<u64>(unix_fd), 0x8910, record}) && get(record, 1) == 'l');
+    CHECK(service.close(unix_fd));
+    const auto opened = socket(16, 3);
+    CHECK(opened >= 0);
+    const u64 route = opened;
+    for (u32 type : {18, 22})
+    {
+        put(input, 20, 4);
+        put(input + 4, type, 2);
+        put(input + 6, 0x301, 2);
+        put(input + 8, type, 4);
+        put(input + 16, 0, 4);
+        const auto send = raw(lu::tcp_sendto_numbers[profile], {route, input, 20, 0});
+        CHECK(
+            native::linux_udp_immediate_operation_for_call<P>(send, scheduler, process)
+            == native::LinuxUdpImmediateOperation::none
+        );
+        CHECK(model.locked(send) == 20);
+        const auto receive = raw(lu::tcp_recvfrom_numbers[profile], {route, output, 8192, 64});
+        const auto n = model.locked(receive);
+        CHECK(n > 20 && get(output + 4, 2) == type - 2 && get(output + 8, 4) == type);
+        const auto done = output + n - 20;
+        CHECK(get(done + 4, 2) == 3 && get(done + 8, 4) == type);
+        CHECK(model.locked(receive) == -11);
+    }
+    CHECK(service.close(route));
+    {
+        using L = lu::InterfaceIoctlLayout<P>;
+        net::EthernetInterface nic;
+        CHECK(nic.configure(
+            net::InterfaceConfig{{2, 0, 0, 0, 0, 1}, 1500, net::Ipv4Configuration{{192, 0, 2, 33}, 24}, false}
+        ));
+        user::linux_bootstrap::RouteReply<P> links{}, addresses{};
+        links.encode({.sequence = 1, .type = 18}, nic);
+        addresses.encode({.sequence = 2, .type = 22, .family = 2}, nic);
+        const auto& link = links.bytes;
+        const auto& addr = addresses.bytes;
+        CHECK(L::load(link, 20, 4) == 1 && L::load16(link, 34) == 3 && !std::memcmp(link.data() + 36, "eth0", 5));
+        CHECK(L::load(link, L::load(link, 0, 4) + 20, 4) == 2);
+        CHECK(addr[16] == 2 && addr[17] == 24 && L::load(addr, 20, 4) == 1);
+        CHECK(L::load16(addr, 26) == 1 && addr[28] == 192 && addr[31] == 33);
+        CHECK(L::load16(addr, 34) == 3 && !std::memcmp(addr.data() + 36, "eth0", 5));
+        CHECK(L::load16(addr, 46) == 4 && addr[51] == 255);
+    }
+    {
+        const net::ServiceScope gate;
+        auto& udp = kernel.native_udp();
+        native::BatchAccess access{process.resources().native_space};
+        auto decode = []() -> Result<lu::UdpRequest> { return lu::UdpRequest{.domain = 10, .type = U::sock_dgram}; };
+        i64 result{};
+        auto publish = [&](i64 value)
+        {
+            result = value;
+            return Status{};
+        };
+        Status release{};
+        CHECK(native::linux_udp_operations().run<P>(kernel, process, access, decode, publish, release) && release);
+        CHECK(result == -static_cast<i64>(*U::errno_number(lu::UdpErrno::e_afnosupport)));
+        auto& tcp_service = kernel.native_tcp();
+        auto first = tcp_service.open(net::Family::ipv4, 1000), second = tcp_service.open(net::Family::ipv4, 1000),
+             foreign = tcp_service.open(net::Family::ipv4, 1001);
+        CHECK(first && second && foreign);
+        for (auto h : {first.value(), second.value(), foreign.value()})
+        {
+            CHECK(tcp_service.set_options(h, {.reuse_port = true}));
+        }
+        const net::tcp::Endpoint shared{{127, 0, 0, 1}, 9091};
+        CHECK(tcp_service.bind(first.value(), shared) && tcp_service.listen(first.value(), 4));
+        CHECK(tcp_service.bind(second.value(), shared) && tcp_service.listen(second.value(), 4));
+        CHECK(tcp_service.bind(foreign.value(), shared).code() == StatusCode::already_exists);
+        for (auto h : {first.value(), second.value(), foreign.value()})
+        {
+            CHECK(tcp_service.close(h));
+        }
+        auto a = udp.open(net::Family::ipv4, 1000), b = udp.open(net::Family::ipv4, 1000),
+             c = udp.open(net::Family::ipv4, 1001);
+        CHECK(a && b && c);
+        const net::IpAddress lo{127, 0, 0, 1};
+        for (auto h : {a.value(), b.value(), c.value()})
+        {
+            CHECK(udp.set_options(h, {.reuse_port = true, .packet_info = true}));
+        }
+        CHECK(udp.bind(a.value(), lo, 8099) && udp.bind(b.value(), lo, 8099));
+        CHECK(udp.bind(c.value(), lo, 8099).code() == StatusCode::already_exists);
+        const auto client = service.install_native_udp(c.value(), false, true);
+        CHECK(client);
+        constexpr auto numbers = lu::batch_numbers<P>;
+        const auto batch = [&](u32 number, i32 descriptor, u32 count, u32 flags = 64, u64 timeout = 0)
+        {
+            t.native_frame = raw(number, {static_cast<u64>(descriptor), input, count, flags, timeout});
+            bool complete = true;
+            auto result = native::batch_messages<P>(kernel, process, t, native::linux_udp_operations(), complete);
+            CHECK(complete);
+            return result;
+        };
+        constexpr auto stride = M::header_bytes + M::word_bytes;
+        std::memset(bytes(input, 1024).data(), 0, 1024);
+        for (usize i = 0; i < 4; ++i)
+        {
+            auto header = input + stride * i;
+            auto vector = input + 512 + i * 16;
+            put(header + M::vectors_offset, vector);
+            put(header + M::vector_count_offset, 1);
+            put(vector, output + i);
+            put(vector + M::word_bytes, 1);
+            put(output + i, 42 + i, 1);
+        }
+        const auto missing = batch(numbers.send, client.value(), 1);
+        CHECK(missing == -89);
+        const auto check_error = [&](i64 result, u32 expected)
+        {
+            auto frame = raw(numbers.send, {});
+            CHECK(user::linux_bootstrap::complete<P>(frame, result));
+            if constexpr (mips)
+            {
+                CHECK(frame.registers[2] == expected && frame.registers[7] == 1);
+            }
+        };
+        check_error(missing, *U::errno_number(lu::UdpErrno::e_destaddrreq));
+        check_error(-105, *U::errno_number(lu::UdpErrno::e_nobufs));
+        check_error(-38, *U::errno_number(lu::UdpErrno::e_nosys));
+        CHECK(udp.connect(c.value(), lo, 8099));
+        const auto info = output + 64;
+        put(input + M::control_offset, info);
+        put(input + M::control_length_offset, M::cmsg_header_bytes + 12);
+        put(info, M::cmsg_header_bytes + 12);
+        put(info + M::word_bytes, 0, 4);
+        put(info + M::word_bytes + 4, 8, 4);
+        put(info + M::cmsg_header_bytes, 3, 4);
+        put(info + M::cmsg_header_bytes + 4, 0, 8);
+        CHECK(batch(numbers.send, client.value(), 4) == -19);
+        put(info + M::cmsg_header_bytes, 2, 4);
+        CHECK(batch(numbers.send, client.value(), 4) == 4);
+        CHECK(get(input + 3 * stride + M::header_bytes, 4) == 1);
+        const bool first_receiver = !!udp.peek(a.value());
+        const auto selected = first_receiver ? a.value() : b.value(), idle = first_receiver ? b.value() : a.value();
+        CHECK(!udp.peek(idle));
+        const auto server = service.install_native_udp(selected, false, true);
+        CHECK(server);
+        put(input + M::control_offset, output + 64);
+        put(input + M::control_length_offset, 64);
+        const auto receive = numbers.time64 ? numbers.time64 : numbers.receive;
+        CHECK(batch(receive, server.value(), 4, 0x10040) == 4);
+        CHECK(get(output, 1) == 42 && get(output + 1, 1) == 43 && get(output + 3, 1) == 45);
+        CHECK(get(output + 64) == M::cmsg_header_bytes + 12 && get(output + 64 + M::word_bytes + 4, 4) == 8);
+        CHECK(get(output + 64 + M::cmsg_header_bytes, 4) == 2 && get(output + 64 + M::cmsg_header_bytes + 8, 1) == 127);
+        CHECK(get(input + stride + M::flags_offset, 4) & 8);
+        CHECK(batch(receive, server.value(), 1) == -11);
+        put(record, 0, 8);
+        put(record + 8, 0, 8);
+        CHECK(service.fcntl(server.value(), posix::f_SETFL, 0));
+        CHECK(batch(receive, server.value(), 1, 0, record) == 0);
+        put(record + 8, 1'000'000'000, 8);
+        CHECK(batch(receive, server.value(), 1, 0, record) == -22);
+        // No captured restart origin in this model. The timer still owns a retry.
+        t.native_frame = raw(receive, {static_cast<u64>(server.value()), input, 1});
+        bool complete = true;
+        CHECK(native::batch_messages<P>(kernel, process, t, native::linux_udp_operations(), complete) == -11);
+        const auto wait = scheduler.wait_snapshot(process, t);
+        CHECK(!complete && wait.active && t.batch_installation);
+        scheduler.cancel_current_wait(wait.ticket);
+        scheduler.settle_wait_links(0);
+        t.batch_installation = 0;
+        CHECK(service.close(client.value()) && service.close(server.value()) && udp.close(idle));
+        auto pair = service.unix_socketpair(posix::o_NONBLOCK, true);
+        CHECK(pair);
+        put(input + M::control_length_offset, 0);
+        put(input + stride + M::vectors_offset, 1);
+        CHECK(batch(numbers.send, pair.value()[0], 2) == 1);
+        CHECK(batch(receive, pair.value()[1], 1) == 1 && get(output, 1) == 42);
+        CHECK(service.close(pair.value()[0]) && service.close(pair.value()[1]));
+        put(input + stride + M::vectors_offset, input + 528);
+        auto stream_pair = service.unix_socketpair(0, false);
+        CHECK(stream_pair);
+        const auto [writer, reader] = stream_pair.value();
+        std::array<std::byte, sched::pipe_capacity> fill{};
+        const auto prefix = std::span{fill}.first(fill.size() - 2);
+        CHECK(service.write(writer, prefix).value() == prefix.size());
+        put(input + 512 + M::word_bytes, 8);
+        put(input + stride + M::header_bytes, 0, 4);
+        // The reader frees room just as the first msg_len is published.
+        mock::after_copy_out = [&] { CHECK(service.read(reader, prefix).value() == prefix.size()); };
+        CHECK(batch(numbers.send, writer, 2) == 1 && !mock::after_copy_out);
+        CHECK(get(input + M::header_bytes, 4) == 2 && !get(input + stride + M::header_bytes, 4));
+        CHECK(service.read(reader, fill).value() == 2 && fill[0] == std::byte{42} && fill[1] == std::byte{43});
+        CHECK(service.close(writer) && service.close(reader));
+        put(input + 512 + M::word_bytes, 1);
+        auto& streams = kernel.native_tcp_operations();
+        const auto connecting = streams.open(pid, true);
+        CHECK(connecting && streams.bind(pid, connecting.value(), {{192, 0, 2, 2}, static_cast<u16>(20000 + profile)}));
+        CHECK(streams.connect(pid, connecting.value(), {{192, 0, 2, 1}, 8080}, 100, 0));
+        CHECK(batch(numbers.send, connecting.value(), 1) == -11);
+        CHECK(service.close(connecting.value()));
+        const auto listening = streams.open(pid, true), sending = streams.open(pid, true);
+        CHECK(listening && sending);
+        const net::tcp::Endpoint local{lo, static_cast<u16>(18000 + profile)};
+        CHECK(streams.bind(pid, listening.value(), local) && streams.listen(pid, listening.value(), 2));
+        CHECK(streams.bind(pid, sending.value(), {lo, static_cast<u16>(19000 + profile)}));
+        CHECK(streams.connect(pid, sending.value(), local, 2000, 0));
+        auto seed = [](net::tcp::Endpoint, net::tcp::Endpoint) -> Result<u32> { return u32{2345}; };
+        CHECK(tcp_service.endpoints().loopback(0, seed));
+        const auto peer_fd = streams.accept(pid, listening.value(), true);
+        CHECK(peer_fd);
+        put(output, 17, 1);
+        put(output + 1, 23, 1);
+        CHECK(batch(numbers.send, sending.value(), 2) == 2);
+        put(output, 0, 2);
+        CHECK(batch(receive, peer_fd.value(), 2) == 2 && get(output, 1) == 17 && get(output + 1, 1) == 23);
+        CHECK(batch(numbers.send, sending.value(), 1) == 1);
+        const auto peer = process.fd_table().entry(peer_fd.value())->open->native_tcp_handle;
+        const auto endpoint = *tcp_service.snapshot(peer).value().endpoint;
+        const auto state = tcp_service.endpoints().state(endpoint).value();
+        std::array<std::byte, 64> reset{};
+        const auto length = net::wire::build_tcp(
+            reset,
+            lo.ipv4(),
+            lo.ipv4(),
+            0,
+            64,
+            {state.peer.port, local.port, state.transport.receive_next, 0, net::wire::tcp_rst},
+            {},
+            {}
+        );
+        CHECK(length && tcp_service.endpoints().ingest(std::span{reset}.first(length.value()), 0, seed));
+        CHECK(batch(receive, peer_fd.value(), 2) == 1 && get(output, 1) == 17);
+        const auto failure = batch(receive, peer_fd.value(), 1);
+        CHECK(failure == -104);
+        check_error(failure, lu::tcp_errno_econnreset[profile]);
+        CHECK(batch(receive, peer_fd.value(), 1) == 1 && !get(input + M::header_bytes, 4));
+        CHECK(service.close(peer_fd.value()) && service.close(sending.value()) && service.close(listening.value()));
+    }
+    using namespace net;
+    tcp::EndpointTable<> endpoints{{121}};
+    const tcp::Endpoint listener{{127, 0, 0, 1}, 9090};
+    auto left = endpoints.listen(listener, 4, 1000, true);
+    CHECK(left && !endpoints.listen(listener, 4, 1001, true) && !endpoints.listen(listener, 4, 1000, false));
+    auto right = endpoints.listen(listener, 4, 1000, true);
+    CHECK(right);
+    auto iss = [](tcp::Endpoint, tcp::Endpoint) -> Result<u32> { return u32{1234}; };
+    for (u16 i = 0; i < 4; ++i)
+    {
+        CHECK(endpoints.connect({listener.address, static_cast<u16>(10000 + i)}, listener, 2000 + i, 0));
+        CHECK(endpoints.loopback(0, iss));
+    }
+    for (auto h : {left.value(), right.value()})
+    {
+        CHECK(endpoints.accept(h) && endpoints.accept(h) && !endpoints.accept(h));
+    }
+}

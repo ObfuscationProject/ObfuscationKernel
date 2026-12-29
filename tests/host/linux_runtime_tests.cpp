@@ -269,6 +269,10 @@ Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
 
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
 {
+    if (mock::fail_create)
+    {
+        return Status::no_memory();
+    }
     auto& stored = mock::spaces[space.slot];
     if (!stored.live || stored.pages.records != previous.records || !next.valid() || next.empty())
     {
@@ -425,12 +429,12 @@ int main(int argc, char** argv)
     CHECK(!rejected && rejected.status().message() == "exec metadata failure");
     CHECK(mock::frames() == 0 && mock::live() == 0 && fault_file.pins == 0 && fault_file.releases == 1);
     fault_file.fail_query = 0;
-    rejected = native::load(kernel, "/fault/image", arguments);
-    CHECK(!rejected && rejected.status().message() == "exec cleanup failure");
+    auto cleanup = native::load(kernel, "/fault/image", arguments);
+    CHECK(!cleanup && cleanup.status().message() == "exec cleanup failure");
     CHECK(mock::frames() == 0 && mock::live() == 0 && fault_file.pins == 0 && fault_file.releases == 2);
     fault_file.fail_read = true;
-    rejected = native::load(kernel, "/fault/image", arguments);
-    CHECK(!rejected && rejected.status().message() == "exec read failure");
+    auto failed_read = native::load(kernel, "/fault/image", arguments);
+    CHECK(!failed_read && failed_read.status().message() == "exec read failure");
     CHECK(mock::frames() == 0 && mock::live() == 0 && fault_file.pins == 0 && fault_file.releases == 3);
     fault_file.fail_read = fault_file.fail_release = false;
     auto recovered = native::load(kernel, "/fault/image", arguments);
@@ -552,7 +556,9 @@ int main(int argc, char** argv)
         && !thread.syscall_pending && mock::live() == 1
     );
     CHECK(resources.program_break == initial_break && resources.program_break_base == initial_break);
-    // Successful exec returns the new image to the scheduler before its next syscall.
+    // The replacement stays on its caller's CPU until the step returns it.
+    CHECK(kernel.scheduler().current_thread() == &thread);
+    kernel.scheduler().put_prev(0);
     CHECK(kernel.scheduler().current_thread() == nullptr && thread.state == sched::ProcessState::runnable);
     CHECK(kernel.posix().activate(pid));
     auto shared = [&](hw::Syscall call, bool& done) { return native::dispatch(kernel, pid, call, done); };
@@ -595,7 +601,7 @@ int main(int argc, char** argv)
     CHECK(native::native_munmap(resources, static_cast<uptr>(file_map), 1));
     CHECK(linux_mmap(static_cast<uptr>(read_only.value()), 1) == -38);
     CHECK(linux_mmap(~uptr{0}, 3 | 0x20) == -22);
-    const auto shared_map = linux_mmap(~uptr{0}, 1 | 0x20);
+    const auto shared_map = linux_mmap(~uptr{0}, 1 | 0x20 | 0x8000);
     CHECK(shared_map > 0);
     bool shared_frame = false;
     uptr shared_backing = 0;
@@ -603,7 +609,7 @@ int main(int argc, char** argv)
     {
         if (page.virtual_address == static_cast<uptr>(shared_map))
         {
-            shared_frame = native::shared_pool_page(page);
+            shared_frame = native::shared_pool_page(resources.native_pages, page);
             shared_backing = page.physical_address;
         }
     }

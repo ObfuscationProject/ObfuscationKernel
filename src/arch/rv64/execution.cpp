@@ -2,6 +2,7 @@
 #include "../riscv_common/clint.hpp"
 #include "../riscv_common/plic.hpp"
 #include "../tlb_tags.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "ok/arch/execution_spaces.hpp"
@@ -138,6 +139,10 @@ Status release_tables(Space& space)
 
 bool admissible(const PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.reservation();
+    }
     return page.virtual_address >= user_begin && page.virtual_address < user_end
            && (page.virtual_address & (page_size - 1)) == 0 && page.physical_address != 0
            && (page.physical_address & (page_size - 1)) == 0 && (page.physical_address >> 56) == 0
@@ -371,7 +376,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     for (const auto& page : mappings)
     {
         ok::smp::rcu_checkpoint();
-        if (!page.flags)
+        if (!page.flags && !page.deferred)
         {
             continue; // PROT_NONE has no user translation.
         }
@@ -385,6 +390,10 @@ Result<AddressSpace> create_space(MappingView mappings)
             }
             directory_entry = table_entry(*table.value());
             space.leaves.add((page.virtual_address >> 21) & 511);
+        }
+        if (!page.flags)
+        {
+            continue; // A reservation needs its table before first touch.
         }
         auto* leaf = reinterpret_cast<Table*>((directory_entry >> 10) << 12);
         leaf->entries[(page.virtual_address >> 12) & 511u] = leaf_entry(page);
@@ -548,7 +557,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return Status::invalid_argument("invalid Sv39 user mapping");
             }
-            if (page.flags == 0)
+            if (!page.flags && !page.deferred)
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }
@@ -804,14 +813,13 @@ Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 
 Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
-        || stack.top() - stack.lower() < 4096)
+    const auto top = stack.entry_top();
+    if (!top)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top());
-    if (result && result.value().kernel_stack_pointer
-        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    auto result = enter_impl(space, frame, top);
+    if (result && result.value().kernel_stack_pointer && !stack.contains(result.value().kernel_stack_pointer))
     {
         return Status::fault("privileged capture escaped the owned kernel stack");
     }
@@ -920,10 +928,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         }
         const auto offset = (source + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        for (usize j = 0; j < chunk; ++j)
-        {
-            output[i + j] = input[j];
-        }
+        bulk::move(output + i, input, chunk);
         i += chunk;
     }
     return Status::success();
@@ -953,10 +958,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         }
         const auto offset = (destination + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
-        for (usize j = 0; j < chunk; ++j)
-        {
-            output[j] = input[i + j];
-        }
+        bulk::move(output, input + i, chunk);
         i += chunk;
     }
     return Status::success();

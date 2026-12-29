@@ -12,7 +12,7 @@ namespace ok::arch::execution
 {
 
 // A pool-minted active lease. The canonical pool and its backing must outlive
-// every view; copies never own or release storage. Use is serialized on CPU 0.
+// every view; copies never own or release storage. Only the pinned CPU uses a view.
 class KernelEntryStackView final
 {
 public:
@@ -32,6 +32,17 @@ public:
     [[nodiscard]] uptr top() const noexcept
     {
         return valid() ? record_->top : 0;
+    }
+
+    // Sample the epoch once for all backend admission checks.
+    [[nodiscard]] uptr entry_top() const noexcept
+    {
+        if (!valid())
+        {
+            return 0;
+        }
+        const auto low = record_->lower, high = record_->top;
+        return ((low | high) & 15) == 0 && high > low && high - low >= 4096 ? high : 0;
     }
 
     [[nodiscard]] u64 owner_pid() const noexcept
@@ -55,6 +66,7 @@ private:
         free,
         reserved,
         active,
+        dispatch,
         quarantined
     };
 

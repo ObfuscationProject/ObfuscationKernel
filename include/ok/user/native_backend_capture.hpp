@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/abi/linux_profile_data.hpp"
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 #include "ok/sched/scheduler.hpp"
 
@@ -7,7 +8,7 @@
 
 namespace ok::user::native
 {
-// One real backend entry per active lease epoch. Both observers consume this
+// One backend invocation per active lease epoch. Both observers consume its final
 // private active-view capability before the runtime deactivates the view.
 class BackendCapture final : private NonCopyable
 {
@@ -21,17 +22,19 @@ public:
     enum class Observer : u8
     {
         restart_origin = 1,
-        vfs_continuation = 2
+        vfs_continuation = 2,
+        both = 3
     };
 
-    class Observation final
+    template <bool Joint>
+    class BasicObservation final
     {
     public:
-        Observation(const Observation&) = delete;
-        Observation& operator=(const Observation&) = delete;
-        Observation& operator=(Observation&&) = delete;
+        BasicObservation(const BasicObservation&) = delete;
+        BasicObservation& operator=(const BasicObservation&) = delete;
+        BasicObservation& operator=(BasicObservation&&) = delete;
 
-        Observation(Observation&& other) noexcept
+        BasicObservation(BasicObservation&& other) noexcept
             : authority_(std::exchange(other.authority_, nullptr))
             , lease_(other.lease_)
             , sequence_(std::exchange(other.sequence_, 0))
@@ -87,7 +90,7 @@ public:
     private:
         friend class BackendCapture;
 
-        Observation(
+        BasicObservation(
             BackendCapture& owner,
             Lease lease,
             u64 sequence,
@@ -114,9 +117,11 @@ public:
         Lease lease_{};
         u64 sequence_{}, epoch_{}, pid_{}, tid_{};
         Space space_{};
-        Frame frame_{};
+        std::conditional_t<Joint, const Frame&, Frame> frame_;
         Trap trap_{};
     };
+
+    using Observation = BasicObservation<false>;
 
     // The backend entry. The native runtime installs one that leaves the
     // kernel lock while user code runs on this CPU; the thread is named by its
@@ -157,7 +162,40 @@ public:
         SpaceHold* space_hold = nullptr
     )
     {
-        if (!process || !thread || !canonical(scheduler, *process, *thread) || thread->syscall_pending
+        return enter_impl<false>(scheduler, process, thread, view, space_hold, 0, smp::current_cpu());
+    }
+
+private:
+    template <abi::linux_user::Profile>
+    friend class SharedNativeCapture;
+
+    [[nodiscard]] Observation save(const auto& borrowed)
+    {
+        return Observation(
+            *this,
+            borrowed.lease(),
+            borrowed.sequence(),
+            borrowed.epoch(),
+            borrowed.pid(),
+            borrowed.tid(),
+            borrowed.space(),
+            borrowed.frame(),
+            borrowed.trap()
+        );
+    }
+
+    template <bool Joint>
+    Result<BasicObservation<Joint>> enter_impl(
+        sched::SchedulerState& scheduler,
+        sched::ProcessControlBlock*& process,
+        sched::ThreadControlBlock*& thread,
+        const View& view,
+        SpaceHold* space_hold,
+        u64 validated_epoch,
+        smp::CpuId cpu
+    )
+    {
+        if (!process || !thread || (!Joint && !canonical(scheduler, *process, *thread, cpu)) || thread->syscall_pending
             || !thread->native_active || thread->state != sched::ProcessState::running
             || thread->entry_stack.pool != pool_)
         {
@@ -167,7 +205,8 @@ public:
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(epoch);
 #endif
-        const auto epoch = pool_->active_epoch(thread->entry_stack, {pid, tid}, view);
+        const auto epoch =
+            Joint ? Result<u64>{validated_epoch} : pool_->active_epoch(thread->entry_stack, {pid, tid}, view);
         if (!epoch)
         {
             return epoch.status();
@@ -190,12 +229,12 @@ public:
         OK_RETURN_POINT(frame);
 #endif
         Frame frame = thread->native_frame;
-        const auto translations = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
+        const auto translations = process->resources().vm().mm.translation_sequence.load(std::memory_order_acquire);
         auto trap =
             entry_ ? entry_(space, frame, view, lease, pid, tid) : arch::execution::enter_owned(space, frame, view);
         if (space_hold && process->live_count() > 1)
         {
-            space_hold->emplace(process->resources().mm);
+            space_hold->emplace(process->resources().vm().mm);
         }
         if (!trap && trap.status().code() == StatusCode::no_process)
         {
@@ -204,16 +243,21 @@ public:
         // The records never move; a slot that another CPU retired or reused
         // while this thread ran no longer carries these identities.
         if (process->pid() != pid || thread->owner != pid || thread->tid != tid
-            || thread->slot_state == sched::ThreadSlotState::free || scheduler.find(pid) != process)
+            || thread->slot_state == sched::ThreadSlotState::free || (!Joint && scheduler.find(pid) != process))
         {
             return Status::no_process("native thread retired during its user entry");
         }
         thread->native_frame = frame;
         // The backend ran on the copy; its capture now names the canonical frame.
         arch::execution::rebind_owned_capture(frame, thread->native_frame);
-        const auto after = pool_->active_epoch(lease, {pid, tid}, view);
-        if (!after || after.value() != epoch.value() || !canonical(scheduler, *process, *thread)
-            || thread->entry_stack != lease)
+        // Only the pinned CPU can end this activation. valid() compares the minted epoch.
+        const auto after =
+            Joint ? Result<u64>{view.valid() ? validated_epoch : 0} : pool_->active_epoch(lease, {pid, tid}, view);
+        if (!after || after.value() != epoch.value() || cpu != smp::current_cpu()
+            || !canonical(scheduler, *process, *thread, cpu) || thread->entry_stack != lease
+            || (Joint
+                && (thread->syscall_pending || !thread->native_active
+                    || thread->state != sched::ProcessState::running)))
         {
             return Status::denied("shared backend capture changed canonical owner or lease");
         }
@@ -235,10 +279,10 @@ public:
             // or a page of a shared file that a shrink revoked. The backends that
             // report it as not_found check the rest of the frame before; for the
             // others a page of a shared file is taken as the reason.
-            auto& resources = process->resources();
+            auto& resources = process->resources().vm();
             const sched::AddressSpaceGate::Hold hold(resources.mm);
             const auto* page = resources.native_pages.view().find(frame.pc);
-            if (trap.status().code() == StatusCode::not_found || (page && page->shm))
+            if (trap.status().code() == StatusCode::not_found || (page && (page->shm || page->deferred)))
             {
                 if (resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations && page
                     && (page->flags & arch::execution::page_execute))
@@ -257,19 +301,11 @@ public:
         {
             return Status::denied("shared backend capture lacks its privileged stack");
         }
-        return Observation(
-            *this,
-            lease,
-            entry.sequence,
-            entry.epoch,
-            pid,
-            tid,
-            space,
-            thread->native_frame,
-            trap.value()
-        );
+        return BasicObservation<
+            Joint>(*this, lease, entry.sequence, entry.epoch, pid, tid, space, thread->native_frame, trap.value());
     }
 
+public:
     Result<Observation> enter(
         sched::SchedulerState& scheduler,
         sched::ProcessControlBlock& process,
@@ -304,7 +340,7 @@ public:
         const auto epoch = owner->pool_->active_epoch(observation.lease_, {observation.pid_, observation.tid_}, view);
         auto& entry = owner->entries_[observation.lease_.slot];
         const u8 bit = static_cast<u8>(observer);
-        if ((bit != 1 && bit != 2) || !epoch || epoch.value() != observation.epoch_ || entry.lease != observation.lease_
+        if ((bit == 0 || bit > 3) || !epoch || epoch.value() != observation.epoch_ || entry.lease != observation.lease_
             || entry.epoch != observation.epoch_ || entry.sequence != observation.sequence_ || (entry.claimed & bit))
         {
             return false;
@@ -315,8 +351,8 @@ public:
 
     [[nodiscard]] static bool same_frame(const Frame& a, const Frame& b)
     {
-        return a.registers == b.registers && a.pc == b.pc && a.sp == b.sp && a.flags == b.flags
-               && a.fs_base == b.fs_base && a.gs_base == b.gs_base && a.fp_state == b.fp_state;
+        return a.pc == b.pc && a.sp == b.sp && a.flags == b.flags && a.fs_base == b.fs_base && a.gs_base == b.gs_base
+               && same_bank(a.registers, b.registers) && same_bank(a.fp_state, b.fp_state);
     }
 
     [[nodiscard]] static bool same_space(Space a, Space b)
@@ -330,15 +366,47 @@ public:
     }
 
 private:
+    // Equality needs neither memcmp's byte ordering nor a check for alignment per word.
+    template <class T, usize N>
+    static bool same_bank(const std::array<T, N>& a, const std::array<T, N>& b)
+    {
+        constexpr usize stride = 8 * sizeof(uptr) / sizeof(T);
+        static_assert(N % stride == 0);
+        for (usize i = 0; i < N; i += stride)
+        {
+#ifdef OK_CAPTURE_BLOCK
+            OK_CAPTURE_BLOCK();
+#endif
+            uptr left[8], right[8];
+            __builtin_memcpy(left, a.data() + i, sizeof(left));
+            __builtin_memcpy(right, b.data() + i, sizeof(right));
+            uptr different{};
+            for (usize j = 0; j < 8; ++j)
+            {
+                different |= left[j] ^ right[j];
+            }
+            if (different)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static bool canonical(
         sched::SchedulerState& scheduler,
         sched::ProcessControlBlock& process,
-        sched::ThreadControlBlock& thread
+        sched::ThreadControlBlock& thread,
+        smp::CpuId cpu = smp::current_cpu()
     )
     {
-        return process.pid() == thread.owner && scheduler.find(process.pid()) == &process
-               && scheduler.find_thread(thread.owner, thread.tid) == &thread && scheduler.current_thread() == &thread
-               && scheduler.current_pid() == process.pid();
+        if (cpu >= scheduler.cpu_count())
+        {
+            return false;
+        }
+        const auto& slot = scheduler.cpu_slot(cpu);
+        return slot.occupied() && slot.pid && slot.pid == process.pid() && slot.pid == thread.owner
+               && slot.tid == thread.tid && slot.process == &process && slot.thread == &thread;
     }
 
     struct Record

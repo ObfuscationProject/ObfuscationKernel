@@ -189,7 +189,7 @@ class FaultNode final : public fs::Node
 public:
     fs::Metadata info{};
     bool fail_metadata{}, fail_read{}, fail_write{};
-    mutable usize reads{}, last_offset{}, last_count{};
+    mutable usize reads{}, direct_reads{}, last_offset{}, last_count{};
     usize writes{}, appends{};
     // Bytes another description appends between a positioned O_APPEND
     // write's capacity check and its write (another CPU, no kernel lock).
@@ -208,6 +208,12 @@ public:
     Result<fs::Metadata> query_metadata() const override
     {
         return fail_metadata ? Result<fs::Metadata>{Status::io_error()} : Result<fs::Metadata>{info};
+    }
+
+    Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override
+    {
+        ++direct_reads;
+        return Node::read_chunk(offset, out);
     }
 
     Result<fs::FileBuffer> read(usize offset, usize count) const override
@@ -476,6 +482,14 @@ void positional(Kernel& kernel, sched::ProcessId parent, usize number_slot, std:
     CHECK(write(fd, 0, 0, 999) == 0 && fault.writes == 1);
     CHECK(read(fd, hw::user_begin, 8192, 0) == 8192 && fault.last_offset == 4096 && position() == 2);
     CHECK(write(fd, hw::user_begin, 8192, 0) == 8192 && fault.last_offset == 4096 && position() == 2);
+    const auto reads = fault.reads, direct = fault.direct_reads, completed_writes = fault.writes;
+    mock::forbidden = hw::user_begin + 4096 + 37;
+    CHECK(read(fd, hw::user_begin, 8192, 0) == 4096 && position() == 2);
+    // The second page is read before its copy faults; the call commits only the first.
+    CHECK(fault.reads == reads + 2 && fault.direct_reads == direct + 2);
+    CHECK(write(fd, hw::user_begin, 8192, 0) == 4096 && position() == 2);
+    CHECK(fault.writes == completed_writes + 1 && fault.last_offset == 0);
+    mock::forbidden = 0;
     if constexpr (lu::Codec<P>::profile.word_bytes == 8)
     {
         CHECK(read(fd, output, 1, 0x123456789abcdef0ULL) == 1 && fault.last_offset == 0x123456789abcdef0ULL);

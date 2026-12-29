@@ -9,6 +9,11 @@
 #include <atomic>
 #include <span>
 
+namespace ok::user::native
+{
+class NativePagePool;
+} // namespace ok::user::native
+
 namespace ok::memory
 {
 
@@ -108,7 +113,7 @@ public:
 
     Status initialize(std::span<const MemoryRegion> regions, usize page_size, std::span<std::byte> metadata);
     Result<PhysicalFrame> allocate();
-    Result<PhysicalFrame> allocate(ChargeAccount& account);
+    Result<PhysicalFrame> allocate(ChargeAccount& account, usize reserve = 0);
     // Next-fit contiguous frames inside one range. Returns the run head; the
     // others are the next indices (handle_at). Release them together. A
     // nonzero power-of-two `alignment` also aligns the first frame's address.
@@ -122,9 +127,43 @@ public:
     Status release(PhysicalFrame frame);
     Status release(PhysicalFrame frame, ChargeAccount& account);
 
+    // Registered caches outlive their links. A provider excludes reclaim
+    // across its operation, including any raw pointers it borrows.
+    struct Cache : private NonCopyable
+    {
+        Cache* next{};
+        Cache** previous{};
+        usize (*evict)(Cache&){};
+        const bool* busy{};
+        bool requested{};
+    };
+
+    void register_cache(Cache& cache);
+    void unregister_cache(Cache& cache);
+    void set_cache_busy(bool& busy, bool value);
+
     // Descriptor of a live exact handle; null for a foreign, stale or free handle.
     [[nodiscard]] PageDescriptor* descriptor(const PhysicalFrame& frame);
     [[nodiscard]] const PageDescriptor* descriptor(const PhysicalFrame& frame) const;
+
+    // The caller holds the kind owner's lock. The visitor must not wait.
+    template <typename Visit>
+    Status visit_descriptors(std::span<const PhysicalFrame> frames, Visit visit)
+    {
+        const Guard guard(lock_);
+        for (const auto& frame : frames)
+        {
+            if (!exact(frame))
+            {
+                return Status::fault("frame batch lost exact authority");
+            }
+            if (auto status = visit(descriptors_[frame.index]); !status)
+            {
+                return status;
+            }
+        }
+        return {};
+    }
 
     [[nodiscard]] bool live(const PhysicalFrame& frame) const
     {
@@ -166,8 +205,40 @@ public:
     }
 
 private:
+    friend class user::native::NativePagePool;
+    Status promise(usize count);
+    Status cancel(usize count);
+    Result<PhysicalFrame> commit();
+    Status restore(PhysicalFrame frame);
+
     using Lock = smp::FineLock<smp::LockRank::frame>;
     using Guard = Lock::Guard;
+    using ReclaimLock = smp::FineLock<smp::LockRank::reclaim>;
+
+    bool reclaim_clean();
+    void finish_request(Cache& cache);
+
+    template <typename Operation>
+    Result<PhysicalFrame> with_reclaim(usize count, ChargeAccount* account, Operation operation)
+    {
+        for (bool retry = false;; retry = true)
+        {
+            {
+                const Guard guard(lock_);
+                auto result = operation();
+                if (result || retry || result.status().code() != StatusCode::no_memory
+                    || (account && account->limit() && count > account->limit() - account->used()))
+                {
+                    return result;
+                }
+            }
+            // A cache returns frames under its own lock, outside lock_.
+            if (!reclaim_clean())
+            {
+                return Status::no_memory("no reclaimable physical frames");
+            }
+        }
+    }
 
     [[nodiscard]] bool used(usize index) const;
     void mark(usize index, bool value);
@@ -175,12 +246,18 @@ private:
     [[nodiscard]] bool exact(const PhysicalFrame& frame) const;
     PhysicalFrame take(usize index);
     // The caller holds lock_.
-    Result<PhysicalFrame> allocate_locked();
+    Result<PhysicalFrame> allocate_locked(usize reserve = 0);
+    Result<PhysicalFrame> contiguous_locked(usize count, ChargeAccount& account, usize alignment, usize reserve);
     Status release_locked(PhysicalFrame frame);
     [[nodiscard]] Result<PhysicalFrame> handle_at_locked(usize index) const;
     void add_used(usize count, bool take);
 
     mutable Lock lock_{};
+    ReclaimLock reclaim_lock_{};
+    Cache* caches_{};
+    std::atomic<usize> deferred_{};
+    std::atomic<u32> pressure_{};
+    usize promised_{};
     usize page_size_{4096};
     usize frame_count_{0};
     std::atomic<usize> used_count_{0};

@@ -318,6 +318,8 @@ void precedence(Kernel& kernel, unsigned mode)
     if (mode == 2)
     {
         mock::write_forbidden = output;
+        // No child changed state. Only the signal probes this owner.
+        native::private_signal_probe(kernel, *kernel.scheduler().find(g.pid));
     }
     if (mode == 3)
     {

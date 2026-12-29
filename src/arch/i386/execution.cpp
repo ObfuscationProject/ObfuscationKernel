@@ -1,6 +1,8 @@
+#include "../entry_fp.hpp"
 #include "../installed_leaves.hpp"
 #include "../x86_common/entry_pic.hpp"
-#include "../x86_common/pit.hpp"
+#include "../x86_common/timer.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/arch/pci_window.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -41,7 +43,7 @@ struct Space
 
 constinit SpaceTable<Space> spaces;
 Table kernel_directory{};
-// Device memory every address space reaches: the PCI driver window alone.
+// Device memory every address space reaches: the PCI driver windows and local APIC.
 Table device_directory{};
 constexpr auto pci_window = pci_driver_window<Architecture::i386>();
 constexpr auto pci_spare_window = pci_driver_spare_window<Architecture::i386>();
@@ -90,6 +92,7 @@ struct SavedTrap
 
 static_assert(sizeof(TaskState) == 104);
 static_assert(sizeof(InterruptGate) == 8);
+static_assert(offsetof(SavedTrap, vector) == 48);
 static_assert(offsetof(SavedTrap, cs) == 60);
 static_assert(offsetof(UserFrame, pc) == 128);
 static_assert(offsetof(UserFrame, sp) == 132);
@@ -102,8 +105,9 @@ TaskState tss{};
 alignas(16) InterruptGate idt[256]{};
 alignas(16) u8 interrupt_stack[64 * 1024]{};
 
-extern "C" void ok_i386_execution_enter(UserFrame*);
+extern "C" void ok_i386_execution_enter(UserFrame*, u32*);
 extern "C" void ok_i386_syscall_entry();
+extern "C" void ok_i386_trap_239();
 extern "C" void ok_i386_trap_255();
 extern "C" const uptr ok_i386_execution_vectors[48];
 extern "C" void ok_platform_console_write_char(char);
@@ -178,20 +182,27 @@ void acknowledge_irq(uptr vector)
     }
 }
 
-using arch::x86::Pit;
+namespace lapic = arch::x86::lapic;
+using arch::x86::pc_timer;
 
 // Vector 32 is the PIT tick; 33..47 are platform lines whose top half the
 // interrupt service runs once it has started. Before that, only acknowledge.
 // The kernel takes interrupts only in the idle wait.
 void complete_irq(uptr vector, interrupt::TimerWake wake = interrupt::TimerWake::idle)
 {
+    if (vector == lapic::timer_vector)
+    {
+        lapic::end_of_interrupt();
+        pc_timer().fired(wake);
+        return;
+    }
     if (vector < 32 || vector >= 48)
     {
         return;
     }
     if (vector == 32)
     {
-        Pit::tick(inb, outb, wake);
+        pc_timer().fired(wake);
     }
     if (vector == 32 || !interrupt::platform_irqs_started())
     {
@@ -245,6 +256,10 @@ bool permits(u64 entry, bool write)
 
 bool admissible(const PageMapping& mapping)
 {
+    if (mapping.deferred)
+    {
+        return mapping.reservation();
+    }
     return mapping.virtual_address >= user_begin && mapping.virtual_address < user_end
            && (mapping.virtual_address & (page_size - 1)) == 0 && mapping.physical_address >= page_size
            && mapping.physical_address < user_begin && (mapping.physical_address & (page_size - 1)) == 0
@@ -410,6 +425,9 @@ Status initialize()
             device_directory.entries[(at >> 21) & 511] = at | present | writable | uncached | 0x80 | no_execute;
         }
     }
+    static_assert(lapic::base >> 30 == pci_window.base >> 30);
+    device_directory.entries[(lapic::base >> 21) & 511] =
+        lapic::base | present | writable | uncached | 0x80 | no_execute;
     kernel_pdpt[pci_window.base >> 30] = reinterpret_cast<uptr>(&device_directory) | present;
     cr4 |= (1u << 5) | (1u << 9) | (1u << 10);
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
@@ -440,6 +458,7 @@ Status initialize()
     {
         install_gate(i, ok_i386_execution_vectors[i]);
     }
+    install_gate(lapic::timer_vector, reinterpret_cast<uptr>(ok_i386_trap_239));
     install_gate(128, reinterpret_cast<uptr>(ok_i386_syscall_entry), 0xee);
     const DescriptorPointer idtr{sizeof(idt) - 1, reinterpret_cast<uptr>(idt)};
     asm volatile("lidt %0" : : "m"(idtr) : "memory");
@@ -464,7 +483,7 @@ Status initialize()
     io_wait();
     outb(0x21, master_mask);
     outb(0xa1, slave_mask);
-    Pit::periodic(outb);
+    arch::x86::PcTimer::initialize();
     initialized = true;
     asm volatile("push %0; popfl" : : "r"(saved_flags) : "memory", "cc");
     return Status::success();
@@ -513,7 +532,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present;
     for (const auto& mapping : mappings)
     {
-        if (mapping.flags == 0)
+        if (!mapping.flags && !mapping.deferred)
         {
             continue; // PROT_NONE owns backing without a PTE.
         }
@@ -527,6 +546,10 @@ Result<AddressSpace> create_space(MappingView mappings)
             }
             directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
             value.tables.add((mapping.virtual_address >> 21) & 511);
+        }
+        if (!mapping.flags)
+        {
+            continue; // A reservation needs its table before first touch.
         }
         reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
             leaf_entry(mapping);
@@ -619,7 +642,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return Status::invalid_argument("invalid native user-page mapping or writable executable page");
             }
-            if (page.flags == 0)
+            if (!page.flags && !page.deferred)
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }
@@ -806,10 +829,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         const auto offset = source & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
         const auto* in = reinterpret_cast<const u8*>((lookup(space, source) & address_mask) + offset);
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, length);
         out += length;
         source += length;
         size -= length;
@@ -829,10 +849,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         const auto offset = destination & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
         auto* out = reinterpret_cast<u8*>((lookup(space, destination) & address_mask) + offset);
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, length);
         in += length;
         destination += length;
         size -= length;
@@ -853,7 +870,7 @@ Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
     return reinterpret_cast<u32*>((lookup(space, address) & address_mask) + (address & (page_size - 1)));
 }
 
-static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top)
+static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top, u32* resident = nullptr)
 {
     if (!initialized || storage(space) == nullptr)
     {
@@ -907,11 +924,16 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     executing = true;
     const bool routed = interrupt::platform_irqs_started();
     const arch::x86::EntryPicMasks masks{routed, inb, outb};
+    pc_timer().arm(pc_timer().user, false, !stack_top);
     gdt[6] = data_descriptor(frame.fs_base);
     gdt[7] = data_descriptor(frame.gs_base);
     write_cr3(space.root);
-    ok_i386_execution_enter(&frame);
+    ok_i386_execution_enter(&frame, resident);
     write_cr3(old_root);
+    if (!stack_top || !pc_timer().managed || last_trap.kind != TrapKind::syscall)
+    {
+        pc_timer().cancel();
+    }
     masks.restore(outb);
     executing = false;
     ok_i386_execution_active_frame = nullptr;
@@ -928,14 +950,18 @@ Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 
 Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
-        || stack.top() - stack.lower() < 4096)
+    return enter_batched(space, frame, stack, nullptr);
+}
+
+Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack, u32* resident)
+{
+    const auto top = stack.entry_top();
+    if (!top)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top());
-    if (result && result.value().kernel_stack_pointer
-        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    auto result = enter_impl(space, frame, top, resident);
+    if (result && result.value().kernel_stack_pointer && !stack.contains(result.value().kernel_stack_pointer))
     {
         return Status::fault("privileged capture escaped the owned kernel stack");
     }
@@ -959,11 +985,11 @@ extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
         asm volatile("mov %%cr2, %0" : "=r"(fault_address));
     }
     last_trap = {
-        saved->vector == 128                       ? TrapKind::syscall
-        : saved->vector == 32                      ? TrapKind::timer
-        : saved->vector == 14                      ? TrapKind::page_fault
-        : saved->vector > 32 && saved->vector < 48 ? TrapKind::interrupt
-                                                   : TrapKind::exception,
+        saved->vector == 128                                                                    ? TrapKind::syscall
+        : saved->vector == 32 || saved->vector == lapic::timer_vector                           ? TrapKind::timer
+        : saved->vector == 14                                                                   ? TrapKind::page_fault
+        : (saved->vector > 32 && saved->vector < 48) || saved->vector == lapic::spurious_vector ? TrapKind::interrupt
+                                                                                                : TrapKind::exception,
         static_cast<u32>(saved->vector),
         saved->error,
         fault_address,
@@ -974,7 +1000,11 @@ extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
 
 extern "C" void ok_i386_execution_kernel_trap(const SavedTrap* saved)
 {
-    if (saved->vector >= 32 && saved->vector < 48)
+    if (saved->vector == lapic::spurious_vector && arch::x86::local_hz)
+    {
+        return;
+    }
+    if ((saved->vector >= 32 && saved->vector < 48) || saved->vector == lapic::timer_vector)
     {
         ok_interrupt_wake();
         complete_irq(saved->vector);

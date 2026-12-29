@@ -184,8 +184,11 @@ before IRQ dispatch, including masked idle wake. On x86_64 user entries
 swap GS before per-CPU access. Only maskable kernel IRQs resume RCU.
 NMI and machine check use fatal IST stubs at both privilege levels.
 They bypass thread capture and use raw diagnostics without consulting GS,
-including in either GS transition. The common user wrapper also closes a
-failed entry. Translation windows, TLB invalidations and page pins retain
+including in either GS transition. On x86_64, aarch64 and rv64 the native
+trap path resumes RCU before IRQ dispatch. On these SMP backends the
+common wrapper resumes only on a refused entry after a successful RCU
+transition. On the UP backends and in hosted models it closes each user
+window. Translation windows, TLB invalidations and page pins retain
 their own rules.
 
 CPU 0 participates permanently. A secondary waits for explicit admission,

@@ -8,7 +8,9 @@
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/fs/module_file_table.hpp"
+#include "ok/interrupt/platform.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
+#include "ok/smp/kernel_lock.hpp"
 #include "private.hpp"
 
 #include <optional>
@@ -33,6 +35,32 @@ inline namespace runtime_detail
 {
 namespace
 {
+// A resumed call or a replaced slot may reach a driver through locked
+// dispatch. Its worker can be waiting for the kernel lock on another CPU.
+class DriverCallWindow final : private NonCopyable
+{
+public:
+    DriverCallWindow()
+    {
+        if (held_)
+        {
+            smp::bkl_unlock();
+        }
+    }
+
+    ~DriverCallWindow()
+    {
+        if (held_)
+        {
+            interrupt::lock_kernel_serving_interrupts();
+            smp::bkl_mark_work();
+        }
+    }
+
+private:
+    bool held_{smp::kernel_lock.owned_by_current_cpu()};
+};
+
 sched::PinnedDescription module_target(Kernel& kernel, uptr fd)
 {
     if (fd >= sched::max_process_fds)
@@ -151,7 +179,7 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
     }
     // A sibling's mmap moves the captured origin holding mm; this call may run
     // without the kernel lock.
-    const sched::AddressSpaceGate::Hold space(process.resources().mm);
+    const sched::AddressSpaceGate::Hold space(process.resources().vm().mm);
     const auto origin = syscall_origins.identity(process, *thread);
     const auto now = arch::monotonic_nanoseconds();
     if (!origin.capture || !now)
@@ -334,8 +362,9 @@ PageFault module_page_fault(sched::ProcessResources& resources, uptr address)
 }
 } // namespace
 
-ModuleFaultResult resolve_module_fault(sched::ProcessResources& resources, uptr address, u32 translations)
+ModuleFaultResult resolve_module_fault(sched::ProcessResources& caller, uptr address, u32 translations)
 {
+    auto& resources = caller.vm();
     if (!smp::check_class_wait(__func__))
     {
         return ModuleFaultResult::bus_error;
@@ -408,6 +437,7 @@ bool module_file_ioctl(
     const auto call = module_call(kernel, process, *target.get());
     {
         const ModuleCallScope scope{&process, kernel.scheduler().current_thread()};
+        const DriverCallWindow unlocked;
         result = file.value()->operations->ioctl(*file.value(), call, static_cast<u32>(a[1]), a[2]);
     }
     static_cast<void>(fs::kernel_module_files.put(file.value()));
@@ -483,6 +513,7 @@ i64 module_file_vector_io(
     const auto transfer = [&](const PipeVector& vector)
     {
         u64 at = position;
+        const DriverCallWindow unlocked;
         const i64 moved = writing ? operations.write(*file.value(), call, vector.base, vector.length, at)
                                   : operations.read(*file.value(), call, vector.base, vector.length, at);
         return moved;
@@ -521,7 +552,7 @@ i64 module_file_vector_io(
                 // caught signal interrupts or restarts it (module-files.md).
                 if (caller && process.resources().personality == sched::UserPersonality::linux)
                 {
-                    const sched::AddressSpaceGate::Hold space(process.resources().mm);
+                    const sched::AddressSpaceGate::Hold space(process.resources().vm().mm);
                     if (const auto origin = syscall_origins.identity(process, *caller); origin.capture)
                     {
                         if (!syscall_origins.bind_module_call(
@@ -628,7 +659,10 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
     const auto call = module_call(kernel, process, *target.get());
     const ModuleMapRequest request{a[5], size, static_cast<u32>(protection), static_cast<u32>(a[3])};
     ModuleMapping mapping{};
-    result = file.value()->operations->mmap(*file.value(), call, request, mapping);
+    {
+        const DriverCallWindow unlocked;
+        result = file.value()->operations->mmap(*file.value(), call, request, mapping);
+    }
     if (result < 0)
     {
         static_cast<void>(fs::kernel_module_files.put(file.value()));
@@ -660,19 +694,18 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
     return true;
 }
 
-u64 module_file_wait_key(const sched::OpenFileDescription& description)
+u64 module_file_wait_key(sched::ModuleFileHandle handle)
 {
-    return description.module_file ? fs::module_file_wait_key(description.module_file) : 0;
+    return handle ? fs::module_file_wait_key(handle) : 0;
 }
 
-bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description_id, u16& events)
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, sched::ModuleFileHandle handle, u16& events)
 {
-    const auto* description = kernel.scheduler().referenced_description(description_id);
-    if (!description || !description->module_file)
+    if (!handle)
     {
         return false;
     }
-    auto file = fs::kernel_module_files.acquire(description->module_file);
+    auto file = fs::kernel_module_files.acquire(handle);
     if (!file)
     {
         events = OK_POLLERR | OK_POLLHUP;

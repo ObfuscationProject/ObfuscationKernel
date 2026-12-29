@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/core/lowest_bit.hpp"
 #include "ok/net/address.hpp"
 #include "ok/net/interface.hpp"
 #include "ok/net/native_udp_readiness_sequence.hpp"
@@ -7,6 +8,7 @@
 
 #include <array>
 #include <span>
+#include <utility>
 
 namespace ok::net
 {
@@ -77,10 +79,10 @@ struct NativeUdpPeerSnapshot
 // Per-socket options (Linux SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE and
 // SO_BINDTODEVICE to the one interface). The runtime applies the receive timeout.
 // Sending or connecting to a broadcast address needs `broadcast`. Overlapping
-// bindings remain exclusive, so `reuse_address` is remembered and reported only.
+// bindings require reuse_port on every member and the same socket owner.
 struct NativeUdpOptions
 {
-    bool broadcast{}, reuse_address{}, keep_alive{}, bound_device{};
+    bool broadcast{}, reuse_address{}, keep_alive{}, bound_device{}, reuse_port{}, packet_info{};
     u64 receive_timeout_us{};
     [[nodiscard]] bool operator==(const NativeUdpOptions&) const = default;
 };
@@ -99,6 +101,7 @@ struct NativeUdpDatagram
     IpAddress source{};
     u16 source_port{};
     wire::Bytes payload{};
+    IpAddress destination{};
 };
 
 class NativeUdpService final
@@ -176,7 +179,8 @@ public:
         IpAddress destination,
         u16 port,
         wire::Bytes payload,
-        std::span<std::byte> frame
+        std::span<std::byte> frame,
+        IpAddress requested_source = {}
     );
     Result<NativeUdpFrame> ingest(wire::Bytes frame, std::span<std::byte> reply);
     // An ICMP error quoting a datagram local -> peer. As Linux does without
@@ -201,7 +205,64 @@ public:
     Result<NativeUdpPeerSnapshot> peer(u32 handle) const;
     Result<NativeUdpOptions> options(u32 handle) const;
     Status set_options(u32 handle, NativeUdpOptions options);
+
+    // One spare slot outside the queue quotas. A local send exchanges it for
+    // a free slot. A destructive receive exchanges it for the head before
+    // copyout, so even a reentrant enqueue cannot overwrite the result.
+    class Transfer final
+    {
+    public:
+        using Buffer = std::array<std::byte, datagram_capacity>;
+
+        Transfer(NativeUdpService& service, Buffer& fallback)
+            : service_(service)
+            , fallback_(fallback)
+            , owns_(!std::exchange(service.busy_, true))
+        {
+        }
+
+        Transfer(const Transfer&) = delete;
+        Transfer& operator=(const Transfer&) = delete;
+
+        ~Transfer()
+        {
+            if (owns_)
+            {
+                service_.busy_ = false;
+            }
+        }
+
+        // Valid until send commits. Nested operations use private storage.
+        std::span<std::byte> send_buffer()
+        {
+            if (!owns_)
+            {
+                return fallback_;
+            }
+            return service_.messages_[service_.spare_].bytes;
+        }
+
+        Result<usize> send(
+            u32 handle,
+            IpAddress destination,
+            u16 port,
+            usize size,
+            std::span<std::byte> frame,
+            IpAddress source = {}
+        );
+
+        // The view lasts until this transfer ends.
+        Result<NativeUdpDatagram> receive(u32 handle, bool peek);
+
+    private:
+        NativeUdpService& service_;
+        Buffer& fallback_;
+        bool owns_;
+    };
+
     Result<NativeUdpDatagram> peek(u32 handle) const;
+    // Reports and clears a pending error before borrowing the head.
+    Result<NativeUdpDatagram> receive_front(u32 handle);
     Status consume(u32 handle);
     [[nodiscard]] usize active_sockets() const;
 
@@ -211,19 +272,13 @@ public:
     requires requires(Visit& visit, u32 handle) { visit(handle); }
     usize take_changed(Visit&& visit)
     {
-        if (!changes_)
-        {
-            return 0;
-        }
         usize count = 0;
-        for (usize i = 0; i < sockets_.size(); ++i)
+        for (u32 pending = changes_; pending; pending &= pending - 1)
         {
-            if (changed_slot(i + 1))
-            {
-                changes_ &= ~(u32{1} << i);
-                visit((sockets_[i].generation << 8) | static_cast<u32>(i + 1));
-                ++count;
-            }
+            const auto i = lowest_bit(pending);
+            changes_ &= ~(u32{1} << i);
+            visit((sockets_[i].generation << 8) | static_cast<u32>(i + 1));
+            ++count;
         }
         return count;
     }
@@ -301,7 +356,7 @@ private:
 
     struct Datagram
     {
-        IpAddress source{};
+        IpAddress source{}, destination{};
         u16 source_port{};
         usize size{};
         std::array<std::byte, datagram_capacity> bytes{};
@@ -330,13 +385,27 @@ private:
 
     [[nodiscard]] Socket* find(u32 handle);
     [[nodiscard]] const Socket* find(u32 handle) const;
-    [[nodiscard]] bool port_used(const IpAddress& address, u16 port) const;
+    [[nodiscard]] bool port_used(const IpAddress& address, u16 port, const Socket* joining = nullptr) const;
     [[nodiscard]] bool local_writable(const IpAddress& address) const;
     Status select_address(Socket& socket, const IpAddress& address);
     [[nodiscard]] Result<IpAddress> local_source(const IpAddress& address, const IpAddress& destination) const;
     [[nodiscard]] Result<u16> ephemeral_port(const IpAddress& address);
     NativeUdpFrame drop();
-    Result<NativeUdpFrame> queue(const IpAddress& source, const IpAddress& destination, const wire::Udp& udp);
+    Result<usize> build(
+        u32 handle,
+        IpAddress destination,
+        u16 port,
+        wire::Bytes payload,
+        std::span<std::byte> frame,
+        IpAddress requested_source,
+        bool staged
+    );
+    Result<NativeUdpFrame> queue(
+        const IpAddress& source,
+        const IpAddress& destination,
+        const wire::Udp& udp,
+        bool staged = false
+    );
 
     void mark_changed(const Socket& socket)
     {
@@ -344,14 +413,22 @@ private:
         changes_ |= u32{1} << (&socket - sockets_.data());
     }
 
+    void set_port(Socket& socket, u16 port);
     void dequeue(Socket& socket);
+    static Status pending_error(Socket& socket);
+    Result<NativeUdpDatagram> front(const Socket& socket) const;
+    Result<NativeUdpDatagram> receive_front(Socket* socket);
 
     u32 changes_{};
+    static_assert(socket_capacity <= 16);
+    std::array<u16, 16> ports_{};
 
     std::array<Socket, socket_capacity> sockets_{};
     std::array<Owner, socket_capacity> owners_{};
-    std::array<Datagram, datagrams> messages_{};
-    static_assert(datagrams <= 256);
+    std::array<Datagram, datagrams + 1> messages_{};
+    static_assert(datagrams < 256);
+    u8 spare_{datagrams};
+    bool busy_{};
     std::array<u8, datagrams> free_{};
     usize returned_{}, next_{}, extra_{};
     NativeUdpLink link_{};

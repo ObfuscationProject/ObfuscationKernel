@@ -93,7 +93,7 @@ struct Unbounded
 
 // One invocation holds the position and writer gates across its chunks.
 // A caller splitting a transfer owns the description and writer between
-// invocations. Only a fully copied chunk advances the saved cursor.
+// invocations. A user fault commits only the prefix actually transferred.
 template <Access A, class Copy, class Slice = Unbounded>
 i64 staged_rw(
     A& access,
@@ -111,10 +111,11 @@ i64 staged_rw(
     const auto first = total;
     const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
     would_block = false;
-    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
+    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
     const auto chunk_of = [&](usize done)
     { return requested - done < buffer.size() ? requested - done : buffer.size(); };
-    if (writing && !copy(first, std::span<std::byte>{buffer.data(), chunk_of(first)}))
+    usize prepared = writing ? copy(true, first, std::span<std::byte>{buffer.data(), chunk_of(first)}) : 0;
+    if (writing && !prepared && first < requested)
     {
         return stopped(-14);
     }
@@ -137,11 +138,16 @@ i64 staged_rw(
     }
     do
     {
-        const std::span<std::byte> chunk{buffer.data(), chunk_of(total)};
-        if (writing && total != first && !copy(total, chunk))
+        const auto wanted = chunk_of(total);
+        if (writing && total != first)
         {
-            break;
+            prepared = copy(true, total, std::span<std::byte>{buffer.data(), wanted});
+            if (!prepared)
+            {
+                break;
+            }
         }
+        const std::span<std::byte> chunk{buffer.data(), writing ? prepared : wanted};
         const auto moved = [&]() -> Result<usize>
         {
             if (!offset)
@@ -172,17 +178,21 @@ i64 staged_rw(
             would_block = moved.status().code() == StatusCode::would_block;
             return failure(moved.status());
         }
-        const auto count = moved.value();
-        if (count > chunk.size() || (!writing && !copy(total, chunk.first(count))))
+        if (moved.value() > chunk.size())
         {
-            return total ? static_cast<i64>(total) : -14;
+            return stopped(-14);
+        }
+        const auto count = writing ? moved.value() : copy(false, total, chunk.first(moved.value()));
+        if (!count && moved.value())
+        {
+            return stopped(-14);
         }
         if (!writing && !offset)
         {
             entry->offset += count;
         }
         total += count;
-        if (count < chunk.size())
+        if (count < wanted)
         {
             break;
         }
@@ -195,8 +205,7 @@ template <Access A, class Slice = Unbounded>
 i64 regular_rw(A& access, bool writing, i32 fd, uptr address, usize requested, bool& would_block, Slice&& slice = {})
 {
     const auto& space = access.space();
-    const usize first = requested < sched::pipe_capacity ? requested : sched::pipe_capacity;
-    if (!writing && !slice.progress.done && !uaccess::user_range(space, address, first, true))
+    if (!uaccess::user_bounds(address, requested))
     {
         would_block = false;
         return -14;
@@ -207,17 +216,18 @@ i64 regular_rw(A& access, bool writing, i32 fd, uptr address, usize requested, b
         fd,
         requested,
         would_block,
-        [&](usize done, std::span<std::byte> bytes)
+        [&](bool from_user, usize done, std::span<std::byte> bytes)
         {
-            return writing ? uaccess::copy_from_user(space, bytes.data(), address + done, bytes.size())
-                           : uaccess::copy_to_user(space, address + done, bytes.data(), bytes.size());
+            const auto status = from_user ? uaccess::copy_from_user(space, bytes.data(), address + done, bytes.size())
+                                          : uaccess::copy_to_user(space, address + done, bytes.data(), bytes.size());
+            return status ? bytes.size() : 0;
         },
         slice
     );
 }
 
 // readv(2) and writev(2) of a file: the caller's ranges as one request. The
-// caller has checked every range and that their sum fits a signed word.
+// caller checked address bounds and that the sum fits a signed word.
 template <Access A, class Vector, class Slice = Unbounded>
 i64 vectored_rw(
     A& access,
@@ -245,9 +255,10 @@ i64 vectored_rw(
         fd,
         requested,
         would_block,
-        [&](usize done, std::span<std::byte> bytes)
+        [&](bool from_user, usize done, std::span<std::byte> bytes)
         {
-            for (usize copied = 0; copied < bytes.size();)
+            usize copied = 0;
+            while (copied < bytes.size())
             {
                 const usize at = done + copied;
                 while (at - start >= vectors[index].length)
@@ -256,16 +267,20 @@ i64 vectored_rw(
                 }
                 const usize inside = at - start;
                 const usize room = vectors[index].length - inside;
-                const usize count = bytes.size() - copied < room ? bytes.size() - copied : room;
                 const uptr user = vectors[index].base + inside;
-                if (!(writing ? uaccess::copy_from_user(space, bytes.data() + copied, user, count)
-                              : uaccess::copy_to_user(space, user, bytes.data() + copied, count)))
+                // The backend reports a fault without a byte count. Stop at
+                // page boundaries so a later fault cannot hide a good prefix.
+                const usize page = hw::page_size - user % hw::page_size;
+                const usize part = room < page ? room : page;
+                const usize count = bytes.size() - copied < part ? bytes.size() - copied : part;
+                if (!(from_user ? uaccess::copy_from_user(space, bytes.data() + copied, user, count)
+                                : uaccess::copy_to_user(space, user, bytes.data() + copied, count)))
                 {
-                    return false;
+                    break;
                 }
                 copied += count;
             }
-            return true;
+            return copied;
         },
         slice,
         offset,
@@ -347,7 +362,7 @@ Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::a
         {
             return Status::invalid_argument("vector size overflow");
         }
-        if (size && (base > Codec::word_mask - size + 1 || !uaccess::user_range(space, base, size, !writing)))
+        if (!uaccess::user_bounds(base, size))
         {
             return Status::fault("vector range");
         }
@@ -389,7 +404,7 @@ i64 positioned_rw(
     {
         return total ? static_cast<i64>(total) : failure(writer.status());
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
+    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
     do
     {
         const usize wanted = requested - total < buffer.size() ? requested - total : buffer.size();
@@ -401,8 +416,8 @@ i64 positioned_rw(
         {
             return stopped(-75);
         }
-        if (writing ? !uaccess::copy_from_user(space, buffer.data(), user, wanted)
-                    : !uaccess::user_range(space, user, wanted, true))
+        if (!uaccess::user_bounds(address, requested)
+            || (writing && !uaccess::copy_from_user(space, buffer.data(), user, wanted)))
         {
             return stopped(-14);
         }
@@ -496,19 +511,23 @@ struct FileCopy
     bool big_endian{}, range{}, source_placed{}, target_placed{}, started{}, stream{};
 };
 
-[[nodiscard]] inline bool copies(const sched::OpenFileDescription* entry)
+[[nodiscard]] inline i64 copy_endpoint_error(const sched::OpenFileDescription* entry, bool range)
 {
     if (entry && entry->used && entry->native_shared_file)
     {
-        return true;
+        return 0;
     }
     if (!entry || !entry->used || !entry->node || entry->module_file || entry->pipe != sched::invalid_description
         || entry->console || entry->input_console)
     {
-        return false;
+        return -22;
     }
     const auto metadata = entry->node->query_metadata();
-    return metadata && metadata.value().type == fs::NodeType::regular;
+    if (range && metadata && metadata.value().type == fs::NodeType::directory)
+    {
+        return -21;
+    }
+    return metadata && metadata.value().type == fs::NodeType::regular ? 0 : -22;
 }
 
 // The bytes from slice.progress.done to `size`. The source is read at its base
@@ -518,7 +537,7 @@ struct FileCopy
 template <class Read, class Slice = Unbounded>
 i64 copy_files(
     posix::PosixService& posix,
-    sched::OpenFileDescription& source,
+    const sched::PinnedDescription& pinned_source,
     sched::OpenFileDescription& target,
     FileCopy& copy,
     usize& size,
@@ -527,6 +546,7 @@ i64 copy_files(
     Slice&& slice = {}
 )
 {
+    auto& source = *pinned_source.get();
     auto& total = slice.progress.done;
     const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
     if (!copy.started)
@@ -548,11 +568,7 @@ i64 copy_files(
         if (copy.range
             && (source.node ? source.node == target.node : source.native_shared_file == target.native_shared_file))
         {
-            if (!source.node)
-            {
-                return -22;
-            }
-            const auto metadata = source.node->query_metadata();
+            const auto metadata = posix.fstat(pinned_source);
             if (!metadata)
             {
                 return failure(metadata.status());
@@ -568,7 +584,7 @@ i64 copy_files(
         }
         copy.started = true;
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
+    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
     while (total < size)
     {
         const usize wanted = size - total < buffer.size() ? size - total : buffer.size();
@@ -683,13 +699,26 @@ i64 linux_copy_file(
     const u64 count = a[range ? 4 : 3] & Codec::word_mask;
     const bool stream =
         !target->unix_datagram && (target->pipe != sched::invalid_description || target->native_tcp_handle);
-    if (stream && range && a[3])
-    {
-        return -29;
-    }
-    if (count > limit || !copies(source.get()) || (!stream && !copies(target.get())))
+    if (count > limit)
     {
         return -22;
+    }
+    if (const auto error = copy_endpoint_error(source.get(), range))
+    {
+        return error;
+    }
+    if (range || !stream)
+    {
+        if (const auto error = copy_endpoint_error(target.get(), range))
+        {
+            return error;
+        }
+    }
+    if (range
+        && (source->mount_id != target->mount_id
+            || bool(source->native_shared_file) != bool(target->native_shared_file)))
+    {
+        return -18;
     }
     if (target->flags & posix::o_APPEND)
     {
@@ -729,7 +758,7 @@ i64 linux_copy_file(
     {
         return error;
     }
-    if (source.get() == target.get() && !copy.source_placed && !copy.target_placed)
+    if (!range && count && source.get() == target.get() && !copy.source_placed && !copy.target_placed)
     {
         return -22; // One position cannot be both ends.
     }
@@ -756,7 +785,7 @@ i64 linux_copy_file(
         {
             const auto read = [&](std::span<std::byte> bytes, usize at)
             { return posix.pread(*source.get(), bytes, at); };
-            const auto moved = copy_files(posix, *source.get(), *target.get(), copy, size, limit, read);
+            const auto moved = copy_files(posix, source, *target.get(), copy, size, limit, read);
             settle_source(
                 posix.file_position_lock(source.get(), false),
                 *source.get(),
@@ -850,7 +879,13 @@ i64 file_sync(A& access, i32 fd)
 // identities 0 (realtime) and 1 (monotonic); a NULL getres record validates
 // the identity only.
 template <lu::Profile Profile>
-i64 linux_clock_record(const hw::AddressSpace& space, const lu::Call& call, bool resolution, bool time64)
+i64 linux_clock_record(
+    const hw::AddressSpace& space,
+    const lu::Call& call,
+    bool resolution,
+    bool time64,
+    u64 monotonic = 0
+)
 {
     using Codec = lu::Codec<Profile>;
     const auto& a = call.arguments;
@@ -864,7 +899,11 @@ i64 linux_clock_record(const hw::AddressSpace& space, const lu::Call& call, bool
         return 0;
     }
     // NULL getres validates identity only; output requires a live provider.
-    auto now = time::public_clock(identity, resolution);
+    auto now = identity == 1 && !resolution && monotonic ? Result<time::EpochTime>{time::EpochTime{
+                                                               static_cast<i64>(monotonic / 1000000000),
+                                                               static_cast<u32>(monotonic % 1000000000)
+                                                           }}
+                                                         : time::public_clock(identity, resolution);
     if (!now)
     {
         return -5;

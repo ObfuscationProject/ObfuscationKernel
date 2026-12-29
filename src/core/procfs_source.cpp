@@ -89,6 +89,16 @@ usize list_pids(void* context, u64 after, std::span<u64> out)
     return process.execution() == sched::ProcessExecution::kernel_thread ? 'I' : 'R';
 }
 
+void count_pages(const sched::ProcessResources& resources, fs::ProcProcess& out)
+{
+    // A shared frame counts once per mapping, a reservation only in VSZ.
+    out.virtual_pages = resources.native_pages.size();
+    for (const auto& page : resources.native_pages)
+    {
+        out.resident_pages += !page.deferred;
+    }
+}
+
 bool describe(void* context, u64 pid, fs::ProcProcess& out)
 {
     auto& scheduler = kernel_of(context).scheduler();
@@ -98,42 +108,79 @@ bool describe(void* context, u64 pid, fs::ProcProcess& out)
     {
         return false;
     }
-    const sched::AddressSpaceGate::Hold mm{pin->resources().mm};
-    const TaskTableHold table{scheduler};
-    if (!pin.slot()->names(pid))
+    u64 lender{};
+    arch::execution::AddressSpace borrowed{};
     {
-        return false;
+        const sched::AddressSpaceGate::Hold mm{pin->resources().mm};
+        {
+            const TaskTableHold table{scheduler};
+            if (!pin.slot()->names(pid))
+            {
+                return false;
+            }
+            const sched::TaskGuard task{*pin.slot()};
+            const auto* process = pin.get();
+            out = {
+                .pid = process->pid(),
+                .parent = process->parent_pid(),
+                .group = process->process_group_id(),
+                .session = process->session_id(),
+                .state = state_of(*process),
+                .kernel = process->execution() == sched::ProcessExecution::kernel_thread,
+                .credentials = process->credentials()
+            };
+            static_cast<void>(out.name.assign(process->shown_name()));
+            out.threads = static_cast<u32>(process->live_count());
+            out.nice = process->leader().nice;
+            out.processor = static_cast<u32>(process->last_cpu());
+            out.cpu_ns = scheduler.process_cpu_ns(*process);
+            out.start_ns = process->start_ns();
+            if (out.state == 'Z')
+            {
+                return true;
+            }
+            const auto line = process->command_line();
+            static_assert(sched::max_command_line <= std::tuple_size_v<decltype(out.command_line)>);
+            for (const char value : line)
+            {
+                out.command_line[out.command_line_size++] = value;
+            }
+            if (const auto* owner = process->resources().vfork_memory)
+            {
+                borrowed = process->resources().native_space;
+                for (const auto& candidate : scheduler.processes())
+                {
+                    if (&candidate.resources() == owner)
+                    {
+                        lender = candidate.pid();
+                        break;
+                    }
+                }
+                if (!lender)
+                {
+                    return true;
+                }
+            }
+        }
+        if (!lender)
+        {
+            count_pages(pin->resources(), out);
+            return true;
+        }
     }
-    const sched::TaskGuard task{*pin.slot()};
-    const auto* process = pin.get();
-    out = {
-        .pid = process->pid(),
-        .parent = process->parent_pid(),
-        .group = process->process_group_id(),
-        .session = process->session_id(),
-        .state = state_of(*process),
-        .kernel = process->execution() == sched::ProcessExecution::kernel_thread,
-        .credentials = process->credentials()
-    };
-    static_cast<void>(out.name.assign(process->shown_name()));
-    out.threads = static_cast<u32>(process->live_count());
-    out.nice = process->leader().nice;
-    out.processor = static_cast<u32>(process->last_cpu());
-    out.cpu_ns = scheduler.process_cpu_ns(*process);
-    out.start_ns = process->start_ns();
-    if (out.state == 'Z')
+    // Never nest mm gates. Keep the child snapshot without counts if the loan ended.
+    const auto owner = scheduler.pin(lender);
+    if (!owner)
     {
         return true;
     }
-    const auto line = process->command_line();
-    static_assert(sched::max_command_line <= std::tuple_size_v<decltype(out.command_line)>);
-    for (const char value : line)
+    const sched::AddressSpaceGate::Hold mm{owner->resources().mm};
+    const auto& live = owner->resources().native_space;
+    if (live.root != borrowed.root || live.slot != borrowed.slot || live.generation != borrowed.generation)
     {
-        out.command_line[out.command_line_size++] = value;
+        return true;
     }
-    // Native mappings are eager: what is mapped is resident. A page shared
-    // after a fork counts in both, as in Linux's RSS.
-    out.virtual_pages = out.resident_pages = process->resources().native_pages.size();
+    count_pages(owner->resources(), out);
     return true;
 }
 

@@ -445,7 +445,7 @@ driving a wait. The loop reads the head deadline under the same lock,
 including the timers of sleeping tasks and delayed work. Publishing a new
 head ends a retained syscall turn. An earlier head also cancels CPU 0's
 idle window. Both the [idle timer](interrupts.md) and the
-[syscall turn](scheduler.md#bounded-return-on-cpu-0) use the earliest of
+[syscall turn](scheduler.md#bounded-return) use the earliest of
 this head and the scheduler and network deadlines.
 
 The deadline is the earliest callback time. There is no upper bound on
@@ -632,8 +632,8 @@ K2 with the calls that supply the process.
   (ppc beyond TLB0, x86_64 and aarch64 beyond 64 MiB, 2 MiB entries for big
   BARs) are later work too.
 - **Rows 8 to 11, later.** Tasks run on CPU 0 only; a runner per CPU is
-  scalability work, not needed for correctness. Both x86 profiles retain
-  a periodic PIT. Waits from interrupt bottom halves are not
+  scalability work, not needed for correctness. PC one-shots include
+  the next module and storage deadlines. Waits from interrupt bottom halves are not
   detected (they would drive like other non-task contexts on CPU 0; Linux
   forbids them). A kernel task's interruptible wait ends only on a stop
   request; signals end the waits of module file calls (K2). Task stacks have a canary,

@@ -1,6 +1,8 @@
 #include "../arm_common/gicv2.hpp"
+#include "../entry_fp.hpp"
 #include "../installed_leaves.hpp"
 #include "../tlb_tags.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "ok/arch/execution_spaces.hpp"
@@ -122,7 +124,7 @@ CpuBlock& this_cpu()
     return *reinterpret_cast<CpuBlock*>(block);
 }
 
-extern "C" void ok_arm_execution_enter(UserFrame*);
+extern "C" void ok_arm_execution_enter(UserFrame*, u32*);
 extern "C" void ok_arm_execution_vectors();
 extern "C" void ok_platform_console_write_char(char);
 
@@ -244,6 +246,10 @@ bool permits(u64 entry, bool write)
 
 bool admissible(const PageMapping& mapping)
 {
+    if (mapping.deferred)
+    {
+        return mapping.reservation();
+    }
     return mapping.virtual_address >= user_begin && mapping.virtual_address < user_end
            && (mapping.virtual_address & (page_size - 1)) == 0 && mapping.physical_address >= ram_begin
            && mapping.physical_address < ram_end && (mapping.physical_address & (page_size - 1)) == 0
@@ -492,7 +498,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     for (const auto& mapping : mappings)
     {
         ok::smp::rcu_checkpoint();
-        if (mapping.flags == 0)
+        if (!mapping.flags && !mapping.deferred)
         {
             continue; // PROT_NONE owns backing without a PTE.
         }
@@ -506,6 +512,10 @@ Result<AddressSpace> create_space(MappingView mappings)
             }
             directory_entry = reinterpret_cast<uptr>(table.value()) | table_or_page;
             value.tables.add((mapping.virtual_address >> 21) & 511);
+        }
+        if (!mapping.flags)
+        {
+            continue; // A reservation needs its table before first touch.
         }
         reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
             leaf_entry(mapping);
@@ -700,7 +710,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return Status::invalid_argument("invalid native user-page mapping or writable executable page");
             }
-            if (page.flags == 0)
+            if (!page.flags && !page.deferred)
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }
@@ -940,10 +950,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         {
             return Status::fault("user source page changed during the copy");
         }
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, length);
         out += length;
         source += length;
         size -= length;
@@ -968,10 +975,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         {
             return Status::fault("user destination page changed during the copy");
         }
-        for (usize i = 0; i < length; ++i)
-        {
-            out[i] = in[i];
-        }
+        bulk::move(out, in, length);
         in += length;
         destination += length;
         size -= length;
@@ -996,7 +1000,7 @@ Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
     return reinterpret_cast<u32*>(word);
 }
 
-static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top)
+static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top, u32* resident = nullptr)
 {
     if (!initialized)
     {
@@ -1048,7 +1052,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     cpu.executing = true;
     select_user_root(space.root, cpu.tlb_tags.select(tlb));
     asm volatile("msr cntp_tval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(timer_period), "r"(u64{1}) : "memory");
-    ok_arm_execution_enter(&frame);
+    ok_arm_execution_enter(&frame, resident);
     asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
     select_kernel_root();
     // Records this CPU's synchronization with module code published meanwhile.
@@ -1058,6 +1062,8 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     cpu.resume_sp = 0;
     cpu.stack_top = old_stack_top;
     asm volatile("msr daif, %0" : : "r"(saved_mask) : "memory");
+    // BTYPE, SSBS or DIT of newer processors are not kept, nor shown in a signal frame.
+    frame.flags &= 0xf0000000;
     return cpu.last_trap;
 }
 
@@ -1068,14 +1074,18 @@ Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 
 Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
-        || stack.top() - stack.lower() < 4096)
+    return enter_batched(space, frame, stack, nullptr);
+}
+
+Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack, u32* resident)
+{
+    const auto top = stack.entry_top();
+    if (!top)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top());
-    if (result && result.value().kernel_stack_pointer
-        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    auto result = enter_impl(space, frame, top, resident);
+    if (result && result.value().kernel_stack_pointer && !stack.contains(result.value().kernel_stack_pointer))
     {
         return Status::fault("privileged capture escaped the owned kernel stack");
     }

@@ -218,6 +218,9 @@ void requests()
     CHECK(h.call(Op::get_name) == 0 && std::memcmp(named.data(), "eth0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0);
     named = h.ifreq("");
     L::store_int(named, L::ifreq_union, 2);
+    CHECK(h.call(Op::get_name) == 0 && std::memcmp(named.data(), "lo", 3) == 0);
+    CHECK(h.call(Op::get_index) == 0 && L::load_int(named, L::ifreq_union) == 2);
+    L::store_int(named, L::ifreq_union, 3);
     CHECK(h.call(Op::get_name) == enodev);
     // SIOCSIFADDR: EPERM after the copy, then the family, then the device.
     h.address_request({192, 0, 2, 50});

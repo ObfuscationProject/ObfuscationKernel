@@ -1,4 +1,6 @@
 #include "../installed_leaves.hpp"
+#include "../single_user_tlb.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -29,11 +31,14 @@ struct Space
 };
 
 constinit SpaceTable<Space> spaces;
+constinit arch::detail::SingleUserTlb user_tlb;
 // Driver-backed pages (execution.hpp), keyed by their space's root table: the
 // leaves hold their translations and user copies find them here.
 constinit DevicePageCache<device_page_cache_entries> device_pages;
 bool initialized{false};
 bool entering{false};
+constexpr uptr user_asid = uptr{1} << 22;
+bool tagged{};
 
 Space* lookup(const AddressSpace& space)
 {
@@ -102,6 +107,10 @@ Status release_tables(Space& space)
 
 bool admissible(const PageMapping& page)
 {
+    if (page.deferred)
+    {
+        return page.reservation();
+    }
     return page.virtual_address >= user_begin && page.virtual_address < user_end
            && (page.virtual_address & (page_size - 1)) == 0 && page.physical_address != 0
            && (page.physical_address & (page_size - 1)) == 0 && (page.flags == 0 || (page.flags & page_read) != 0)
@@ -127,7 +136,7 @@ u32 leaf_entry(const PageMapping& page)
     return static_cast<u32>(page.physical_address >> 2) | flags;
 }
 
-extern "C" void ok_rv32_enter_native(UserFrame* frame, uptr satp, Trap* trap, uptr stack_top);
+extern "C" void ok_rv32_enter_native(UserFrame* frame, uptr satp, Trap* trap, uptr stack_top, uptr fence);
 // mie for user mode, read by the entry assembly, which records the user
 // quantum's mtimecmp expiry.
 extern "C"
@@ -197,6 +206,14 @@ Status initialize()
     const uptr all_memory = ~uptr{0};
     const uptr permission = 0x1f; // PMP NAPOT region, R/W/X; PTEs enforce U access.
     asm volatile("csrw pmpaddr0, %0\ncsrw pmpcfg0, %1" ::"r"(all_memory), "r"(permission) : "memory");
+    // M-mode runs untranslated. Probe the low WARL ASID bit under Sv32.
+    uptr saved, probed;
+    const uptr probe = (uptr{1} << 31) | user_asid;
+    asm volatile("csrr %0, satp\ncsrw satp, %2\ncsrr %1, satp\ncsrw satp, %0\nsfence.vma zero, zero"
+                 : "=&r"(saved), "=&r"(probed)
+                 : "r"(probe)
+                 : "memory");
+    tagged = (probed & probe) == probe;
     initialized = true;
     return Status::success();
 }
@@ -241,7 +258,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     for (const auto& page : mappings)
     {
-        if (!page.flags)
+        if (!page.flags && !page.deferred)
         {
             continue; // PROT_NONE has no user translation.
         }
@@ -255,6 +272,10 @@ Result<AddressSpace> create_space(MappingView mappings)
             }
             directory_entry = table_entry(*table.value());
             space.leaves.add(page.virtual_address >> 22);
+        }
+        if (!page.flags)
+        {
+            continue; // A reservation needs its table before first touch.
         }
         auto* leaf = reinterpret_cast<Table*>((directory_entry >> 10) << 12);
         leaf->entries[(page.virtual_address >> 12) & 1023u] = leaf_entry(page);
@@ -306,7 +327,7 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::not_found("native user page has no translation");
     }
-    // Native entry executes sfence.vma before it switches to U-mode.
+    user_tlb.changed();
     entry = leaf_entry(mapping);
     asm volatile("fence rw,rw\nfence.i" ::: "memory");
     return Status::success();
@@ -335,7 +356,7 @@ static u32* leaf_slot(Table& root, uptr address, LeafPages* leaves)
 }
 
 // Pages that appear, go or change (execution.hpp). One CPU
-// runs this profile and native entry executes sfence.vma.
+// runs this profile and the next entry fences edits.
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
 {
     auto* stored = lookup(space);
@@ -365,7 +386,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return Status::invalid_argument("invalid Sv32 user mapping");
             }
-            if (page.flags == 0)
+            if (!page.flags && !page.deferred)
             {
                 return {}; // PROT_NONE has no user translation.
             }
@@ -400,6 +421,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     auto status = update_tables(previous, next, Tables{*stored});
     if (status)
     {
+        user_tlb.changed();
         stored->mappings = next;
         asm volatile("fence rw,rw\nfence.i" ::: "memory");
     }
@@ -415,7 +437,7 @@ static void clear_device_leaf(const DevicePageCache<device_page_cache_entries>::
 }
 
 // Driver-backed pages (execution.hpp). The leaf takes the translation and the
-// cache the record user copies read; native entry executes sfence.vma. Sv32
+// cache the record user copies read; the next entry fences edits. Sv32
 // has no page attribute: RAM pages are cached.
 Status insert_device_page(const AddressSpace& space, const PageMapping& page)
 {
@@ -441,6 +463,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::no_memory("driver-backed user page has no leaf table");
     }
+    user_tlb.changed();
     const auto displaced = device_pages.insert(reinterpret_cast<uptr>(stored->root), page);
     if (displaced.key)
     {
@@ -458,6 +481,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     {
         return usize{0};
     }
+    user_tlb.changed();
     const auto cleared = device_pages.clear(reinterpret_cast<uptr>(stored->root), address, pages, clear_device_leaf);
     asm volatile("fence rw,rw" ::: "memory");
     return cleared;
@@ -474,6 +498,7 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::invalid_argument("stale native address space");
     }
+    user_tlb.changed();
     device_pages.clear(reinterpret_cast<uptr>(stored->root), 0, 0, [](const auto&) {});
     const auto released = release_tables(*stored);
     const auto retired = spaces.release(*stored);
@@ -565,7 +590,8 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     ok_rv_user_mie = interrupt::platform_irqs_started() ? 0x880 : 0x80;
     Trap trap{};
     const uptr satp = (uptr{1} << 31) | (space.root >> 12);
-    ok_rv32_enter_native(&frame, satp, &trap, stack_top);
+    const uptr fence = tagged ? uptr{user_tlb.select(space)} : ~uptr{0};
+    ok_rv32_enter_native(&frame, satp | (tagged ? user_asid : 0), &trap, stack_top, fence);
     entering = false;
     complete_irq(trap);
     // The assembly restored the masked status; re-enable only on the service stack.
@@ -580,14 +606,13 @@ Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 
 Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
-    if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
-        || stack.top() - stack.lower() < 4096)
+    const auto top = stack.entry_top();
+    if (!top)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top());
-    if (result && result.value().kernel_stack_pointer
-        && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
+    auto result = enter_impl(space, frame, top);
+    if (result && result.value().kernel_stack_pointer && !stack.contains(result.value().kernel_stack_pointer))
     {
         return Status::fault("privileged capture escaped the owned kernel stack");
     }
@@ -651,10 +676,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         const auto offset = (source + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
         const auto* input = reinterpret_cast<const std::byte*>(page->physical_address + offset);
-        for (usize j = 0; j < chunk; ++j)
-        {
-            output[i + j] = input[j];
-        }
+        bulk::move(output + i, input, chunk);
         i += chunk;
     }
     return Status::success();
@@ -674,10 +696,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         const auto offset = (destination + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
         auto* output = reinterpret_cast<std::byte*>(page->physical_address + offset);
-        for (usize j = 0; j < chunk; ++j)
-        {
-            output[j] = input[i + j];
-        }
+        bulk::move(output, input + i, chunk);
         i += chunk;
     }
     return Status::success();

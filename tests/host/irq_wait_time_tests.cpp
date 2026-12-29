@@ -150,41 +150,129 @@ static void service(void* context, interrupt::IrqLine line)
 
 static void check_pit()
 {
-    using arch::x86::Pit;
-    using interrupt::TimerWake;
+    using namespace arch::x86;
     usize writes{};
-    Pit::periodic(
+    Shot idle{};
+    CHECK(idle.delay(0) == Shot::never && Shot::count(idle.delay(0), pit_hz, Pit::maximum) == 0);
+    idle.earlier(100'000);
+    idle.earlier(200'000);
+    const auto count = Shot::count(idle.delay(0), pit_hz, Pit::maximum);
+    CHECK(count == 120);
+    Pit::once(
         [&](u16 port, u8 value)
         {
-            constexpr u8 bytes[]{0x34, 0x9c, 0x2e};
+            constexpr u8 bytes[]{0x30, 120, 0};
             CHECK(writes < 3 && port == (writes ? 0x40 : 0x43) && value == bytes[writes]);
             ++writes;
-        }
+        },
+        count
     );
-    CHECK(writes == 3 && Pit::divisor == 11932);
-    // Every edge counts, including the first after idle. Only latch the count.
-    for (auto wake : {TimerWake::idle, TimerWake::user, TimerWake::idle, TimerWake::user})
+    CHECK(writes == 3);
+    // Early, duplicate and late deliveries all consult the original target.
+    CHECK(Shot::count(idle.delay(50000), 62500000, ~u32{0}) == 3125);
+    CHECK(idle.delay(50000) == 50000 && idle.delay(100000) == 0 && idle.delay(8000000000) == 0);
+    CHECK(Shot::late(9, ~u64{0} - 100, 100) == 10 && Shot::late(9, 10, 1) == 0);
+    CHECK(Shot::count(Shot::never - 1, pit_hz, Pit::maximum) == Pit::maximum);
+    CHECK(Shot::count(Shot::never - 1, 62500000, ~u32{0}) == ~u32{0});
+    CHECK(Shot::count(1, 62500000, ~u32{0}) == 1);
+    CHECK(Shot::count(100000, 62500000, ~u32{0}) == 6250);
+    const auto none = Shot::program(Shot::never, 62500000, true);
+    const auto boot = Shot::program(idle.delay(0), 62500000, true);
+    const auto secondary = Shot::program(idle.delay(0), 62500000, false);
+    const auto legacy = Shot::program(idle.delay(0), 0, true);
+    CHECK(!none.local && !none.pit && boot.local == 6250 && boot.pit == 12052);
+    CHECK(secondary.local == boot.local && !secondary.pit && !legacy.local && legacy.pit == 120);
+    // Suppress the local delivery. Only a due wait may complete on the backup.
+    CHECK(idle.delay(u64{boot.pit} * 1000000000 / pit_hz) == 0);
+    Shot busy{};
+    CHECK(busy.delay(0) == Shot::never);
+    busy.limit = Shot::slice;
+    CHECK(busy.delay(0) == 10000000);
+    busy.earlier(100000);
+    CHECK(busy.delay(0) == 100000);
+    CHECK(local_rate(1000000000, 2000000, 125000, 2).hz == 62500000);
+    CHECK(!local_rate(1000000000, 2000000, 0, 2).hz);
+    CHECK(!local_rate(1000000000, 2000000, 125000, 40000).hz);
+
+    UserShot user;
+    CHECK(!user.matches(busy));
+    user.remember(busy);
+    CHECK(user.matches(busy));
+    CHECK(!user.matches({busy.target - 1, busy.limit}));
+    CHECK(!user.matches({busy.target, busy.limit - 1}));
+    user.live = false;
+    CHECK(!user.matches(busy));
+    TimerWatch watch;
+    usize kicks = 0;
+    const auto kick = [&] { ++kicks; };
+    CHECK(watch.start(0) && !watch.start(1));
+    CHECK(watch.review(5000, kick) == 2 * Shot::slice && !kicks);
+    CHECK(watch.review(2 * Shot::slice, kick) == Shot::never && kicks == 1);
+    CHECK(watch.start(3 * Shot::slice));
+    watch.stop();
+    CHECK(watch.review(5 * Shot::slice, kick) == Shot::never && kicks == 1);
+
+    Cpuid ratio{1, 100, 24000000}, base{2400}, hyper{3000000};
+    u32 limit = 0x16, maximum = 0x40000010;
+    usize probes{};
+    const auto query = [&](u32 leaf) -> Cpuid
     {
-        const auto ticks = interrupt::platform_irq_statistics().ticks;
-        const auto samples = interrupt::timer_latency(wake).count();
-        unsigned reads{};
-        const auto latch = [&](u16 port, u8 value)
+        ++probes;
+        switch (leaf)
         {
-            CHECK(port == 0x43 && value == 0 && writes == 3);
-            ++writes;
-        };
-        const auto read = [&](u16 port) -> u8
+            case 0:
+                return {limit};
+            case 1:
+                return {0, 0, 1u << 31};
+            case 0x15:
+                return ratio;
+            case 0x16:
+                return base;
+            case 0x40000000:
+                return {maximum};
+            case 0x40000010:
+                return hyper;
+            default:
+                std::abort();
+        }
+    };
+    CHECK(advertised_rate(query).hz == 2400000000 && probes == 2);
+    ratio.a = 0;
+    CHECK(advertised_rate(query).hz == 3000000000);
+    hyper.a = ~u32{0};
+    const auto hint = advertised_rate(query);
+    CHECK(hint.hz == 2400000000 && hint.verify);
+    limit = 7;
+    maximum = 0x40000001;
+    CHECK(!advertised_rate(query).hz);
+    CHECK(calibration_window * 9 < 238636);
+    const auto cycles = 2400000000ULL * calibration_window / pit_hz;
+    CHECK(measured_rate(cycles, calibration_window, 1, 10, hint).hz == hint.hz);
+    const auto measured = measured_rate(cycles / 2, calibration_window, 1, 10, hint);
+    CHECK(measured.hz < hint.hz && measured.error_ppm && measured.error_ppm < 100);
+    CHECK(!measured_rate(cycles, calibration_window, cycles, 10, {}).hz);
+    CHECK(!measured_rate(~u64{0}, calibration_window, 0, 0, {}).hz);
+    Cpuid vendor{0x40000001, 0x54474354, 0x43544743, 0x47435447};
+    bool invariant = false;
+    auto counter = [&](u32 leaf) -> Cpuid
+    {
+        switch (leaf)
         {
-            CHECK(port == 0x40 && writes == 4 && reads < 2);
-            return static_cast<u8>((Pit::divisor - 100) >> (8 * reads++));
-        };
-        Pit::tick(read, latch, wake);
-        CHECK(reads == 2 && writes == 4);
-        CHECK(interrupt::platform_irq_statistics().ticks == ticks + 1);
-        const auto latency = interrupt::timer_latency(wake);
-        CHECK(latency.count() == samples + 1 && latency.maximum() == time::ticks_to_nanoseconds(100, Pit::frequency));
-        writes = 3;
-    }
+            case 1:
+                return {0, 0, 1u << 31, (1u << 26) | (1u << 4)};
+            case 0x80000000:
+                return {0x80000007};
+            case 0x80000007:
+                return {0, 0, 0, invariant ? 256u : 0u};
+            default:
+                return vendor;
+        }
+    };
+    CHECK(user_tsc(counter, 1, 0) && !user_tsc(counter, 3, 0) && !user_tsc(counter, 1, 4));
+    vendor.b = 0;
+    CHECK(!user_tsc(counter, 1, 0));
+    invariant = true;
+    CHECK(user_tsc(counter, 1, 0) && !user_tsc(counter, 3, 0));
 }
 
 static void check_entry_pic()

@@ -498,19 +498,40 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         outer.fds[0] = {fd.value(), OK_POLLIN, 0};
         outer.descriptions[0] = id;
         native::ChannelScan channels{};
-        expect(native::poll_channels(kernel, outer, channels) == 3);
+        // The socket's own channels end at the epoll registration, which wakes the outer poll.
+        expect(native::poll_channels(kernel, outer, channels) == 1);
         expect(channels.instance_count == 1 && channels.instances[0].revision == scheduler.epoll_revision(id));
         expect(channels.channels[0].key == sched::epoll_wait_key(epoll.value()));
-        expect(channels.channels[1].key == native::udp_poll_channel(g.endpoint));
         bool timer{};
-        expect(channels.channels[2].key == native::udp_credit_channel);
         auto quiet = native::nested_epoll_events(kernel, outer, id, timer);
         expect(quiet && !quiet.value());
         CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
+        CHECK(native::notify_udp_receives(kernel));
         auto ready = native::nested_epoll_events(kernel, outer, id, timer);
         expect(ready && ready.value() == OK_POLLIN && !timer);
         CHECK(observer.observe_shared_link(0, 0, 0, returns));
     }
+    // A zero-timeout miss and a blocking poll already satisfied at entry
+    // both complete without allocating or cancelling a wait object.
+    const auto allocations = native::poll_objects.accounting().allocations;
+    CHECK(kernel.scheduler().activate_thread(g.pid, g.pid));
+    for (bool readable : {false, true})
+    {
+        if (readable)
+        {
+            packet(kernel, g.port, payload);
+        }
+        const ok_pollfd watched{g.fd, OK_POLLIN, 0};
+        const native::PollRequest request{.output = fds, .descriptors = {&watched, 1}, .immediate = !readable};
+        bool complete = true;
+        expect(native::begin_poll(kernel, g.pid, request, complete) == readable && complete);
+        ok_pollfd observed{};
+        std::memcpy(&observed, mock::memory.data() + 896, sizeof(observed));
+        expect(observed.revents == static_cast<i16>(readable ? OK_POLLIN : 0));
+        expect(native::poll_objects.accounting().allocations == allocations);
+    }
+    CHECK(kernel.native_udp().consume(g.endpoint));
+    CHECK(native::notify_udp_receives(kernel));
     auto* wait = arm_poll(OK_POLLIN);
     CHECK(observer.observe_shared_link(8, 0, 0, ++returns));
     CHECK(native::notify_udp_receives(kernel));
@@ -700,6 +721,24 @@ void poll_links_every_descriptor(Kernel& kernel)
     retire(kernel, g);
 }
 
+void local_wildcard(Kernel& kernel)
+{
+    const auto g = create(kernel, 51035);
+    auto& udp = kernel.native_udp();
+    const auto client = udp.open().value();
+    std::array<std::byte, net::NativeUdpService::frame_capacity> frame;
+    auto sent = udp.build_datagram(client, net::wire::Ipv4{127, 0, 0, 2}, g.port, payload, frame);
+    CHECK(sent && !sent.value() && native::notify_udp_receives(kernel));
+    smp::return_work[0].begin();
+    bool complete = true;
+    const auto received =
+        native::dispatch(kernel, g.pid, {OK_SYS_RECVFROM, {static_cast<uptr>(g.fd), output, 8}}, complete);
+    expect(complete && received == static_cast<i64>(payload.size()));
+    expect(!udp.changes_pending() && !smp::return_work[0].pending());
+    CHECK(udp.close(client));
+    retire(kernel, g);
+}
+
 void ipv6_native_calls(Kernel& kernel)
 {
     const auto g = create(kernel, 51020);
@@ -786,6 +825,7 @@ int main()
     zero_length_and_completion_causes(kernel);
     retirement_and_reused_object(kernel);
     committed_exec_retirement_order(kernel);
+    local_wildcard(kernel);
     ipv6_native_calls(kernel);
     icmp_refusal_wakes_receiver(kernel);
     poll_sleeps_on_socket_queue(kernel);

@@ -229,6 +229,8 @@ function add_ok_arch_files()
     add_files(path.join(os.projectdir(), "src/arch/kernel_mappings.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/task_switch.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/clock.cpp"))
+    add_files(path.join(os.projectdir(), "src/arch/user_clock_code.cpp"),
+              {cxxflags = {"-fno-pic", "-fno-pie", "-fno-stack-protector", "-fno-tree-vectorize"}})
     add_files(path.join(os.projectdir(), "src/arch/pci_config.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/realtime.cpp"))
     add_files(path.join(os.projectdir(), "src/arch/terminal_power.cpp"))
@@ -285,7 +287,14 @@ function add_ok_freestanding_toolchain()
 end
 
 function add_ok_freestanding_arch_flags()
-    local _, spec = ok_require_arch(ok_current_arch())
+    local arch, spec = ok_require_arch(ok_current_arch())
+    -- The middle of an owned identity turn can keep the user's FP bank live.
+    if arch == "x86_64" or arch == "i386" or arch == "aarch64" then
+        if arch ~= "aarch64" then
+            add_cxxflags("-mgeneral-regs-only", {force = true})
+        end
+        add_defines("OK_GPR_ENTRY")
+    end
     if spec.freestanding_cxxflags then
         for _, flag in ipairs(spec.freestanding_cxxflags) do
             add_cxxflags(flag, {force = true})

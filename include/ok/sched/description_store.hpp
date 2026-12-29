@@ -1,31 +1,37 @@
 #pragma once
 #include "ok/core/lowest_bit.hpp"
 #include "ok/sched/file_pages.hpp"
+#include "ok/sched/process_charges.hpp"
 #include "ok/sched/resources.hpp"
 
 namespace ok::sched
 {
+inline constexpr usize descriptions_per_uid = max_open_descriptions / 2;
 using DescriptionPositionLock = smp::RankedSpinLock<smp::LockRank::ofd_position>;
 
 // Mutations under ofd_table. A descriptor or pin keeps its page and lock stable.
 class DescriptionStore final : private NonCopyable
 {
     static constexpr u16 none = invalid_description;
-    static constexpr usize width = 8;
+    static constexpr usize width = 4;
+    static constexpr u32 all_free = (1u << width) - 1;
     static constexpr usize ordinary = max_open_descriptions - system_open_descriptions;
     static_assert(ordinary % width == 0 && system_open_descriptions % width == 0 && max_open_descriptions < none);
 
     struct Page
     {
         std::array<OpenFileDescription, width> records{};
+        std::array<fs::notify::Alias, width> aliases{};
         std::array<DescriptionPositionLock, width> positions{};
+        std::array<u32, width> owners{};
         std::array<u16, width> provider_next{};
         std::array<EpollRegistration*, width> watches{};
+        std::array<EpollSource, width> sources{};
         std::array<u16, width> pending{};
         u32 marked{};
         FilePages* pool{};
         u16 previous{none}, next{none};
-        u32 free{0xff};
+        u32 free{all_free};
     };
 
     struct List
@@ -34,13 +40,15 @@ class DescriptionStore final : private NonCopyable
         usize available{};
     };
 
-    Page boot_{};
+    UidCharges<max_open_descriptions> charges_{};
+    std::array<Page, 2> boot_{};
     std::array<Page*, max_open_descriptions / width> pages_{};
     std::array<u16, max_open_descriptions / width> next_{};
     // The system callers' entries are always backed: ordinary callers may hold
     // every frame an open description page could come from.
     std::array<Page, system_open_descriptions / width> kept_{};
-    List normal_{0, 1, ordinary - 3}, reserve_{ordinary / width, none, system_open_descriptions};
+    List normal_{0, static_cast<u16>(boot_.size()), ordinary - 3},
+        reserve_{ordinary / width, none, system_open_descriptions};
     std::array<u16, 64> providers_{};
 
     static usize bucket(const OpenFileDescription& open)
@@ -74,8 +82,11 @@ public:
     DescriptionStore()
     {
         providers_.fill(none);
-        pages_[0] = &boot_;
-        boot_.free = 0xf8;
+        pages_[0] = &boot_[0];
+        pages_[1] = &boot_[1];
+        boot_[0].free = all_free & ~7u;
+        boot_[0].next = 1;
+        boot_[1].previous = 0;
         for (u16 i = 1; i < pages_.size(); ++i)
         {
             next_[i] = (i + 1u == ordinary / width || i + 1u == pages_.size()) ? none : i + 1;
@@ -91,7 +102,7 @@ public:
 
     ~DescriptionStore()
     {
-        for (usize i = 1; i < ordinary / width; ++i)
+        for (usize i = boot_.size(); i < ordinary / width; ++i)
         {
             if (auto* page = pages_[i])
             {
@@ -204,8 +215,10 @@ public:
         return max_open_descriptions - available(true);
     }
 
-    void publish(u16 id, OpenFileDescription open)
+    void publish(u16 id, const OpenFileDescription& initial)
     {
+        auto& open = pages_[id / width]->records[id % width];
+        open = initial;
         open.used = true;
         open.slot_id = id;
         if (open.native_tcp_handle || open.native_shared_file)
@@ -214,11 +227,14 @@ public:
             provider_next(id) = head;
             head = id;
         }
-        pages_[id / width]->records[id % width] = open;
     }
 
-    Result<u16> claim(FilePages* pool, bool system, OpenFileDescription open)
+    Result<u16> claim(FilePages* pool, bool system, const OpenFileDescription& open, u32 uid = 0, bool pinned = false)
     {
+        if (uid && charges_.count(uid) >= descriptions_per_uid)
+        {
+            return Status::process_file_limit("per-user open file limit");
+        }
         if (open.native_tcp_handle || open.native_shared_file)
         {
             for (u16 id = providers_[bucket(open)]; id != none; id = provider_next(id))
@@ -259,9 +275,32 @@ public:
             unlink(list, page);
         }
         --list.available;
-        open.references = 0;
+        // Keep the charge across publication of a prepared description.
+        page.owners[id % width] = uid;
+        if (uid)
+        {
+            charges_.acquire(uid);
+        }
         publish(id, open);
+        page.records[id % width].references = pinned;
         return id;
+    }
+
+    u16 stream_description(net::TcpStreamHandle stream)
+    {
+        for (u16 id = providers_[stream.slot % providers_.size()]; id != none; id = provider_next(id))
+        {
+            if (get(id)->native_tcp_handle == stream)
+            {
+                return id;
+            }
+        }
+        return none;
+    }
+
+    auto& alias(u16 id)
+    {
+        return pages_[id / width]->aliases[id % width];
     }
 
     auto& watches(u16 id)
@@ -269,9 +308,14 @@ public:
         return pages_[id / width]->watches[id % width];
     }
 
+    EpollSource& source(u16 id)
+    {
+        return pages_[id / width]->sources[id % width];
+    }
+
     void retire(u16 id)
     {
-        auto& open = *get(id);
+        auto& open = pages_[id / width]->records[id % width];
         if (open.native_tcp_handle || open.native_shared_file)
         {
             auto* link = &providers_[bucket(open)];
@@ -284,7 +328,12 @@ public:
                 *link = provider_next(id);
             }
         }
-        open = {};
+        if (const auto uid = pages_[id / width]->owners[id % width])
+        {
+            charges_.release(uid);
+        }
+        // Publication overwrites every field before the next lookup.
+        open.used = false;
         auto& list = id < ordinary ? normal_ : reserve_;
         ++list.available;
         const u16 index = id / width;
@@ -299,7 +348,7 @@ public:
             list.partial = index;
         }
         page.free |= 1u << (id % width);
-        if (page.free == 0xff && id < ordinary)
+        if (page.free == all_free && index >= boot_.size() && id < ordinary)
         {
             unlink(list, page);
             pages_[index] = nullptr;

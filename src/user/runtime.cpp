@@ -8,12 +8,7 @@ inline namespace runtime_detail
 {
 void copy_bytes(void* dst, const void* src, usize size)
 {
-    auto* out = static_cast<std::byte*>(dst);
-    auto* in = static_cast<const std::byte*>(src);
-    for (usize i = 0; i < size; ++i)
-    {
-        out[i] = in[i];
-    }
+    bulk::move(dst, src, size);
 }
 
 #if !defined(OK_KERNEL_FREESTANDING) && !defined(OK_HOSTED_OWNER_ROWS)
@@ -845,9 +840,9 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
                                 || entry.readiness.transaction() != PrivatePpcReadiness::Transaction::none;
     }
 #endif
-    // Pages of RAM nodes belong to the VFS, which outlives the runtime.
+    // RAM nodes belong to the VFS, which outlives the runtime.
     result.pool_pages = page_pool.used_count() - kernel.vfs().ram_node_pages();
-    result.user_pages = page_pool.user_count();
+    result.user_pages = page_pool.charged();
     result.pool_pins = page_pool.pinned_count();
     result.pending_pages = page_pool.pending_count();
     result.quarantined_pages = page_pool.quarantined_kernel_page_count();
@@ -929,7 +924,7 @@ Status shutdown_retire(Kernel& kernel)
         return hold_shutdown_failure(status);
     }
     started = false;
-    if (auto status = hw::release_idle_tables(); !status)
+    if (auto status = release_idle_pages(); !status)
     {
         return hold_shutdown_failure(status);
     }
@@ -1034,7 +1029,7 @@ Status terminate_native_process(Kernel& kernel, u64 pid, u8 signal)
     {
         return Status::busy("native termination requires an inactive entry boundary");
     }
-    if (!process->resources().native_space.root || process->resources().native_pages.empty())
+    if (!process->resources().native_space.root || process->resources().vm().native_pages.empty())
     {
         return Status::invalid_argument("native termination requires a retained address space");
     }

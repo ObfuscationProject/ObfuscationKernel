@@ -36,7 +36,7 @@ enum class TcpSocketState : u8
 // listener's options, as `sk_clone` copies them.
 struct TcpSocketOptions
 {
-    bool reuse_address{}, keep_alive{}, no_delay{};
+    bool reuse_address{}, keep_alive{}, no_delay{}, reuse_port{};
     u64 send_timeout_us{}, receive_timeout_us{};
     friend constexpr bool operator==(const TcpSocketOptions&, const TcpSocketOptions&) = default;
 };
@@ -62,6 +62,7 @@ struct TcpWaitObserver
     void* context{};
     void (*closed)(void*, const void*, i32, u16){};
     void (*process_cancelled)(void*, u64){};
+    void (*channel_changed)(void*, TcpStreamHandle, std::optional<tcp::Handle>){};
 };
 
 class NativeTcpStreamService final
@@ -129,6 +130,15 @@ public:
     [[nodiscard]] bool valid(TcpStreamHandle handle) const
     {
         return find(handle) != nullptr;
+    }
+
+    [[nodiscard]] Result<std::optional<tcp::Handle>> transfer_endpoint(TcpStreamHandle handle) const
+    {
+        if (const auto* entry = find(handle))
+        {
+            return entry->endpoint;
+        }
+        return stale();
     }
 
     [[nodiscard]] Result<TcpStreamSnapshot> snapshot(TcpStreamHandle handle) const
@@ -264,7 +274,7 @@ public:
         {
             return Status::invalid_argument("TCP bind requires a specified unicast endpoint");
         }
-        auto reserved = table_.local_reserved(local);
+        auto reserved = table_.reserved_for_bind(local, entry->uid, entry->options.reuse_port && !automatic);
         if (!reserved)
         {
             return reserved.status();
@@ -275,7 +285,11 @@ public:
         }
         for (const auto& other : streams_)
         {
-            if ((other.used || other.closing) && other.local.overlaps(local))
+            if ((other.used || other.closing) && other.local.overlaps(local)
+                && !(
+                    entry->options.reuse_port && !automatic && other.options.reuse_port && !other.automatic
+                    && other.uid == entry->uid
+                ))
             {
                 return Status::already_exists("TCP local endpoint is reserved by a stream owner");
             }
@@ -296,12 +310,16 @@ public:
         {
             return Status::invalid_argument("TCP stream has already started");
         }
-        auto endpoint = table_.listen(entry->local, backlog, entry->uid);
+        auto endpoint = table_.listen(entry->local, backlog, entry->uid, entry->options.reuse_port, entry->buffers);
         if (!endpoint)
         {
             return endpoint.status();
         }
         entry->endpoint = endpoint.value();
+        if (observer_.channel_changed)
+        {
+            observer_.channel_changed(observer_.context, handle, entry->endpoint);
+        }
         return {};
     }
 
@@ -325,13 +343,25 @@ public:
         {
             local.address = source;
         }
-        auto endpoint = table_.connect(local, peer, iss, now, entry->uid);
+        auto endpoint = table_.connect(
+            local,
+            peer,
+            iss,
+            now,
+            entry->uid,
+            entry->buffers,
+            entry->options.reuse_port && !entry->automatic
+        );
         if (!endpoint)
         {
             return endpoint.status();
         }
         entry->endpoint = endpoint.value();
         entry->state = TcpSocketState::connecting;
+        if (observer_.channel_changed)
+        {
+            observer_.channel_changed(observer_.context, handle, entry->endpoint);
+        }
         return {};
     }
 
@@ -372,6 +402,10 @@ public:
         entry->endpoint.reset();
         entry->state = TcpSocketState::unconnected;
         release_autobind(handle);
+        if (observer_.channel_changed)
+        {
+            observer_.channel_changed(observer_.context, handle, entry->endpoint);
+        }
         return {};
     }
 
@@ -385,12 +419,56 @@ public:
         }
     }
 
+    Result<u32> buffer_size(TcpStreamHandle handle, bool send) const
+    {
+        const auto* entry = find(handle);
+        if (!entry)
+        {
+            return stale();
+        }
+        if (entry->endpoint && entry->endpoint->kind == tcp::HandleKind::connection)
+        {
+            const auto state = table_.state(*entry->endpoint);
+            if (!state)
+            {
+                return state.status();
+            }
+            const auto& t = state.value().transport;
+            return static_cast<u32>(send ? t.send_capacity : t.receive_capacity);
+        }
+        const auto configured = send ? entry->buffers.send : entry->buffers.receive;
+        return configured ? configured : static_cast<u32>(send ? Table::send_bytes : Table::receive_bytes);
+    }
+
+    Status set_buffer(TcpStreamHandle handle, bool send, u32 bytes)
+    {
+        auto* entry = find(handle);
+        if (!entry)
+        {
+            return stale();
+        }
+        const auto size = tcp::buffer_size(bytes);
+        if (entry->endpoint)
+        {
+            if (auto status = table_.set_buffer(*entry->endpoint, send, size); !status)
+            {
+                return status;
+            }
+        }
+        (send ? entry->buffers.send : entry->buffers.receive) = size;
+        return {};
+    }
+
     Status set_options(TcpStreamHandle handle, TcpSocketOptions options)
     {
         auto* entry = find(handle);
         if (!entry)
         {
             return stale();
+        }
+        if ((entry->local.port || entry->endpoint) && entry->options.reuse_port != options.reuse_port)
+        {
+            return Status::invalid_argument("TCP reuse group is fixed at bind");
         }
         entry->options = options;
         return {};
@@ -635,6 +713,7 @@ private:
         TcpSocketState state{TcpSocketState::unconnected};
         bool automatic{};
         TcpSocketOptions options{};
+        tcp::BufferSizes buffers{};
         tcp::AcceptPreview prepared{};
         TcpStreamHandle prepared_listener{};
     };

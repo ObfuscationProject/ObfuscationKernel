@@ -258,6 +258,56 @@ bool bound(Kernel& kernel, u64 pid)
            && thread.wait_reason == sched::ThreadWaitReason::device_read;
 }
 
+void batch_signal(Kernel& kernel, bool timed)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& process = *kernel.scheduler().find(pid);
+    auto& thread = process.leader();
+    auto& udp = kernel.native_udp();
+    const auto endpoint = udp.open();
+    CHECK(endpoint && udp.bind(endpoint.value(), {127, 0, 0, 1}, 7202));
+    if (timed)
+    {
+        CHECK(udp.set_options(endpoint.value(), {.receive_timeout_us = 5000}));
+    }
+    const auto fd = kernel.posix().install_native_udp(endpoint.value(), false, false);
+    CHECK(fd);
+    const u64 message[]{0, 0, read_at + 64, 1, 0, 0, 0, 0, read_at + 80, 4};
+    std::memcpy(user(read_at), message, sizeof(message));
+    caught(kernel, pid, 10, true);
+    enter(kernel, pid, pid, lu::batch_numbers<lu::Profile::x86_64>.receive, fd.value(), read_at, 1);
+    expect(thread.syscall_pending && bound(kernel, pid));
+    enqueue(kernel, pid, pid, 10);
+    expect(native::private_terminal_signal_complete(kernel, process, thread));
+    expect(!thread.syscall_pending && thread.native_frame.pc == (timed ? site + 2 : site));
+    if (timed)
+    {
+        expect(result_of(kernel, pid, pid) == -4);
+    }
+    release(kernel, pid);
+}
+
+void inotify_signal(Kernel& kernel, bool restart)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    const auto fd = native::inotify_init(kernel, 0, false, false, false);
+    CHECK(fd >= 3);
+    caught(kernel, pid, 10, restart);
+    enter(kernel, pid, pid, linux_read, fd, read_at, 16);
+    auto& thread = thread_of(kernel, pid, pid);
+    auto& process = *kernel.scheduler().find(pid);
+    expect(thread.syscall_pending && bound(kernel, pid));
+    expect(thread.wait_key != sched::record_wait_key(thread.wait_key));
+    expect(native::private_signal_admit_blocked(kernel, process, thread));
+    enqueue(kernel, pid, pid, 10);
+    expect(native::private_terminal_signal_complete(kernel, process, thread));
+    expect(!thread.syscall_pending && thread.native_frame.pc == (restart ? site : site + 2));
+    expect(result_of(kernel, pid, pid) == (restart ? 0 : -4));
+    release(kernel, pid);
+}
+
 void unix_ready_before_binding(Kernel& kernel, bool peek)
 {
     const auto pid = create(kernel);
@@ -817,6 +867,10 @@ int main()
     }
     retire_parked_lock(kernel, true);
     retire_parked_lock(kernel, false);
+    batch_signal(kernel, false);
+    batch_signal(kernel, true);
+    inotify_signal(kernel, false);
+    inotify_signal(kernel, true);
     unix_ready_before_binding(kernel, true);
     unix_ready_before_binding(kernel, false);
     resume_parked_connect(kernel, false);

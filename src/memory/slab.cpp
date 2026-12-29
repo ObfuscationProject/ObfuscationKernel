@@ -1,5 +1,6 @@
 #include "ok/memory/slab.hpp"
 
+#include "ok/arch/bytes.hpp"
 #include "ok/memory/memory.hpp"
 
 #include <new>
@@ -46,11 +47,7 @@ SlabHeader& header(uptr page)
 
 void zero(uptr address, usize size)
 {
-    auto* bytes = reinterpret_cast<std::byte*>(address);
-    for (usize i = 0; i < size; ++i)
-    {
-        bytes[i] = std::byte{};
-    }
+    bulk::fill(reinterpret_cast<void*>(address), 0, size);
 }
 
 usize pages_for(usize size)
@@ -111,20 +108,6 @@ usize SlabAllocator::charge_for(usize size) const
     return pages > ~usize{0} / slab_page_size ? 0 : pages * slab_page_size;
 }
 
-Status SlabAllocator::reserve_frames_for(usize count, AllocationContext context) const
-{
-    const usize free = frames_->free_frames();
-    if (count > free)
-    {
-        return Status::no_memory("physical frames exhausted");
-    }
-    if (context != AllocationContext::atomic && free - count < reserve_)
-    {
-        return Status::no_memory("frame reserve is held for atomic allocations");
-    }
-    return Status::success();
-}
-
 void SlabAllocator::push(usize index, uptr page)
 {
     auto& slab = header(page);
@@ -157,11 +140,7 @@ void SlabAllocator::unlink(usize index, uptr page)
 
 Result<uptr> SlabAllocator::new_page(usize index, AllocationContext context)
 {
-    if (auto status = reserve_frames_for(1, context); !status.ok())
-    {
-        return status;
-    }
-    auto frame = frames_->allocate(pages_);
+    auto frame = frames_->allocate(pages_, context == AllocationContext::atomic ? 0 : reserve_);
     if (!frame)
     {
         return frame.status();
@@ -358,15 +337,11 @@ Result<void*> SlabAllocator::allocate_large(usize size, ChargeAccount& owner, Al
     {
         return Status::overflow("kernel object spans too many frames");
     }
-    if (auto status = reserve_frames_for(count, context); !status.ok())
-    {
-        return status;
-    }
     if (auto status = owner.charge(bytes); !status.ok())
     {
         return status;
     }
-    auto first = frames_->allocate_contiguous(count, pages_);
+    auto first = frames_->allocate_contiguous(count, pages_, 0, context == AllocationContext::atomic ? 0 : reserve_);
     if (!first)
     {
         static_cast<void>(owner.uncharge(bytes));

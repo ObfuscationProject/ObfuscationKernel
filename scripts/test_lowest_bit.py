@@ -17,6 +17,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 COUNT = re.compile(r'(std::(count[lr]_(zero|one)|popcount|bit_(width|ceil|floor))|__builtin_(ctz|clz|ffs|popcount)(l|ll|g)?)\s*\(')
+CONSTANT = re.compile(r'\s*(static |inline )*constexpr \w+ \w+ = ')
 # The header itself, and a constant expression.
 ALLOWED = {'include/ok/core/lowest_bit.hpp', 'src/user/runtime/futex_buckets.hpp'}
 
@@ -30,7 +31,7 @@ def bit_counts() -> list[str]:
                     or name.startswith(('include/ok/arch/', 'src/arch/')):
                 continue
             for number, line in enumerate(path.read_text(errors='surrogateescape').splitlines(), 1):
-                if COUNT.search(line.split('//')[0]):
+                if COUNT.search(line.split('//')[0]) and not CONSTANT.match(line):
                     found.append(f'{name}:{number}: {line.strip()}')
     return found
 
