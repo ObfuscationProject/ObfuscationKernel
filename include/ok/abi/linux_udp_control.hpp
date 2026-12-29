@@ -27,6 +27,7 @@ struct UdpControl
     {
         constexpr u32 invalid = 22;
         bool info = false, ttl = false;
+        const bool mapped = destination.v6() && destination.unmapped().v4();
         destination = destination.unmapped();
         const bool v6 = destination.v6();
         if (input.size() > capacity || input.size() < header)
@@ -46,26 +47,33 @@ struct UdpControl
             }
             const auto level = L::load(input, header - 8, 4), type = L::load(input, header - 4, 4);
             const auto data = input.subspan(header, static_cast<usize>(length) - header);
-            if (level != (v6 ? 41u : 0u))
+            // An IPv6 socket names its IPv4 source in the IPv6 record too, as packet() reports it.
+            const bool named = v6 || (mapped && level == 41 && type == 50);
+            if (level != (named ? 41u : 0u))
             {
                 return invalid;
             }
-            if (type == (v6 ? 50u : 8u))
+            if (type == (named ? 50u : 8u))
             {
-                if (info || data.size() != (v6 ? 20u : 12u))
+                if (info || data.size() != (named ? 20u : 12u))
                 {
                     return invalid;
                 }
                 info = true;
-                const auto index = L::load(data, v6 ? 16 : 0, 4);
+                const auto index = L::load(data, named ? 16 : 0, 4);
                 if (index && index != (destination.loopback() ? 2u : 1u))
                 {
                     return 19;
                 }
-                source = v6 ? net::IpAddress{net::wire::Ipv6{}} : net::IpAddress{};
-                for (usize i = 0; i < (v6 ? 16u : 4u); ++i)
+                source = named ? net::IpAddress{net::wire::Ipv6{}} : net::IpAddress{};
+                for (usize i = 0; i < (named ? 16u : 4u); ++i)
                 {
-                    source.bytes[i] = data[(v6 ? 0 : 4) + i];
+                    source.bytes[i] = data[(named ? 0 : 4) + i];
+                }
+                source = source.unmapped();
+                if (source.v6() != v6)
+                {
+                    return invalid;
                 }
                 if (!source.unspecified()
                     && (!service.local_address(source) || source.loopback() != destination.loopback()))

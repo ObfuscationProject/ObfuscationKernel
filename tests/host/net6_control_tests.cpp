@@ -1,6 +1,8 @@
 // Control packets cross the Ethernet filter and wire codecs before delivery.
 #include <ok/net/native_udp.hpp>
+#include <ok/net/native_udp_poll.hpp>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -12,7 +14,7 @@ using V4 = wire::Ipv4Family;
 using V6 = wire::Ipv6Family;
 constexpr wire::Mac self{2, 1, 2, 3, 4, 5}, peer{2, 6, 7, 8, 9, 10};
 constexpr wire::Ipv4 local{192, 0, 2, 2}, remote{192, 0, 2, 1};
-const auto link = wire::link_local_from_mac(self), router = wire::link_local_from_mac(peer);
+const auto own = wire::link_local_from_mac(self), router = wire::link_local_from_mac(peer);
 using Frame = std::array<std::byte, 1514>;
 usize checks;
 #define CHECK(...)                                                                                                     \
@@ -102,6 +104,12 @@ void queries(EthernetInterface& nic, NativeUdpService& udp)
     CHECK(wire::build_ethernet(frame, {1, 0, 94, 0, 0, 1}, peer, 0x800, 36));
     CHECK(nic.receive(frame, 2001).family == Delivery::control);
     drain(2001, 1);
+    // A switch that queries without an address of its own (RFC 4541 2.1.1).
+    wire::tcp_detail::be32(ip, 12, 0);
+    wire::be16(ip, 10, 0);
+    wire::be16(ip, 10, wire::checksum(ip.first(24)));
+    CHECK(nic.receive(frame, 2001).family == Delivery::control);
+    drain(2001, 1);
     body[11] = std::byte{1};
     CHECK(nic.receive(frame, 2002).family == Delivery::none);
     drain(2002, 0);
@@ -141,7 +149,7 @@ void unreachable_router()
     CHECK(nic.receive(frame, 1000).family == Delivery::control);
     constexpr wire::Ipv6 destination{0x20, 1, 0xd, 0xb8, 0, 1};
     CHECK(nic.routable(destination));
-    n = wire::build_udp<V6>(ip, link, destination, 5000, 53, 0, 64, {});
+    n = wire::build_udp<V6>(ip, own, destination, 5000, 53, 0, 64, {});
     CHECK(n && nic.output(frame, n.value()).value());
     for (u64 time : {6000, 7000, 8000})
     {
@@ -150,6 +158,151 @@ void unreachable_router()
         nic.pop_control();
     }
     CHECK(nic.tick(9000) && !nic.neighbours().find(router) && !nic.routable(destination));
+}
+
+Frame advertise(std::span<const std::byte> options)
+{
+    Frame frame{};
+    auto n = wire::build_icmp<V6>(
+        std::span{frame}.subspan(14),
+        router,
+        wire::all_nodes,
+        255,
+        0,
+        134,
+        0,
+        1800,
+        [&]
+        {
+            static std::array<std::byte, 136> body{};
+            body = {};
+            std::copy(options.begin(), options.end(), body.begin() + 8);
+            return wire::Bytes{body.data(), 8 + options.size()};
+        }()
+    );
+    CHECK(n && wire::build_ethernet(frame, wire::multicast_mac(wire::all_nodes), peer, 0x86dd, n.value()));
+    return frame;
+}
+
+void ready(EthernetInterface& nic)
+{
+    CHECK(nic.configure({self, 1500, {}, true}) && nic.tick(0));
+    nic.pop_control();
+    CHECK(nic.tick(1000));
+    nic.pop_control();
+}
+
+// An absent host is no reason to forget a router, here one that never told its link address.
+void absent_host()
+{
+    EthernetInterface nic;
+    ready(nic);
+    CHECK(nic.receive(advertise({}), 1000).family == Delivery::control);
+    constexpr wire::Ipv6 destination{0x20, 1, 0xd, 0xb8, 0, 1};
+    CHECK(nic.routable(destination) && !nic.neighbours().find(router));
+    auto absent = router;
+    absent[15] ^= 1;
+    Frame frame{};
+    const auto n = wire::build_udp<V6>(std::span{frame}.subspan(14), own, absent, 5000, 53, 0, 64, {});
+    CHECK(n && nic.output(frame, n.value()).value() == 0);
+    for (u64 time = 1000; time < 6000; time += 1000)
+    {
+        CHECK(nic.tick(time));
+        while (nic.control())
+        {
+            nic.pop_control();
+        }
+    }
+    CHECK(!nic.neighbours().find(absent) && nic.neighbours().stats().failed == 1);
+    CHECK(nic.routable(destination) && !nic.control_pending());
+}
+
+// A home network announces a local prefix beside the global one. Each destination gets its own kind.
+void source_selection()
+{
+    EthernetInterface nic;
+    ready(nic);
+    std::array<std::byte, 128> prefixes{};
+    constexpr std::array<wire::Ipv6, 4> announced{
+        {{0xfd, 0x12, 0x34}, {0x20, 1, 0xd, 0xb8}, {0x20, 3, 0xd, 0xb8}, {0xfd, 0x56, 0x78}}
+    };
+    for (usize i = 0; i < announced.size(); ++i)
+    {
+        auto option = std::span{prefixes}.subspan(32 * i, 32);
+        wire::be16(option, 0, 0x0304);
+        wire::be16(option, 2, 0x40c0);
+        wire::tcp_detail::be32(option, 4, 9000);
+        wire::tcp_detail::be32(option, 8, 9000);
+        for (usize j = 0; j < 8; ++j)
+        {
+            option[16 + j] = std::byte{announced[i][j]};
+        }
+    }
+    CHECK(nic.receive(advertise(prefixes), 1000).family == Delivery::control);
+    CHECK(nic.tick(1001));
+    while (nic.control())
+    {
+        nic.pop_control();
+    }
+    CHECK(nic.tick(3000) && nic.routes6().size() == 6);
+    const auto from = [&](const wire::Ipv6& destination) { return nic.source(destination).value()[1]; };
+    CHECK(from({0x26, 6, 0x47}) == 1 && from({0x20, 3, 0xd, 0xb8, 0, 9}) == 3);
+    CHECK(from({0xfd, 0x56, 0x78, 0, 0, 1}) == 0x56 && from({0xfd, 0x12, 0x34, 0, 0, 1}) == 0x12);
+}
+
+// A queued error is news for poll and the error queue. A receive goes on waiting for data.
+void queued_errors(NativeUdpService& udp)
+{
+    const auto h = udp.open().value();
+    CHECK(udp.set_options(h, {.receive_error = true}) && udp.connect(h, remote, 53));
+    const auto port = udp.binding(h).value().port;
+    const auto offer = [&](wire::IcmpErrorClass error)
+    { return udp.icmp_error(local, port, remote, 53, error, remote, 3, 1).value(); };
+    CHECK(offer({wire::IcmpErrorKind::host_unreachable, false}));
+    const auto waiting = udp.readiness(h).value();
+    CHECK(waiting.may_wait(waiting.sequence) && udp.peek(h).status().code() == StatusCode::would_block);
+    const NativeUdpReceiveReadiness joined{waiting, {}};
+    CHECK(
+        (static_cast<u32>(native_udp_descriptor_readiness(joined, true, true, {}).value().events)
+         & static_cast<u32>(posix::ReadyEvents::error))
+    );
+    CHECK(udp.pop_error(h) && !udp.readiness(h).value().queued_error);
+    // A refusal also reaches an unconnected socket that asked for errors, once.
+    CHECK(udp.disconnect(h));
+    Frame frame{};
+    CHECK(udp.build_datagram(h, remote, 53, {}, frame));
+    CHECK(udp.icmp_error(local, udp.binding(h).value().port, remote, 53, {wire::IcmpErrorKind::refused, true}, remote)
+              .value());
+    CHECK(!udp.readiness(h).value().may_wait(udp.readiness(h).value().sequence));
+    CHECK(udp.take_error(h).code() == StatusCode::connection_refused && udp.take_error(h));
+    CHECK(udp.pop_error(h) && udp.close(h));
+}
+
+// Every reader of a shared port hears a broadcast.
+void broadcasts(EthernetInterface& nic, NativeUdpService& udp)
+{
+    std::array<u32, 3> readers{};
+    for (auto& h : readers)
+    {
+        h = udp.open().value();
+        CHECK(udp.set_options(h, {.reuse_address = true}) && udp.bind(h, IpAddress{}, 6771));
+    }
+    for (const auto& to : {wire::Ipv4{255, 255, 255, 255}, wire::Ipv4{192, 0, 2, 255}})
+    {
+        Frame frame{};
+        const auto n = wire::build_udp(std::span{frame}.subspan(14), remote, to, 6771, 6771, 1, 64, {});
+        CHECK(n && wire::build_ethernet(frame, wire::broadcast_mac, peer, 0x800, n.value()));
+        const auto received = nic.receive(frame, 3000);
+        CHECK(received.family == Delivery::ipv4 && udp.deliver(received.packet));
+        for (const auto h : readers)
+        {
+            CHECK(udp.peek(h) && udp.consume(h) && !udp.peek(h));
+        }
+    }
+    for (const auto h : readers)
+    {
+        CHECK(udp.close(h));
+    }
 }
 } // namespace
 
@@ -163,8 +316,12 @@ int main()
     CHECK(nic.tick(1000));
     nic.pop_control();
     too_big<V4>(udp, local, remote);
-    too_big<V6>(udp, link, router);
+    too_big<V6>(udp, own, router);
     queries(nic, udp);
     unreachable_router();
+    absent_host();
+    source_selection();
+    queued_errors(udp);
+    broadcasts(nic, udp);
     std::printf("PASS net6 wire controls checks=%zu\n", checks);
 }

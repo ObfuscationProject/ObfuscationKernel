@@ -1100,7 +1100,9 @@ Result<NativeUdpFrame> NativeUdpService::queue(
     u8 hops
 )
 {
-    if (!destination.multicast())
+    const bool multicast = destination.multicast();
+    // Every socket on a shared port hears a broadcast.
+    if (!multicast && !(destination.v4() && interface_ && interface_->broadcast(destination.ipv4())))
     {
         const auto best = recipient(source, destination, udp);
         if (best == socket_capacity)
@@ -1110,7 +1112,8 @@ Result<NativeUdpFrame> NativeUdpService::queue(
         return enqueue(best, source, destination, udp, staged, hops);
     }
     NativeUdpFrame delivered{NativeUdpFrameKind::unbound};
-    const auto receivers = interface_ ? interface_->multicast().receivers(destination, source) : 0;
+    const u32 receivers =
+        !multicast ? ~u32{0} : interface_ ? interface_->multicast().receivers(destination, source) : 0;
     for (u32 mask = receivers & ports_[udp.destination_port % ports_.size()]; mask; mask &= mask - 1)
     {
 #ifdef OK_NET_POINT
@@ -1229,8 +1232,9 @@ Result<bool> NativeUdpService::icmp_error(
         {
             continue;
         }
-        const bool refusal = socket.associated && error.hard && error.kind == wire::IcmpErrorKind::refused;
         const bool extended = peer.v4() ? socket.options.receive_error : socket.options.receive_error6;
+        const bool refusal =
+            (socket.associated || extended) && error.hard && error.kind == wire::IcmpErrorKind::refused;
         bool learned = false;
         if (interface_ && error.kind == wire::IcmpErrorKind::mtu && error.mtu && error.mtu < limit(socket, peer))
         {
@@ -1347,8 +1351,9 @@ Result<NativeUdpReadiness> NativeUdpService::readiness(u32 handle) const
         socket->count,
         sequence(),
         readiness_sequence_.terminal(),
-        socket->refused || socket->error_count,
-        local_writable(socket->address)
+        socket->refused,
+        local_writable(socket->address),
+        socket->error_count != 0
     };
 }
 

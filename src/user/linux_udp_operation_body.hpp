@@ -1007,7 +1007,13 @@ private:
                 {
                     return error<Target>(Error::e_fault);
                 }
-                if (auto code = Control::parse(control, destination, backend.service(), source, hops))
+                if (auto code = Control::parse(
+                        control,
+                        destination.named(binding.value().address.family),
+                        backend.service(),
+                        source,
+                        hops
+                    ))
                 {
                     return -static_cast<i64>(code);
                 }

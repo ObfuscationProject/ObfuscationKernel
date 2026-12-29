@@ -7,6 +7,8 @@
 #include <ok/net/route.hpp>
 #include "ok/arch/bytes.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <string_view>
 
 namespace ok::net
@@ -526,11 +528,7 @@ public:
             {
                 continue;
             }
-            if (!best || (best->state == Ipv6AddressState::deprecated && a.state == Ipv6AddressState::preferred)
-                || (a.state == best->state && a.temporary && !best->temporary)
-                || (a.state == best->state && a.temporary == best->temporary
-                    && wire::prefix_match(a.address, destination, 64)
-                    && !wire::prefix_match(best->address, destination, 64)))
+            if (!best || better_source(a, *best, destination))
             {
                 best = &a;
             }
@@ -917,7 +915,19 @@ public:
             solicit(arp[i]);
         }
         std::array<Solicitation<wire::Ipv6>, control_capacity> nd{};
+        // A gateway without an entry has not failed. Its route may be as new as the advertisement.
+        std::array<wire::Ipv6, decltype(routes6_)::capacity> known{};
+        usize gateways = 0;
         const auto failed = nd_.stats().failed;
+        routes6_.each(
+            [&](const auto& r)
+            {
+                if (r.gateway && r.origin == RouteOrigin::router_advertisement && nd_.find(*r.gateway))
+                {
+                    known[gateways++] = *r.gateway;
+                }
+            }
+        );
         auto due6 = nd_.tick(now_, std::span{nd}.first(control_capacity - control_count_));
         if (!due6)
         {
@@ -925,13 +935,20 @@ public:
         }
         if (failed != nd_.stats().failed)
         {
-            routes6_.remove_if(
+            const auto lost = routes6_.remove_if(
                 [&](const auto& r)
-                { return r.gateway && r.origin == RouteOrigin::router_advertisement && !nd_.find(*r.gateway); }
+                {
+                    return r.gateway && r.origin == RouteOrigin::router_advertisement && !nd_.find(*r.gateway)
+                           && std::ranges::find(known.begin(), known.begin() + gateways, *r.gateway)
+                                  != known.begin() + gateways;
+                }
             );
-            router_seen_ = false;
-            solicitations_ = 0;
-            solicit_deadline_ = now_;
+            if (lost)
+            {
+                router_seen_ = false;
+                solicitations_ = 0;
+                solicit_deadline_ = now_;
+            }
         }
         for (usize i = 0; i < due6.value(); ++i)
         {
@@ -1122,6 +1139,35 @@ private:
         bool dad_sent{}, dad_clock_pending{}, temporary{};
         u64 created{}, rotate{~u64{0}};
     };
+
+    // RFC 6724 section 5: state, kind of address (rule 6), temporary, prefix.
+    // Only the first 64 bits count, so that interface identifiers never decide.
+    static bool better_source(const Address& a, const Address& best, const wire::Ipv6& destination)
+    {
+        if (a.state != best.state)
+        {
+            return a.state == Ipv6AddressState::preferred;
+        }
+        const auto local = [](const wire::Ipv6& address) { return (address[0] & 0xfeu) == 0xfcu; };
+        const bool wanted = local(destination);
+        if (local(a.address) != local(best.address))
+        {
+            return local(a.address) == wanted;
+        }
+        if (a.temporary != best.temporary)
+        {
+            return a.temporary;
+        }
+        for (usize i = 0; i < 8; ++i)
+        {
+            const u32 left = a.address[i] ^ u32 { destination[i] }, right = best.address[i] ^ u32 { destination[i] };
+            if (left != right)
+            {
+                return std::countl_zero(left) > std::countl_zero(right);
+            }
+        }
+        return false;
+    }
 
     struct Frame
     {
@@ -1534,7 +1580,9 @@ private:
         {
             return filtered();
         }
-        if (!unicast(ip.source) || local(ip.source) || subnet_broadcast(ip.source))
+        // A snooping switch may query from the unspecified address (RFC 4541 section 2.1.1).
+        const bool query = ip.protocol == 2 && wire::unspecified(ip.source);
+        if ((!unicast(ip.source) && !query) || local(ip.source) || subnet_broadcast(ip.source))
         {
             return dropped();
         }

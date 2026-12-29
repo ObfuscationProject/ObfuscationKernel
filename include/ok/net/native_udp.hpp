@@ -52,6 +52,8 @@ struct NativeUdpReadiness
     // An ICMP error is pending; the next receive or send reports it.
     bool error{};
     bool local_writable{};
+    // Errors wait in the queue of IP_RECVERR: news for poll, never the end of a receive.
+    bool queued_error{};
 
     [[nodiscard]] bool readable() const
     {
