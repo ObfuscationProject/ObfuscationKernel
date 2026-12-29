@@ -848,10 +848,50 @@ Status SchedulerState::record_lock(
     return {};
 }
 
+// The registration transferred its counted socket reference and packet.
+// Neither the OFD table nor the queue lock may nest the network gate.
+void mqueue::deliver(SchedulerState& scheduler, Cookie cookie, bool fired)
+{
+    if (!cookie.packet)
+    {
+        return;
+    }
+    const auto id = cookie.description;
+    const PinnedDescription pin(scheduler, id, scheduler.open_description(id), true);
+    const net::ServiceScope gate(net::ServiceScope::Access::update);
+    auto& socket = pin->route;
+    auto* packet = cookie.packet;
+    socket.pool = scheduler.file_pages();
+    if (socket.packets >= socket.max_packets || socket.queued + Cookie::size > socket.rcvbuf)
+    {
+        release_file_page(socket.pool, packet);
+        socket.overflow = true;
+    }
+    else
+    {
+        packet->bytes[Cookie::size - 1] = fired ? 1 : 2;
+        packet->length = Cookie::size;
+        if (socket.tail)
+        {
+            socket.tail->next = packet;
+        }
+        else
+        {
+            socket.head = packet;
+        }
+        socket.tail = packet;
+        ++socket.packets;
+        socket.queued += Cookie::size;
+    }
+    socket.publish();
+    scheduler.wake_waiters(ThreadWaitReason::device_read, route_wait_key(id));
+}
+
 Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u16 description)
 {
     OwedWakeBatch owed{owed_wakes_};
     JobId job{};
+    mqueue::Cookie cancelled{};
     bool stream{};
     u64 released{};
     u64 module{};
@@ -864,7 +904,7 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
                 const mqueue::Lock::Guard hold(mqueue::lock);
                 if (auto* q = mqueue::find(open->desktop); q && q->registration.owner == &resources)
                 {
-                    q->registration = {};
+                    cancelled = std::exchange(q->registration, {}).cookie;
                 }
             }
             job = open->process_job;
@@ -889,6 +929,7 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
             }
         }
     }
+    mqueue::deliver(*this, cancelled, false);
     if (module)
     {
         // The slot went away even if a duplicate keeps the file alive.

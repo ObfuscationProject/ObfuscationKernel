@@ -33,18 +33,20 @@ struct Control
             if (usage)
             {
                 u32 count{};
+                usize resident{};
                 for (auto& s : service.segments.slots)
                 {
                     count += s.id != 0;
+                    resident += s.resident;
                 }
                 put(0, count);
                 put(wire.word, service.pages, wire.word);
-                put(2 * wire.word, service.pages, wire.word);
+                put(2 * wire.word, resident, wire.word);
                 output = 6 * wire.word;
             }
             else
             {
-                const usize fields[]{L::shmmax, 1, L::shmmni, L::attachments, L::shmall};
+                const usize fields[]{service.limits.shmmax, 1, L::shmmni, L::attachments, service.limits.shmall};
                 for (usize i = 0; i < 5; ++i)
                 {
                     put(i * wire.word, fields[i], wire.word);

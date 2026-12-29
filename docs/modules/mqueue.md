@@ -47,8 +47,18 @@ unless a receiver is waiting. Signal queue exhaustion fails that send
 with EAGAIN and leaves the registration in place. Closing any descriptor
 for the queue in the registering process cancels the registration,
 including descriptor teardown at exit. Other processes cannot cancel it.
-SIGEV_THREAD returns EOPNOTSUPP. The routing netlink service does not
-implement the libc notification cookie protocol.
+For SIGEV_THREAD the musl 1.2.5 helper creates a close-on-exec raw
+AF_NETLINK socket with protocol zero. The kernel takes a counted
+reference to the route socket named by sigev_signo and copies 32 bytes
+from the target pointer in sigev_value at registration. It reserves one
+socket packet page, separate from queue payload storage. Delivery sets
+the last byte to 1. Explicit removal and owner close set it to 2. Both
+enqueue one datagram and wake the route socket after releasing the
+descriptor and queue locks. A full socket reports its usual ENOBUFS.
+
+The helper receives with MSG_NOSIGNAL and MSG_WAITALL. Datagram boundaries
+still apply. The helper creates the thread and runs the callback in
+user space. The kernel handles only the cookie exchange.
 
 ## Bounds and lifetime
 

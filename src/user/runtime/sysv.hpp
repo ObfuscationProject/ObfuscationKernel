@@ -10,7 +10,12 @@ namespace sv = ::ok::ipc::sysv;
 // Each kind of descriptor wait has a tag of its own; 0x53 and 0x54 are the file requests'.
 static_assert(
     !sv::wait_key(sched::mqueue_wait_key({}, false)) && !sv::wait_key(sched::mqueue_block_key)
-    && !sv::wait_key(u64{0x53} << 56) && !sv::wait_key(u64{0x54} << 56)
+    && !sv::wait_key(sched::mqueue_timed_key) && !sv::wait_key(sched::inotify_wait_key({}))
+    && !sv::wait_key(sched::route_wait_key(0)) && !sv::wait_key(u64{0x53} << 56) && !sv::wait_key(u64{0x54} << 56)
+);
+static_assert(
+    smp::LockRank::mm < smp::LockRank::sysv && smp::LockRank::sysv < smp::LockRank::task
+    && smp::LockRank::sysv < smp::LockRank::shared_files
 );
 using SysvGuard = sv::Service::Lock::Guard;
 
@@ -38,7 +43,17 @@ bool sysv_completed(sched::WaitTicket ticket)
 void sysv_cancel(u64 pid, u64 tid)
 {
     const SysvGuard guard(sv::objects.lock);
-    sv::objects.cancel(pid, tid);
+    sv::objects.cancel(
+        pid,
+        tid,
+        [](sched::WaitTicket ticket)
+        {
+            if (runtime_kernel)
+            {
+                static_cast<void>(runtime_kernel->scheduler().complete_wait(ticket, sched::WaitCompletion::cancelled));
+            }
+        }
+    );
 }
 
 void sysv_release(sched::ProcessControlBlock& process, bool exiting)
@@ -228,6 +243,7 @@ i64 sysv_control(Kernel& kernel, sched::ProcessResources& resources, sv::Actor a
     }
     i64 result;
     {
+        const SignalHold signals;
         const SysvGuard guard(sv::objects.lock);
         result = ctl.run(sv::objects, actor, time, shared_files);
         if (result >= 0 && (ctl.cmd <= 1 || ctl.cmd == 16 || ctl.cmd == 17))
@@ -273,6 +289,12 @@ std::optional<i64> sysv_resume(Kernel& kernel, sched::ProcessControlBlock& proce
         if (!w)
         {
             return {};
+        }
+        const auto wait = kernel.scheduler().wait_snapshot(process, *thread);
+        if (wait.ticket != w->ticket || wait.completion != sched::WaitCompletion::ready)
+        {
+            w->order = 0;
+            return -4;
         }
         result = w->done ? w->result : w->request.deadline ? -11 : -4;
         r = w->request;
@@ -401,6 +423,8 @@ i64 sysv_transfer(
     }
     i64 result;
     {
+        // Serialize the ticket claim and commit with terminal signal selection.
+        const SignalHold signals;
         auto& service = sv::objects;
         const SysvGuard guard(service.lock);
         if (r.action == sv::Action::alter)
@@ -506,8 +530,14 @@ i64 sysv_call(
         }
     }
     const auto credentials = process.credentials();
-    const sv::Actor
-        actor{process.pid(), credentials.euid, credentials.egid, &process.groups(), is_privileged(credentials)};
+    const sv::Actor actor{
+        process.pid(),
+        credentials.euid,
+        credentials.egid,
+        &process.groups(),
+        is_privileged(credentials),
+        credentials.uid
+    };
     const auto time = sysv_time();
     if (op == Op::shmat)
     {

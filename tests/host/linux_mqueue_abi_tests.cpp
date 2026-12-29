@@ -58,6 +58,9 @@ void check_queue(u32 base, usize width, bool big)
     event[width + (big ? 7 : 4)] = 1;
     auto e = Q::decode_sigevent(event);
     assert(e.signal == 10 && e.notify == 1 && e.value == ((u64{0x12} << (8 * (width - 1))) | 0x45));
+    event[width + (big ? 7 : 4)] = 2;
+    const auto thread = Q::decode_sigevent(event);
+    assert(thread.notify == sigev_thread && thread.signal == 10 && thread.value == e.value);
     assert(Q::priority(0x1234)[big ? 3 : 0] == 0x34);
     using Wire = user::native::SignalInfoCodec<P>;
     sched::PendingSignalInfo info{

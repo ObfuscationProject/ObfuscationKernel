@@ -1,3 +1,4 @@
+#include "ok/ipc/sysv.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <functional>
@@ -433,8 +434,42 @@ void named_cost(Fixture& f)
     CHECK(!f.pool.object_count() && !f.pool.user_count());
 }
 
+template <usize Frames>
+void segment_work(Store<Frames, 1024>& f)
+{
+    const auto limits = ipc::sysv::ShmLimits::from_pool(f.pool.user_capacity_count());
+    const auto count = limits.shmmax / page_size;
+    CHECK(Frames == 16384 ? count < 4096 : count >= 8192);
+    const auto handle = f.file();
+    CHECK(f.pool.reserve_user(f.pool.user_capacity_count() - count + 1));
+    CHECK(!f.store.initialize_segment(handle, count));
+    CHECK(f.pool.cancel_user(f.pool.user_capacity_count() - count + 1));
+    CHECK(f.store.initialize_segment(handle, count));
+    CHECK(f.pool.charged() == count && f.pool.reserved_count() == count && !f.pool.user_count());
+    CHECK(!f.store.info(handle).value().allocated);
+    CHECK(!f.store.resize(handle, page_size) && !f.store.punch(handle, 0, page_size));
+    // Fill the maximum on a small machine. Leave holes in the large one.
+    const auto touched = Frames == 16384 ? count : 2;
+    for (usize i = 0; i < touched; ++i)
+    {
+        const auto index = count - 1 - i;
+        const auto frame = f.store.page(handle, index).value();
+        auto* word = reinterpret_cast<u32*>(frame.address);
+        CHECK(!*word);
+        *word = 42;
+        CHECK(f.store.page(handle, index).value().address == frame.address && *word == 42);
+    }
+    CHECK(f.pool.user_count() == touched && f.pool.charged() == count);
+    CHECK(f.store.info(handle).value().allocated == touched);
+    CHECK(f.pool.reserve_user(f.pool.user_capacity_count() / 2));
+    CHECK(f.pool.cancel_user(f.pool.user_capacity_count() / 2));
+    CHECK(f.store.release_description(handle) && !f.pool.charged());
+}
+
 int main()
 {
+    test<Store<16384, 1024>>(segment_work<16384>);
+    test<Store<69632, 1024>>(segment_work<69632>);
     test(
         [](Fixture& f)
         {

@@ -906,7 +906,9 @@ i64 route_transfer(
     using L = abi::linux_user::InterfaceIoctlLayout<P>;
     using Msg = abi::linux_user::UdpMessage;
     const u32 flags = static_cast<u32>(a[3]);
-    if (flags & ~(sending ? C::send_flags_mask() : C::receive_flags_mask()))
+    // musl receives an mq_notify cookie as one datagram with both flags.
+    constexpr auto receive = C::receive_flags_mask() | *C::message(Msg::nosignal) | *C::message(Msg::waitall);
+    if (flags & ~(sending ? C::send_flags_mask() : receive))
     {
         return -95;
     }

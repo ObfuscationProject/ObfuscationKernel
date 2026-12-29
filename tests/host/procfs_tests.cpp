@@ -457,20 +457,44 @@ void system_files()
     CHECK(has(text(at(constant, "filesystems")), "nodev\tproc\n"));
     auto* kernel = at(constant, "sys", "kernel");
     CHECK(kernel && kernel->lookup("..") == at(constant, "sys") && kernel->list().value().count == 14);
-    CHECK(text(kernel->lookup("shmmax")) == "1048576\n");
+    ipc::sysv::objects.limits = ipc::sysv::ShmLimits::from_pool(32768);
+    CHECK(text(kernel->lookup("shmmax")) == "33554432\n");
     CHECK(text(kernel->lookup("shmmni")) == "16\n");
-    CHECK(text(kernel->lookup("shmall")) == "1024\n");
+    CHECK(text(kernel->lookup("shmall")) == "16384\n");
     CHECK(text(kernel->lookup("sem")) == "32\t512\t32\t16\n");
     CHECK(text(kernel->lookup("msgmax")) == "2048\n");
     CHECK(text(kernel->lookup("msgmni")) == "16\n");
     CHECK(text(kernel->lookup("msgmnb")) == "8192\n");
     auto* inventory = at(constant, "sysvipc");
+    auto* queues = at(constant, "sys", "fs")->lookup("mqueue");
+    std::array<bool, 256> seen{};
+    for (auto* directory : {kernel, inventory, queues})
+    {
+        CHECK(directory);
+        const auto listing = directory->list();
+        CHECK(listing);
+        for (usize i = 0; i < listing.value().count; ++i)
+        {
+            const auto& entry = listing.value().entries[i];
+            const auto number = entry.metadata.attributes.inode;
+            CHECK(number && number < seen.size() && !seen[number]);
+            seen[number] = true;
+            auto* node = directory->lookup(entry.name.view());
+            CHECK(node && node->metadata().attributes.inode == number);
+        }
+    }
     CHECK(inventory && inventory->list().value().count == 3 && inventory->lookup("..") == &constant.root());
     auto& ipc_model = ipc::sysv::objects;
     const auto set = ipc_model.semget({1, 10, 20}, -5, 2, 01640, 99);
     CHECK(set > 0 && has(text(inventory->lookup("sem")), "-5 32768 640 2 10 20 10 20 0 99\n"));
     ipc_model.sets.slots[0] = {};
+    auto& segment = ipc_model.segments.slots[0];
+    segment.id = 32768;
+    segment.bytes = 33554432;
+    segment.resident = 2;
     CHECK(has(text(inventory->lookup("shm")), "key shmid perms size"));
+    CHECK(has(text(inventory->lookup("shm")), " 8192 0\n"));
+    segment = {};
     CHECK(has(text(inventory->lookup("msg")), "key msqid perms cbytes"));
     CHECK(text(kernel->lookup("osrelease")) == "6.13.0-obfuscation\n" && text(kernel->lookup("hostname")) == "host\n");
     CHECK(has(text(at(constant, "net", "dev")), "eth0: 71 7 0 3 0 0 0 2 92 9 1 5 "));

@@ -283,18 +283,27 @@ i64 park(sched::SchedulerState& scheduler, Wait& w, u64 at, bool& complete)
         return error(ticket.status());
     }
     w.ticket = ticket.value();
-    if (w.timed)
+    if (w.timed && !scheduler.arm_wait_deadline(w.ticket, at, sched::DeadlineAction::retry))
     {
-        static_cast<void>(scheduler.arm_wait_deadline(w.ticket, at, sched::DeadlineAction::retry));
+        scheduler.cancel_current_wait(w.ticket);
+        return -12;
     }
     complete = false;
     return -11;
 }
 
-i64 notify(Process& process, const sched::PinnedDescription& pin, mq::Queue& q, const Args& a)
+i64 notify(
+    sched::SchedulerState& scheduler,
+    Process& process,
+    const sched::PinnedDescription& pin,
+    mq::Queue& q,
+    const Args& a
+)
 {
     auto& resources = process.resources();
     lu::SignalEvent event{};
+    std::optional<sched::PinnedDescription> socket;
+    std::array<u8, mq::Cookie::size> cookie{};
     if (a[1])
     {
         std::array<u8, Codec::sigevent_bytes> bytes{};
@@ -305,9 +314,17 @@ i64 notify(Process& process, const sched::PinnedDescription& pin, mq::Queue& q, 
         event = Codec::decode_sigevent(bytes);
         if (event.notify == lu::sigev_thread)
         {
-            return -95;
+            if (!uaccess::copy_from_user(resources.native_space, cookie.data(), event.value, cookie.size()))
+            {
+                return -14;
+            }
+            socket.emplace(scheduler.pin_descriptor(resources, event.signal, true));
+            if (!*socket || !(*socket)->route.socket)
+            {
+                return -9;
+            }
         }
-        if (event.notify != lu::sigev_none && event.notify != lu::sigev_signal)
+        else if (event.notify != lu::sigev_none && event.notify != lu::sigev_signal)
         {
             return -22;
         }
@@ -323,32 +340,50 @@ i64 notify(Process& process, const sched::PinnedDescription& pin, mq::Queue& q, 
 #endif
         }
     }
-    const sched::FilesLock::Lock::Guard files(resources.files_lock.lock());
-    const auto* slot = resources.files.entry(static_cast<i32>(a[0]));
-    if (!slot || !slot->used || slot->open != pin.get())
+    mq::Cookie cancelled{};
     {
-        return -9;
-    }
-    const mq::Lock::Guard hold(mq::lock);
-    if (!a[1])
-    {
-        if (q.registration.owner == &resources)
+        const sched::FilesLock::Lock::Guard files(resources.files_lock.lock());
+        const auto* slot = resources.files.entry(static_cast<i32>(a[0]));
+        if (!slot || !slot->used || slot->open != pin.get())
         {
-            q.registration = {};
+            return -9;
         }
-        return 0;
+        const mq::Lock::Guard hold(mq::lock);
+        if (!a[1])
+        {
+            if (q.registration.owner == &resources)
+            {
+                cancelled = std::exchange(q.registration, {}).cookie;
+            }
+        }
+        else
+        {
+            if (q.registration.owner)
+            {
+                return -16;
+            }
+            mq::Cookie channel{};
+            if (socket)
+            {
+                auto* packet = sched::acquire_file_page<sched::RouteDump::Packet>(q.pool);
+                if (!packet)
+                {
+                    return -12;
+                }
+                __builtin_memcpy(packet->bytes.data(), cookie.data(), cookie.size());
+                channel = {packet, socket->take_reference()};
+            }
+            q.registration = {
+                &resources,
+                process.pid(),
+                event.value,
+                static_cast<u32>(event.notify),
+                event.notify == lu::sigev_signal ? static_cast<u32>(event.signal) : 0U,
+                channel
+            };
+        }
     }
-    if (q.registration.owner)
-    {
-        return -16;
-    }
-    q.registration = {
-        &resources,
-        process.pid(),
-        event.value,
-        static_cast<u32>(event.notify),
-        event.notify == lu::sigev_signal ? static_cast<u32>(event.signal) : 0U
-    };
+    mq::deliver(scheduler, cancelled, false);
     return 0;
 }
 
@@ -363,6 +398,19 @@ i64 publish(Kernel& kernel, Process& process, mq::Queue& q, mq::Message message)
         {
             event = q.registration;
         }
+        if (!event.signal)
+        {
+            if (event.owner)
+            {
+                q.registration = {};
+            }
+            q.push(message);
+        }
+    }
+    if (!event.signal)
+    {
+        mq::deliver(kernel.scheduler(), event.cookie, true);
+        return 0;
     }
 #ifdef OK_PRIVATE_POLL_MASK
     if (event.signal)
@@ -671,7 +719,7 @@ i64 queue_call(
     }
     if (op == lu::Operation::mq_notify)
     {
-        return queues::notify(process, pin, *q, a);
+        return queues::notify(scheduler, process, pin, *q, a);
     }
     return queues::transfer(kernel, process, pin, *q, op, a, complete);
 }
