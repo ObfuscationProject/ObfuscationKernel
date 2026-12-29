@@ -2787,6 +2787,7 @@ struct SyscallRoute
     bool free{};
     bool bail_out{};
     bool clock64{};
+    bool socket_published{};
     std::optional<smp::FreeSyscall> named{};
     i32 fd{-1};
     std::optional<sched::PinnedDescription> pinned{};
@@ -3556,17 +3557,22 @@ i64 free_file_call(
 
 // The provider publishes once while the capture is live. Both paths
 // already hold the signal gate when TCP can arm a wait or raise SIGPIPE.
-void dispatch_captured_socket(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+void dispatch_captured_socket(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool* local = nullptr
+)
 {
     if (syscall_origins.has_tcp_immediate(thread))
     {
-        if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread); !status)
+        if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread, local); !status)
         {
             runtime_failure = status;
             started = false;
         }
     }
-    else if (const auto status = dispatch_linux_udp(kernel, process, thread); !status)
+    else if (const auto status = dispatch_linux_udp(kernel, process, thread, local); !status)
     {
         static_cast<void>(linux_udp_receive_invariant(status));
     }
@@ -3673,7 +3679,7 @@ i64 free_call(
             signals.emplace();
         }
         complete = false;
-        dispatch_captured_socket(kernel, process, thread);
+        dispatch_captured_socket(kernel, process, thread, &route.socket_published);
         return 0;
     }
     std::optional<net::ServiceScope> net_service;
@@ -5412,12 +5418,13 @@ user_entry:
         {
             bind_descriptor_wait(kernel, *after, *resumed, true);
         }
-        if (after && resumed && resumed->native_active && complete)
+        if (after && resumed && resumed->native_active && (complete || (route.free && route.socket_published)))
         {
             auto& current = *resumed;
             current.syscall_pending = false;
             current.console_wait_epoch = 0;
-            if (auto status = set_result(*after, current.native_frame, result); !status.ok())
+            // Captured sockets publish under their original description pin.
+            if (auto status = complete ? set_result(*after, current.native_frame, result) : Status{}; !status.ok())
             {
                 lock.take();
                 runtime_failure = status;

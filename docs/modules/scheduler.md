@@ -230,7 +230,10 @@ pending wait, deferral or intervening work. It releases gates, pins and
 bindings. The hardware view expires before dispatch. Resuming the retained
 activation issues a new view epoch, invalidating old observations. A shared
 capture checks the canonical frame and ownership once for both observers.
-A wait arm posts work even when the wait completes during dispatch.
+An unlocked loopback data call can use the result already published
+under its socket pin after local delivery settles the network work.
+The ordinary admission checks still apply. A wait arm posts work even
+when the wait completes during dispatch.
 Interrupts, ticks, faults, yield, exec, exit, signal return and file slices
 end the turn. Signal delivery, stops and frozen traps keep the full boundary.
 

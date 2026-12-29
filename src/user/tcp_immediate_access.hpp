@@ -1,5 +1,6 @@
 #pragma once
 #include "native_syscall_origin.hpp"
+#include "socket_access.hpp"
 #include "tcp_original_ofd.hpp"
 
 namespace ok::user::native
@@ -7,6 +8,8 @@ namespace ok::user::native
 template <abi::linux_user::Profile Selected>
 class TcpImmediateAccess final
 {
+    friend class runtime_detail::TcpImmediateRuntime;
+
 public:
     using Origins = SyscallOriginTable<Selected>;
     using Capture = typename Origins::TcpImmediateCapture;
@@ -33,7 +36,12 @@ public:
 
     [[nodiscard]] bool live() const
     {
-        return capture_.live() && (!original_ || original_->live());
+        return capture_.live() && (!original_ || (capture_.scoped() ? original_->pinned() : original_->live()));
+    }
+
+    [[nodiscard]] bool revalidate() const
+    {
+        return capture_.revalidate() && (!original_ || original_->live());
     }
 
     Status bind_original(TcpOriginalDescription& original, i32 fd)
@@ -89,12 +97,19 @@ public:
         {
             return lost();
         }
-        const bool admitted = uaccess::user_range(space.value(), static_cast<uptr>(address), size, write);
-        if (!live())
-        {
-            return lost();
-        }
-        return admitted ? Status{} : Status::fault("TCP copied interval is not fully mapped with required permission");
+        return socket_access(
+            *this,
+            space.value(),
+            static_cast<uptr>(address),
+            size,
+            write,
+            [&]
+            {
+                return hw::user_range(space.value(), static_cast<uptr>(address), size, write)
+                           ? Status{}
+                           : Status::fault("TCP copied interval is not fully mapped with required permission");
+            }
+        );
     }
 
     Status read(u64 address, std::span<std::byte> output)
@@ -112,9 +127,22 @@ public:
         {
             return lost();
         }
-        const auto copied =
-            uaccess::copy_from_user(space.value(), output.data(), static_cast<uptr>(address), output.size());
-        return live() ? copied : lost();
+        return socket_access(
+            *this,
+            space.value(),
+            static_cast<uptr>(address),
+            output.size(),
+            false,
+            [&]
+            {
+                return arch::execution::copy_from_user(
+                    space.value(),
+                    output.data(),
+                    static_cast<uptr>(address),
+                    output.size()
+                );
+            }
+        );
     }
 
     Status write(u64 address, std::span<const std::byte> input)
@@ -132,9 +160,22 @@ public:
         {
             return lost();
         }
-        const auto copied =
-            uaccess::copy_to_user(space.value(), static_cast<uptr>(address), input.data(), input.size());
-        return live() ? copied : lost();
+        return socket_access(
+            *this,
+            space.value(),
+            static_cast<uptr>(address),
+            input.size(),
+            true,
+            [&]
+            {
+                return arch::execution::copy_to_user(
+                    space.value(),
+                    static_cast<uptr>(address),
+                    input.data(),
+                    input.size()
+                );
+            }
+        );
     }
 
     void reset()

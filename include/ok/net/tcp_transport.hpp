@@ -929,6 +929,13 @@ public:
     // Absolute milliseconds. Zero asks for another output pass.
     [[nodiscard]] u64 next_deadline(u64 output_after = 0) const
     {
+        const auto output = output_deadline();
+        return min64(timer_deadline(), output > output_after ? output : output_after);
+    }
+
+private:
+    [[nodiscard]] u64 timer_deadline() const
+    {
         u64 next = ~u64{0};
         if (state_ == State::time_wait)
         {
@@ -946,17 +953,26 @@ public:
         {
             next = min64(next, ack_deadline_);
         }
-        Plan plan{};
-        const bool start_persist =
-            !peer_window_ && rtx_.persist == Persist::off && (tx_size_ || (write_shutdown_ && !fin_acknowledged_));
-        if (reset_pending_ || pending_syn_ || pending_ack_ || rtx_.due
-            || (sending() && (retransmit_head_ || start_persist || (peer_window_ && send_next(plan)))))
-        {
-            next = min64(next, route_.deadline > output_after ? route_.deadline : output_after);
-        }
         return next;
     }
 
+    [[nodiscard]] u64 output_deadline() const
+    {
+        if (reset_pending_ || pending_syn_ || pending_ack_ || rtx_.due)
+        {
+            return route_.deadline;
+        }
+        if (!sending() || (!tx_size_ && !write_shutdown_ && !retransmit_head_))
+        {
+            return ~u64{0};
+        }
+        Plan plan{};
+        const bool start_persist =
+            !peer_window_ && rtx_.persist == Persist::off && (tx_size_ || (write_shutdown_ && !fin_acknowledged_));
+        return retransmit_head_ || start_persist || (peer_window_ && send_next(plan)) ? route_.deadline : ~u64{0};
+    }
+
+public:
     Status tick(u64 now)
     {
         if (plan_.active)
@@ -1048,7 +1064,7 @@ public:
         next.fields.acknowledgment = (next.fields.flags & tcp_ack) ? rcv_nxt_ : 0;
         const bool syn = next.fields.flags & tcp_syn;
         next.fields.window = static_cast<u16>(syn ? min(rx_.size(), 65535) : window() >> receive_shift_);
-        std::array<std::byte, 40> header{};
+        std::array<std::byte, 40> header;
         const auto options = output_options(header, next.fields.flags);
         if (!syn && !options.empty() && next.payload && segment() > options.size())
         {
@@ -1099,8 +1115,14 @@ public:
         {
             return Status::invalid_argument("TCP clock moved backward");
         }
+        return commit_transmit(accepted, now, route_failed, false);
+    }
+
+private:
+    Status commit_transmit(bool accepted, u64 now, bool route_failed, bool local_reply)
+    {
         const Plan sent = plan_;
-        plan_ = {};
+        plan_.active = false;
         last_now_ = now;
         if (!accepted && !route_failed)
         {
@@ -1217,7 +1239,10 @@ public:
         {
             time(end, now);
         }
-        arm(now);
+        if (!local_reply)
+        {
+            arm(now);
+        }
         if (sent.kind == Kind::fin && fresh)
         {
             state_ = state_ == State::close_wait ? State::last_ack : State::fin_wait_1;
@@ -1572,6 +1597,9 @@ private:
     {
         if (!rtx_.active)
         {
+#ifdef OK_NET_POINT
+            OK_NET_POINT(arms, 1);
+#endif
             rtx_ = {true, deadline(now, rto_), 0};
         }
     }
@@ -1817,7 +1845,11 @@ private:
                 out[n++] = std::byte{3};
                 out[n++] = std::byte{offer_shift_};
             }
-            return out.first((n + 3) & ~usize{3});
+            while (n % 4)
+            {
+                out[n++] = std::byte{};
+            }
+            return out.first(n);
         }
         if (!(flags & tcp_ack) || !sack_ || !ooo_count_)
         {
@@ -2062,8 +2094,8 @@ private:
             return;
         }
         // RFC 5681 4.2: ACK above a hole and on every partial or complete fill.
-        if (pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_ || f.sequence != rcv_nxt_
-            || seg.payload.size() < local_mss_ || !can_delay_ack(seg.payload.size())
+        if (local_.address.loopback() || pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_
+            || f.sequence != rcv_nxt_ || seg.payload.size() < local_mss_ || !can_delay_ack(seg.payload.size())
             || seg.payload.size() >= 2u * local_mss_)
         {
             pending_ack_ = true;

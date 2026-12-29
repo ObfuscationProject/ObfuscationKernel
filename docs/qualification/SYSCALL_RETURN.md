@@ -38,6 +38,11 @@ retain the single-trap contract. Every profile shares the same admission.
   delivery, signal return, stop, process replacement, interrupt or fault
   takes the full boundary. No ptrace or seccomp interceptor is enabled.
   Any future interceptor must veto the shortcut before execution.
+* A completed captured loopback transfer can rejoin the ordinary return
+  after publication under its original description. The dispatcher skips
+  a second result write. Forced-lock and deferred dispatch keep their
+  original boundary. [Network handoff](NETPATH.md) details the ownership
+  checks and the conditions for omitting the network post.
 * An occupied turn ends at the first competing eligible thread, work post,
   due deadline, missing or backwards time sample, 2 ms fair granule or 32
   entries. The scheduler charges the whole interval once at `put_prev`.
@@ -88,7 +93,7 @@ a file refer to `tests/host/loop_cost_tests.cpp`.
 | Shared and directed signals and SIGPIPE in `runtime/signals.cpp`, owed job signals in `runtime/jobctl.cpp`, file stop in `runtime/file_io.hpp` | `late_posts` and `interrupt_return` cover queueing and delivery, including work posted during an entry. |
 | TTY outbox append in `sched/terminal.hpp`, seat acquisition in `runtime/display.cpp`, input IRQ device mask in `interrupt/platform_irq.cpp` | `late_posts` exercises four signal types and acquisition. `seat_post` clears the top-half post before invoking the real bottom half with and without an active device. `service_turn` and `display_turn` check service counts. |
 | Event bits, timer tick and IRQ top halves in `interrupt/platform_irq.cpp`, republished bottom halves in `interrupt/irq_chip.hpp` | `service_posts` covers each event, tick, edge and both drain races. `irq_wait_time_tests` covers idle and remote wakes. |
-| Network updates in `net/service_gate.hpp`, including changes to UDP readiness, send credit and failure | `service_posts` uses local and remote updates. `service_turn` opens and closes a socket. Native and Linux UDP owner models check retained waits. |
+| Network updates in `net/service_gate.hpp`, including changes to UDP readiness, send credit and failure | `service_posts` uses local and remote updates. `service_turn` opens and closes a socket. Native and Linux UDP owner models check retained waits. `network_turns` checks settled local transfers over four consecutive calls. |
 | File poll registration in `runtime/file_io.hpp`, mapped file work in `runtime/mapped_pages.inc` via `post_drain`, audio drain in `audio/node.cpp` | `service_posts` checks pending, retry and removal. `split_file_io_tests` and `audio_node_tests` exercise the service paths. |
 | Timer reviews with no heap key in `runtime/timers.cpp`, wall time adjustment in `arch/realtime.cpp` | `service_posts` queues an owed real timer. `realtime_set_concurrency_tests` checks invalidation and refused updates. |
 | Module timer, task readiness and yield in `sched/kernel_tasks.hpp`, RCU period request and callback work in `smp/rcu.hpp` | `task_posts`, `rcu_link_tests` and the concurrent RCU models cover the sources. |
