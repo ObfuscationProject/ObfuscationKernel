@@ -1,13 +1,7 @@
 # Terminals and job control
 
-This is the terminal and job-control contract of WT2.2 `feat/tty-jobctl`
-(`docs/PLAN.md`). The paired ObfuscationOS worktree `feat/getty-login` builds
-against it. Every section names the slice that landed it (**landed (Sn)**).
-Slices S0-S9b are landed on this branch; S9b is the module ABI bump to 81
-(§13). The per-slice log and its evidence classes are
-in `docs/qualification/TTY_JOB_CONTROL.md`.
-
-Current behaviour:
+See [TTY qualification](../qualification/TTY_JOB_CONTROL.md) for the
+original slices. The numbers in parentheses refer to that history.
 
 - The serial console is a lease (`OK_SYS_CONSOLE_CLAIM/REVOKE/FLUSH`) over a
   terminal object (S4): an N_TTY line discipline under the raw-compatible
@@ -27,15 +21,9 @@ Current behaviour:
 - The kernel `DeviceFileSystem` carries `/dev/tty`, `/dev/console`,
   `/dev/ptmx` and `/dev/pts` (§2, §3, S6). `/dev/pts` lists nothing until the
   OS calls `attach_terminals(vfs)`; the terminal nodes open either way.
-- Job control (§9.1-§9.5, §9.8 and the orphan row of §9.7) is landed: every
-  signal number reaches native and Linux recipients, stops and continues are
-  reported through WUNTRACED/WCONTINUED and SIGCHLD, and native programs have
-  SIG_DFL/SIG_IGN. On the console, ISIG characters and TIOCSWINSZ generate
-  signals (S4), and so do PTY master input and TIOCSWINSZ on a PTY (S5).
-  SIGTTIN, SIGTTOU, TOSTOP, TIOCNOTTY and every hangup of §9.7 are landed
-  (S8).
-- The SDK publishes all of it through UAPI 0.17.0 and the seven terminal and
-  job-control markers of §13 (S9a) with module ABI 81 (S9b).
+- Job control covers foreground groups, stop and continue reports,
+  SIGTTIN, SIGTTOU, TOSTOP and TIOCNOTTY. See §9 for the distinction
+  between Linux signal handlers and native default or ignored signals.
 - `OK_TTY` (`fs::TtyDevice`) is a VFS roadmap model. It is not a terminal and is
   not part of this contract.
 
@@ -62,29 +50,14 @@ signal retries under the kernel lock before output. Console input and
 control, another process's terminal association, PTY wait resumes, setsid
 and setpgid still use the kernel lock.
 
-Hosted model and runtime runners are model/hosted evidence; debug
-test points are models booted in QEMU; only the ObfuscationOS guest probes
-(`TTY_DEVPTS_*`, the login and oksh lanes) are guest execution. The contract
-makes no SMP, physical-hardware or process-isolation claim.
+Hosted tests and debug test points exercise models. Check the login
+session, controlling terminal and shell in a guest separately.
 
-UAPI placement:
+The public C headers are under `include/ok/uapi/`. Use `termios.h` for
+the terminal records, `job_control.h` for dispositions and wait flags,
+`signal.h` for termination and `syscall.h` for requests and versions.
 
-| Header | Content | Slice |
-|---|---|---|
-| `ok/uapi/termios.h` (new) | `struct ok_termios`, `struct ok_winsize`, flag and cc macros, `OK_TCIFLUSH/OK_TCOFLUSH/OK_TCIOFLUSH` | landed (S1) |
-| `ok/uapi/syscall.h` | `OK_TCGETS` … `OK_TIOCNOTTY` (S1), `OK_TIOCGPTN`, `OK_TIOCSPTLCK` (S5), `OK_O_NOCTTY`, `OK_EINTR`, `OK_ENXIO`, `OK_ENOSPC`, `OK_PTS_MAJOR`, `OK_PTS_CAPACITY` (S6); UAPI 0.17.0, `OK_NATIVE_SESSIONS_VERSION 4`, `OK_NATIVE_CONSOLE_CONTROL_VERSION 2`, `OK_NATIVE_TTY_VERSION 1`, `OK_NATIVE_JOB_CONTROL_VERSION 1` and the rewritten session and console-lease comments (S9a) | landed (S1, S5, S6, S9a) |
-| `ok/uapi/job_control.h` (new; C, include guard only) | native signal numbers other than KILL and TERM, `OK_SIG_DFL`, `OK_SIG_IGN`, `struct ok_sigaction`, `OK_NATIVE_SIGNAL_ACTION_VERSION`, `OK_WNOHANG`, `OK_WUNTRACED`, `OK_WCONTINUED` | landed (S3) |
-| `ok/uapi/signal.h` | unchanged: S9a keeps `job_control.h` as its own header, so `signal.h` and `OK_NATIVE_TERMINATION_VERSION 1` keep the text the OS consumer pins line for line | landed (S9a decision) |
-
-Until S9a, existing lines of `syscall.h` and `signal.h`, the profile markers,
-the module ABI and UAPI 0.16.0 stayed unchanged, so the unmodified
-ObfuscationOS consumer accepted every intermediate SDK. The S9a SDK is UAPI
-0.17.0 with new markers: the unmodified consumer refuses it (first with
-`native console input profile mismatch`, and `check_uapi.py` with
-`OK_UAPI_VERSION_MINOR=17`), so the paired OS worktree `feat/getty-login`
-adopts the matching consumer changes. S9b moves every marker to module ABI 81.
-
-## 1. Terminal objects — landed (S4 console, S5 PTY)
+## 1. Terminal objects
 
 There are nine terminal objects: the serial console and one per PTY slave (8
 slots). Each owns termios (stored in the asm-generic encoding plus a
@@ -92,7 +65,7 @@ per-profile residue), a winsize, an N_TTY line discipline, a session and
 foreground process group, and a hung-up flag. A PTY master is not a terminal of
 its own: termios and window operations on a master act on its slave.
 
-Landed (S4): `ok/sched/terminal.hpp` defines `Terminal` (termios, residue,
+`ok/sched/terminal.hpp` defines `Terminal` (termios, residue,
 window, `NTty<4096, 512>` ldisc, session, foreground, console lease epoch, an
 8-entry signal outbox and the hung-up flag), `TerminalRef` (0 = console, 1 +
 slot = PTY slave), `TerminalSide`, `TerminalSubject` (keyed by the open file
@@ -110,7 +83,7 @@ Lease claim, revoke and retirement reset
 the whole console terminal: compat termios, wiped ldisc, 24×80 window, no
 association.
 
-Landed (S5): each slot of the private PTY table (`raw_pty_transport.hpp`)
+Each slot of the private PTY table (`raw_pty_transport.hpp`)
 embeds its slave `Terminal`, which replaces the former slave queue; pair
 creation resets it with the pair's default termios (§6) and a 0×0 window.
 Master writes run `NTty::receive` on the slave (echo into the master queue,
@@ -118,9 +91,7 @@ ISIG into the slave terminal's outbox), slave writes run `process_output`
 into the master queue, and slave reads are planned, copied out and then
 consumed. The runtime drains the outbox of every terminal, and also right
 after each PTY write. `TerminalSubject` admits PTY descriptions: a master
-names its slave's terminal with side `pty_master`. On the x86_64 host build the
-`SchedulerState` grows by 14848 bytes (8 × 1856: each pair holds a 5968-byte
-terminal instead of its 4 KiB slave queue).
+names its slave's terminal with side `pty_master`.
 
 Raw input without translation, flow control, signals, canonical editing,
 echo or pending literal input can fill the slave ring in contiguous runs.
@@ -160,7 +131,7 @@ the usual input and echo paths and wakes the corresponding waiters.
 This operation does not change ordinary short writes or the echo
 overflow policy in §7.
 
-## 2. Device nodes — landed (S6)
+## 2. Device nodes
 
 The nodes live in the kernel `DeviceFileSystem`. The OS mounts it at `/dev`
 and calls `attach_terminals(vfs)` before mounting; nothing is mounted at
@@ -170,6 +141,7 @@ and calls `attach_terminals(vfs)` before mounting; nothing is mounted at
 | Path | Type | rdev | Inode | Mode | Owner |
 |---|---|---|---|---|---|
 | `/dev/null`, `zero`, `full` | c | 1,3 / 1,5 / 1,7 | 3/5/7 | 0666 | 0:0 |
+| `/dev/random`, `/dev/urandom` | c | 1,8 / 1,9 | 8/9 | 0666 | 0:0 |
 | `/dev/tty` | c | 5,0 | 1280 | 0666 | 0:0 |
 | `/dev/console` | c | 5,1 | 1281 | 0600 | 0:0 |
 | `/dev/ptmx` | c | 5,2 | 1282 | 0666 | 0:0 |
@@ -184,20 +156,20 @@ strict decimal only. An entry disappears when its master's last open closes.
 `/dev` has four links with `pts` and `shm` and `/dev/pts` two;
 `getcwd` inside either reports its path.
 
-Landed (S6): `ok/fs/terminal_node.hpp` defines `TerminalNodeKind`,
+`ok/fs/terminal_node.hpp` defines `TerminalNodeKind`,
 `TerminalNode`, `PtsEntryView` and the constant-initializable
 `TerminalNamespace` that the scheduler owns and alone publishes (pair creation,
 TIOCSPTLCK, the master's last close, chmod and chown). `PosixService::initialize`
 attaches it to the VFS (`VirtualFileSystem::attach_terminal_namespace`), and
 `DeviceFileSystem::attach_terminals(vfs)` links the device filesystem to it and
 records it as the provider whose device number terminal descriptors report.
-`fs::Node::terminal_node()` is the one new virtual: the device filesystem's
-terminal nodes report their kind, a pts entry also its index and generation,
-and every other node reports none. Device nodes, the memory devices included,
+`fs::Node::terminal_node()` reports the terminal kind. A pts entry
+also returns its index and generation. Other nodes report none. Device nodes, the memory devices included,
 carry their own number in `FileAttributes::special` (`Attribute::special_device`).
 Terminal nodes are names only: their `read` and `write` are unsupported, and
 open always converts them (§3).
-## 3. Opening — landed (S6)
+
+## 3. Opening
 
 - `/dev/ptmx` allocates a pair and returns the master. The slave is locked and
   dormant, owned by the opener's euid:egid with mode 0620; `grantpt` is a no-op.
@@ -237,7 +209,7 @@ open always converts them (§3).
   console descriptors) are fixed: chmod gives EOPNOTSUPP; chown gives EPERM to
   non-root and EOPNOTSUPP to root (§14 row 20).
 
-Landed (S6): `PosixService::openat_limited` converts a node whose
+`PosixService::openat_limited` converts a node whose
 `terminal_node()` is not none after the mode check, by
 `SchedulerState::open_terminal(pid, description, request)`
 (`ok/sched/terminal_open.hpp`), which takes the fresh provider-free description
@@ -251,7 +223,7 @@ skip the job-control check for a descriptor opened from `/dev/console` (Linux
 path ignore it. `terminal_status(description)` serves fstat,
 `change_pts_mode`/`change_pts_owner` serve chmod and chown, and
 `pts_node(description)` names a slave's entry.
-## 4. Controlling terminal and foreground group — landed (S4 console, S5 PTY); `/dev/tty` landed (S6); gates and TIOCNOTTY landed (S8)
+## 4. Controlling terminal and foreground group
 
 - **Derivation.** A process's ctty is the terminal whose session equals its
   session ID, unless the process detached itself with TIOCNOTTY as a
@@ -278,7 +250,7 @@ path ignore it. `terminal_status(description)` serves fstat,
   group, and the association is cleared. From another member: only that
   process detaches. Not the caller's ctty, or a master: ENOTTY.
 
-## 5. ioctl requests — codecs landed (S1); console landed (S4); PTY landed (S5); gate and TIOCNOTTY landed (S8)
+## 5. ioctl requests
 
 Error order: (1) EBADF; (2) ENOTTY for a non-terminal fd, an unknown request,
 or a request invalid on this side; (3) association checks; (4) job-control
@@ -308,10 +280,7 @@ for everything except TCGETS and TIOCGWINSZ.
 
 ¹ Generic covers i386, x86_64, aarch64, arm32, rv64, rv32 and loongarch64. The
 Linux columns are generated from Linux 6.13.4 and musl 1.2.5; the generated
-`linux_profile_data.hpp` is authoritative. The rows landed on the console in
-S4 and on PTY descriptors in S5, with TIOCGPTN and TIOCSPTLCK
-(`OK_TIOCGPTN`, `OK_TIOCSPTLCK`); TIOCNOTTY and the gate landed in S8
-(`OK_TIOCNOTTY` maps natively). The gate checks TCSETS, TCSETSW, TCSETSF and
+`linux_profile_data.hpp` is authoritative. The gate checks TCSETS, TCSETSW, TCSETSF and
 TIOCSPGRP on a master against the slave it names (Linux `real_tty`); TCSBRK, TCXONC
 and TCFLSH on a master are not checked (Linux checks the master itself, never
 a controlling terminal). On a PTY master,
@@ -331,7 +300,7 @@ TIOCGPTPEER and TIOCOUTQ. On a hung-up ptmx slave every request in the table
 gives EIO except TIOCSPGRP, which gives ENOTTY; an unknown request still gives
 ENOTTY at step 2 (§14 row 19).
 
-## 6. termios — values landed (S1); console landed (S4); PTY landed (S5)
+## 6. termios
 
 Native `struct ok_termios` is `{u32 c_iflag, c_oflag, c_cflag, c_lflag; u8
 c_line; u8 c_cc[19];}`: 36 bytes, target endian, identical on all ten profiles.
@@ -381,7 +350,7 @@ behaviour (CR→LF, no echo, byte at a time) and stays the kernel default
 permanently: a getty sets cooked mode itself, and login clears ECHO for the
 password.
 
-## 7. N_TTY behaviour — model landed (S1); console landed (S4); PTY landed (S5); PTY VTIME landed (S7)
+## 7. N_TTY behaviour
 
 - The read buffer is 4096 bytes, and canonical input follows Linux
   `n_tty_receive_buf_common`. Once 4095 bytes are buffered, every byte waits
@@ -414,7 +383,7 @@ password.
   timer expired. For VMIN 0 the first blocking decision fixes the deadline.
   A ready indication at the first link or a later retry reserves no input.
   If a competing reader takes the byte, the original deadline still applies
-  even after the scheduler removed the ticket from the heap. The console
+  even after the scheduler removed the ticket from the deadline tree. The console
   treats VTIME as 0 (§14).
 - Echo goes through OPOST; its ring holds 512 bytes and drops (and counts) the
   oldest bytes on overflow. A terminal write first flushes pending echo; echo
@@ -458,7 +427,7 @@ password.
   faulting buffer loses no input (§14 row 17).
 - `OK_SYS_CONSOLE_FLUSH` also flushes the console line discipline's input.
 
-## 8. PTY pair states — data and open counts landed (S5); `/dev/pts` landed (S6); hangup signals landed (S8)
+## 8. PTY pair states
 
 | Event | ptmx pair (Linux semantics) | `OK_SYS_PTY_PAIR` raw pair (v1, unchanged) |
 |---|---|---|
@@ -475,7 +444,7 @@ A slave can have several open descriptions. fork, dup and SCM_RIGHTS share
 descriptions and do not change open counts. TIOCSPTLCK relocking only refuses
 new slave opens.
 
-Landed (S5): every endpoint counts its open descriptions (u16), and only a
+Every endpoint counts its open descriptions (u16), and only a
 prepared raw pair or the bind calls create PTY descriptions
 (`allocate_description` refuses `pty_endpoint` with EINVAL). The final
 release of a description retires one open; the slot is freed at 0 + 0.
@@ -487,13 +456,13 @@ raw slave was closed or the slave is locked, EOVERFLOW at 65535 opens. A
 description to bind must be fresh: provider-free with exactly one reference.
 `pty_index` and `set_pty_lock` serve TIOCGPTN/TIOCSPTLCK, and
 `terminal_audit()` checks that every endpoint's open count equals its bound
-descriptions. The hung-up data rules are landed (S5); since S8 the master's
+descriptions. The master's
 last close of either kind queues SIGHUP then SIGCONT for the slave session's
 leader in the slave's outbox and clears the session and foreground.
 
 ## 9. Job control
 
-### 9.1 Numbers — landed (S3)
+### 9.1 Numbers
 
 Native numbers are uniform on all ten profiles. `OK_SIGKILL` and `OK_SIGTERM`
 stay in `ok/uapi/signal.h`; the others are defined in `ok/uapi/job_control.h`.
@@ -515,12 +484,12 @@ personalities on MIPS, a signal with no counterpart gives EINVAL.
 | SIGTTOU | 22 | 27 |
 | SIGWINCH | 28 | 20 |
 
-### 9.2 Default actions — landed (S2 delivery, S3 generation)
+### 9.2 Default actions
 
 CHLD, WINCH and URG are ignored. CONT continues. STOP, TSTP, TTIN and TTOU
 stop. Every other signal terminates. No core-dump bit is set.
 
-Landed in S2: a queued default STOP/TSTP/TTIN/TTOU is consumed by Linux
+A queued default STOP/TSTP/TTIN/TTOU is consumed by Linux
 delivery without a frame and stops the process. A pending default stop or a
 default-ignored signal never interrupts a wait (pipe, child, futex, poll,
 sleep, UDP, sigsuspend); a stop that only threads parked in waits can take is
@@ -534,7 +503,7 @@ checks for a caught signal under its temporary mask before rescanning on
 continue. A ready wake while stopped releases the wait ticket once. It
 does not commit the syscall result. Without a stop, readiness still wins.
 
-### 9.3 Stop and continue — landed (S2 overlay, S3 generation)
+### 9.3 Stop and continue
 
 - A stop is a per-process overlay: the process is never entered while stopped.
   Kernel waits it started still complete, and their results are published when
@@ -592,7 +561,7 @@ does not commit the syscall result. Without a stop, readiness still wins.
 - SIGCONT may be sent to any process in the sender's session, whatever the
   credentials.
 
-### 9.4 SIGCHLD and waits — landed (S3)
+### 9.4 SIGCHLD and waits
 
 - The parent receives SIGCHLD with CLD_STOPPED (5) or CLD_CONTINUED (6),
   status = the signal in the parent's numbering, unless the parent is native,
@@ -606,7 +575,8 @@ does not commit the syscall result. Without a stop, readiness still wins.
 - Status: stopped `(sig<<8)|0x7f`; continued `0xffff`; exit and termination
   unchanged, with the termination signal translated to the parent's numbering.
 - `waitid`: WEXITED 4, WSTOPPED 2, WCONTINUED 8, WNOWAIT 0x01000000;
-  P_PID, P_PGID (0 = own group) and P_ALL, on every profile. A group
+  WNOHANG 1. All profiles support P_PID, P_PGID (0 = own group), P_PIDFD
+  and P_ALL. A group
   selector compares each child's group when the wait is checked. Without
   WEXITED a zombie child is no candidate, so a caller with only zombies gets
   ECHILD instead of 0 or a wait.
@@ -615,9 +585,11 @@ does not commit the syscall result. Without a stop, readiness still wins.
 - Native wait4 takes `OK_WNOHANG`, `OK_WUNTRACED` and `OK_WCONTINUED` from
   `ok/uapi/job_control.h`, with the same values.
 
-### 9.5 Native dispositions — landed (S3)
+### 9.5 Native dispositions
 
-Native `rt_sigaction(sig, act, oact, 8)` checks, in order:
+Xmake defines `OK_NATIVE_SIGNAL_RUNTIME`. With the signal runtime,
+native `rt_sigaction(sig, act, oact, 8)` applies these checks in order.
+Without `OK_PRIVATE_POLL_MASK` the dispatch stub returns zero.
 
 | Check | Result |
 |---|---|
@@ -640,7 +612,7 @@ stopped; it must ignore the signal instead. Native recipients accept every
 signal: terminating defaults terminate, stop defaults stop. `tgkill` of a
 native thread returns EOPNOTSUPP.
 
-### 9.6 Background access — landed (S8)
+### 9.6 Background access
 
 Linux `__tty_check_change`. Applies only when the terminal is the caller's
 ctty, has a foreground group, and the caller is not in it.
@@ -691,16 +663,16 @@ in Linux.
 
 ### 9.7 Hangup and related signals
 
-| Event | Signals | Status |
-|---|---|---|
-| PTY master's last close | SIGHUP then SIGCONT to the slave session's leader; ctty cleared for the session | landed (S8) |
-| Session leader exit, ctty is a PTY | SIGHUP to the foreground group; association cleared | landed (S8) |
-| Session leader exit, ctty is the console | SIGHUP to the foreground group; association cleared; no console vhangup | landed (S8) |
-| Session leader exit after its terminal was hung up (master close, lease revoke or retire) and not re-acquired | SIGHUP then SIGCONT to the foreground group the terminal had at the hangup (Linux `tty_old_pgrp`) | landed (S8) |
-| TIOCNOTTY by the leader | SIGHUP then SIGCONT to the foreground group | landed (S8) |
-| Console lease revoke or retire | SIGHUP then SIGCONT to the console session leader, then the console terminal is reset | landed (S8) |
-| A process exit orphans a group with stopped members | SIGHUP then SIGCONT to that group, after any terminal hangup signals | landed (S3) |
-| Window size change | SIGWINCH to the foreground group | landed (S4 console, S5 PTY) |
+| Event | Signals |
+|---|---|
+| PTY master's last close | SIGHUP then SIGCONT to the slave session's leader; ctty cleared for the session |
+| Session leader exit, ctty is a PTY | SIGHUP to the foreground group; association cleared |
+| Session leader exit, ctty is the console | SIGHUP to the foreground group; association cleared; no console vhangup |
+| Session leader exit after its terminal was hung up (master close, lease revoke or retire) and not re-acquired | SIGHUP then SIGCONT to the foreground group the terminal had at the hangup (Linux `tty_old_pgrp`) |
+| TIOCNOTTY by the leader | SIGHUP then SIGCONT to the foreground group |
+| Console lease revoke or retire | SIGHUP then SIGCONT to the console session leader, then the console terminal is reset |
+| A process exit orphans a group with stopped members | SIGHUP then SIGCONT to that group, after any terminal hangup signals |
+| Window size change | SIGWINCH to the foreground group |
 
 When a stop exists, the exit pass groups visible slots by process group
 once. It checks each affected group once, including rejected groups.
@@ -711,12 +683,11 @@ A qualifying group receives HUP in slot order and then CONT in slot
 order. Continued siblings share a single check of their parent's links.
 
 Terminal and orphan signals are kernel-originated (SI_KERNEL, code 128). They
-bypass permission checks and are translated per recipient. The kernel sender
-API (`send_kernel_process_signal`, `send_kernel_group_signal`, native numbers)
-is landed (S3). On the console, VINTR, VQUIT and VSUSP under ISIG send SIGINT,
+bypass permission checks and are translated per recipient. `send_kernel_process_signal`
+and `send_kernel_group_signal` take native numbers. On the console, VINTR, VQUIT and VSUSP under ISIG send SIGINT,
 SIGQUIT and SIGTSTP to the foreground group, and a TIOCSWINSZ that changes the
 size sends SIGWINCH (S4); PTY master input and PTY TIOCSWINSZ do the same
-(S5). The hangup events are landed (S8): scheduler paths queue them in the
+(S5). Scheduler paths queue hangup events in the
 terminal's outbox (the master's close and the lease revoke or retirement,
 TIOCNOTTY, and `finish_process` or the last thread's `exit_thread` for a
 session leader's exit, before the lease retires), and the exit commit drains the outbox before its orphan pass, so a
@@ -724,7 +695,7 @@ leader's exit sends the foreground group SIGHUP before the orphan pass sends
 SIGHUP and SIGCONT (Linux `disassociate_ctty` before `kill_orphaned_pgrp`). A
 TIOCNOTTY from another member only detaches that member.
 
-### 9.8 Kill-path errors — landed (S3); terminal waits interruptible (S7)
+### 9.8 Kill-path errors
 
 - kill, tkill and tgkill accept every signal number. Init (pid 1) is
   protected as in §9.3 for every sender, timers and SIGPIPE included.
@@ -749,7 +720,7 @@ TIOCNOTTY from another member only detaches that member.
   is an interruptible wait (§9.9): a caught signal is accepted (0) and a
   kernel signal is sent, not owed.
 
-### 9.9 Interrupted terminal calls — landed (S7)
+### 9.9 Interrupted terminal calls
 
 Each PTY arm and rearm links the ticket before checking readiness again
 under the tty lock. A read checks its requested count and VMIN/VTIME state.
@@ -786,7 +757,7 @@ arms). Then, as for pipes:
   the settle pass of each step ends the park and the re-dispatched call runs
   its check again, as Linux restarts it.
 
-## 10. Readiness — console landed (S4); native PTY landed (S5); Linux PTY landed (S7); console POLLERR removed (S8)
+## 10. Readiness
 
 Applies to poll and select in both personalities; both share one PTY mapping
 (readable → POLLIN, writable → POLLOUT, hangup → POLLHUP, error → POLLERR).
@@ -797,7 +768,7 @@ Applies to poll and select in both personalities; both share one PTY mapping
 | Master | queued output; or a raw pair's slave closed | ldisc room, and the slave open (raw pair) | HUP when the slave is closed; a raw pair's closed slave is a write error |
 | Console | ldisc readable, for lease members | always, whatever the access mode (Linux `n_tty_poll`) | no foreground-based POLLERR |
 
-## 11. errno summary — constants landed (S6)
+## 11. errno summary
 
 Beyond §3 and §5:
 
@@ -808,9 +779,9 @@ Beyond §3 and §5:
 | ENXIO | 6 | `/dev/tty` without a ctty |
 | ENOTTY | 25 | non-terminal fd; unknown request; TIOCSPGRP gate EIO |
 | ENOSPC | 28 | no free PTY slot |
-| EOPNOTSUPP | 95 | see §9.8 |
+| EOPNOTSUPP | 95 except 122 on Linux mips and mips64 | see §9.8 |
 
-## 12. Capacities — N_TTY and termios landed (S1); PTY landed (S5)
+## 12. Capacities
 
 | Item | Value |
 |---|---|
@@ -827,71 +798,50 @@ Beyond §3 and §5:
 | winsize | 8 bytes |
 | PID wire | 4 bytes |
 
-## 13. SDK markers and ABI — markers and UAPI 0.17 landed (S9a); ABI 81 landed (S9b)
+## 13. SDK markers and ABI
 
-Each marker is a standalone `*_profile.hpp` of typed `inline constexpr`
-declarations; `tools/export_sdk.py` and the OS `tools/kernel_sdk.py` pin every
-line, and `src/user/runtime/tty.cpp` asserts the values against the scheduler,
-N_TTY, devfs and job-control constants.
+UAPI 0.24.0 and module ABI 108 include these profiles in `include/ok/user/`.
 
-| Header | String | Version | Fields (S9a) |
-|---|---|---|---|
-| `user/native_pty_profile.hpp` | `bootcpu-native-pair-devpts-counted-endpoints-ntty-hangup-v2` | 2 | `linux_creation`, `slave_reopen`, `termios`, `controlling_terminal`, `terminal_signals`, `job_control`, `devpts` = 1; `raw` stays 1 (raw pairs remain); added `open_counts`, `dormant_slave_read_block`, `master_slave_closed_eio`, `ptmx_hangup_discard`, `raw_hangup_drain` = 1, `canonical_capacity=4096`, `echo_capacity=512`; `scm_rights=0`, `smp=0` kept |
-| `user/native_console_control_profile.hpp` | `bootcpu-lease-epoch-explicit-console-pty-session-foreground-sigttin-sigttou-pid32-ioctl-v2` | 2 | `background_eio=0`; `pty`, `termios`, `stop_continue`, `job_control` = 1; `auto_open_acquire=1` (pts only); `force_steal=0` kept; added `background_sigttin`, `background_sigttou`, `dev_tty`, `noctty_open` = 1, `console_auto_open_acquire=0` |
-| `user/native_sessions_profile.hpp` | `bootcpu-serialized-process-group-session-console-pty-jobctl-lifecycle-v4` | 4 | `pty`, `job_control` = 1; added `ctty_derived`, `orphaned_group_hup` = 1 |
-| `user/native_group_signal_profile.hpp` | `bootcpu-signed32-current-negative-pgid-probe-all-signals-stop-continue-orphan-hupcont-same-session-cont-partial-v3` | 3 | `stop_continue`, `job_control` = 1; added `default_actions`, `same_session_continue`, `orphan_hangup` = 1; `broadcast=0` kept |
-| `sched/console_input_profile.hpp` | `pid1-issued-epoch-fork-exec-leader-revoke-ntty-compat-default-v2` | — | epoch limit unchanged; no ABI field |
-| `user/native_tty_profile.hpp` (new) | `bootcpu-ntty-template-console-pts8-devfs-ptmx-tty-console-v1` | 1 | capacities: 9 terminals, 8 pts (major 136), read buffer 4096, echo 512, master queue 4096, outbox 8, console write limit 65536; `native_termios_bytes=36`, `native_nccs=19`, `winsize_bytes=8`, `linux_codec_revision=3`; acted: `canonical`, `echo`, `isig`, `opost`, `iutf8`, `vmin_vtime`, `pty_vtime`, `pty_ixon`, `console_compat_default` = 1; not acted: `console_vtime`, `console_vhangup`, `console_ixon`, `parity`, `ixany_ixoff`, `imaxbel`, `case_mapping`, `vdiscard`, `baud_reprogramming` = 0; nodes: `dev_tty`, `dev_console`, `dev_ptmx` = 1, `pts_mode=0620`, `pts_owner_opener`, `grantpt_noop`, `locked_listed`, `stat_rdev_linux` = 1, `separate_devpts_mount`, `stat_rdev_native`, `tiocgptpeer`, `packet_mode`, `tiocsti`, `termios2`, `smp` = 0 |
-| `user/native_job_control_profile.hpp` (new) | `bootcpu-overlay-stop-cont-wuntraced-wcontinued-pgrp-wait-nocldstop-owed-kernel-v1` | 1 | 1,024 processes, `signal_max=64`, 1,024 owed kernel-signal records, `sigaction_bytes=24`, `cld_stopped=5`, `cld_continued=6`; `stop_overlay`, `wait_untraced`, `wait_continued`, `group_wait`, `waitid_pgid`, `nowait`, `waitid_rv32_only`, `nocldstop`, `orphaned_stop_discard`, `orphan_hangup`, `same_session_continue`, `native_dfl_ign`, `init_protection`, `owed_kernel_signals` = 1; `native_handlers`, `native_masks`, `native_child_sigchld`, `broadcast`, `ptrace`, `core_dump`, `smp` = 0 |
+- `native_tty_profile.hpp` gives the limits in §12 and PTY major 136.
+- `native_job_control_profile.hpp` sets `native_job_control_waitid_profiles`
+  to 10. See §9.4 for Linux selectors.
+- See the PTY, sessions, group signal and console control profiles for
+  the individual native interfaces. The console input policy is in
+  `include/ok/sched/console_input_profile.hpp`.
 
-The exporter also pins, for `native_tty_profile`, the syscall.h terminal
-defines (requests, `OK_PTS_*`, `OK_O_NOCTTY`, the new errno values,
-`OK_NATIVE_TTY_VERSION`), the `ok/uapi/termios.h` cc indices, default-termios
-flags and flush selectors, and the `ok_termios`/`ok_winsize` records; for
-`native_job_control_profile`, every `ok/uapi/job_control.h` define, the
-`ok_sigaction` record, `OK_NATIVE_JOB_CONTROL_VERSION` and the unchanged
-termination UAPI. Both list the terminal and job-control headers (`ok/tty/*`,
-`ok/sched/terminal.hpp`, `ok/sched/terminal_open.hpp`, `ok/fs/terminal_node.hpp`,
-`ok/fs/devfs.hpp`, `ok/abi/linux_termios.hpp`, `ok/sched/job_control.hpp`,
-`ok/sched/child_exit.hpp`, `ok/sched/pending_signals.hpp`,
-`ok/user/job_control_signals.hpp`, the UAPI headers) as hashed dependencies,
-and the manifest carries `native_tty_profile` and `native_job_control_profile`.
-
-Every marker except `sched/console_input_profile.hpp`, which has no ABI
-field, carries `module_abi = 81`. S9b bumped the module ABI once, to 81,
-because `feat/net-core` took 79 and `feat/smp-bringup` took 80 before this
-branch merged; the `ABI81` entry of `docs/modules/modules.md` lists the delta
-from 80, and the paired OS consumer declares 81 and refuses 80 and 82.
+The TTY and job control markers still advertise boot CPU serialization
+and SMP = 0. See the lock rules above for the runtime paths. These
+markers do not establish behavior on multiple CPUs.
 
 ## 14. Deviations from Linux
 
-| # | Deviation | Status |
-|---|---|---|
-| 1 | A deliverable stop is decided at generation. File owners settle before the report. While stopped, `sigtimedwait`, `epoll_wait` and similar calls keep waiting instead of returning EINTR on continue. | landed (S2, S3) |
-| 2 | Kernel signals to threads in waits that allow neither interruption nor deferred delivery are retried (owed) and stay out of `sigpending`. An exec into the other personality drops them. A user's caught signal other than SIGCONT and the stops gets EOPNOTSUPP in that case. | landed (S3) |
-| 3 | Native personality: SIG_DFL/SIG_IGN only, no masks, SIGCHLD SIG_IGN refused (an inherited one reverts at exec), tgkill to native refused. A native child sends no SIGCHLD. A native recipient records the first terminating default at generation instead of queueing it. | landed (S3) |
-| 4 | No ptrace stops, no `kill(-1)`, no core bit. | landed (S3) |
-| 5 | No devpts filesystem: no mount options, no `newinstance`, no `/dev/pts/ptmx`. `st_dev(/dev/pts/N) == st_dev(/dev)`. The gid policy is the opener's egid. | landed (S6) |
-| 6 | 8 PTYs, shared with raw pairs. | landed (S5, S6) |
-| 7 | No console vhangup. VTIME on the console is treated as 0 (PTY slaves run it, S7). IXON output stop works on PTY slaves only. | VTIME landed (S4, S7); IXON landed (S5); hangup landed (S8) |
-| 8 | VMIN reads are admitted atomically, and a blocked read re-reads VMIN when woken (a TCSETS that lowers VMIN can complete it; Linux keeps the VMIN of the read's start). Signal consequence: item 21. | landed (S1) |
-| 9 | Echo overflow and console overrun drop bytes and are counted. Echo kept after a drop, or held back by a console write, keeps the XTABS expansion computed when it was generated. A tab erase on a disturbed line (§7) takes back nothing (Linux computes a width that may reach into the output). | landed (S1, S4) |
-| 10 | A PTY master cannot be a controlling terminal. | landed (S5) |
-| 11 | Native `stat` has no rdev, and there is no `ttyname` (no `/proc`). Linux `stat` reports `st_rdev`; the OS names a slave by the path it opened or by TIOCGPTN. | landed (S6) |
-| 12 | After a hangup and a later re-acquire by the leader, members forked earlier see the new ctty (a member that detached itself with TIOCNOTTY does not). | landed (S8) |
-| 13 | pid 1 gets EIO instead of a restart loop on background terminal access: a caller that neither stopped nor has a signal that would interrupt the park gets EIO. That includes a Linux caller with a caught SIGTTIN/SIGTTOU whose call has no captured syscall origin (so no binding could deliver EINTR or SA_RESTART); Linux returns ERESTARTSYS and runs the handler. | landed (S8) |
-| 14 | Non-canonical input fills all 4096 bytes of the read buffer (Linux stops at 4095), so raw pairs keep their 4096-byte queue. | landed (S1) |
-| 15 | Init never takes the `complete_signal` fatal shortcut. Linux 6.13 does when the named thread blocks a SIG_DFL fatal signal that another init thread does not; here it stays queued and is dropped when dequeued. | landed (S3) |
-| 16 | One console `write` or `writev` moves at most 64 KiB; a longer one returns a short count. | landed (S4) |
-| 17 | A console `read` or `readv` whose user buffer faults returns EFAULT and consumes no input: every vector range is checked first and the input is consumed only after every copy succeeded. Linux `iterate_tty_read` lets `n_tty_read` consume into a kernel buffer before `copy_to_iter`, so it returns the bytes copied before the fault, or EFAULT when none were, and the rest of that input is lost. | landed (S4) |
-| 18 | A raw-pair (`OK_SYS_PTY_PAIR`) master whose slave has no session answers TIOCGPGRP with ENOTTY instead of 0, keeping the v1 raw contract. | landed (S5) |
-| 19 | A hung-up ptmx slave answers an unknown request with ENOTTY; Linux `hung_up_tty_ioctl` gives EIO for every request except TIOCSPGRP. | landed (S5) |
-| 20 | `/dev/ptmx`, `/dev/tty` and `/dev/console` are fixed: `chmod`/`fchmod` by any caller and root `chown`/`fchown` return EOPNOTSUPP, and so do these calls on a ptmx master, `/dev/tty` or `/dev/console` descriptor or the boot stdio. Linux devtmpfs accepts them (0), or gives EPERM to a non-owner chmod. A non-root chown gets EPERM, as on Linux. | landed (S6) |
-| 21 | A caught signal during a blocking non-canonical console or PTY slave read with fewer than VMIN bytes buffered (fewer than min(VMIN, count)) leaves those bytes for the next read. The read returns EINTR, or under SA_RESTART restarts and keeps waiting for VMIN bytes (a consequence of item 8). Linux `n_tty_read` copies the bytes as they arrive and returns their count, with or without SA_RESTART. | landed (S7) |
-| 22 | (withdrawn) A session leader that holds the master's last descriptor gives its foreground group SIGHUP alone at exit, as Linux does: `do_exit` runs `disassociate_ctty(1)` before `exit_task_work` runs the deferred master `__fput`, so the later `pty_close` hangup finds no session. | not a deviation (S8) |
-| 23 | A zero-length read or write of a PTY slave returns 0 before the job-control check; Linux `n_tty_read` runs the check for a zero count too. | landed (S8) |
-| 24 | The boot stdio console descriptors are job-controlled like `/dev/tty`. Linux opens init's stdio from `/dev/console`, whose reads and writes skip the check (`redirected_tty_write`); here the console is the only terminal and the boot stdio are the console itself, so a shell on them has job control. Descriptors opened from `/dev/console` skip it as on Linux. | landed (S8) |
-| 25 | With secondary CPUs online, the stop becomes visible to the parent through WUNTRACED and SIGCHLD when the overlay takes effect, after file claims are released. A thread on another CPU may still run user code until the kick IPI lands and finish one already trapped syscall, subject to the fork rule in §9.3. A blocking call parks in an armed wait. Linux `do_signal_stop` notifies the parent only when the last thread joins the group stop, so a WUNTRACED report there means no thread still runs. | landed (merge with feat/smp-bringup) |
+| # | Deviation |
+|---|---|
+| 1 | A deliverable stop is decided at generation. File owners settle before the report. While stopped, `sigtimedwait`, `epoll_wait` and similar calls keep waiting instead of returning EINTR on continue. |
+| 2 | Kernel signals to threads in waits that allow neither interruption nor deferred delivery are retried (owed) and stay out of `sigpending`. An exec into the other personality drops them. A caught user signal can remain pending without interrupting the wait (§9.8). |
+| 3 | Native personality: SIG_DFL/SIG_IGN only, no masks, SIGCHLD SIG_IGN refused (an inherited one reverts at exec), tgkill to native refused. A native child sends no SIGCHLD. A native recipient records the first terminating default at generation instead of queueing it. |
+| 4 | No ptrace stops, no `kill(-1)`, no core bit. |
+| 5 | No devpts filesystem: no mount options, no `newinstance`, no `/dev/pts/ptmx`. `st_dev(/dev/pts/N) == st_dev(/dev)`. The gid policy is the opener's egid. |
+| 6 | 8 PTYs, shared with raw pairs. |
+| 7 | No console vhangup. VTIME on the console is treated as 0 (PTY slaves run it, S7). IXON output stop works on PTY slaves only. |
+| 8 | VMIN reads are admitted atomically, and a blocked read re-reads VMIN when woken (a TCSETS that lowers VMIN can complete it; Linux keeps the VMIN of the read's start). Signal consequence: item 21. |
+| 9 | Echo overflow and console overrun drop bytes and are counted. Echo kept after a drop, or held back by a console write, keeps the XTABS expansion computed when it was generated. A tab erase on a disturbed line (§7) takes back nothing (Linux computes a width that may reach into the output). |
+| 10 | A PTY master cannot be a controlling terminal. |
+| 11 | Native `stat` has no rdev, and no native `ttyname` call. Linux `stat` reports `st_rdev`; the OS names a slave by the path it opened or by TIOCGPTN. |
+| 12 | After a hangup and a later re-acquire by the leader, members forked earlier see the new ctty (a member that detached itself with TIOCNOTTY does not). |
+| 13 | pid 1 gets EIO instead of a restart loop on background terminal access: a caller that neither stopped nor has a signal that would interrupt the park gets EIO. That includes a Linux caller with a caught SIGTTIN/SIGTTOU whose call has no captured syscall origin (so no binding could deliver EINTR or SA_RESTART); Linux returns ERESTARTSYS and runs the handler. |
+| 14 | Non-canonical input fills all 4096 bytes of the read buffer (Linux stops at 4095), so raw pairs keep their 4096-byte queue. |
+| 15 | Init never takes the `complete_signal` fatal shortcut. Linux 6.13 does when the named thread blocks a SIG_DFL fatal signal that another init thread does not; here it stays queued and is dropped when dequeued. |
+| 16 | One console `write` or `writev` moves at most 64 KiB; a longer one returns a short count. |
+| 17 | A console `read` or `readv` whose user buffer faults returns EFAULT and consumes no input: every vector range is checked first and the input is consumed only after every copy succeeded. Linux `iterate_tty_read` lets `n_tty_read` consume into a kernel buffer before `copy_to_iter`, so it returns the bytes copied before the fault, or EFAULT when none were, and the rest of that input is lost. |
+| 18 | A raw-pair (`OK_SYS_PTY_PAIR`) master whose slave has no session answers TIOCGPGRP with ENOTTY instead of 0, keeping the v1 raw contract. |
+| 19 | A hung-up ptmx slave answers an unknown request with ENOTTY; Linux `hung_up_tty_ioctl` gives EIO for every request except TIOCSPGRP. |
+| 20 | `/dev/ptmx`, `/dev/tty` and `/dev/console` are fixed: `chmod`/`fchmod` by any caller and root `chown`/`fchown` return EOPNOTSUPP, and so do these calls on a ptmx master, `/dev/tty` or `/dev/console` descriptor or the boot stdio. Linux devtmpfs accepts them (0), or gives EPERM to a non-owner chmod. A non-root chown gets EPERM, as on Linux. |
+| 21 | A caught signal during a blocking non-canonical console or PTY slave read with fewer than VMIN bytes buffered (fewer than min(VMIN, count)) leaves those bytes for the next read. The read returns EINTR, or under SA_RESTART restarts and keeps waiting for VMIN bytes (a consequence of item 8). Linux `n_tty_read` copies the bytes as they arrive and returns their count, with or without SA_RESTART. |
+| 22 | (withdrawn) A session leader that holds the master's last descriptor gives its foreground group SIGHUP alone at exit, as Linux does: `do_exit` runs `disassociate_ctty(1)` before `exit_task_work` runs the deferred master `__fput`, so the later `pty_close` hangup finds no session. |
+| 23 | A zero-length read or write of a PTY slave returns 0 before the job-control check; Linux `n_tty_read` runs the check for a zero count too. |
+| 24 | The boot stdio console descriptors are job-controlled like `/dev/tty`. Linux opens init's stdio from `/dev/console`, whose reads and writes skip the check (`redirected_tty_write`); here the console is the only terminal and the boot stdio are the console itself, so a shell on them has job control. Descriptors opened from `/dev/console` skip it as on Linux. |
+| 25 | With secondary CPUs online, the stop becomes visible to the parent through WUNTRACED and SIGCHLD when the overlay takes effect, after file claims are released. A thread on another CPU may still run user code until the kick IPI lands and finish one already trapped syscall, subject to the fork rule in §9.3. A blocking call parks in an armed wait. Linux `do_signal_stop` notifies the parent only when the last thread joins the group stop, so a WUNTRACED report there means no thread still runs. |
 
 ## Tests
 
@@ -914,7 +864,7 @@ console-input and TTY/job-control SDK contract suites against the given consumer
 `TTY_SDK_CONTRACT_PASS suites=3 guest=0` (S9a added the TTY and job-control
 suite); the hosted suite lists it under `inputs`.
 
-S1 (value layer; nothing under `src/` uses it yet):
+S1 covers the terminal types and line discipline.
 
 - `include/ok/tty/termios.hpp`: `Termios`, `WinSize`, `ForeignResidue`,
   `linux_std_termios()`, `console_compat_termios()`, `raw_pair_termios()` and
@@ -1044,7 +994,7 @@ S6 adds two runners (hosted model evidence only) and extends one:
 
 - `python3 -B scripts/test_devfs_terminals.py --output <dir>` prints
   `DEVFS_TERMINAL_MODEL_PASS nodes=14 pts_capacity=8 locked_listed=1
-  strict_lookup=1 constinit=1 guest=0`: the root's eleven entries with their
+  strict_lookup=1 constinit=1 guest=0`: the root's 14 fixed entries with their
   numbers, inodes and modes, a `constinit` instance, an empty `/dev/pts`
   without a namespace, locked entries listed, strict decimal lookup, stale
   references (ENOENT), single attachment, link counts (4 and 2), directory
@@ -1134,21 +1084,5 @@ S8 (hosted runtime and model evidence only) extends existing runners:
 - `test_terminal_control.py` maps `OK_TIOCNOTTY` (S8 raised
   `native_requests` from 15 to 16, the value the runner prints at HEAD).
 
-S9a (SDK admission models only; no SDK export, target build or guest
-execution in these suites):
-
-- `tests/host/native_tty_sdk_contract_tests.py` checks the producer
-  (`tools/export_sdk.py`) and the OS consumer (`tools/kernel_sdk.py`) against
-  each other for `native_tty_profile` and `native_job_control_profile`: exact
-  typed declarations, every hashed dependency, the UAPI 0.17 defines and
-  records of `syscall.h`, `termios.h` and `job_control.h`, mixed ABI and UAPI
-  cohorts, the manifest keys and export refusal before the boot archive is
-  built. `test_tty_sdk_contract.py` runs it as the third suite.
-- `native_pty_sdk_contract_tests.py` refuses the rehashed `termios = 1 → 0`
-  mutation; `console_input_sdk_contract_tests.py` refuses the v1 `noecho`
-  string; `test_native_signal_export.py` carries the UAPI 0.17 fixtures and
-  the two new manifest keys.
-- `scripts/check_runtime_split.py` limits `runtime.cpp` to 671 lines after the
-  marker checks moved into the tty unit.
-
-Each slice adds its runners here.
+See `scripts/test_tty_sdk_contract.py` for the SDK admission checks.
+An exported SDK and a booted OS consumer require separate checks.

@@ -638,6 +638,18 @@ immediately.
 
 ## Linux interface enumeration and socket options
 
+### Route netlink
+
+Linux AF_NETLINK (16) supports NETLINK_ROUTE (protocol 0).
+Other protocols return EPROTONOSUPPORT. Start with `route_transfer_call`
+in `src/user/runtime/entry.cpp` and `route_dump` in
+[linux_route_dump.hpp](../../include/ok/user/linux_route_dump.hpp).
+[linux_route_change.hpp](../../include/ok/user/linux_route_change.hpp)
+validates mutations. `sched::RouteDump` in `resources.hpp` owns the
+receive queue. Waits use `ThreadWaitReason::device_read` with
+`route_wait_key` for the open description. The service gate serializes
+port selection. The description table protects the scan of live bindings.
+
 The direct Linux NETLINK_ROUTE calls below operate on a shared open
 description. A duplicate descriptor keeps its binding and unread replies.
 Final close releases both. Port zero prefers the process ID, then an
@@ -678,7 +690,10 @@ An existing manual address can have its lifetimes replaced. The single
 IPv4 slot refuses a second address with ENOSPC. Full IPv6 address or
 route tables return ENOBUFS.
 
-One scratch page holds a request of at most 4096 bytes. The receive
+SO_SNDBUF defaults to 4,128 bytes and clamps to 2,048–4,128.
+SO_RCVBUF defaults to 65,536 bytes and clamps to 2,304–65,536.
+A send must fit SO_SNDBUF minus 32 bytes. One scratch page holds
+a request of at most 4096 bytes. The receive
 queue holds at most 16 pages, with up to 4080 data bytes per page.
 Each aligned mutation plus 20 bytes of possible reply overhead must
 fit together with the rest of its batch on one receive page. Full
@@ -710,6 +725,14 @@ after the netlink header. Each returned RTM_NEWNDUSEROPT contains a
 16-byte nduseroptmsg, one network-order type 25 option with remaining
 lifetime in seconds, and a source router attribute. The OS resolver must
 refresh this snapshot. RDNSS has no group notifications.
+
+A [POSIX queue](mqueue.md) can post a 32-byte cookie on this socket.
+The receiver accepts MSG_NOSIGNAL and MSG_WAITALL for the user-space
+helper. The cookie is a datagram without a route message header.
+See `tests/host/linux_route_change_tests.cpp`,
+`linux_route_program_tests.cpp` and `linux_program_calls.hpp` for models.
+
+### Internet socket options
 
 Linux IPv6 sockets can use ::1 before link configuration. An interface
 configured with IPv6 disabled still gives EAFNOSUPPORT at creation. SO_BINDTODEVICE restricts TCP

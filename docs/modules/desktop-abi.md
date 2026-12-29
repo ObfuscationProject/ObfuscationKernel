@@ -1,12 +1,7 @@
-# Linux desktop ABI (feat/linux-desktop-abi)
+# Linux desktop ABI
 
-The calls a Wayland compositor and its clients need from the Linux
-personality, found missing by ObfuscationOS WT3.2 (`feat/compositor`, its
-`docs/COMPOSITOR.md`): seat0 from musl programs, epoll, eventfd, flock,
-mremap, the usual AF_UNIX address and transfer forms, and resizable,
-unsealed memfds; then (`feat/linux-desktop-abi-2`, for the compositor's
-timers, signal sources and toolkits) timerfd, signalfd, edge-triggered and
-nested epoll, eventfd vectors and blocking flagged AF_UNIX transfers.
+These Linux calls support descriptor-based event loops and shared
+buffers. The window and display device records have their own versions.
 
 | Area | Calls and behavior | Where |
 | --- | --- | --- |
@@ -325,58 +320,16 @@ dispatches. The page pool has no blocking allocation or reclaim service.
   store, with host threads growing and sealing one file together) and `scripts/test_native_vm.py`
   on ten profiles (`check_mremap_anonymous`,
   `check_resizable_unsealed_shared_file`).
-- Guest: ObfuscationOS `scripts/test_compositor.py`, whose compositor (static
-  musl, Linux personality) opens seat0 itself, runs libwayland's epoll event
-  loop with its timerfd timers and its signalfd SIGCHLD source, and whose
-  clients grow wl_shm pools and repeat keys with a timerfd. The hosted model
-  runs without the signal runtime, so signal delivery through a signalfd is
-  covered by the guest.
+- Guest checks require a program using real descriptors, signals and
+  mappings. The hosted model alone cannot establish desktop integration.
 
 ## ABI
 
-Inotify adds a `DesktopKind` value and four Linux operations. It extends
-`ProfileData::numbers`, `ResolveContext`, `PosixService::Truncation`,
-`Ext4FileSystem` and `OpenFileDescription`. The description page stores
-four slots and their aliases, changing `DescriptionStore` and the enclosing
-scheduler and kernel layouts. The native UAPI and module ABI number stay
-unchanged in this worktree.
-
-The branch changes exported declarations (`include/ok`: `OpenFileDescription`
-gains `desktop`, `SchedulerState` gains the table and its calls,
-`PollRequest` gains `EpollOutput`, new `ok/sched/desktop_objects.hpp`,
-`ok/user/linux_desktop.hpp` and `ok/abi/linux_desktop.hpp`, and
-`SharedMemoryFiles` gains `resize` and `file_page`). It takes module ABI 90,
-restacked over `feat/shared-loader-support`'s 89 (`modules.md`). No UAPI
-header changes: the public UAPI stays 0.17.0.
-
-`feat/linux-desktop-abi-2`, stacked on it, changes exported declarations
-again within the same unmerged generation 90: `DesktopKind` gains `timerfd`
-and `signalfd` and `DesktopObjects` their tables, `EpollEntry` gains the
-edge stamp, `SchedulerState` gains the timerfd, signalfd and epoll-loop
-calls and the wake-sequence counters (its layout changes), `EpollOutput`
-gains `edges`, `ok/user/linux_desktop.hpp` the timerfd and signalfd calls
-and `ok/abi/linux_desktop.hpp` their numbers, and `sched::max_memory_areas`
-grows to 128 (`ProcessResources`' layout changes; shared-loader-support's
-89 had raised it from 16 to 64). No new bump:
-both branches merge as 90. UAPI stays 0.17.0.
-
-The idle-deadline worktree moves registration snapshots out of
-`EpollOutput`. It now describes only the instance and output layout.
-The scheduler owns the readiness generation and the retained snapshot
-operation. These header changes join the worktree's merge-time ABI bump.
-
-The ready lists and reverse channel index change `EpollRegistration`,
-`EpollObject::Page`, `EpollObject`, `DesktopObjects`, `DescriptionStore`,
-its pages and the enclosing scheduler and kernel. Each page still holds
-32 registrations. The scheduler uses channel buckets and two timer heads
-per instance. `epoll_finish` takes an `EpollTicket` with an instance slot
-and generation. `EpollSnapshot` embeds the tickets and `EpollCursor`
-includes the generation. The SDK adds `PollSource`, `EpollChannel`,
-`EpollSource` and scheduler and POSIX operations.
-`ProcessControlBlock` publishes its live mask
-atomically. `TcpWaitObserver` gains an endpoint callback, also changing
-`NativeTcpStreamService`. These changes share the merge-time module ABI
-revision and leave the native UAPI unchanged.
+Use module ABI 108 and UAPI 0.24.0. See [module history](modules.md#abi-history)
+for earlier changes. `DesktopKind` includes inotify and POSIX queues.
+Route sockets keep separate state on the open description. Select, poll
+and epoll consult the corresponding readiness sources in
+`src/user/runtime/wait.cpp` and `desktop.cpp`.
 
 ## Linux shared-file seals
 

@@ -33,7 +33,9 @@ of cached ext4 flushes mapped data and returns EBUSY while a mapping
 still holds the filesystem.
 
 The kernel `DeviceFileSystem`, which ObfuscationOS mounts at `/dev`, provides
-`null`, `zero` and `full` and the terminal nodes `tty`, `console`, `ptmx` and
+`null`, `zero`, `full`, `random` and `urandom`. The links `fd`, `stdin`,
+`stdout` and `stderr` point to `/proc/self/fd` and entries 0, 1 and 2.
+They need procfs. The terminal nodes are `tty`, `console`, `ptmx` and
 the `pts` directory (listed once `attach_terminals(vfs)` links it to the VFS
 terminal namespace). `Node::terminal_node()` identifies terminal nodes, which
 an open converts into terminal descriptions; device nodes report their own
@@ -101,8 +103,8 @@ targets. Only directories can cover a mount or be an ancestor of one.
 
 - `ram_only`: the initial built-in VFS tree.
 - `ext4_read_only`: the existing read-only ext4 profile label.
-- `ext4_read_write`: the OS-selected non-journalled ext4 root.
-- `ext4_journaled`: reserved; journal replay is not implemented.
+- `ext4_read_write`: writable ext4.
+- `ext4_journaled`: journalled ext4. See the mount options below.
 
 Metadata carries Unix type/permission bits, uid/gid, link count, block size and
 allocated block count. The POSIX service checks effective uid/gid permissions;
@@ -371,7 +373,7 @@ Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#sp
 and waits for device FLUSH. Long file transfers use [scheduler
 continuations](scheduler.md#file-syscall-continuations).
 
-## Page cache skeleton
+## Page cache
 
 `fs::FilePageCache` (`ok/fs/page_cache.hpp`) holds the page-sized contents of
 one file and is owned by its VFS node. `Node::page_cache()` exposes it and
@@ -495,30 +497,18 @@ This model cannot verify controller flush behavior or guest execution.
 
 ## Device-backed ext4
 
-`ok::fs::Ext4FileSystem` mounts clean supported ext4 volumes through
-`ok::driver::BlockDevice`. It supports extent-backed regular files and linear
-directories, create/read/write/truncate/unlink, rename/link, mkdir/rmdir, chmod/chown,
-directory enumeration and synchronization. Unlinked open inodes remain alive
-until the last open-file description closes.
+`ok::fs::Ext4FileSystem` mounts a `driver::BlockDevice`. Start in
+`src/fs/ext4_fs.cpp`. Both writable profiles support symbolic links,
+hard links, ordinary file I/O, directory changes and retained unlinked
+inodes. See [ext4 storage](ext4-storage.md) for the exact feature masks,
+geometry, mutation limits and recovery rules.
 
-The initial writer accepts 1/2/4 KiB blocks, 128/256-byte inodes and at most
-32 block groups. Extent reads support trees up to depth three; mutations require
-inline extents with at most four physical runs. Journals, metadata checksums,
-64-bit group descriptors, indexed directories and symlink traversal are unsupported. Mount rejects unsupported features before
-writes. See [Device-backed ext4](ext4-storage.md) for the complete format and
-capacity limits.
-
-Before mutation, the non-journalled writer marks the superblock unclean
-and flushes it. Sync marks it clean only when no unlinked open inode
-remains. Interrupted mutation requires offline `e2fsck` before a writable
-mount. The [durable writer](ext4-storage.md) checkpoints the journal on
-sync and retains the recovery marker while an open orphan still needs
-reclamation, including after rename over an open file.
-
-ObfuscationOS supplies real Virtio disk transports for i386, x86_64, arm32,
-aarch64, rv32, rv64, loongarch64, mips, mips64 and ppc. Device and reboot-persistence
-acceptance use actual QEMU guest I/O, with separate hosted filesystem tests;
-physical hardware and hardware SMP storage have not been validated.
+The legacy writer clears the clean bit before mutation. An interrupted
+write can require offline repair. The durable writer uses a journal,
+ordered data and checkpoints. It supports indexed directories, metadata
+checksums, 64-bit descriptors and orphan recovery within its limits.
+It keeps the recovery marker while an open orphan needs reclamation.
+Check persistence across reboot separately from hosted disk models.
 
 ## Earlier storage foundations
 

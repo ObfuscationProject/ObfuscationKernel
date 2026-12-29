@@ -1,8 +1,9 @@
 # GUI
 
-The GUI layer lives above the framebuffer driver and below user-facing shells or
-future window managers. It is intentionally small and fixed-capacity so it can
-run in the freestanding kernel profile without heap allocation.
+The kernel provides a framebuffer compositor. See [display and input](display-input.md)
+for the seat and scanout interfaces and [window service](window-service.md)
+for client windows. The shell and file and task managers are rescue
+diagnostics. Xmake builds them for debug or with `kernel_gui`.
 
 ## Module
 
@@ -43,23 +44,11 @@ extension uses the public compositor and desktop services through composition.
 This C++ interface requires the matching SDK and compiler; it is not a stable
 binary interface for independently relocated modules.
 
-ObfuscationOS owns its greeter, session selection, dock, app definitions and
-renderers under `modules/system-gui`. Its OKMOD package configures that statically
-linked implementation. ELF app metadata currently creates scheduler records and
-OS-hosted windows; this does not demonstrate user-space GUI execution or process
-isolation. Runtime native code loading remains unimplemented. Debug OS images
-run the migrated desktop integration model tests after the kernel tests and
-before the success marker; standalone kernel tests contain no desktop policy.
+ObfuscationOS owns the greeter, session and ordinary applications.
+For executable kernel modules see the [native loader](native-module-loader.md).
 
-During boot, `GuiCompositor::play_startup_animation()` presents a short
-multi-frame startup animation before the shell claims the desktop.
-
-`GuiDesktopService` is the service boundary intended for future user-facing
-desktop components. It binds to the compositor, exposes the active scanout and
-cursor state, opens/focuses/closes windows, routes keyboard/pointer/scroll
-events, allocates fixed shared buffers, and stores a bounded clipboard string.
-The current backend is `DesktopBackend::kernel_compositor`; the enum leaves a
-`user_service` path for a future user-space window manager.
+`GuiDesktopService` exposes scanout and cursor state, routes events,
+manages windows and shared buffers and stores a bounded clipboard.
 
 ## API Contract
 
@@ -97,9 +86,8 @@ as a compatibility aggregate for callers that still want all GUI declarations.
   new windows on demand. Headless x86/i386 tests still exit through
   `isa-debug-exit`, and headless non-x86 runners stop QEMU once they see
   `OK_TEST_PASS`.
-- the desktop event loop is polling-driven while keyboard and mouse IRQ wakeups
-  are still simulated, so its idle path uses a lightweight platform relax hook
-  instead of `hlt`/`wfi`/`wfe`.
+- See `src/core/kernel_main.cpp` for input polling, interrupt service and
+  the idle path. The active platform supplies the idle hooks.
 - `fill`, `fill_rect`, `put_pixel`, and `draw_text` update backing pixels.
 - `surface_at(x, y)` returns the top visible surface at a logical desktop
   coordinate.
@@ -107,7 +95,7 @@ as a compatibility aggregate for callers that still want all GUI declarations.
 - `play_startup_animation()` renders the GUI boot animation and records frame
   count for tests.
 - `GuiDesktopService::allocate_shared_buffer()` exposes bounded shared-buffer
-  slots for future user/service handoff. The service owns the mapping table and
+  slots. The service owns the mapping table and
   returns `Status::overflow` when the table is full.
 - `GuiDesktopService::configure_scanout()` records the active scanout geometry
   exposed through the module service boundary.
@@ -167,8 +155,7 @@ line, scrollback, and foreground child process. Switching users in one `oksh`
 does not change the session restored by another `oksh` window. When a shell or
 file manager is opened from a kernel session, its scheduler record stays a
 kernel thread; when it is opened from `root` or another normal user, it is
-created as a user-process record with its own address-space ID; hardware
-address-space isolation is not implemented. Closing an
+created as a user-process record with its own address-space ID. The diagnostic still runs in the kernel. Closing an
 `oksh` window tears down its foreground child before the shell record is
 removed, matching the expected terminal/session lifetime for shell-launched
 kernel applications.

@@ -229,8 +229,8 @@ A slice without a start timestamp contributes no time.
   child times. Thread stat uses the selected thread's own counters.
 - `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
   a backend invocation through its final trap or refusal, including any
-  intermediate immediate returns. The process and thread count through
-  the last successful trap, as described in
+  intermediate immediate returns. Process and thread counters also settle
+  active user intervals of at least 100 ms. See
   [Linux CPU accounting](process-resources.md#cpu-accounting).
   Idle spans only the CPU 0 scheduler halt or
   the secondary loop's local wait, including an ongoing wait. The interrupt
@@ -264,6 +264,5 @@ A slice without a start timestamp contributes no time.
   hosted mappings and task lock contention.
 - `xmake test`: `verify_procfs` in `tests/kernel/roadmap/unix_vfs_tests.cpp`
   reads the running kernel through the provider on each profile.
-- ObfuscationOS `scripts/test_desktop_clipboard.py`: the task manager on
-  the guest and, with `--procps`, BusyBox `ps`, `top`, `free`, `uptime` and
-  `pidof` on it.
+- For guest coverage check the OS task manager and tools such as
+  `ps`, `top`, `free` and `uptime` against the live provider.

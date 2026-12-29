@@ -1,10 +1,15 @@
 # Owned ext4 metadata transaction and checkpoint
 
-`Ext4OwnedTransaction<DeviceCapacity>` implements one checked ordinary-inode
-metadata update and its checkpoint in a private `MetadataBuffers<3,1024>` session.
-The admitted profile remains one two-action CRC32C-v3 journal transaction on a
-1 KiB ext4 volume with 512-byte sectors. It grants no mount capability, file data,
-directory, allocation or generic writeback API.
+`Ext4OwnedTransaction<DeviceCapacity, BufferCapacity>` in
+`include/ok/fs/ext4/mount.hpp` owns a block session and
+`MetadataBuffers<BufferCapacity, 1024, DeviceCapacity>`. Defaults are
+four devices and three buffers. The owner can track up to eight home
+blocks and nine participants including the journal head. The chosen
+buffer count also limits admission. Larger instances handle operations
+such as [regular moves](ext4-owned-regular-move.md).
+
+The ordinary inode update below uses three participants and a two-action
+CRC32C-v3 journal transaction. Blocks are 1 KiB and sectors are 512 bytes.
 
 Open with an authoritative BlockSessions registration and physical partition
 bounds. Engine offsets are relative to the private session. `prepare(update)`
@@ -44,9 +49,7 @@ Hosted tests keep writer, completion, cache and session regressions separate.
 `test_ext4_owned.py` captures fault/visibility/concurrency cases and all-ten
 freestanding compiles. The separate invariant binary uses compiler access-control
 relaxation solely to corrupt private state in hosted tests; production headers
-expose no corresponding access. SDK-only native probes exercise actual Virtio
-transactions, and Linux interoperability boots copies of the exact generated
-publication and checkpoint images rather than substituting an oracle disk.
+expose no corresponding access. Check native transport and interoperability separately.
 
 Direct orphan readback, standalone terminal inspection and post-opening mounted
 reads use a local `Ext4DirectReadScope`. Each scope retains the original Session,

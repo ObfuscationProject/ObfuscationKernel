@@ -1,14 +1,36 @@
 # System Calls
 
-`ok::syscall::Table` maps syscall numbers to handlers. Function-backed handlers
-must satisfy `SyscallCallable`.
+## Dispatch
 
-The native runtime routes Linux syscall numbers through one 512-byte
-reverse table per selected ABI. MIPS subtracts its ABI base, ARM handles
-the private TLS number separately and aliases select the first generated
-row. Holes retain the locked fallback, including separate socket decoders.
+For a user trap start at `run_step` in
+[entry.cpp](../../src/user/runtime/entry.cpp). The native personality
+uses `hw::syscall`, [native numbers](../../include/ok/uapi/syscall.h)
+and `dispatch`. Linux uses `NativeBridge<Profile>` and
+[linux_bootstrap.hpp](../../include/ok/user/linux_bootstrap.hpp).
+MIPS uses a3 to report errors. PowerPC uses CR0.SO. The other profiles
+return negative errors. O32 arguments after the fourth need a stack copy.
+
+[LinuxNumbers](../../include/ok/abi/linux_dispatch.hpp) indexes 512
+one-byte operation slots. It subtracts 4000 on mips and 5000 on mips64.
+The first generated alias wins. ARM private TLS is separate.
+`ClassifiedCall` also indexes 512 larger rows for sockets, desktop
+calls and other properties. A hole in the generated operations can
+still reach a handler. Examples include clone3 and epoll_pwait2
+(base plus 435 and 441), splice and socket batches.
+
+`route_linux` and `route_native` combine the
+[lock policy](../../src/user/runtime/dispatch_policy.hpp) with the caller,
+descriptor and continuation state. Eligible paths include identities,
+clock reads, file and socket I/O, futexes, memory management, signals,
+timers and polling. The [locking guide](locking.md#what-still-takes-the-big-kernel-lock)
+lists the exceptions. `smp_unlocked=n` forces locked dispatch.
+
 Positioned vector calls remain locked and count in `other`. Identity reads
-use the selected thread. Realtime and monotonic reads use the clock record
+use the selected thread.
+
+## Linux clocks, scheduling and signals
+
+Realtime and monotonic reads use the clock record
 encoder directly. Linux MONOTONIC_RAW, MONOTONIC_COARSE and BOOTTIME
 use the monotonic provider. REALTIME_COARSE and TAI use realtime. There
 is no suspend interval, clock slew or configured TAI offset. Coarse reads
@@ -25,7 +47,7 @@ retain the provider precision.
 Negative CPU clock IDs select PROF (total), VIRT (user) or SCHED
 (residency). The first two report a 100 Hz accounting tick and SCHED
 reports one nanosecond. An absent target gives EINVAL, including a null
-getres destination. The deadline heap probes CPU sleeps and absolute TAI
+getres destination. The deadline service probes CPU sleeps and absolute TAI
 sleeps every one to ten milliseconds. Only a sample of the requested
 clock can expire the wait. Signal interruption uses that same sample for
 the remainder. Loss of the target gives EINVAL and loss of the wall
@@ -33,10 +55,16 @@ provider gives EIO. Absolute CLOCK_REALTIME remains outside this adapter.
 
 | Linux scheduling calls | Result |
 | --- | --- |
-| sched_getscheduler, sched_getparam, sched_getattr | Current or named thread, 4-byte priority and 48 or 56 byte attributes |
+| sched_getscheduler, sched_getparam, sched_getattr | Current or named thread, 4-byte priority and up to 56 bytes of attributes (buffer size 48 to 4096, flags zero) |
 | sched_get_priority_min, sched_get_priority_max | 1–99 for FIFO and RR, zero for OTHER, BATCH, IDLE and DEADLINE |
-| sched_rr_get_interval, sched_rr_get_interval_time64 | 10 ms timer quantum, with the target timespec layout |
-| sched_setscheduler, sched_setparam, sched_setattr | [Time sharing](scheduler.md#time-fairness) at priority zero. Valid real-time requests give EPERM even to root. Custom slices and unsupported flags give EINVAL. |
+| sched_rr_get_interval, sched_rr_get_interval_time64 | Returns 10 ms in the target timespec layout |
+| sched_setscheduler, sched_setparam, sched_setattr | [Time sharing](scheduler.md#time-fairness) at priority zero. Valid real-time requests give EPERM even to root. A fair slice must be zero or 2 ms. Unsupported flags give EINVAL. |
+
+The [scheduling adapter](../../include/ok/user/linux_scheduling.hpp)
+also checks reset-on-fork and permission to raise priority. A zero
+sched_setattr size selects 48 bytes. A nonzero size outside 48–56
+returns E2BIG after a successful size write. On 32-bit profiles
+sched_rr_get_interval_time64 uses base plus 423. rv32 has only this form.
 
 | Linux signal call | Result |
 | --- | --- |
@@ -51,8 +79,21 @@ within a thread group. The ordinary credential check still applies.
 A caller-supplied timer code cannot acknowledge a kernel timer. A full
 real-time queue gives EAGAIN. Standard signals coalesce.
 
-The [POSIX message queue calls](mqueue.md) use the generated Linux
-numbers, the locked runtime dispatcher and the shared descriptor table.
+## Linux IPC and sockets
+
+- [System V IPC](sysv-ipc.md) routes `shmget/shmat/shmdt/shmctl`,
+  `semget/semop/semtimedop/semctl`, `msgget/msgsnd/msgrcv/msgctl`
+  and legacy `ipc` through `sysv_resume` and `sysv_call`.
+- [POSIX queues](mqueue.md) use `queue_arguments` and `queue_call`
+  in the locked step. The timed operations use absolute wall time.
+  System V semaphore timeouts use relative monotonic time.
+- [Route netlink](network.md#route-netlink) uses direct Linux socket
+  numbers. The locked path checks the descriptor before dispatching a
+  transfer. A netlink descriptor can also receive an mq_notify cookie.
+  The older socketcall number is 102 on i386 and ppc and 4102 on mips.
+  Its selectors have separate coverage.
+
+## Other Linux paths
 
 The Linux getrandom adapter accepts NONBLOCK, RANDOM and INSECURE.
 RANDOM with INSECURE or unknown flags gives EINVAL. All valid requests
@@ -88,8 +129,7 @@ to the backend frame. It passes the stack capture address to the syscall
 trap handler. Exceptions and IRQs keep their vector and error frames.
 Both paths resume RCU before kernel service. Re-entry still validates
 the user mapping, stack pointer, TLS bases and flags and uses IRETQ.
-Direct Linux calls read only the required register words. O32 arguments
-beyond the fourth still need the checked stack decoder.
+Direct Linux calls read only the required register words.
 
 On x86_64 a pinned return borrows the CPU trap record until re-entry.
 Small user copies check both leaves before touching either half of a
@@ -111,19 +151,15 @@ copy. [File I/O](filesystem.md) describes the fallback and prefix rules.
 See the [cached read cost trace](../qualification/READ_COST.md) for
 the x86_64 path and the assumptions behind its estimates.
 
-The public downstream header is `include/ok/uapi/syscall.h`. It is C-compatible
-and freezes the 0.1.x syscall numbers, errno values, file flags, memory flags,
-and simple native ABI structs used by the Linux-style dispatcher. Kernel C++
-headers are still implementation details unless a symbol is mirrored through
-that UAPI header.
+## Native interface and shared services
 
-`DispatchMode` records the intended syscall entry profile:
-
-- `trap`: generic architecture trap path.
-- `fast_path`: architecture fast syscall instruction path.
-- `vdso_assisted`: user-mapped helper page path.
-
-Implemented baseline syscall groups:
+The native C header is `include/ok/uapi/syscall.h` (0.24.0).
+`ok::syscall::Table` registers handlers in `src/core/kernel_syscalls.cpp`.
+The x86_64 register decoder in `src/syscall/linux.cpp` exercises this
+table. Its startup stubs include `PosixService::rseq` and
+`signal_noop` in `src/posix/process.cpp`. Both return success without
+installing state. Linux user dispatch has no rseq implementation.
+See the profile table for available Linux forms of each operation.
 
 - FD I/O: `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `close`,
   `close_range`, `dup`, `dup2`, `dup3`, `fcntl`, `ioctl`.
@@ -142,15 +178,15 @@ Implemented baseline syscall groups:
   `gettimeofday`, `time`, `uname`, `sysinfo`. Native and Linux `sysinfo`
   read uptime from the live monotonic accounting clock. Without a clock
   sample the POSIX service uses its stored time, as in the hosted model.
-- glibc startup support: `brk`, `mmap`, `mprotect`, `munmap`, `arch_prctl`,
-  `futex`, `getrandom`, `getrlimit`, `prlimit64`, `set_tid_address`,
-  `set_robust_list`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`,
-  `exit`, `exit_group`, `umask`.
+  `linux_sysinfo` leaves the three load words zero. For measured
+  averages see [procfs](procfs.md).
 - Linux `mmap` and `mmap2` accept stack and loader hints, NONBLOCK,
   FIXED_NOREPLACE and LOCKED. See [placement and limits](memory.md#linux-file-mappings).
 - Linux `mlock`, `mlock2`, `munlock`, `mlockall` and `munlockall`
   enforce [RLIMIT_MEMLOCK](memory.md#memory-locking) in both pressure configurations.
-- Kernel debug: `ok_debug`.
+- The kernel table has `ok_debug` (1024) and `load_module` (1025).
+  Native user dispatch does not marshal either call. It returns ENOSYS.
+  See [module authority](native-module-loader.md#authority).
 
 Native parents can poll [child events](process-resources.md#native-child-events)
 alongside other descriptors with `OK_SYS_CHILD_EVENTS` and `OK_SYS_POLL`.
@@ -162,28 +198,14 @@ accounts outside a job can create one. A job fd reports readable while
 the job has no live members.
 
 Terminal ioctls, `/dev/ptmx` and `/dev/pts` opens, `OK_O_NOCTTY`, job-control
-waits and native SIG_DFL/SIG_IGN dispositions (UAPI 0.17, `ok/uapi/termios.h`
+waits and native SIG_DFL/SIG_IGN dispositions (`ok/uapi/termios.h`
 and `ok/uapi/job_control.h`) are described in the [terminal contract](tty.md).
 
-On x86_64, aarch64 and rv64 the native runtime runs the Linux `getpid`,
-`gettid`, `clock_gettime` and `clock_getres`, and `read`, `write`, `pread64`,
-`pwrite64`, `lseek`, `fsync` and `fdatasync` on ext4 regular files, as kernel
-sections without the big kernel lock when admission accepts them; every other
-call, and every declined one, runs under the lock. See
-[SMP](smp.md#kernel-sections). Long scalar, vectored and positioned file
-calls can [resume on a later pick](scheduler.md#file-syscall-continuations).
-A locked call keeps its locked dispatch policy on resume.
-
-The number table reserves common POSIX/Linux-compatible syscall IDs to make the
-future user ABI predictable. File-oriented syscalls currently route into
-`ok::posix::PosixService`, which is backed by the RAM VFS.
-
-`LinuxSyscallAbi` currently implements the x86_64 register convention:
-syscall number in `rax`, arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, and
-`r9`, and the return value in `rax`. `LinuxSyscallDispatcher` maps failed
-`Status` values to negative `OK_E*` errno values. Unknown syscalls and reserved
-process/IPC syscalls that are not implemented in the current profile return
-`-OK_ENOSYS`.
+Long scalar, vectored and positioned file calls can
+[resume on a later pick](scheduler.md#file-syscall-continuations).
+A locked call keeps its dispatch policy on resume. Linux also has
+`preadv2`, `pwritev2`, `sendfile`, `copy_file_range`, `splice` and
+provider-dependent `fallocate`. See [file limits](filesystem.md).
 
 The Linux personality serves [getrusage, times, wait4 usage and CPU
 clocks](process-resources.md#cpu-accounting), [pipe controls](../abi/linux-pipes.md),

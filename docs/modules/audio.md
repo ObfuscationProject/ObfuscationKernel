@@ -20,8 +20,9 @@ Keep the driver watchdog for running TX. The kernel supplies an independent
 deadline for DRAIN. It does not schedule periodic checks for other silent
 IRQ-driven streams when the platform timer fails.
 
-The v1 driver changes are an appended `u32 Position::flags{}` and
-`Outcome::missed_refill` for a publication race inferred by the driver.
+See `include/ok/audio/device.hpp` for `Position::flags` and
+`Outcome::missed_refill`. The latter reports a publication race
+inferred by the driver.
 Keep `stop(bool discard)` returning Status. On success read the final
 position, stable until configure. Configure clears the flags.
 
@@ -162,7 +163,7 @@ or a negative errno. Disregard output on failure.
 | DROP | ok_audio_lease | Stop and report any uncertain position |
 | RELEASE | ok_audio_lease | Drop and relinquish ownership |
 
-The last word of `ok_audio_status` is now `flags`. The layout remains 104
+The last word of `ok_audio_status` is `flags`. The layout remains 104
 bytes. `OK_AUDIO_POSITION_UNCERTAIN` (1) marks the completed lower bound
 after a discarding stop. With zero queued periods the difference between
 submitted and the sum of completed and discarded is unresolved. The flag

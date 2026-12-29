@@ -206,7 +206,7 @@ A blocking child wait saves its request and rechecks eligibility on wake.
 
 ## Native child events
 
-On all ten profiles, native `OK_SYS_CHILD_EVENTS` (1036, UAPI 0.23.0,
+On all ten profiles, native `OK_SYS_CHILD_EVENTS` (1036, introduced in UAPI 0.23.0,
 `ok/uapi/syscall.h`) takes six zero words and returns a nonnegative fd.
 Nonzero arguments give EINVAL. Linux callers have no such operation (ENOSYS).
 Creation uses one ordinary descriptor slot and one open description, with
@@ -300,7 +300,7 @@ second check at execve or execveat. If still above it, exec returns
 or successfully creating a child clears the mark. Lowering the limit alone
 does not mark a process. See [execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html).
 
-The global table has 4096 open file descriptions. Each nonzero effective
+The global table has 4096 open file descriptions, including 64 system slots. Each nonzero effective
 UID can hold at most 2048. A claim at that ceiling returns `EMFILE`.
 The charge follows the creator until the last reference or reservation
 goes away. Duplicates, forked slots and transferred references share the
@@ -347,8 +347,10 @@ Linux-personality processes have `prlimit64`, `getrlimit`, `ugetrlimit` and
 profiles keep a limit in 32 bits, name unlimited `0xffffffff`, or `0x7fffffff`
 on MIPS, and their old `getrlimit` saturates at `0x7fffffff`). The other Linux resource pairs retain their
 values across fork and exec. They default to unlimited except for a
-zero core soft limit and zero NICE and RTPRIO pairs. Only the five
-resources above have enforcement hooks. Linux prlimit64 accepts zero or a
+zero core soft limit, zero NICE and RTPRIO pairs and 819,200 bytes
+for each MSGQUEUE limit. Linux also enforces
+[MEMLOCK](memory.md#memory-locking) and
+[MSGQUEUE](mqueue.md#bounds-and-lifetime). Linux prlimit64 accepts zero or a
 live TID. A foreign group requires matching real, effective and saved IDs
 against the caller's real IDs, or effective UID 0. Denial gives EPERM and
 an unknown target gives ESRCH.
@@ -364,8 +366,7 @@ clears the old clear-child-TID registration before installing new TLS.
 
 Linux getrusage selects the process, the calling thread or reaped children.
 The process keeps the time of threads that have exited. Successful reap adds
-the child's own time and its reaped descendants once. Wait4 and the RV32
-waitid path can copy that usage to a target rusage. A WNOHANG call without a
+the child's own time and its reaped descendants once. Linux wait4 and waitid can copy that usage to a target rusage. A WNOHANG call without a
 report leaves the usage buffer alone. The record contains two timevals in
 target longs. Non-CPU fields are zero. Times reports user and system ticks
 for self and children at 100 Hz and returns monotonic elapsed ticks.
@@ -373,10 +374,12 @@ for self and children at 100 Hz and returns monotonic elapsed ticks.
 CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID read total CPU time
 in the caller's timespec layout. The [scheduler](scheduler.md) measures
 CPU residency and tracks user entry separately. Total process CPU time
-includes live residency. For getrusage and times, each thread contributes
-only through the start of any pending entry. Under the task lock, a
-returned trap commits the backend interval as user time. A refused entry
-charges the thread only through the last successful immediate trap, if any.
+includes live residency. For a user interval still in progress,
+`SchedulerState::settle_user_locked` can charge elapsed user time once
+the interval reaches 100 ms. It advances the start so later reads and
+trap return cannot charge those nanoseconds twice. A shorter interval
+can remain unsettled until a trap. A refused entry uses the last
+successful immediate trap, if any, as the end of the interval.
 The rest counts as system time. The interval includes entry and immediate
 return work. Ordinary dispatch and task-lock waits stay outside it. Parked time is excluded.
 A process clock includes the last slice of an exiting thread until the

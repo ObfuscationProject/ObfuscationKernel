@@ -385,7 +385,7 @@ block limit. This path updates the extent length and inode sector count
 without constructing the tree workspace. Mapping reads tree scratch only
 after a successful block read on descent.
 
-The separate bounded writer selected by `--journal_root=mounted-metadata`
+The separate bounded writer in `Ext4MountedMetadata`
 accepts wall-clock seconds from 0 through 2147483647 (2038-01-19 03:14:07 UTC).
 Outside that range it refuses timestamped data writes and mode or owner changes.
 Its 255-byte component limit applies to lookups and namespace changes.
@@ -411,12 +411,9 @@ The initial writer deliberately supports a bounded, non-journalled ext4 subset:
 - Regular files, symbolic links and ordinary linear directories; Linux-layout 32-bit uid/gid updates; other creator OS layouts are rejected.
 - 255-byte component names and 32-entry directory listing pages.
 
-In this profile journal replay, metadata checksums, indexed directories,
-64-bit group descriptors, bigalloc and inline data are not implemented (the
-durable profile adds the first three). Unsupported feature bits are rejected
-before any write. The durable profile accepts `64bit` and `orphan_file` within its geometry
-limits. The legacy profile rejects both. ObfuscationOS `tools/mkext4.py` produces the supported
-format explicitly, with initialized inode tables and no journal.
+The legacy profile rejects journals, metadata checksums, indexed
+directories, 64-bit descriptors, bigalloc, inline data and orphan files.
+See the durable format limits above for the extra features it accepts.
 
 ## Symbolic links
 
@@ -524,7 +521,7 @@ Ordinary pre-publication allocation/capacity failures reclaim its own block and
 inode; a successful rollback permits later sync. Any I/O failure, including
 during rollback, instead quarantines the mount and stops further writes.
 
-Before the first mutation, the filesystem clears the superblock clean bit and
+Before its first mutation, the legacy writer clears the superblock clean bit and
 flushes it. Synchronization flushes data/metadata, then marks the volume clean
 and flushes again when no unlinked open inode remains. An interrupted mutation
 or unclosed orphan leaves an unclean volume; the next writable mount refuses it
@@ -532,8 +529,8 @@ and requires offline `e2fsck`. This is not journalled or crash-atomic storage.
 Device and detected metadata failures quarantine the mount, reject subsequent
 writes/sync, and return EIO rather than a user-pointer fault. If committing the
 clean marker fails, the filesystem attempts to persist the dirty marker again;
-a permanently failed device cannot guarantee that recovery write. No probe or
-mount formats a disk, and errors do not trigger automatic repair.
+a permanently failed device cannot guarantee that recovery write. The legacy mount does not format or repair the volume.
+The durable path has separate replay and superblock recovery rules.
 
 The quarantine answers every later write, create and fsync with a generic EIO,
 so the first latch's cause is kept apart. Each site that sets `failed_` notes
@@ -964,11 +961,9 @@ built with and without `OK_LOCK_DEBUG`; `--tsan` runs them under ThreadSanitizer
 mounted metadata provider, with `e2fsck` on the result; the image comes from
 `make_clean_ext4_fixture.py`.
 
-The separate OS `scripts/test_persistent_ext4.py` boots a real Virtio disk,
-loads `/init` and applications from ext4, writes a note, renames files/directories and creates hard links through native
-syscalls, flushes, restarts QEMU on the same image, reads each surviving name,
-and cross-checks contents, inode identities and link counts with `debugfs` and `e2fsck`. Its `scope=hardware` means QEMU guest
-execution; physical machines and hardware SMP have not been validated.
+For guest coverage, boot a paired OS with a writable disk, change names
+and links, sync, reboot on the same image and check the surviving data
+and inode identities. Keep guest results separate from hosted tests.
 
 Run `python3 scripts/test_vfs_namespace.py` for RAM namespace, reference lifetime,
 mount isolation and capacity coverage; `python3 scripts/test_process_resources.py`

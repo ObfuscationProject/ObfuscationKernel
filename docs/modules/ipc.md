@@ -1,35 +1,38 @@
 # IPC
 
-`ok::ipc::IpcRouter` creates bounded message channels. Messages carry sender and
-receiver process IDs plus up to 128 bytes of inline payload.
+## Choose the interface
 
-The templated `send_value` API accepts trivially serializable payloads and is
-constrained by `MessagePayload`.
-
-`DeliveryMode` keeps the IPC contract explicit:
-
-- `copy`: bounded inline message copy.
-- `shared_ring`: reserved mode for shared-memory ring transport.
-
-`IpcRouter` has no caller outside its own model; its channels are plain kernel
-state with no lock of their own and no SMP user.
+- Linux [System V IPC](sysv-ipc.md) uses integer identifiers. Shared
+  memory, semaphore sets and message queues have separate key tables.
+  See `include/ok/ipc/sysv.hpp` and `src/user/runtime/sysv.hpp`.
+- Linux [POSIX message queues](mqueue.md) have names and pollable file
+  descriptors. See `src/ipc/mqueue.hpp` and `src/user/runtime/mqueue.cpp`.
+  SIGEV_THREAD delivers a cookie through [route netlink](network.md#route-netlink).
+- Both personalities can use pipes, local sockets and shared files.
+  See [process jobs](process-jobs.md) for the native job descriptor.
+- The debug point in `tests/kernel/points/test_point.cpp` uses
+  `IpcRouter`. Its 64 channels each accept up to 32 messages with
+  128 inline bytes apiece. `MessagePayload` checks type and size.
+  `DeliveryMode::shared_ring` is a label. The router only copies.
+  It supplies no locking or user syscall path.
 
 ## Locking of the IPC paths
 
-The IPC that native and Linux processes use runs through descriptors, futex
-words and signals. Each path has its own locks ([locking](locking.md)):
+See [the ranked locks](locking.md#rank-table) for ordering.
 
-| Path | Locks | Without the kernel lock since |
+| Path | Locks | Dispatch |
 | --- | --- | --- |
+| [System V IPC](sysv-ipc.md) | `sysv` (40), before `task` (52) and `shared_files` (66) | Locked Linux calls. User copies run outside the IPC spin lock. |
+| [Route sockets](network.md#route-netlink) | Network service gate and description table | Locked transfers. Poll waits on `route_wait_key`. |
 | [POSIX message queues](mqueue.md) | Signal gate for transfers and waits, `mqueue` (41) for metadata and lifetime | Queue syscalls retain the kernel lock |
-| Pipes | `files` and `ofd_table` for the descriptors, then the pipe's own `pipe` lock (34) for its ring, counts and revision; readers and writers wait on `wait_hash` channels | WP7a for entry, now also blocking transfers by single-threaded callers |
+| Pipes | `files` and `ofd_table` for the descriptors, then the pipe's own `pipe` lock (34) for its ring, counts and revision; readers and writers wait on `wait_hash` channels | Includes blocking transfers by single-threaded callers |
 | [Named FIFOs](../abi/linux-pipes.md) | `ofd_table` for inode association, pipe lock for peer arrivals and buffered data | Linux blocking and nonblocking opens |
 | [AF_UNIX datagrams](../abi/linux-unix-pathname.md) | `ofd_table` for addresses and rights, receiver pipe lock for the message queue | Linux direct calls and socket pairs |
-| AF_UNIX stream sockets, pathname and abstract bindings | `ofd_table` (32) for the endpoints, rights records and the rights collection; the pipe lock for the stream ring | WP7a for entry, now also blocking stream transfers by single-threaded callers |
-| PTYs and terminals | `tty` (36), with prepare, copy, commit around user copies | WP7a |
-| UDP and TCP | the network service gate (`net_service`, 13), then `net_stack` (38) | WP7a |
-| Futex | 64 bucket locks (42, and 43 for the second bucket of a pair); WAKE_OP and CMP_REQUEUE also hold the caller's `mm` | WP6 |
-| Signals | the signal gate (`signal`, 12); kill's lookups and group enumeration under the task table | WP7b |
+| AF_UNIX stream sockets, pathname and abstract bindings | `ofd_table` (32) for the endpoints, rights records and the rights collection; the pipe lock for the stream ring | Includes blocking stream transfers by single-threaded callers |
+| PTYs and terminals | `tty` (36), with prepare, copy, commit around user copies | Some console writes run unlocked. See [TTY](tty.md). |
+| UDP and TCP | the network service gate (`net_service`, 13), then `net_stack` (38) | Eligible calls use the unlocked [socket paths](network.md). |
+| Futex | 64 bucket locks (42, and 43 for the second bucket of a pair); WAKE_OP and CMP_REQUEUE also hold the caller's `mm` | Unlocked rows |
+| Signals | the signal gate (`signal`, 12); kill's lookups and group enumeration under the task table | Linux signal calls and native kill have unlocked rows |
 | Shared memory (memfd and files of the RAM filesystems) | `shm_gate` (21) for named mapping changes, `shared_files` (66) for the tables and ledgers | File mmap still takes the kernel lock |
 
 A free call that would block parks its thread on a wait channel and returns
@@ -91,6 +94,7 @@ names, half-close, credentials and the fixed transport limits.
 Linux getsockopt at SOL_SOCKET returns the socket family for SO_DOMAIN
 (AF_UNIX, AF_INET or AF_INET6) and 0, 6 or 17 for SO_PROTOCOL on Unix
 streams, TCP or UDP respectively. The options use target-endian integers
-through direct calls and socketcall selector 15. SO_PROTOCOL and SO_DOMAIN
+through direct calls and socketcall selector 15. Route sockets have
+a narrower option set. Both queries there give ENOPROTOOPT. SO_PROTOCOL and SO_DOMAIN
 are 38 and 39 on the generic ABI, 0x1028 and 0x1029 at level 0xffff on
 MIPS and MIPS64.
