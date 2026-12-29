@@ -468,6 +468,12 @@ void pressure_turn_checks()
     turn(1);
     turn(2);
     CHECK(counters.writeback && !counters.scanned && !decisions);
+    // A thousand turns in a millisecond still wait for the checkpoint.
+    for (usize i = 0; i < 1000; ++i)
+    {
+        turn(3 + i * 1000);
+    }
+    CHECK(counters.writeback && !counters.scanned && !decisions);
     counters.dirty = 0;
     counters.writeback = false;
     for (usize i = 0; i < 12 && !cold.packed(); ++i)
@@ -481,12 +487,19 @@ void pressure_turn_checks()
         turn(20 + i);
     }
     CHECK(!decisions && !counters.urgent);
+    // Only CPU 0 reclaims. The fault wakes it, and it stays awake until the
+    // shortage is settled.
+    auto& boot_work = smp::return_work[0];
+    boot_work.begin();
     CHECK(native::defer_shortage(app, address));
+    CHECK(boot_work.pending());
     {
         const sched::AddressSpaceGate::Hold held(app.mm);
         for (usize i = 0; i < 50; ++i)
         {
+            boot_work.begin();
             turn(80 + i);
+            CHECK(boot_work.pending());
         }
         CHECK(!decisions);
     }
@@ -496,12 +509,14 @@ void pressure_turn_checks()
     }
     CHECK(decisions == 1 && killed.pid == 4 && app.oom.killed && app.oom.pages == 1 && app.oom.score == killed.score);
     CHECK(counters.kills == 1);
+    // The victim's exit frees the memory. Further turns cannot hurry it.
+    boot_work.begin();
     counters.urgent = true;
     for (usize i = 0; i < 80; ++i)
     {
         turn(230 + i);
     }
-    CHECK(decisions == 1);
+    CHECK(decisions == 1 && !boot_work.pending());
     CHECK(pool.cancel_user(promise + 1));
     turn(310);
     CHECK(!native::reclaim_pass.active && !counters.urgent);

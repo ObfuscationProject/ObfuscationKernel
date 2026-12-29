@@ -78,8 +78,8 @@ clean eviction policy and no scanner can take a page or choose a victim.
    The scan starts below low, targets high and rotates by PID. After
    a clean trim it requests an early checkpoint if dirty pages exist.
    The main loop runs the storage ticket in its usual context. The
-   scanner gives it up to 100 ms or 128 turns and tries clean pages
-   again. A slow or failed checkpoint never authorizes dirty eviction.
+   scanner gives it up to 100 ms (128 turns if the clock stands still)
+   and tries clean pages again. A slow or failed checkpoint never authorizes dirty eviction.
    Neither the allocator nor the scanner issues storage I/O.
 3. Each turn tries one mm and examines at most 16 consecutive mapping
    records. A busy gate defers its owner's turn. A second observation
@@ -87,8 +87,9 @@ clean eviction policy and no scanner can take a page or choose a victim.
    The cursor wraps at the end of a directory. It does not take a
    snapshot of concurrently edited maps. Each sweep repeats the clean
    and dirty checks. A real unfunded COW or packed fault at zero headroom
-   records its address and retries the instruction. No mm is held across
-   retries. A fallible kernel copy can still fail.
+   records its address, posts CPU 0 and retries the instruction. CPU 0
+   takes one turn after another until the fault is funded or a victim is
+   chosen. No mm is held across retries. A fallible kernel copy can still fail.
 4. Only an unresolved fault with no headroom can trigger victim selection.
    Allow at least 32 urgent scan turns and finish a sweep first. Recheck
    the outstanding address and the chosen owner. If a gate is busy,

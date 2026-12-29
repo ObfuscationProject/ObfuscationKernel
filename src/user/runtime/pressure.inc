@@ -206,6 +206,8 @@ bool defer_shortage(sched::ProcessResources& resources, uptr address)
     }
     resources.unfunded = address;
     page_pool.backing()->counters.urgent.store(true, std::memory_order_release);
+    // Only CPU 0 reclaims, and it may be halted without a deadline.
+    smp::return_work[0].post();
     return true;
 }
 
@@ -213,7 +215,7 @@ struct ReclaimPass
 {
     sched::ProcessId after{}, victim{};
     usize attempts{}, polls{};
-    u64 submitted{}, round{};
+    u64 submitted{}, polled{}, round{};
     bool active{}, flushed{};
 };
 
@@ -332,7 +334,7 @@ void pick_victim(auto& scheduler, sched::ProcessId seat, auto& terminate)
     terminate(victim);
 }
 
-void pressure_turn(auto& scheduler, u64 now, sched::ProcessId seat, auto terminate)
+void reclaim_step(auto& scheduler, u64 now, sched::ProcessId seat, auto& terminate)
 {
     auto* frames = page_pool.backing();
     if (!frames)
@@ -367,9 +369,12 @@ void pressure_turn(auto& scheduler, u64 now, sched::ProcessId seat, auto termina
             pass.submitted = now ? now : 1;
             return;
         }
-        if (pass.submitted && ++pass.polls < 128 && stats.writeback.load(std::memory_order_acquire)
-            && now >= pass.submitted && now - pass.submitted < 100'000'000)
+        // Turns can follow each other faster than a disk answers, so only a
+        // clock that stands still is bounded by their number.
+        if (pass.submitted && stats.writeback.load(std::memory_order_acquire) && now >= pass.submitted
+            && now - pass.submitted < 100'000'000 && (now != pass.polled || ++pass.polls < 128))
         {
+            pass.polled = now;
             return;
         }
         pass.flushed = true;
@@ -440,6 +445,19 @@ void pressure_turn(auto& scheduler, u64 now, sched::ProcessId seat, auto termina
         pass.attempts = 0;
         stats.urgent.store(false, std::memory_order_release);
         pick_victim(scheduler, seat, terminate);
+    }
+}
+
+// One small step on each pass of CPU 0. A thread waits for memory while
+// `urgent` is set, so CPU 0 comes back at once instead of halting. A chosen
+// victim frees its memory by itself, and its exit is no work for CPU 0.
+void pressure_turn(auto& scheduler, u64 now, sched::ProcessId seat, auto terminate)
+{
+    reclaim_step(scheduler, now, seat, terminate);
+    if (page_pool.backing() && page_pool.backing()->counters.urgent.load(std::memory_order_acquire)
+        && !reclaim_pass.victim)
+    {
+        smp::return_work[0].post();
     }
 }
 } // namespace
