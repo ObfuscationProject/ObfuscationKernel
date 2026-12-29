@@ -862,12 +862,15 @@ void local_restore()
     CHECK(table.tick(now));
     CHECK(state().receive_capacity == Table::receive_bytes);
     // Two sends exceed the small ring, but not the credit offered before.
+    const auto offered = [&] { return table.state(sender.value()).value().transport.congestion_window; };
+    const auto window = offered();
     for (usize i = 0; i < 2; ++i)
     {
         CHECK(table.write(sender.value(), data).value() == data.size());
         pump();
     }
     CHECK(state().receive_buffered == 2 * data.size() && state().receive_capacity >= 2 * data.size());
+    CHECK(offered() >= window); // Restoring the ring lost nothing.
     CHECK(table.read(receiver, output).value() == output.size());
     CHECK(std::equal(data.begin(), data.end(), output.begin()));
     CHECK(std::equal(data.begin(), data.end(), output.begin() + data.size()));
