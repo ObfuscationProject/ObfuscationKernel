@@ -2,6 +2,7 @@
 #include "hosted_race.hpp"
 #include "ok/net/native_udp.hpp"
 #include "ok/net/service_gate.hpp"
+#include "ok/net/socket_io.hpp"
 #include "ok/net/tcp_endpoints.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/smp/kernel_lock.hpp"
@@ -9,6 +10,7 @@
 #include "ok/user/native_page_pool.hpp"
 #include "user/runtime/futex_buckets.hpp"
 #include "user/runtime/image_cache.hpp"
+#include "user/runtime/timer_owner.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +18,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+
+#include <sched.h>
 
 using namespace ok;
 using namespace ok::sched;
@@ -28,6 +32,8 @@ using Clock = std::chrono::steady_clock;
 constexpr usize workers = 8;
 using Times = std::array<u64, 100>;
 thread_local Times waits;
+using Tracker = smp::HostedLockWait;
+std::array<int, workers> cores;
 
 u64 now()
 {
@@ -52,7 +58,8 @@ T take(Result<T> result, std::source_location site = std::source_location::curre
 
 struct alignas(64) Sample
 {
-    Times times{};
+    Times times{}, acquisitions{}, contentions{};
+    usize writes{};
     u64 end{}, completed{};
 };
 
@@ -72,7 +79,14 @@ void measure(const char* name, usize iterations, Body body)
                 [&, cpu]
                 {
                     smp::ScopedHostedCpu on(cpu);
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    CPU_SET(cores[cpu], &set);
+                    check(sched_setaffinity(0, sizeof(set), &set) == 0 && sched_getcpu() == cores[cpu]);
                     auto& sample = samples[cpu];
+                    Tracker::acquisitions.fill(0);
+                    Tracker::contentions.fill(0);
+                    Tracker::writes = 0;
                     waits.fill(0);
                     if (ready.fetch_add(1) + 1 == n)
                     {
@@ -90,6 +104,9 @@ void measure(const char* name, usize iterations, Body body)
                     }
                     sample.end = now();
                     sample.times = waits;
+                    sample.acquisitions = Tracker::acquisitions;
+                    sample.contentions = Tracker::contentions;
+                    sample.writes = Tracker::writes;
                     check(!smp::lock_debug_depth(cpu));
                 }
             );
@@ -98,24 +115,42 @@ void measure(const char* name, usize iterations, Body body)
         {
             thread.join();
         }
-        Times total{};
+        Times total{}, acquisitions{}, contentions{};
+        usize writes{};
         u64 end{}, done{};
         for (const auto& sample : samples)
         {
             done += sample.completed;
+            writes += sample.writes;
             end = std::max(end, sample.end);
             for (usize k = 0; k < total.size(); ++k)
             {
                 total[k] += sample.times[k];
+                acquisitions[k] += sample.acquisitions[k];
+                contentions[k] += sample.contentions[k];
             }
         }
         check(done == n * iterations && !test::lock_violations() && !test::lock_checks());
-        std::printf("%s %zu %zu %.0f", name, n, usize(done), done * 1e9 / (end - start));
+        const auto holds = [&](Rank rank) { return acquisitions[static_cast<usize>(rank)]; };
+        const std::string_view path{name};
+        if (path == "timer")
+        {
+            check(!holds(Rank::big_kernel) && !holds(Rank::deadline) && holds(Rank::timer_queue) == 2 * done);
+        }
+        if (path == "udp" || path == "tcp")
+        {
+            check(holds(Rank::socket) == 2 * done && holds(Rank::net_service) == done);
+        }
+        if (path == "mmap+munmap")
+        {
+            check(holds(Rank::page_pool) <= 2 * n && holds(Rank::frame) <= 2 * n);
+        }
+        std::printf("%s %zu %zu %.0f %zu", name, n, usize(done), done * 1e9 / (end - start), writes);
         for (usize k = 0; k < total.size(); ++k)
         {
-            if (total[k])
+            if (acquisitions[k] || contentions[k])
             {
-                std::printf(" %zu=%.2f", k, double(total[k]) / done);
+                std::printf(" %zu=%zu/%zu/%zu", k, usize(acquisitions[k]), usize(contentions[k]), usize(total[k]));
             }
         }
         std::puts("");
@@ -129,7 +164,6 @@ fs::VirtualFileSystem vfs;
 posix::PosixService service;
 std::array<ProcessId, workers> parents;
 std::array<ProcessResources*, workers> resources;
-smp::ServingGate<Rank::signal> signals;
 
 void processes()
 {
@@ -149,13 +183,14 @@ void processes()
         64,
         [&](usize cpu, usize)
         {
+            ReapBatch reaps;
             const smp::BklGuard bkl;
-            const decltype(signals)::Guard guard(signals);
-            check(guard.status().ok());
+            check(smp::signal_gate.enter().ok());
             auto child = take(scheduler.fork_process(parents[cpu]));
             check(scheduler.replace_image(child, context, {}).ok());
             check(scheduler.exit_process(child, 0).ok());
             check(scheduler.reap_process(child).ok());
+            smp::signal_gate.leave();
         }
     );
 }
@@ -379,6 +414,7 @@ void loopback()
         sender[i] = take(udp.open());
         receiver[i] = take(udp.open());
         check(udp.bind(receiver[i], ip, 8000 + i).ok());
+        check(udp.bind(sender[i], ip, 9000 + i).ok());
         const net::tcp::Endpoint server{ip, static_cast<u16>(8000 + i)};
         auto listener = take(tcp.listen(server, 1));
         client[i] = take(tcp.connect({ip, static_cast<u16>(9000 + i)}, server, 200, 1));
@@ -391,10 +427,21 @@ void loopback()
         [&](usize cpu, usize i)
         {
             Payload in{std::byte(cpu), std::byte(i)};
-            const net::ServiceScope guard;
-            check(!take(udp.build_datagram(sender[cpu], ip, 8000 + cpu, in, {})));
-            const auto data = take(udp.peek(receiver[cpu])).payload;
-            check(std::ranges::equal(in, data) && udp.consume(receiver[cpu]).ok());
+            const net::SocketAdmission admission(net::service_gate);
+            auto sent =
+                net::SocketIo::send(admission, udp, sender[cpu], ip, 8000 + cpu, in, [](auto) { return Status{}; });
+            auto got = net::SocketIo::receive(
+                admission,
+                udp,
+                receiver[cpu],
+                in.size(),
+                [&](auto bytes)
+                {
+                    check(std::ranges::equal(in, bytes));
+                    return Status{};
+                }
+            );
+            check(sent && got && take(*sent) == in.size() && take(*got) == in.size());
         }
     );
     measure(
@@ -403,9 +450,32 @@ void loopback()
         [&](usize cpu, usize i)
         {
             Payload in{std::byte(cpu), std::byte(i)}, out;
-            const net::ServiceScope guard;
-            check(take(tcp.write(client[cpu], in)) == in.size() && tcp.loopback(2, iss).ok());
-            check(take(tcp.read(peer[cpu], out)) == in.size() && in == out);
+            const net::SocketAdmission admission(net::service_gate);
+            auto sent = net::SocketIo::transfer<true>(
+                admission,
+                tcp,
+                client[cpu],
+                in.size(),
+                [&](auto first, auto tail)
+                {
+                    std::copy_n(in.begin(), first.size(), first.begin());
+                    std::copy_n(in.begin() + first.size(), tail.size(), tail.begin());
+                    return Status{};
+                }
+            );
+            auto got = net::SocketIo::transfer<false>(
+                admission,
+                tcp,
+                peer[cpu],
+                out.size(),
+                [&](auto first, auto tail)
+                {
+                    std::copy(first.begin(), first.end(), out.begin());
+                    std::copy(tail.begin(), tail.end(), out.begin() + first.size());
+                    return Status{};
+                }
+            );
+            check(sent && got && take(*sent) == in.size() && take(*got) == out.size() && in == out);
         }
     );
 }
@@ -427,7 +497,7 @@ void waits_and_timers()
         1024,
         [&](usize cpu, usize)
         {
-            const auto deadlines = smp::HostedLockWait::deadlines;
+            const auto deadlines = Tracker::acquisitions[static_cast<usize>(Rank::deadline)];
             Wait wait;
             WaitTicket ticket;
             {
@@ -444,7 +514,7 @@ void waits_and_timers()
             }
             scheduler.notify_cpus(kicks);
             check(scheduler.resume_current(cpu));
-            check(smp::HostedLockWait::deadlines == deadlines);
+            check(Tracker::acquisitions[static_cast<usize>(Rank::deadline)] == deadlines);
         }
     );
     measure(
@@ -452,12 +522,12 @@ void waits_and_timers()
         1024,
         [&](usize cpu, usize i)
         {
-            const auto deadlines = smp::HostedLockWait::deadlines;
+            const auto deadlines = Tracker::acquisitions[static_cast<usize>(Rank::deadline)];
             auto ticket = take(scheduler.register_current_wait(ThreadWaitReason::futex, cpu));
             check(scheduler.arm_wait_deadline(ticket, 100 + i));
             check(scheduler.complete_wait(ticket, WaitCompletion::ready));
             check(scheduler.resume_current(cpu));
-            check(smp::HostedLockWait::deadlines == deadlines + 2);
+            check(Tracker::acquisitions[static_cast<usize>(Rank::deadline)] == deadlines + 2);
         }
     );
     measure(
@@ -465,9 +535,8 @@ void waits_and_timers()
         1024,
         [&](usize cpu, usize i)
         {
-            const smp::BklGuard bkl;
-            const decltype(signals)::Guard guard(signals);
-            check(guard.status().ok());
+            const TimerOwner owner(cpu);
+            check(!smp::kernel_lock.owned_by_current_cpu() && !smp::signal_gate.owned_by_current_cpu());
             time::IntervalTimer timer;
             timer.set(i, {100, 0}, false);
             scheduler.set_process_deadline(cpu, i + 100);
@@ -489,11 +558,23 @@ HostedLockWait::HostedLockWait(LockRank rank) noexcept
 HostedLockWait::~HostedLockWait()
 {
     waits[static_cast<usize>(rank)] += now() - start;
+    ++contentions[static_cast<usize>(rank)];
 }
 } // namespace ok::smp
 
 int main()
 {
+    cpu_set_t allowed;
+    check(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    usize assigned = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE && assigned < workers; ++cpu)
+    {
+        if (CPU_ISSET(cpu, &allowed))
+        {
+            cores[assigned++] = cpu;
+        }
+    }
+    check(assigned == workers);
     image_reuse();
     processes();
     memory_paths();

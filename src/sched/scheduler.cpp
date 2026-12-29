@@ -8,6 +8,7 @@
 #include "ok/user/native_shared_files.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/smp/process_work.hpp"
 #include "ok/sched/idle_window.hpp"
 #include "resource_drain.hpp"
 #if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
@@ -304,16 +305,7 @@ Result<ProcessSlot*> SchedulerState::prepare_process(
     slot->transition = GroupTransition::none;
     slot->transition_tid = 0;
     slot->exit_request = {};
-    if (parent)
-    {
-        if (auto status = inherit_descriptors(*parent, process.resources().files); !status)
-        {
-            process.resources().files.clear();
-            release_process_slot(*slot);
-            return status;
-        }
-    }
-    else
+    if (!parent)
     {
         initialize_resources(process.resources());
     }
@@ -3193,16 +3185,6 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
             calling_thread = &thread;
         }
     }
-    MemoryMap memory;
-    if (!borrow)
-    {
-        // Another thread's fault may grow the stack and replace the map.
-        const AddressSpaceGate::Hold hold(source->resources().vm().mm);
-        if (auto status = memory.clone_from(source->resources().vm().memory); !status)
-        {
-            return status;
-        }
-    }
     if (source->resources().cwd_node)
     {
         if (auto status = source->resources().cwd_node->retain(); !status.ok())
@@ -3229,7 +3211,6 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     const auto& parent_resources = source->resources();
     auto& child_resources = child->resources();
     child_resources.personality = parent_resources.personality;
-    child_resources.memory = std::move(memory);
     child_resources.mappings = parent_resources.vm().mappings;
     child_resources.cwd_node = parent_resources.cwd_node;
     child_resources.cwd_mount_id = parent_resources.cwd_mount_id;
@@ -3271,6 +3252,34 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     child->set_parent(parent);
     staged_forks_.set(child->process_slot(), true);
     const auto id = child->pid();
+    // The embryo now reserves both identity and UID quota. Its rows are
+    // private until publication, even while another group is forking.
+    const auto copied = [&]() -> Status
+    {
+        const smp::ProcessWork work{
+            smp::ProcessPhase::copy,
+            !borrow && current_pid() == parent && !source->resources().vfork_memory && single_threaded(*source)
+                && (parent_resources.memory.area_count() || parent_resources.files.open_count() > 3)
+        };
+        if (!borrow)
+        {
+            const AddressSpaceGate::Hold hold(source->resources().vm().mm);
+            if (auto status = child_resources.memory.clone_from(parent_resources.vm().memory); !status)
+            {
+                return status;
+            }
+        }
+        return inherit_descriptors(source->resources(), child_resources.files);
+    }();
+    if (!copied)
+    {
+        child_resources.files.clear(); // Inheritance rolled back the references.
+        if (auto status = discard_fork(parent, id); !status)
+        {
+            return status;
+        }
+        return copied;
+    }
     if (publish)
     {
         if (auto status = publish_fork(parent, id); !status)
@@ -3345,6 +3354,10 @@ Status SchedulerState::publish_fork(ProcessId parent, ProcessId child, const Pin
                 return Status::interrupted("fork parent has a pending exit");
             }
             const auto& resources = process->resources();
+            if (source->flagged(RunFlag::frozen) && !resources.vfork_memory)
+            {
+                return Status::interrupted("fork parent is frozen");
+            }
             if (resources.vfork_claimer && !resources.vfork_memory)
             {
                 // Arm before publication. A failed publication rolls back through release_vfork.
@@ -4091,11 +4104,6 @@ Status SchedulerState::reap_process(ProcessId pid)
     }
 #endif
     const auto parent = process->parent_pid();
-    if (auto* owner = find(parent))
-    {
-        const TableHold table{task_table_};
-        static_cast<void>(owner->remove_child(pid));
-    }
     static_cast<void>(reparent_children(pid, 0));
     release_resources(process->resources());
     for (auto& thread : process->thread_records())
@@ -4109,8 +4117,14 @@ Status SchedulerState::reap_process(ProcessId pid)
     }
     // The process released its external resources. Its slot is freed now,
     // or by the last unpin; the PCB stays in place until reallocation.
+    const TableHold table{task_table_};
+    if (auto* owner = find(parent))
+    {
+        static_cast<void>(owner->remove_child(pid));
+    }
+    ReapBatch::retain(*slot, pid);
     orphans_.set(slot->number, false);
-    release_process_slot(*slot);
+    release_slot(*slot);
     return Status::success();
 }
 
@@ -4581,6 +4595,7 @@ void SchedulerState::publish_earliest_locked()
     {
         return;
     }
+    smp::count_shared_writes(1);
     earliest_.store(next, std::memory_order_release);
     if (next < previous)
     {
@@ -4665,19 +4680,32 @@ void SchedulerState::set_process_deadline(usize process_slot, u64 deadline)
         return;
     }
     const auto key = static_cast<u32>(deadline_thread_keys + process_slot);
+    auto& queue = timer_queues_[process_slot % timer_queues_.size()];
     bool earlier;
     {
-        const DeadlineLock::Guard guard{deadline_lock_};
-        earlier = deadline < first_deadline();
+        const TimerLock::Guard guard{queue.lock};
+        auto& timer = timers_[process_slot];
         if (deadline == DeadlineHeap<deadline_keys>::never)
         {
-            timer_deadlines_.remove(timers_[process_slot]);
+            queue.tree.remove(timer);
         }
         else
         {
-            timer_deadlines_.set(timers_[process_slot], {key}, deadline);
+            queue.tree.set(timer, {key}, deadline);
         }
-        publish_earliest_locked();
+        earlier = queue.publish();
+    }
+    // Publish before sampling the other heads. An earlier owner either
+    // already limits idle or is responsible for interrupting admission.
+    if (earlier)
+    {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        earlier = deadline <= earliest_deadline();
+        if (earlier)
+        {
+            smp::count_shared_writes(); // CPU 0 can be in an unbounded entry.
+            smp::return_work[0].post_before_wake();
+        }
     }
     wake_timer_owner(earlier);
 }
@@ -4696,31 +4724,21 @@ u64 SchedulerState::deadline_of(u32 key)
         auto& node = indexed_thread(key).wait_deadline;
         return node.height ? node.key : ~u64{};
     }
-    const DeadlineLock::Guard guard{deadline_lock_};
     if (key >= deadline_keys)
     {
         return ~u64{};
     }
-    const auto& node = timers_[key - deadline_thread_keys];
+    const auto index = key - deadline_thread_keys;
+    const TimerLock::Guard guard{timer_queues_[index % timer_queues_.size()].lock};
+    const auto& node = timers_[index];
     return node.height ? node.key : ~u64{};
 }
 
 usize SchedulerState::expire_batch(u64 now, std::span<u16> processes)
 {
-    // Every process key fits in `processes`: a key popped here is set again
-    // only by the caller's service, after this call.
-    static_assert(deadline_keys - deadline_thread_keys == max_processes);
+    static_assert(expiry_budget <= max_processes);
     usize written = 0;
-    // Bounded batches: pop under the lock, act after releasing it.
-    usize budget;
-    {
-        const DeadlineLock::Guard guard{deadline_lock_};
-        budget = deadlines_.size() + (processes.empty() ? 0 : timer_deadlines_.size());
-        if (budget > expiry_budget)
-        {
-            budget = expiry_budget;
-        }
-    }
+    usize budget = expiry_budget;
     while (budget)
     {
         struct Due
@@ -4736,12 +4754,31 @@ usize SchedulerState::expire_batch(u64 now, std::span<u16> processes)
             const DeadlineLock::Guard guard{deadline_lock_};
             while (budget && count < due.size())
             {
-                // Oldest due first within each tree. A rearmed zero timer
-                // joins the tail, behind ordinary expirations.
+                // Alternate with waiting threads. Rotate the first queue
+                // so even a continuously rearmed zero key cannot monopolize a pass.
                 const bool thread = deadlines_.root() && deadlines_.root()->minimum <= now;
-                const bool timer =
-                    !processes.empty() && timer_deadlines_.root() && timer_deadlines_.root()->minimum <= now;
-                auto& tree = timer && (!thread || count % 2) ? timer_deadlines_ : deadlines_;
+                TimerQueue* timer{};
+                std::optional<TimerLock::Guard> locked;
+                if (!processes.empty() && (!thread || count % 2))
+                {
+                    for (usize i = 0; i < timer_queues_.size(); ++i)
+                    {
+                        auto& queue = timer_queues_[next_timer_queue_];
+                        next_timer_queue_ = (next_timer_queue_ + 1) % timer_queues_.size();
+                        if (queue.head.load(std::memory_order_acquire) > now)
+                        {
+                            continue;
+                        }
+                        locked.emplace(queue.lock);
+                        if (queue.tree.root() && queue.tree.root()->minimum <= now)
+                        {
+                            timer = &queue;
+                            break;
+                        }
+                        locked.reset();
+                    }
+                }
+                auto& tree = timer ? timer->tree : deadlines_;
                 auto* key = tree.first(now);
                 if (!key)
                 {
@@ -4754,6 +4791,10 @@ usize SchedulerState::expire_batch(u64 now, std::span<u16> processes)
                 }
                 due[count] = {key->value.key, key->value};
                 tree.remove(*key);
+                if (timer)
+                {
+                    timer->publish();
+                }
                 --budget;
                 ++count;
             }
@@ -5034,6 +5075,7 @@ void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource s
     {
         serial = wake_serial_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
+    smp::count_shared_writes(2);
     wake_sequences_[wake_sequence_bucket(reason, key)].store(serial, std::memory_order_release);
     if (wait_channels_.wake_empty(static_cast<u8>(reason), key))
     {

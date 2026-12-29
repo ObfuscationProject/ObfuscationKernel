@@ -264,6 +264,10 @@ public:
         lock_debug_may_wait(this, Rank);
         const auto ticket = enqueue();
         wait_for([&] { return turn_.load(std::memory_order_acquire) != ticket || has_readers(); });
+        if constexpr (Rank == LockRank::signal || Rank == LockRank::net_service)
+        {
+            count_shared_writes(4);
+        }
         writer_.store(detail::gate_owner(cpu), std::memory_order_relaxed);
         lock_debug_hold(this, Rank);
         return {};
@@ -309,6 +313,10 @@ public:
         {
             advance();
             return false;
+        }
+        if constexpr (Rank == LockRank::signal || Rank == LockRank::net_service)
+        {
+            count_shared_writes(4);
         }
         writer_.store(detail::gate_owner(cpu), std::memory_order_relaxed);
         lock_debug_may_wait(this, Rank);
@@ -442,4 +450,83 @@ private:
     mutable std::array<Reader, max_cpus> readers_{};
 };
 
+// A service transaction excludes all its independent owners. A local
+// operation announces on this CPU's line, then takes its own object's lock.
+template <LockRank Rank>
+class ServiceDomain final
+{
+public:
+    static constexpr LockRank rank = Rank;
+
+    Status enter() noexcept
+    {
+        return gate_.enter_exclusive();
+    }
+
+    bool enter_scope() noexcept
+    {
+        if (owned_by_current_cpu())
+        {
+            return false;
+        }
+        if (!enter())
+        {
+            __builtin_trap();
+        }
+        return true;
+    }
+
+    bool try_enter() noexcept
+    {
+        return gate_.try_enter_exclusive();
+    }
+
+    void leave() noexcept
+    {
+#if defined(OK_HOSTED_LOCK_MODEL)
+        if (detail::hosted_gate_leaving)
+        {
+            detail::hosted_gate_leaving(Rank);
+        }
+#endif
+        gate_.leave_exclusive();
+    }
+
+    bool held() const noexcept
+    {
+        return gate_.exclusive_held() || gate_.shared_holders();
+    }
+
+    bool owned_by_current_cpu() const noexcept
+    {
+        return gate_.owned_exclusive_by_current_cpu();
+    }
+
+    class Local final
+    {
+    public:
+        explicit Local(ServiceDomain& service)
+            : gate_(service.gate_)
+        {
+            if (!gate_.enter_shared())
+            {
+                __builtin_trap();
+            }
+        }
+
+        ~Local()
+        {
+            gate_.leave_shared();
+        }
+
+        Local(const Local&) = delete;
+        Local& operator=(const Local&) = delete;
+
+    private:
+        SharedGate<Rank>& gate_;
+    };
+
+private:
+    SharedGate<Rank> gate_{};
+};
 } // namespace ok::smp

@@ -72,9 +72,18 @@ Layers:
   pass a segment from the send ring directly into transport ingress and
   acknowledge it in the same pass. Both packets count against the budget.
   Reads can reopen a small window. Local data requests an immediate ACK.
-  UDP and TCP publish changed channels under the service gate before
-  returning, including when the link poller is idle. Neither path needs
+  Under shared admission a local transfer can wake poll channels
+  directly when no receive or stream ticket needs evaluation. Otherwise
+  exclusive service delivers the edge before return. Neither path needs
   NIC credit. See [local socket calls](../qualification/NETPATH.md).
+- Direct Linux UDP sendto on an already bound, connected loopback
+  socket with no address override, and recvfrom of a single queued
+  datagram without name output, can use a receiver lock. Flags, a burst,
+  an unbound sender and pending errors take the regular path. Readiness
+  includes each slot's local increments. A local counter can cover at
+  most 2^32 − 1 moves. Both protocols require that much serial space
+  per slot before local admission, then fall back to serialized accounting
+  near saturation. A UDP close folds its count and returns any cached slot.
 - UDP reserves the bound address and port within the socket family. A
   wildcard covers every address in that family even while connected.
   Distinct specific addresses can share a port. A port-indexed bitmap
@@ -131,6 +140,15 @@ Layers:
   capture to the new dispatch. The owner, image, frame, inactive stack
   lease and wait ticket must still match. A failed transfer returns EBADF
   without entering the provider.
+  On SMP, a fresh Linux read or write, or sendto or recvfrom with no
+  flags or address, can copy on an established TCP pair under shared
+  admission. The installed descriptor in the selected single-threaded
+  process keeps the endpoint alive. Ring growth, control states and
+  pending errors require exclusive service. Local serial counts fold
+  before issuing another transmit ticket. A changed work-tree leaf
+  requests a service pass. A blocked writer sees a reopened receive
+  window before return. A pending FIN or reset goes through loopback
+  before another payload. Device work always stays exclusive.
   TCP checks stream liveness under the network gate after pinning the
   operation's descriptor. A blocking wait checks the original installation
   again after acquiring its own pin. Closing and reinstalling even the same
@@ -147,8 +165,14 @@ Layers:
   clock value. Expiry returns `EINPROGRESS` and leaves the attempt observable
   with poll or epoll and `SO_ERROR`. A caught signal
   interrupts the wait. Only untimed connects can restart with `SA_RESTART`.
-- TCP copies between user memory and up to two ring spans under the
-  service gate. A failed copy leaves that range uncommitted. A partial
+- A captured, single-threaded Linux TCP read or write can copy between
+  user memory and two ring spans under one pair lock. The shared admission
+  prevents endpoint retirement and device service during the copy.
+  A direct segment and its ACK spend up to two transmit serials. Per-slot
+  counts fold into the table before issuing another packet ticket. Near
+  exhaustion, growth, partial sends and recovery use exclusive service.
+  A connection without a local peer owns just its own ring during a copy.
+  All device output still goes through the single service context. A failed copy leaves that range uncommitted. A partial
   vector transfer reports prior progress. Packet assembly reads directly
   from the send ring, which retains the data until acknowledged.
 - Linux TCP reads, including vector and message receives, wait for bytes,

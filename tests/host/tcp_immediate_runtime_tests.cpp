@@ -1946,12 +1946,12 @@ void local_sockets(Kernel& kernel, bool separate)
         invoke(kernel, server, 7, {hw::user_begin + 896, 1, ~uptr{0}}, true);
         expect(poll_wait(server.pid));
     };
-    auto resume_server = [&](uptr result = 1)
+    auto resume_server = [&](uptr result = 1, std::source_location where = std::source_location::current())
     {
         auto* thread = kernel.scheduler().find_thread(server.pid, server.pid);
         kernel.scheduler().find_thread(client.pid, client.pid)->native_active = false;
         // Local delivery must wake the channel before the next network pass.
-        expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
+        expect(thread->wait_registration.completion() == sched::WaitCompletion::ready, where);
         mock::entry_trap = {hw::TrapKind::timer};
         for (usize i = 0; i < 4 && thread->syscall_pending; ++i)
         {
@@ -2024,7 +2024,16 @@ void local_sockets(Kernel& kernel, bool separate)
             park_server(child);
         }
         mock::memory[128] = std::byte{77};
+        if constexpr (smp::concurrent_locks)
+        {
+            mock::after_usercopy = []
+            {
+                mock::after_usercopy = nullptr;
+                expect(!net::service_gate.owned_by_current_cpu() && !native::signal_gate.owned_by_current_cpu());
+            };
+        }
         expect(invoke(kernel, client, 44, {fd, payload_pointer, 1, 0, 0, 0}) == 1);
+        expect(!mock::after_usercopy);
         if (separate)
         {
             resume_server();

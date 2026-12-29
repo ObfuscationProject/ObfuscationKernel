@@ -273,6 +273,13 @@ public:
     usize take_changed(Visit&& visit)
     {
         usize count = 0;
+        for (auto& socket : sockets_)
+        {
+            if (std::exchange(socket.changed, false))
+            {
+                mark_changed(socket);
+            }
+        }
         for (u32 pending = changes_; pending; pending &= pending - 1)
         {
             const auto i = lowest_bit(pending);
@@ -285,7 +292,18 @@ public:
 
     [[nodiscard]] bool changes_pending() const
     {
-        return changes_ != 0;
+        if (changes_)
+        {
+            return true;
+        }
+        for (const auto& socket : sockets_)
+        {
+            if (socket.changed)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Whether socket slot `slot` (1-based, the UDP poll channel key) has a
@@ -293,7 +311,8 @@ public:
     // still owed (spec 4.10).
     [[nodiscard]] bool changed_slot(usize slot) const
     {
-        return slot >= 1 && slot <= sockets_.size() && (changes_ & (u32{1} << (slot - 1)));
+        return slot >= 1 && slot <= sockets_.size()
+               && (sockets_[slot - 1].changed || (changes_ & (u32{1} << (slot - 1))));
     }
 
     [[nodiscard]] u64 dropped_frames() const
@@ -319,6 +338,7 @@ public:
 
 private:
     friend class NativeTcpEthernetExecutor;
+    friend class SocketIo;
 
     template <wire::AddressFamily Family>
     Result<NativeUdpFrame> deliver_ip(const typename Family::Packet& ip)
@@ -367,6 +387,8 @@ private:
         bool used{}, bound{}, retired{}, associated{}, port_locked{}, refused{};
         Family family{Family::ipv4};
         u32 generation{};
+        u32 moves{};
+        bool cached{}, changed{};
         u16 port{};
         IpAddress bound_address{}, address{};
         IpAddress peer_address{};
@@ -400,12 +422,23 @@ private:
         IpAddress requested_source,
         bool staged
     );
+    usize recipient(const IpAddress& source, const IpAddress& destination, const wire::Udp& udp) const;
     Result<NativeUdpFrame> queue(
         const IpAddress& source,
         const IpAddress& destination,
         const wire::Udp& udp,
         bool staged = false
     );
+
+    // Local moves use disjoint parts of the remaining sequence range.
+    // Near exhaustion all calls use the original serialized counter.
+    bool local_move(const Socket& socket) const
+    {
+        return socket.moves != ~u32{} && readiness_sequence_.remaining() >= u64{~u32{}} * socket_capacity;
+    }
+
+    bool advance_readiness();
+    u64 sequence() const;
 
     void mark_changed(const Socket& socket)
     {

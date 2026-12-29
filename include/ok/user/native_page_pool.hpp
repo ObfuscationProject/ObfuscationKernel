@@ -136,6 +136,7 @@ public:
         // The shared allocator can lend unused user capacity to kernel objects.
         object_limit_ = share_unused ? frames.total_frames() : kernel_reserve_pages;
         user_limit_ = user_limit_pages;
+        credit_ready_.store(true, std::memory_order_release);
         return Status::success();
     }
 
@@ -153,12 +154,19 @@ public:
 
     Status reserve_user(usize count)
     {
+        if constexpr (smp::shared_smp_state)
+        {
+            if (credit_ready_.load(std::memory_order_acquire) && frames_->exchange_credit(this, count, true))
+            {
+                return {};
+            }
+        }
         const Guard guard(lock_);
         if (!frames_)
         {
             return Status::not_initialized("native page pool inactive");
         }
-        if (count > user_limit_ - user_count_ - reserved_)
+        if (!admits_user(count))
         {
             return Status::no_memory("native user reservation exceeds quota");
         }
@@ -172,13 +180,33 @@ public:
 
     Status cancel_user(usize count)
     {
+        if constexpr (smp::shared_smp_state)
+        {
+            if (credit_ready_.load(std::memory_order_acquire) && frames_->exchange_credit(this, count, false))
+            {
+                return {};
+            }
+        }
         const Guard guard(lock_);
+        if (count > reserved_)
+        {
+            collect_credits();
+        }
         if (count > reserved_)
         {
             return Status::fault("native user reservation underflow");
         }
         if (count)
         {
+            if constexpr (smp::shared_smp_state)
+            {
+                if (frames_->cache_cancelled(this, count))
+                {
+                    reserved_ -= count;
+                    local_bound_ += count;
+                    return {};
+                }
+            }
             if (auto status = frames_->cancel(count); !status)
             {
                 return status;
@@ -191,12 +219,15 @@ public:
     [[nodiscard]] usize charged() const
     {
         const Guard guard(lock_);
+        collect_credits();
         return user_count_ + reserved_;
     }
 
     [[nodiscard]] usize reserved_count() const
     {
-        return read(reserved_);
+        const Guard guard(lock_);
+        collect_credits();
+        return reserved_;
     }
 
     static constexpr usize fault_batch = 8;
@@ -209,6 +240,10 @@ public:
             return Status::invalid_argument("invalid native commit batch");
         }
         const Guard guard(lock_);
+        if (reserved_ < out.size())
+        {
+            collect_credits();
+        }
         if (!reserved_)
         {
             return Status::fault("missing native user reservation");
@@ -871,6 +906,24 @@ private:
     }
 
     // The caller holds lock_ for every helper below.
+    void collect_credits() const
+    {
+        if (local_bound_)
+        {
+            reserved_ += frames_->collect_credits(this);
+            local_bound_ = 0;
+        }
+    }
+
+    bool admits_user(usize count) const
+    {
+        if (count > user_limit_ - user_count_ - reserved_ - local_bound_)
+        {
+            collect_credits();
+        }
+        return count <= user_limit_ - user_count_ - reserved_;
+    }
+
     Result<memory::PhysicalFrame> acquire(memory::PageKind kind)
     {
         if (!frames_)
@@ -878,7 +931,7 @@ private:
             return Status::not_initialized("native page pool inactive");
         }
         const bool user = kind == memory::PageKind::native_user;
-        if ((user && user_count_ + reserved_ >= user_limit_) || (!user && object_count_ >= object_limit_))
+        if ((user && !admits_user(1)) || (!user && object_count_ >= object_limit_))
         {
             return Status::no_memory("native page purpose quota exhausted");
         }
@@ -1111,6 +1164,7 @@ private:
 
     mutable Lock lock_{};
     memory::FrameAllocator* frames_{};
+    std::atomic<bool> credit_ready_{};
     memory::ChargeAccount runs_{};
     Source source_{Source::inactive};
 #if defined(OK_ENABLE_TEST_POINTS)
@@ -1121,7 +1175,7 @@ private:
     usize refuse_unpins_{};
 #endif
     usize kernel_reserve_{}, object_limit_{}, user_limit_{}, user_count_{}, object_count_{}, peak_{};
-    usize reserved_{};
+    mutable usize reserved_{}, local_bound_{};
     usize pinned_count_{}, pending_count_{}, pending_mount_pages_{}, quarantined_count_{};
     u64 allocations_{}, releases_{};
 };

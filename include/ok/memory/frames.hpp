@@ -206,6 +206,22 @@ public:
 
 private:
     friend class user::native::NativePagePool;
+    using CreditLock = smp::RankedSpinLock<smp::LockRank::promise>;
+
+    struct alignas(64) Credit
+    {
+        CreditLock lock{};
+        std::atomic<bool> populated{};
+        const user::native::NativePagePool* owner{};
+        usize active{}, spare{}, recalled{};
+    };
+
+    static constexpr usize credit_limit = 8;
+    std::array<Credit, smp::shared_smp_state ? smp::max_cpus : 0> credits_{};
+    bool exchange_credit(const user::native::NativePagePool* owner, usize count, bool reserve);
+    bool cache_cancelled(const user::native::NativePagePool* owner, usize count);
+    usize collect_credits(const user::native::NativePagePool* owner);
+    bool admits_locked(usize count, usize reserve = 0);
     Status promise(usize count);
     Status cancel(usize count);
     Result<PhysicalFrame> commit_locked();

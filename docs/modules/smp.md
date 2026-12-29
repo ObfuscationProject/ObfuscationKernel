@@ -746,10 +746,10 @@ The step and most syscalls run without the kernel lock
 ([locking](locking.md) lists what still takes it). What remains serialized:
 
 - **Under the kernel lock:**
-  - The kernel lock serializes fork, clone, vfork, execve, exit, exit_group,
+  - Publication and group transitions for fork, clone, vfork, execve, exit, exit_group,
     wait4, waitid, child_events and the [process job calls](process-jobs.md).
   - setpgid, setsid, the credential setters, getresuid and getresgid;
-  - the timer family and `clock_settime`;
+  - `clock_settime`;
   - module, mount, reboot and power calls;
   - the bail-outs: I/O and mm calls of a caller with sibling threads, a file
     mapping, continuations outside the free paths, console operations other
@@ -759,16 +759,18 @@ The step and most syscalls run without the kernel lock
   - all signal state, under the signal gate. Free signal calls of different
     processes therefore run one at a time, though in parallel with
     everything else;
-  - the UDP and TCP services, under the network service gate;
-  - the descriptions table, the terminals, the task table and the deadline
-    trees, each under one class A lock. Untimed waits skip deadline removal.
+  - network device service, waiter publication and socket lifetime under exclusive network admission;
+  - the descriptions table, terminals, task table and thread deadlines, each under one class A lock. Untimed waits skip deadline removal.
     Channel and timeout completions batch kicks by destination CPU.
-  - page promises and ownership, under the native page pool and frame
-    locks. [Batching and local caches](memory.md) shorten these sections.
+  - page ownership and promise refills, under the native page pool and
+    frame locks. [Local credits](memory.md) cover repeated small exchanges.
 - **Per object:**
   - each filesystem runs one operation at a time (its provider gate);
   - each description serializes its own offset-dependent I/O;
-  - each process's address-space changes take its `mm`.
+  - each process's address-space changes take its `mm`;
+  - local timer calls take a process row and use partitioned deadline queues;
+  - independent UDP receivers and TCP pairs can copy in parallel. See
+    [the lock order and process transactions](locking.md#process-transactions).
 - **Other limits:**
   - a driver waiting for its device keeps whatever its caller holds while it
     halts;

@@ -536,6 +536,69 @@ void kill_from_other_cpu(Kernel& kernel, sched::ProcessId pid)
     native::request_group_exit(kernel, pid, {0, 9});
 }
 
+// The reader sees the frozen image until commit. A kill during the
+// unlocked load supersedes it before the replacement becomes visible.
+void inspect_unpublished_exec(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    static Kernel* instance;
+    static sched::ProcessId target;
+    static usize pages, loads, drains;
+    instance = &kernel;
+    target = g.pid;
+    pages = process(kernel, g.pid).resources().native_pages.size();
+    loads = drains = 0;
+    EXPECT(pages && kernel.scheduler().activate_thread(g.pid, g.pid));
+    EXPECT(kernel.posix().activate(g.pid));
+    smp::hosted_process_work = [](smp::ProcessPhase phase)
+    {
+        EXPECT(!smp::kernel_lock.owned_by_current_cpu() && !native::signal_gate.owned_by_current_cpu());
+        std::thread reader(
+            [phase]
+            {
+                const smp::ScopedHostedCpu peer{other_cpu};
+                const auto source = kernel_proc_source(*instance);
+                fs::ProcProcess view;
+                EXPECT(source.process(source.context, target, view));
+                EXPECT(view.pid == target && view.virtual_pages == pages && view.state != 'Z');
+                const smp::BklGuard lock;
+                const native::SignalHold signals;
+                EXPECT(instance->scheduler().frozen(target));
+                if (phase == smp::ProcessPhase::image)
+                {
+                    ++loads;
+                    EXPECT(
+                        view.threads == 2 && instance->scheduler().transition(target) == sched::GroupTransition::exec
+                    );
+                    kill_from_other_cpu(*instance, target);
+                }
+                else
+                {
+                    EXPECT(phase == smp::ProcessPhase::destroy);
+                    ++drains;
+                    EXPECT(instance->scheduler().transition(target) == sched::GroupTransition::exit);
+                }
+            }
+        );
+        reader.join();
+    };
+    bool complete = true;
+    {
+        const smp::BklGuard lock;
+        const native::SignalHold signals;
+        EXPECT(
+            native::dispatch(kernel, g.pid, {OK_SYS_EXECVE, {path_address, 0, 0, 0, 0, 0}}, complete) == 0 && !complete
+        );
+    }
+    smp::hosted_process_work = nullptr;
+    EXPECT(loads == 1 && drains == 2);
+    const auto source = kernel_proc_source(kernel);
+    fs::ProcProcess view;
+    EXPECT(source.process(source.context, g.pid, view) && view.state == 'Z' && !view.virtual_pages);
+    EXPECT(process(kernel, g.pid).wait_status() == 9 && kernel.scheduler().reap_orphans());
+    EXPECT(!source.process(source.context, g.pid, view));
+}
+
 void exit_beats_exec(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -1901,6 +1964,7 @@ int main()
     exec_quiesces_sibling(kernel);
     exec_quiesces_leader(kernel);
     exec_without_other_cpu(kernel);
+    inspect_unpublished_exec(kernel);
     exit_beats_exec(kernel);
     exit_group_quiesces_sibling(kernel);
     breach_after_quiesce_stops(kernel);

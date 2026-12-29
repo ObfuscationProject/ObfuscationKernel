@@ -900,6 +900,52 @@ private:
 
 using ProcessSlot = BasicProcessSlot<ProcessControlBlock, true>;
 using ProcessPin = BasicProcessPin<ProcessSlot>;
+
+// A step may collect several children. Keep their last pins until its
+// outer locks are gone. Overflow uses the synchronous final unpin.
+class ReapBatch final
+{
+public:
+    ReapBatch()
+    {
+        if (smp::concurrent_locks && !current_[smp::current_cpu()].batch)
+        {
+            current_[smp::current_cpu()].batch = this;
+        }
+    }
+
+    ~ReapBatch()
+    {
+        auto& active = current_[smp::current_cpu()].batch;
+        if (active == this)
+        {
+            active = nullptr;
+        }
+    }
+
+    ReapBatch(const ReapBatch&) = delete;
+    ReapBatch& operator=(const ReapBatch&) = delete;
+
+    static void retain(ProcessSlot& slot, ProcessId pid)
+    {
+        auto* batch = current_[smp::current_cpu()].batch;
+        if (batch && batch->count_ < batch->pins_.size())
+        {
+            batch->pins_[batch->count_++] = ProcessPin::acquire(slot, pid);
+        }
+    }
+
+private:
+    struct alignas(64) Holder
+    {
+        ReapBatch* batch;
+    };
+
+    static inline constinit std::array<Holder, smp::max_cpus> current_{};
+    std::array<ProcessPin, 4> pins_{};
+    usize count_{};
+};
+
 using ProcessRange = BasicProcessRange<ProcessSlot, ProcessControlBlock>;
 using ConstProcessRange = BasicProcessRange<const ProcessSlot, const ProcessControlBlock>;
 using CpuSlot = BasicCpuSlot<ProcessControlBlock, ThreadControlBlock>;
@@ -1764,6 +1810,7 @@ public:
     // Serialized shutdown/exit cleanup. Consume every fd/cwd edge even when a
     // release fails; no memory lock spans provider or endpoint callbacks.
     [[nodiscard]] Status drain_resources(ProcessResources& resources);
+    void drain_exiting_files(ProcessControlBlock& process);
     // Caller stops new workload/resource admission first. External description
     // pins/reservations remain owned and return busy; prior cleanup failure is sticky.
     [[nodiscard]] Status drain_all_resources();
@@ -1998,7 +2045,16 @@ public:
     // The earliest armed deadline, loaded without the lock.
     [[nodiscard]] u64 earliest_deadline() const
     {
-        return earliest_.load(std::memory_order_acquire);
+        auto result = earliest_.load(std::memory_order_acquire);
+        for (const auto& queue : timer_queues_)
+        {
+            const auto at = queue.head.load(std::memory_order_acquire);
+            if (at < result)
+            {
+                result = at;
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] u64 deadline_of(u32 key);
@@ -3153,15 +3209,36 @@ private:
     // Deadlines (spec 4.6): the heap, the wait each thread key belongs to,
     // and the earliest deadline for lock-free checks.
     DeadlineLock deadline_lock_{};
-    DeadlineTree deadlines_{}, timer_deadlines_{};
+    DeadlineTree deadlines_{};
+    using TimerLock = smp::RankedSpinLock<smp::LockRank::timer_queue>;
+
+    struct alignas(64) TimerQueue
+    {
+        TimerLock lock{};
+        DeadlineTree tree{};
+        DeadlineWord head{~u64{0}};
+
+        bool publish()
+        {
+            const auto previous = head.load(std::memory_order_relaxed);
+            const auto next = tree.root() ? tree.root()->minimum : ~u64{};
+            if (previous != next)
+            {
+                head.store(next, std::memory_order_release);
+            }
+            return next < previous;
+        }
+    };
+
+    // Slot assignment survives both migration and CPU removal.
+    std::array<TimerQueue, smp::shared_smp_state ? smp::max_cpus : 1> timer_queues_{};
+    usize next_timer_queue_{};
     usize expire_batch(u64 now, std::span<u16> processes);
     std::array<DeadlineTree::Node, max_processes> timers_{};
 
     u64 first_deadline() const
     {
-        const auto thread = deadlines_.root() ? deadlines_.root()->minimum : ~u64{};
-        const auto timer = timer_deadlines_.root() ? timer_deadlines_.root()->minimum : ~u64{};
-        return thread < timer ? thread : timer;
+        return deadlines_.root() ? deadlines_.root()->minimum : ~u64{};
     }
 
     ThreadControlBlock& indexed_thread(u32 index)

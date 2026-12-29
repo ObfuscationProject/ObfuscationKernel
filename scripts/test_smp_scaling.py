@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+from statistics import median
 import shlex
 import subprocess
 import tempfile
@@ -34,25 +35,42 @@ static_assert(sizeof(Gate) == 64 * (1 + ok::smp::max_cpus));
         ], cwd=ROOT, check=True, input=source, text=True)
 
 
-def table(output):
+def samples(output):
     rows = {}
     for line in output.splitlines():
-        name, threads, completed, rate, *waits = line.split()
-        n = int(threads)
-        count, remainder = divmod(int(completed), n)
-        expected, row = rows.setdefault(name, (count, {}))
-        if remainder or count != expected or n in row or not count:
+        name, threads, completed, rate, writes, *locks = line.split()
+        n, done = int(threads), int(completed)
+        key = name, n
+        if n not in THREADS or key in rows or done <= 0 or done % n:
             raise ValueError(f'inconsistent work for {name} with {n} workers')
-        cell = f'{int(rate):,}'
-        if waits:
-            cell += ' · ' + ' '.join(waits)
-        row[n] = cell
-    if len(rows) != 19:
+        by_rank = {}
+        for lock in locks:
+            rank, counts = lock.split('=')
+            by_rank[int(rank)] = tuple(int(x) / done for x in counts.split('/'))
+        rows[key] = done // n, int(rate), int(writes) / done, by_rank
+    if len(rows) != 19 * len(THREADS):
         raise ValueError('incomplete scaling run')
+    return rows
+
+
+def table(outputs):
+    runs = [samples(output) for output in outputs]
+    rows = {}
+    for key in runs[0]:
+        name, n = key
+        work, rates, writes, locks = zip(*(run[key] for run in runs))
+        expected, row = rows.setdefault(name, (work[0], {}))
+        if set(work) != {expected}:
+            raise ValueError(f'inconsistent work for {name}')
+        counts = [tuple(sum(values[i] for values in run.values()) for run in locks) for i in (0, 1)]
+        cell = f'{median(rates):,} · {median(counts[0]):.2f}/{median(counts[1]):.3f}/{median(writes):.2f}'
+        for rank in sorted(set().union(*locks)):
+            ns = median(run.get(rank, (0, 0, 0))[2] for run in locks)
+            if ns:
+                cell += f' {rank}={ns:.1f}'
+        row[n] = cell
     lines = ['| Operation | Per worker | 1 | 2 | 4 | 8 |', '| --- | ---: | ---: | ---: | ---: | ---: |']
     for name, (count, row) in rows.items():
-        if set(row) != set(THREADS):
-            raise ValueError(f'incomplete thread counts for {name}')
         cells = ' | '.join(row[n] for n in THREADS)
         lines.append(f'| {name} | {count} | {cells} |')
     return '\n'.join(lines)
@@ -72,9 +90,9 @@ def main():
             '-DOK_LOCK_DEBUG', '-DOK_HOSTED_LOCK_TIMING', '-DOK_HOSTED_IMAGE_CACHE',
             '-Wl,--gc-sections', *SOURCES, '-o', binary,
         ], cwd=ROOT, check=True)
-        output = subprocess.check_output([binary], cwd=ROOT, text=True)
-    print('Hosted model, ops/s · lock rank=wait ns/op. Unlisted ranks measured zero wait.\n')
-    print(table(output))
+        outputs = [subprocess.check_output([binary], cwd=ROOT, text=True) for _ in range(5)]
+    print('Pinned hosted medians of five runs. Ops/s · acquisitions/waits/shared writes per op, rank=wait ns/op.\n')
+    print(table(outputs))
 
 
 if __name__ == '__main__':

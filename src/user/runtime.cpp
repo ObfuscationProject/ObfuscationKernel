@@ -289,22 +289,23 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
     PrivateChildExit::Completion completion{};
     PrivateChildExit::Adoption adoption{};
     const auto cause = signal ? sched::ChildExitStatus::signaled(signal) : sched::ChildExitStatus::normal(code);
-    if (auto status = PrivateChildExit::prepare(
-            kernel.scheduler(),
-            pid,
-            cause,
-            private_signal_find,
-            [](const sched::ThreadControlBlock& thread) { return signal_waits.real_blocked(thread); },
-            completion
-        );
-        !status)
+    auto prepare_exit = [&]() -> Status
     {
-        runtime_failure = status;
-        started = false;
-        return;
-    }
-    if (auto status = PrivateChildExit::prepare_adoption(kernel.scheduler(), pid, private_signal_find, adoption);
-        !status)
+        if (auto status = PrivateChildExit::prepare(
+                kernel.scheduler(),
+                pid,
+                cause,
+                private_signal_find,
+                [](const sched::ThreadControlBlock& thread) { return signal_waits.real_blocked(thread); },
+                completion
+            );
+            !status)
+        {
+            return status;
+        }
+        return PrivateChildExit::prepare_adoption(kernel.scheduler(), pid, private_signal_find, adoption);
+    };
+    if (auto status = prepare_exit(); !status)
     {
         runtime_failure = status;
         started = false;
@@ -336,23 +337,41 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
         {
             return Status::fault("native completion lost process");
         }
-        if (auto status = retire_group_stacks(*process); !status)
+        if (auto status = validate_group_stacks(*process); !status)
         {
             return status;
         }
+        clear_group_tids(kernel, *process);
+        if (!runtime_failure)
+        {
+            return runtime_failure;
+        }
+        const bool local = smp::concurrent_locks && kernel.scheduler().current_pid() == pid
+                           && !process->resources().vfork_memory && !process->resources().vfork_claimer;
+        if (local)
+        {
+            kernel.scheduler().drain_exiting_files(*process);
+        }
+        release_process_memory(*process, local);
         if (!runtime_failure)
         {
             return runtime_failure;
         }
 #ifdef OK_PRIVATE_POLL_MASK
+        // The parent may have exited or changed SIGCHLD during retirement.
+        if (local)
+        {
+            if (auto status = prepare_exit(); !status)
+                return status;
+        }
+#endif
+        if (auto status = retire_group_stacks(*process); !status)
+            return status;
+        if (!runtime_failure)
+            return runtime_failure;
+#ifdef OK_PRIVATE_POLL_MASK
         private_signal_retire(pid);
 #endif
-        clear_group_tids(kernel, *process);
-        if (!runtime_failure)
-            return runtime_failure;
-        release_process_memory(*process);
-        if (!runtime_failure)
-            return runtime_failure;
         report_exit();
         for (auto& thread : process->thread_records())
         {

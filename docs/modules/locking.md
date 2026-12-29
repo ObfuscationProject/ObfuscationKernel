@@ -71,9 +71,12 @@ ticket operations for a module without the kernel's startup define.
 | Rank | Lock | Class | Instances | Protects |
 | --- | --- | --- | --- | --- |
 | 10 | `big_kernel` | B | 1 | The BKL paths listed below |
-| 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
-| 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller, delayed NIC IRQ binding and the interface configuration (WP7a; net-config) |
+| 12 | `signal` | B (shared gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
+| 13 | `timer_owner` | B (gate) | per process slot | Interval and POSIX timer state on the CPU using the row |
+| 13 | `net_service` | B (shared gate) | 1 | UDP and TCP services, their waits, the link poller, delayed NIC IRQ binding and the interface configuration (WP7a; net-config) |
+| 14 | `socket` | B (gate) | per UDP receiver or TCP pair | Queue ownership or both transport rings while copying |
 | 14 | `vfs_namespace` | B (shared gate) | per VFS | Mount table and mount crossing, exclusive for mount changes and archive import |
+| 15 | `net_publish` | B (gate) | one per protocol | UDP message allocation or a TCP work tree update |
 | 15 | `ram_names` | B (shared gate) | 1 | Shared for RAM, ext4 and FAT name commits, exclusive for the final attempt after four conflicts |
 | 15 | `storage_poll` | B (gate) | 1 | Registered device waits and exact ticket completion |
 | 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
@@ -105,8 +108,10 @@ ticket operations for a module without the kernel's startup define.
 | 50 | `wait_hash` | A | 64 buckets, one link allocator and one lock per entry stack slot | Bucket links; page free lists of the links; pipe continuation publication. The three kinds are separate holds that never overlap. The per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
+| 53 | `timer_index` | A | 1 | Changes to wall timer and review membership |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
-| 54 | `deadline` | A | 1 | Thread and timer deadline trees and their shared earliest deadline |
+| 54 | `deadline` | A | 1 | Thread deadlines and the expiry cursor |
+| 55 | `timer_queue` | A | one per slot partition | Process deadlines and that partition's published minimum |
 | 55 | `module_tasks` | A | 2 | Kernel task states, registry and run queue. A separate lock covers work queues and module submission counts. |
 | 56 | `run_queue` | A | per CPU | Queue ring, closed flag, count mirror |
 | 57 | `module_timers` | A | 1 | Native module one-shot timers (a deadline-ordered list) |
@@ -123,6 +128,7 @@ ticket operations for a module without the kernel's startup define.
 | 72 | `slab` | A | 1 | Slab allocator |
 | 73 | `reclaim` | A | per allocator | Idle file caches, provider exclusion and clean eviction. Drop the frame lock before taking this lock |
 | 74 | `frame` | A | 1 | Frame bitmap, per-CPU free index hints, counts, promises and generation |
+| 75 | `promise` | A | per CPU per allocator | Reserved user credit, reusable backing and recalled active promises |
 | 80 | `irq_router` | A | 3 | Separate locks for routing, timer histograms and seat posts, the lowest rank a top half takes |
 | 82 | `realtime_clock` | A | 1 | Realtime anchors |
 | 84 | `monotonic_clock` | A | 1 | Clock initialization; every sample on the UP profiles |
@@ -163,7 +169,44 @@ even while a sibling still holds a file claim. A sibling performing
 `EINTR`. The gate is released before user entry and before resuming a
 still-pending syscall that may poll a module.
 
-Loopback delivery stays inside `net_service`. UDP copies into the destination
+Both service domains use the ticket order of `SharedGate`. A pending
+exclusive request blocks new fast readers. A local holder never upgrades
+in place. A timer access that needs the signal queues leaves both locks
+and repeats the lookup under exclusive signal ownership. Signal generation,
+dequeue, retirement and disposition changes exclude local timer users.
+The owner row follows the selected process on migration. Expiry takes
+exclusive signal ownership and the timer row before generating a signal.
+A signal aimed at a sibling takes task_table for the target lookup. On
+dequeue, release the queued-record indication so the next ordinary read
+can use shared admission again.
+No socket operation nests under a timer row. Changes to the review or
+wall-clock sets take 53 and release it before a wake.
+
+Process keys use slot modulo queue count. A setter publishes its queue
+minimum at 55 and then checks the other published heads before interrupting
+idle. Thread waits keep their tree at 54. Expiry alternates threads with
+processes, rotating through the process queues under 54 and taking at most
+one 55 at a time. Each tree selects the oldest eligible insertion. Detached
+keys carry no ownership across a slot reuse. Service checks the current
+owner and expiry time again. CPU 0 remains responsible for parked timers.
+
+The socket path in `net/socket_io.hpp` takes shared admission at 13 and
+one receiver or pair at 14. Neither socket path takes the namespace gate
+under 14. Lifetime, binding, error reporting, device service and wait
+registration take exclusive admission. The OFD and selected CPU slot
+remain pinned across a direct transfer. A UDP receiver keeps one of its
+two guaranteed slots when empty. The first allocation takes 15. Only
+the receiver touches that slot until close or a serialized burst.
+TCP checks reciprocal links before using the smaller endpoint index.
+It publishes a changed work-tree leaf under 15 and uses atomic bit updates
+for shared readiness words. Neither protocol holds 15 during a user copy.
+Under shared admission, an empty TCP queue or a UDP service without
+receivers permits direct channel wake. Otherwise the exclusive service
+delivers the edge before return. A changed TCP deadline also requests
+service. No shared holder upgrades while retaining its reader slot.
+See [network](network.md) for fallback and counter bounds.
+
+The serialized loopback pass copies UDP into the destination
 queue directly. TCP completes the transmit ticket before processing the
 segment at its peer. Each reply waits for another iteration, with at most
 32 sends per pass. The pass samples time once and checks table deadlines
@@ -174,8 +217,8 @@ CPU notification. The network poller continues any remaining packets and
 handles native stream wait deadlines. A native stream wait also arms a
 scheduler probe when its absolute millisecond deadline fits in nanoseconds.
 This bounds idle while leaving the network pass to check readiness before
-timeout. Linux socket waits use scheduler deadlines. There is no second
-socket lock or recursive dispatch. TCP
+timeout. Linux socket waits use scheduler deadlines. Service callbacks
+cannot recursively enter a local transfer. TCP
 connections use the object allocator under the service gate. Blocking
 TCP calls take the signal gate before the network gate, retain the open
 description, link the poll wait and recheck readiness. Dispatch drops
@@ -604,6 +647,23 @@ polling the devices under the BKL. A rescue input poll cannot clear it.
 - Each pending wait bitmap has a writer lock. Readers use the published
   words and recheck the owner. A pipe slot lock can enclose a bit update.
 
+## Process transactions
+
+The selected CPU owns the calling thread. A completed group quiesce owns
+the frozen siblings. `ProcessWork` releases signal then BKL and reacquires
+BKL while serving interrupts, then signal. No finer lock crosses either
+boundary. Forced dispatch, UP and calls without both outer holds keep
+the old scope. Runtime steps remain active throughout shutdown admission.
+
+| Section retaining the BKL | Invariant and independent work |
+| --- | --- |
+| Fork admission | The slot, PID, UID charge, cwd reference, parent identity, credentials and job admission are one reservation. An embryo remains invisible. A selected single-threaded owner copies a nontrivial map and descriptor snapshot under mm or files then OFD. Tiny empty snapshots stay in the admission pass. VM copying holds mm and keeps shm for named mappings. |
+| Fork publication and rollback | Under task_table and task, recheck pending exit, freeze, shutdown and job seal before exposing the child, session and group. Vfork can freeze or resume a lender. A sibling can replace the caller's resources, so multithreaded staging retains the outer holds. |
+| Exec preparation and commit | Resolve names, credentials, argument bounds and retirement reservations while owning the transition. Concurrent providers permit construction of the unpublished image outside the outer locks. Recheck a superseding exit before replacing threads, signal owners, descriptors, image and /proc state. A provider without concurrent I/O keeps the original scope. |
+| Exit claim and cancellation | Claim the group once, settle waits, robust lists and clear-TID stores before tearing down translations. The selected non-borrower drains ordinary descriptions, empty descriptor leaves and the address space under their own locks. The named list stays under shm. Remote exits and borrowers retain the BKL to stabilize the caller and lender. |
+| Exit commit | Recompute signal recipients and adoption after the unlocked interval. Retire stacks, terminal, job and special descriptors and publish the zombie and child status without an intervening wait, signal action or parent transition. |
+| Wait and reap | Child selection, copyout, consumption, accounting and possible reparenting still form one transaction. The task table covers removing the parent link and unpublishing the child. A step holds up to four final pins until its BKL guard has left. Readers can extend the slot lifetime but cannot rediscover the child. Overflow uses the synchronous release path. |
+
 ## What still takes the big kernel lock
 
 The native step (pick, signal delivery, user entry, capture, write-back,
@@ -656,7 +716,6 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - setpgid, setsid, the credential setters, getresuid and getresgid.
    - reboot, the module calls, the mount calls and `clock_settime`, which
      also re-arms realtime timers.
-   - The timer family.
    - Every other row not listed as unlocked (family `other`).
 8. **Bail-outs.** An unlocked row is sent to the lock by a runtime check when
    its handler is not lock-safe for this call:

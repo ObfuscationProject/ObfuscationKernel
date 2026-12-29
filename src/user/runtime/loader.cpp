@@ -2232,7 +2232,16 @@ i64 exec_image(
     {
         return error(previous_image_retirement.status());
     }
-    auto image = load(kernel, command.view(), arguments, input);
+    auto image = [&]
+    {
+        // The group remains frozen. Only the retained executable and the
+        // unpublished image cross the gap before the exit recheck.
+        const smp::ProcessWork work{
+            smp::ProcessPhase::image,
+            kernel.scheduler().current_pid() == pid && input.reference->node()->concurrent_io()
+        };
+        return load(kernel, command.view(), arguments, input);
+    }();
     input.prefix.release();
     if (!image)
     {

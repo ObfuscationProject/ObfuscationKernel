@@ -176,6 +176,10 @@ Result<usize> FrameAllocator::metadata_bytes(std::span<const MemoryRegion> regio
 Status FrameAllocator::initialize(std::span<const MemoryRegion> regions, usize page_size, std::span<std::byte> metadata)
 {
     const Guard guard(lock_);
+    if (promised_)
+    {
+        admits_locked(free_frames());
+    }
     if (used_count_.load(std::memory_order_relaxed) != 0 || promised_)
     {
         return Status::busy("physical frames are still owned");
@@ -447,12 +451,106 @@ bool FrameAllocator::reclaim_clean()
     return released != 0;
 }
 
+// A local exchange changes neither the physical charge nor the quota.
+bool FrameAllocator::exchange_credit(const user::native::NativePagePool* owner, usize count, bool reserve)
+{
+    const auto cpu = smp::current_cpu();
+    if (!count || count > credit_limit || cpu >= credits_.size())
+    {
+        return false;
+    }
+    auto& slot = credits_[cpu];
+    if (!slot.populated.load(std::memory_order_relaxed))
+    {
+        return false;
+    }
+    const CreditLock::Guard guard(slot.lock);
+    auto& from = reserve ? slot.spare : slot.active;
+    auto& to = reserve ? slot.active : slot.spare;
+    if (slot.owner != owner || from < count)
+    {
+        return false;
+    }
+    from -= count;
+    to += count;
+    return true;
+}
+
+bool FrameAllocator::cache_cancelled(const user::native::NativePagePool* owner, usize count)
+{
+    const auto cpu = smp::current_cpu();
+    if (cpu >= credits_.size() || !count || count > credit_limit)
+    {
+        return false;
+    }
+    // Serialize new deposits with a pressure sweep.
+    const Guard guard(lock_);
+    auto& slot = credits_[cpu];
+    const CreditLock::Guard held(slot.lock);
+    if ((slot.owner && slot.owner != owner) || slot.spare + slot.active + slot.recalled + count > credit_limit)
+    {
+        return false;
+    }
+    slot.owner = owner;
+    slot.spare += count;
+    slot.populated.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+// Under the owning pool lock, consolidate before migration or a quota decision.
+usize FrameAllocator::collect_credits(const user::native::NativePagePool* owner)
+{
+    const Guard guard(lock_);
+    usize active = 0;
+    for (auto& slot : credits_)
+    {
+        const CreditLock::Guard held(slot.lock);
+        if (slot.owner == owner)
+        {
+            active += slot.active + slot.recalled;
+            promised_ -= slot.spare;
+            slot.active = slot.recalled = slot.spare = 0;
+            slot.owner = nullptr;
+            slot.populated.store(false, std::memory_order_relaxed);
+        }
+    }
+    return active;
+}
+
+bool FrameAllocator::admits_locked(usize count, usize reserve)
+{
+    const auto fits = [&]
+    {
+        const auto free = free_frames() - promised_;
+        return count <= free && reserve <= free - count;
+    };
+    if (const bool enough = fits(); enough || !promised_)
+    {
+        return enough;
+    }
+    // Close each window before moving on. A concurrent local cancel
+    // cannot strand new slack behind the sweep, even on a parked CPU.
+    for (auto& slot : credits_)
+    {
+        const CreditLock::Guard held(slot.lock);
+        promised_ -= slot.spare;
+        slot.recalled += slot.active;
+        slot.spare = slot.active = 0;
+        if (!slot.recalled)
+        {
+            slot.owner = nullptr;
+            slot.populated.store(false, std::memory_order_relaxed);
+        }
+    }
+    return fits();
+}
+
 Status FrameAllocator::promise(usize count)
 {
     const auto attempt = [&]
     {
         const Guard guard(lock_);
-        if (count > free_frames() - promised_)
+        if (!admits_locked(count))
         {
             return false;
         }
@@ -511,7 +609,7 @@ Result<PhysicalFrame> FrameAllocator::allocate_locked(usize reserve)
     {
         return Status::not_initialized("physical frame allocator is not initialized");
     }
-    if (free_frames() - promised_ <= reserve)
+    if (!admits_locked(1, reserve))
     {
         return Status::no_memory("physical frame allocator exhausted");
     }
@@ -598,8 +696,7 @@ Result<PhysicalFrame> FrameAllocator::contiguous_locked(
     {
         return Status::invalid_argument("contiguous frame alignment is not a power of two");
     }
-    const auto available = free_frames() - promised_;
-    if (count > available || available - count < reserve)
+    if (!admits_locked(count, reserve))
     {
         return Status::no_memory("physical frame allocator exhausted");
     }

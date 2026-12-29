@@ -55,12 +55,23 @@ mapping references or protect against a malicious kernel caller fabricating a
 complete valid handle. Callers must retire all translations, references and I/O
 pins before releasing a physical frame.
 
-The frame lock protects one count of outstanding user promises. A new
-promise needs both native user quota and an unpromised free frame. Commit
-exchanges one promise for one frame under that lock. Rollback reverses the
-exchange. Both single-frame and contiguous allocations leave promises
-intact, in addition to any reserve requested by the caller. The physical
-free count includes promised frames until commit.
+Each user promise needs user quota and physical backing. The frame lock
+counts all backing, including unused local credit. On SMP a cancellation
+can leave up to eight backed pages per CPU and allocator for reuse
+(128 pages, 512 KiB at 4 KiB pages and 16 CPUs). No frame is allocated
+by that transfer. The pool includes this bound in quota admission.
+A local reserve consumes spare credit and a local cancel restores it.
+A hit writes only the local row.
+
+Before a quota refusal, cross-CPU shortage or exact charge query, the
+pool consolidates all its windows in pool, frame, credit order. A physical
+allocation that would fail first sweeps every CPU, offline ones included,
+returning spare backing and retaining active promises as recalled credit.
+A deposit takes the frame lock, so a concurrent cancellation cannot reopen
+a swept window until the decision is complete. Commit exchanges one
+promise for one frame. Undo restores one promise. Neither a user request
+nor a contiguous allocation loses capacity to slack. The physical free
+count includes promised frames until commit.
 
 On SMP, for pools of at least 128 frames each CPU caches up to eight
 recently freed 32-bit indexes. Under the frame lock, single allocations
@@ -216,6 +227,7 @@ the memory layer is safe for callers that do not hold the big kernel lock
 | 72 | `slab` | the slab allocator |
 | 73 | `reclaim` | cache registration, provider exclusion and clean eviction |
 | 74 | `frame` | the frame allocator |
+| 75 | `promise` | one CPU's active, spare and recalled promises |
 
 Each process's address space has a class B gate, `ProcessResources::mm` (rank
 `mm`): VM records, the program break, the memory limits and the publication of

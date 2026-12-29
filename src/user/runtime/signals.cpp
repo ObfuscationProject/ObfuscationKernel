@@ -5,9 +5,6 @@ namespace ok::user::native
 {
 inline namespace runtime_detail
 {
-// The signal gate (rank 12): signal state, above the kernel lock (WP7b).
-constinit smp::ServingGate<smp::LockRank::signal> signal_gate{};
-
 void check_signal_held(const char* site)
 {
     if (smp::bkl_checks_armed.load(std::memory_order_relaxed) && !signal_gate.owned_by_current_cpu())
@@ -3959,6 +3956,12 @@ PrivateTimerSend private_timer_signal(
     if (process.departed() || process.resources().personality != Personality::linux)
     {
         return PrivateTimerSend::departed;
+    }
+    // A selected timer owner can target a sibling without the BKL.
+    std::optional<TaskTableLookup> table;
+    if (!smp::kernel_lock.owned_by_current_cpu())
+    {
+        table.emplace(kernel.scheduler().task_table_lock());
     }
     // Even SIGKILL and job-control effects require a live SIGEV_THREAD_ID target.
     if (tid)

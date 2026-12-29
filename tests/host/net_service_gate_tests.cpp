@@ -9,6 +9,7 @@
 // up, and no two CPUs are ever inside the gate at once. Host threads stand in
 // for CPUs; no NIC, AP, IPI or guest executes (scope=model).
 #include "ok/net/service_gate.hpp"
+#include "ok/net/socket_io.hpp"
 #include "ok/net/tcp_endpoints.hpp"
 #include "ok/net/transmit_backlog.hpp"
 #include "ok/smp/cpu.hpp"
@@ -268,8 +269,78 @@ void transmit_versus_poller()
     );
 }
 
-// Each CPU owns one end. Rendezvous outside the gate so both FINs
-// are queued before the last delivery pass.
+void datagram_receivers()
+{
+    static net::NativeUdpService service;
+    const net::IpAddress ip{127, 0, 0, 1};
+    std::array<u32, 4> source{}, sink{};
+    for (usize i = 0; i < 4; ++i)
+    {
+        source[i] = service.open().value();
+        sink[i] = service.open().value();
+        CHECK(service.bind(source[i], ip, 7100 + i));
+        CHECK(service.bind(sink[i], ip, 7200 + i));
+    }
+    std::barrier ready{4};
+    std::array<std::thread, 4> threads;
+    for (usize i = 0; i < 4; ++i)
+    {
+        threads[i] = std::thread(
+            [&, i]
+            {
+                const smp::ScopedHostedCpu cpu{static_cast<smp::CpuId>(i + 1)};
+                const net::SocketAdmission reader(net::service_gate);
+                std::array<std::byte, 64> packet{};
+                for (usize round = 0; round < 32; ++round)
+                {
+                    u32 notice{};
+                    auto sent = net::SocketIo::send(
+                        reader,
+                        service,
+                        source[i],
+                        ip,
+                        7200 + i,
+                        packet,
+                        [&](auto bytes)
+                        {
+                            ready.arrive_and_wait();
+                            bytes[0] = std::byte(i);
+                            bytes[63] = std::byte(round);
+                            return Status{};
+                        },
+                        &notice
+                    );
+                    CHECK(notice == sink[i]);
+                    CHECK(sent && sent->value() == 64);
+                    auto got = net::SocketIo::receive(
+                        reader,
+                        service,
+                        sink[i],
+                        64,
+                        [&](auto bytes)
+                        {
+                            CHECK(bytes[0] == std::byte(i) && bytes[63] == std::byte(round));
+                            return round ? Status{} : Status::fault();
+                        }
+                    );
+                    CHECK(got && (round ? got->value() == 64 : !*got));
+                }
+            }
+        );
+    }
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+    const net::ServiceScope exclusive;
+    for (usize i = 0; i < 4; ++i)
+    {
+        CHECK(!service.peek(sink[i]));
+        CHECK(service.close(source[i]) && service.close(sink[i]));
+    }
+    CHECK(!service.active_sockets());
+}
+
 void local_pairs()
 {
     constexpr usize count = 8;
@@ -294,6 +365,59 @@ void local_pairs()
             ends[i + 1] = child.value();
         }
         CHECK(table.release(listener.value(), 0));
+    }
+    // All four pairs must be in their copy callbacks together. A poller
+    // cannot recycle a connection between admission and publication.
+    std::barrier copies{count / 2};
+    std::array<std::thread, count / 2> senders;
+    for (usize i = 0; i < count; i += 2)
+    {
+        senders[i / 2] = std::thread(
+            [&, i]
+            {
+                const smp::ScopedHostedCpu cpu{static_cast<smp::CpuId>(i)};
+                const net::SocketAdmission reader(net::service_gate);
+                unsigned edges{};
+                const auto sent = net::SocketIo::transfer<true>(
+                    reader,
+                    table,
+                    ends[i],
+                    1,
+                    [&](auto first, auto)
+                    {
+                        CHECK(!net::service_gate.owned_by_current_cpu());
+                        copies.arrive_and_wait();
+                        if (!i)
+                        {
+                            const smp::ScopedHostedCpu poller{1};
+                            CHECK(!net::service_gate.try_enter());
+                        }
+                        first[0] = std::byte(i);
+                        copies.arrive_and_wait();
+                        return Status{};
+                    },
+                    [&](net::tcp::Handle peer, bool)
+                    {
+                        CHECK(peer == ends[i] || peer == ends[i + 1]);
+                        ++edges;
+                        return true;
+                    }
+                );
+                CHECK(edges == 2 && sent && sent->value() == 1);
+            }
+        );
+    }
+    for (auto& worker : senders)
+    {
+        worker.join();
+    }
+    {
+        const net::ServiceScope exclusive;
+        for (usize i = 1; i < count; i += 2)
+        {
+            std::array<std::byte, 1> data{};
+            CHECK(table.read(ends[i], data).value() == 1 && data[0] == std::byte(i - 1));
+        }
     }
     std::barrier rendezvous{count};
     std::array<std::thread, count> workers;
@@ -372,6 +496,7 @@ int main()
     }
     bounded_wait();
     transmit_versus_poller();
+    datagram_receivers();
     local_pairs();
     std::printf("OK_NET_SERVICE_GATE scope=model checks=%zu model_cpus=8 guest=0 hardware_smp=0\n", checks.load());
 }

@@ -3156,6 +3156,13 @@ SyscallRoute route_linux(
         route.free = !dispatch_policy::bkl_required<Profile>(operation);
         return route;
     }
+#if defined(OK_STEP_SIGNALS)
+    if (route.family == smp::KernelFamily::timer)
+    {
+        route.free = !dispatch_policy::bkl_required<Profile>(operation);
+        return route;
+    }
+#endif
     if (classified.socket_family() && captured_socket(thread))
     {
         route.family = smp::KernelFamily::net;
@@ -3690,6 +3697,15 @@ i64 free_call(
     }
     if (route.family == smp::KernelFamily::net && captured_socket(thread))
     {
+        if (const auto status = direct_socket(kernel, process, thread, route.socket_published))
+        {
+            if (!*status)
+            {
+                fail_runtime(*status);
+            }
+            complete = false;
+            return 0;
+        }
         std::optional<SignalHold> signals;
         if (syscall_origins.has_tcp_immediate(thread))
         {
@@ -3711,6 +3727,16 @@ i64 free_call(
     }
     const auto native = [&](hw::Syscall call, bool& done) { return dispatch(kernel, pid, call, done, true); };
 #if defined(OK_STEP_SIGNALS)
+    if (linux && route.family == smp::KernelFamily::timer)
+    {
+        i64 result{};
+        if (private_timer_call(kernel, process, thread, result))
+        {
+            return result;
+        }
+        static_cast<void>(smp::request_locked_retry());
+        return 0;
+    }
     // The signal calls (WP7b) run under the signal gate the step holds; the
     // locked route runs private_signal_call first in the same way.
     if (linux && route.family == smp::KernelFamily::signal)
@@ -4565,6 +4591,7 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
     {
         return false;
     }
+    sched::ReapBatch reaps;
     StepLock lock;
 #ifdef OK_KERNEL_FREESTANDING
     if (auto status = require_cpu_service_stack(); !status)
@@ -4680,6 +4707,7 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
     RetainedEntry retained{running->entry_stack, {chosen.pid, chosen.tid}, cpu};
 #if defined(OK_STEP_SIGNALS)
     const auto timer_slot = process->process_slot();
+    private_timer_selected(kernel, *process, now.value());
 #endif
     const auto put_prev = [&]
     {

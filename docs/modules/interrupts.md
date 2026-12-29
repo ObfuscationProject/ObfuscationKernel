@@ -293,8 +293,11 @@ shared one wake. See `docs/qualification/PLATFORM_INTERRUPTS.md`.
 ## Interval timers
 
 Linux processes' `ITIMER_REAL` and POSIX timers (`src/user/runtime/timers.cpp`)
-expire in the runtime step, so the tick that ends an idle wait also serves
-them; their signals use the pending-signal queues and rearm on dequeue. See
+can expire on the CPU selecting their owner. The housekeeping pass
+also serves due keys for parked processes. Both recheck the row under
+signal exclusion and the owner lock before publishing an expiry.
+A tick ending an idle wait also serves these timers. Their signals use
+the pending-signal queues and rearm on dequeue. See
 [Linux interval timers](../abi/linux-timers.md).
 
 Housekeeping samples monotonic time again after device service, immediately

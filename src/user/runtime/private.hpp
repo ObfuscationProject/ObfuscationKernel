@@ -13,6 +13,7 @@
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "ok/smp/process_work.hpp"
 #include "ok/uapi/job_control.h"
 #include "ok/uapi/signal.h"
 #include "ok/user/job_control_signals.hpp"
@@ -1597,7 +1598,7 @@ Status retry_quarantined_retirement();
 void release(hw::AddressSpace& space, Pages& pages);
 // Teardown of an exiting process's memory: release() plus its seat0 retirement.
 void release_vfork(sched::ProcessControlBlock& process);
-void release_process_memory(sched::ProcessControlBlock& process);
+void release_process_memory(sched::ProcessControlBlock& process, bool frozen_exit = false);
 Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false, std::span<std::byte>* unpublished = nullptr);
 
 // Linux image diagnostics collected during the frame validation pass.
@@ -2076,7 +2077,7 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal = 0);
 // calls. Its holder may copy to and from user memory (class B) but never
 // takes the kernel lock; a group quiesce releases it while it waits (rule
 // W0). A hold is re-entrant on its CPU.
-extern constinit smp::ServingGate<smp::LockRank::signal> signal_gate;
+using smp::signal_gate;
 
 class SignalHold final
 {
@@ -2342,6 +2343,7 @@ bool private_timer_call(
 );
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
+void private_timer_selected(Kernel& kernel, sched::ProcessControlBlock& process, u64 now);
 bool private_timer_review_pending();
 void private_timer_accounted(usize slot, sched::ProcessId pid);
 u64 private_timer_cpu_deadline(Kernel& kernel);
@@ -2784,6 +2786,12 @@ i64 dispatch_batch(
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
     bool& complete
+);
+std::optional<Status> direct_socket(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& published
 );
 Status dispatch_linux_udp(
     Kernel& kernel,

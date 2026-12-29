@@ -614,6 +614,51 @@ void object_runs_are_aligned_zeroed_and_reserve_bounded()
     CHECK(pool.allocations() == pool.releases() && frames.free_frames() == frames.total_frames());
 }
 #if defined(OK_HOSTED_LOCK_MODEL)
+void promise_pressure()
+{
+    constexpr usize count = 16384;
+    static memory::FrameMetadataStorage<count> metadata;
+    memory::FrameAllocator frames;
+    memory::ChargeAccount direct;
+    NativePagePool pool;
+    const memory::MemoryRegion region{0x100000, count * 4096, memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, NativePagePool::Source::qualified_firmware));
+    auto cycle = [&](unsigned) { CHECK(pool.reserve_user(8) && pool.cancel_user(8)); };
+    test::race(8, cycle);
+    const auto pools = smp::lock_stat_total(smp::LockStat::page_pool, false);
+    const auto physical = smp::lock_stat_total(smp::LockStat::frame, false);
+    test::race(
+        8,
+        [&](unsigned cpu)
+        {
+            for (usize i = 0; i < 128; ++i)
+            {
+                cycle(cpu);
+            }
+        }
+    );
+    CHECK(pools == smp::lock_stat_total(smp::LockStat::page_pool, false));
+    CHECK(physical == smp::lock_stat_total(smp::LockStat::frame, false));
+    auto run = frames.allocate_contiguous(count, direct);
+    CHECK(run && !pool.reserve_user(1));
+    CHECK(frames.release_contiguous(run.value(), count, direct));
+    test::race(8, cycle);
+    {
+        smp::ScopedHostedCpu cpu(2);
+        CHECK(pool.reserve_user(1));
+    }
+    CHECK(!frames.allocate_contiguous(count, direct));
+    run = frames.allocate_contiguous(count - 1, direct);
+    CHECK(run && !pool.reserve_user(1));
+    std::array<memory::PhysicalFrame, 1> page{};
+    CHECK(pool.commit_user(page) && !pool.cancel_user(1));
+    CHECK(pool.undo_commit(page[0]) && pool.cancel_user(1));
+    CHECK(frames.release_contiguous(run.value(), count - 1, direct));
+    CHECK(pool.reserve_user(count) && !pool.reserve_user(1) && pool.cancel_user(count));
+    CHECK(!pool.charged() && frames.free_frames() == count);
+}
+
 void concurrent_fault_batches()
 {
     static memory::FrameMetadataStorage<128> metadata;
@@ -730,6 +775,7 @@ void concurrent_references()
 int main()
 {
 #if defined(OK_HOSTED_LOCK_MODEL)
+    promise_pressure();
     concurrent_fault_batches();
     concurrent_references();
 #endif

@@ -761,13 +761,17 @@ Status remember_shm(sched::ProcessResources& resources)
 void release_address_space(sched::ProcessResources& resources)
 {
     // Exit only queues dirty pages. The step drains them outside the kernel lock.
-    const ShmGate::Guard mappings(shm_gate);
-    if (!mappings.status())
+    std::optional<ShmGate::Guard> mappings(std::in_place, shm_gate);
+    if (!mappings->status())
     {
-        runtime_failure = mappings.status();
+        runtime_failure = mappings->status();
         return;
     }
-    if (resources.shm_previous)
+    if (!resources.shm_previous && !smp::kernel_lock.owned_by_current_cpu())
+    {
+        mappings.reset();
+    }
+    if (mappings && resources.shm_previous)
     {
         *resources.shm_previous = resources.shm_next;
         if (resources.shm_next)
@@ -1397,7 +1401,7 @@ void release_vfork(sched::ProcessControlBlock& process)
 // under the mm gate), then the dumb buffers
 // the process owns in seat0 (sealed page-pool files whose last aliases the
 // address space just dropped); seat0's lease ends with them.
-void release_process_memory(sched::ProcessControlBlock& process)
+void release_process_memory(sched::ProcessControlBlock& process, bool frozen_exit)
 {
     // Fork and descriptor passing can keep a module file alive past exit.
     if (audio::lifecycle.exit)
@@ -1405,7 +1409,10 @@ void release_process_memory(sched::ProcessControlBlock& process)
         audio::lifecycle.exit(static_cast<u32>(process.pid()));
     }
     release_vfork(process);
-    release_address_space(process.resources());
+    {
+        const smp::ProcessWork work{smp::ProcessPhase::destroy, frozen_exit};
+        release_address_space(process.resources());
+    }
     // Module file mappings close once the space is gone (map_close may wait).
     if (auto status = module_mappings.detach(&process.resources()); !status && runtime_failure)
     {
@@ -4197,12 +4204,20 @@ i64 fork_attempt(
             // A running sibling keeps its CPU. Copy the VM and park only the caller.
             child->resources().vfork_claimer = calling_tid;
         }
-        const ShmGate::Guard mappings(shm_gate);
-        if (!mappings.status())
+        const bool local = !vfork && kernel.scheduler().current_pid() == pid && !process->resources().vfork_memory
+                           && kernel.scheduler().single_threaded(*process);
+        const smp::ProcessWork work{smp::ProcessPhase::mappings, local};
+        std::optional<ShmGate::Guard> mappings(std::in_place, shm_gate);
+        if (!mappings->status())
         {
-            return mappings.status();
+            return mappings->status();
         }
         auto& parent = process->resources().vm();
+        // Only this thread can add a named mapping to an unlisted mm.
+        if (local && !parent.shm_previous)
+        {
+            mappings.reset();
+        }
         const sched::AddressSpaceGate::Hold hold(parent.mm);
         // stage_vfork skipped the map. Ordinary fork needs a refresh only after a change.
         if (vfork || sequence != parent.mm.translation_sequence.load(std::memory_order_relaxed))
@@ -4374,6 +4389,8 @@ i64 fork_attempt(
         }
         if (named)
         {
+            if (!mappings)
+                return Status::fault("fork found an unlisted named mapping");
             if (auto status = remember_shm(child->resources()); !status)
             {
                 return status;

@@ -120,7 +120,12 @@ sample. Without a sample those timers contribute no wake target.
 Setting a CPU timer interrupts unbounded entries of the owning process.
 On PC profiles user entry limits the next shot to the remaining process
 CPU budget. The end of a charged slice requests one accounting review
-under the signal gate. A pending review vetoes idle on every CPU.
+under the timer owner lock. A pending review vetoes idle on every CPU.
+Interval and POSIX calls run without the kernel lock. Local accesses
+share signal admission and lock the process slot. Creation and pending
+queue operations take exclusive signal admission. A selected owner may
+service a due timer before user entry. A concurrent housekeeping pass
+checks the current row again before sending. See [locking](../modules/locking.md).
 The first remote request posts return work to CPU 0 and interrupts
 its idle window, kicking it if needed. A secondary with review work
 waits for the kernel lock while serving interrupts. Housekeeping consumes

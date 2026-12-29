@@ -10,6 +10,7 @@
 #include "ok/fs/vfs.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "resource_drain.hpp"
+#include "ok/smp/process_work.hpp"
 #include "ok/net/service_gate.hpp"
 // clang-format on
 #include "../fs/inotify.hpp"
@@ -1169,6 +1170,48 @@ Result<WaitTicket> SchedulerState::arm_pipe_wait(ThreadWaitReason reason, u16 pi
         static_cast<void>(complete_wait(ticket.value(), WaitCompletion::ready, WakeSource::thread));
     }
     return ticket;
+}
+
+// Only a frozen exit owner can detach files before the zombie commit.
+// Job aliases and terminal hangups must still follow the tree transaction.
+void SchedulerState::drain_exiting_files(ProcessControlBlock& process)
+{
+    auto& resources = process.resources();
+    if (resources.unix_receive_operations || resources.prepared_descriptor_operations)
+    {
+        return;
+    }
+    usize consumed = 0;
+    {
+        const smp::ProcessWork work{smp::ProcessPhase::destroy, true};
+        for (i32 fd = resources.files.next_open(0); fd >= 0; fd = resources.files.next_open(fd + 1))
+        {
+            const auto& entry = *resources.files.entry(fd);
+            const auto* open = entry.open;
+            if (!open || (!(open->console || open->input_console) && (!open->node || !open->node->concurrent_io()))
+                || open->process_local() || open->pty_endpoint || open->module_file || open->unix_endpoint)
+            {
+                continue;
+            }
+            const auto description = entry.description;
+            const auto mount = open->mount_id;
+            ++consumed;
+            record_resource_failure(close_descriptor(resources, fd), fd, description, mount, false);
+        }
+        FileDescriptorTable detached;
+        {
+            const FilesGuard files(resources.files_lock.lock());
+            if (!resources.files.open_count())
+            {
+                detached = std::move(resources.files);
+            }
+        }
+    }
+    while (consumed)
+    {
+        --consumed;
+        count_resource_event(resource_drain_report_.descriptors_consumed);
+    }
 }
 
 void SchedulerState::release_resources(ProcessResources& resources)
