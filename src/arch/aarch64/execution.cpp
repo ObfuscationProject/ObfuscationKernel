@@ -1,3 +1,4 @@
+#include "../../boot/pci.hpp"
 #include "../arm_common/gicv2.hpp"
 #include "../entry_fp.hpp"
 #include "../installed_leaves.hpp"
@@ -110,6 +111,7 @@ Table kernel_directory{};
 // shared by the kernel root and every space, 64 MiB of 4 KiB pages.
 constexpr usize window_tables = 32;
 Table window_directory{};
+Table ecam_directory{};
 Table window_tables_storage[window_tables]{};
 bool initialized = false;
 // The kernel's own translation (kernel_root, MMU and caches on) is enabled.
@@ -205,6 +207,16 @@ void populate_kernel(Table& root, Table& directory)
         window_directory.entries[i] = reinterpret_cast<uptr>(&window_tables_storage[i]) | table_or_page;
     }
     root.entries[2] = reinterpret_cast<uptr>(&window_directory) | table_or_page;
+    if (boot::pci_hosts.count)
+    {
+        const auto& host = boot::pci_hosts.hosts[0];
+        const u64 start = host.ecam & ~u64{0x1fffff};
+        for (u64 at = start; at < host.ecam + host.config_size(); at += 0x200000)
+        {
+            ecam_directory.entries[(at - start) >> 21] = at | valid | accessed | privileged_xn | user_xn;
+        }
+        root.entries[3] = reinterpret_cast<uptr>(&ecam_directory) | table_or_page;
+    }
 }
 
 Space* storage(const AddressSpace& space)

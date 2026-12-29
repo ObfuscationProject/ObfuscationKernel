@@ -175,7 +175,12 @@ public:
     // one reference, charged to the slot's page account. get/put take and
     // drop references on the head; the last put returns the run to the
     // allocator and uncharges the allocating module, whoever drops it.
-    Result<PhysicalFrame> allocate_pages(usize slot, usize order, AllocationContext context);
+    Result<PhysicalFrame> allocate_pages(
+        usize slot,
+        usize order,
+        AllocationContext context,
+        uptr maximum_start = ~uptr{0}
+    );
     Status get_pages(const PhysicalFrame& head);
     Status put_pages(const PhysicalFrame& head);
     [[nodiscard]] Result<u32> page_references(const PhysicalFrame& head) const;
@@ -330,7 +335,18 @@ Result<DmaCoherentBuffer> ModuleMemory::dma_allocate_coherent(usize slot, usize 
     {
         return Status::invalid_argument("coherent DMA buffer exceeds the largest page run");
     }
-    auto head = allocate_pages(slot, order, AllocationContext::kernel);
+    if (size - 1 > mask)
+    {
+        return Status::unsupported("DMA mask cannot cover this buffer");
+    }
+    // Limit the candidate head, including on direct maps with a high alias.
+    const u64 last = mask - (size - 1);
+    const uptr limit = last >= ~uptr{0} - direct_offset_ ? ~uptr{0} : direct_offset_ + static_cast<uptr>(last);
+    auto head = allocate_pages(slot, order, AllocationContext::kernel, limit);
+    if (!head && limit != ~uptr{0} && head.status().code() == StatusCode::no_memory)
+    {
+        return Status::unsupported("no free run within DMA mask");
+    }
     if (!head)
     {
         return head.status();

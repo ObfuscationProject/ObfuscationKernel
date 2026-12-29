@@ -121,7 +121,8 @@ public:
         usize count,
         ChargeAccount& account,
         usize alignment = 0,
-        usize reserve = 0
+        usize reserve = 0,
+        uptr maximum_start = ~uptr{0}
     );
     Status release_contiguous(PhysicalFrame first, usize count, ChargeAccount& account);
     Status release(PhysicalFrame frame);
@@ -247,7 +248,13 @@ private:
     PhysicalFrame take(usize index);
     // The caller holds lock_.
     Result<PhysicalFrame> allocate_locked(usize reserve = 0);
-    Result<PhysicalFrame> contiguous_locked(usize count, ChargeAccount& account, usize alignment, usize reserve);
+    Result<PhysicalFrame> contiguous_locked(
+        usize count,
+        ChargeAccount& account,
+        usize alignment,
+        usize reserve,
+        uptr maximum_start
+    );
     Status release_locked(PhysicalFrame frame);
     [[nodiscard]] Result<PhysicalFrame> handle_at_locked(usize index) const;
     void add_used(usize count, bool take);

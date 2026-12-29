@@ -122,6 +122,7 @@ has them all.
 | 90 | `console` | A | 1 | The runtime's console writer |
 | 92 | `runtime_status` | A, leaf | 1 | Runtime failure snapshots and publication, including network release errors; whether the runtime failed is an atomic flag |
 | 94 | `driver_abi` | A, leaf | 1 | Driver ABI wait queue and slab internals |
+| 95 | `pci_message` | A | 1 | Endpoint MSI masking and message destination changes under the IRQ router |
 | 96 | `pci_config` | A, leaf | 1 | The PCI configuration address and data registers, taken with interrupts masked (`ok/arch/pci_config.hpp`) |
 
 The lock-debug builds in `scripts/test_smp_locks.py` check this table

@@ -221,11 +221,13 @@ public:
         void* context,
         smp::CpuId target = 0,
         uptr callback = 0,
-        const void* binding = nullptr
+        const void* binding = nullptr,
+        bool exclusive = false,
+        u32 pci_generation = 0
     )
     {
         Guard guard(lock_);
-        return bind_locked(line, trigger, handler, context, target, callback, binding);
+        return bind_locked(line, trigger, handler, context, target, callback, binding, exclusive, pci_generation);
     }
 
     struct PairLine
@@ -316,6 +318,20 @@ public:
     }
 
 private:
+    // A message destination belongs to the live binding, including during
+    // CPU removal. Do not cache its table pointer in the controller.
+    Status route_locked(IrqLine line, smp::CpuId target, const void* message)
+    {
+        if constexpr (requires { chip_.route(line, target, message); })
+        {
+            return chip_.route(line, target, message);
+        }
+        else
+        {
+            return chip_.route(line, target);
+        }
+    }
+
     Status bind_locked(
         IrqLine line,
         IrqTrigger trigger,
@@ -323,7 +339,9 @@ private:
         void* context,
         smp::CpuId target,
         uptr callback,
-        const void* binding
+        const void* binding,
+        bool exclusive = false,
+        u32 pci_generation = 0
     )
     {
         if (line >= chip_.line_count() || line >= max_irq_lines || handler == nullptr)
@@ -331,6 +349,10 @@ private:
             return Status{StatusCode::invalid_argument, "irq line out of range or without handler"};
         }
         auto& entry = lines_[line];
+        if (entry.count && (exclusive || entry.exclusive))
+        {
+            return Status::busy("exclusive IRQ already in use");
+        }
         for (usize i = 0; i < entry.count; ++i)
         {
             if (entry.handlers[i].handler == handler && entry.handlers[i].context == context)
@@ -353,21 +375,23 @@ private:
                 return configured;
             }
             entry.trigger = trigger;
+            entry.exclusive = exclusive;
             entry.target.store(0, std::memory_order_relaxed);
             entry.pinned = false;
             if constexpr (RoutableIrqChip<Chip>)
             {
-                if (target != 0 && chip_.route(line, target).ok())
+                const void* message = exclusive ? binding : nullptr;
+                if (target != 0 && route_locked(line, target, message).ok())
                 {
                     entry.target.store(target, std::memory_order_relaxed);
                 }
-                else if (auto routed = chip_.route(line, 0); !routed.ok())
+                else if (auto routed = route_locked(line, 0, message); !routed.ok())
                 {
                     return routed;
                 }
             }
         }
-        entry.handlers[entry.count++] = {handler, context, callback, binding};
+        entry.handlers[entry.count++] = {handler, context, callback, binding, pci_generation};
         if (entry.count == 1)
         {
             if (auto unmasked = chip_.unmask(line); !unmasked.ok())
@@ -447,7 +471,7 @@ public:
         }
         if constexpr (RoutableIrqChip<Chip>)
         {
-            if (auto routed = chip_.route(line, target); !routed.ok())
+            if (auto routed = route_locked(line, target, entry.message()); !routed.ok())
             {
                 return routed;
             }
@@ -474,7 +498,7 @@ public:
             Guard guard(lock_);
             auto& entry = lines_[line];
             if (entry.count == 0 || entry.pinned || entry.target.load(std::memory_order_relaxed) == target
-                || !chip_.route(line, target).ok())
+                || !route_locked(line, target, entry.message()).ok())
             {
                 return false;
             }
@@ -508,7 +532,7 @@ public:
                     continue;
                 }
                 const smp::CpuId next = pick(static_cast<IrqLine>(line));
-                if (next != cpu && chip_.route(static_cast<IrqLine>(line), next).ok())
+                if (next != cpu && route_locked(static_cast<IrqLine>(line), next, entry.message()).ok())
                 {
                     entry.target.store(next, std::memory_order_relaxed);
                     ++moved;
@@ -526,7 +550,7 @@ public:
 
     // Handlers whose function or context lies in [begin, begin + size): the
     // module loader refuses to free memory a bound line can still enter.
-    [[nodiscard]] usize handlers_within(uptr begin, usize size)
+    [[nodiscard]] usize handlers_within(uptr begin, usize size, u32 exiting = 0)
     {
         Guard guard(lock_);
         usize found = 0;
@@ -534,6 +558,12 @@ public:
         {
             for (usize i = 0; i < entry.count; ++i)
             {
+                // Only the pre-exit check may defer this owner's managed
+                // handlers. The final image check counts every binding.
+                if (exiting && entry.handlers[i].pci_generation == exiting)
+                {
+                    continue;
+                }
                 const auto handler = reinterpret_cast<uptr>(entry.handlers[i].handler);
                 const auto context = reinterpret_cast<uptr>(entry.handlers[i].context);
                 const auto callback = entry.handlers[i].callback;
@@ -741,6 +771,7 @@ private:
         void* context{nullptr};
         uptr callback{}; // A module callback behind a kernel wrapper.
         const void* binding{};
+        u32 pci_generation{};
     };
 
     struct Line
@@ -752,9 +783,16 @@ private:
         std::atomic<smp::CpuId> target{0};
         // Placed by retarget(), which follow() leaves alone.
         bool pinned{false};
+        bool exclusive{};
         // The last unbind sets it: a drain that still runs the old handlers
         // must not unmask the line, which may have a new binding by then.
         bool retired{false};
+
+        const void* message() const
+        {
+            return exclusive && count ? handlers[0].binding : nullptr;
+        }
+
         // The first handlers, those bound when the pending event arrived.
         usize pending_count{0};
         std::atomic<bool> pending{false};

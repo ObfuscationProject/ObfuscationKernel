@@ -45,6 +45,24 @@ def main():
                         "-DOK_ARCH_TARGET_LOONGARCH64", f"-I{root / 'include'}",
                         str(root / "tests/host/virtio_pci_input_tests.cpp"), "-o", str(probe)], check=True)
         subprocess.run([str(probe)], check=True)
+        for test in ("unload", "route", "shutdown"):
+            output = Path(directory) / f"pci-{test}"
+            subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                            "-fno-exceptions", *flags, "-DOK_ARCH_TARGET_X86_64", f"-I{root / 'include'}", f"-I{root / 'src'}",
+                            str(root / f"tests/host/pci_{test}_tests.cpp"), str(root / "src/arch/x86_64/ops.cpp"),
+                            "-o", str(output)], check=True)
+            subprocess.run([str(output)], check=True)
+        board = Path(directory) / "pci-platform"
+        subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                        "-fno-exceptions", *flags, "-DOK_ARCH_TARGET_X86_64", f"-I{root / 'include'}", f"-I{root / 'src'}",
+                        str(root / "tests/host/pci_platform_tests.cpp"), "-o", str(board)], check=True)
+        subprocess.run([str(board)], check=True)
+        bus = Path(directory) / "pci-bus"
+        subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+                        "-fno-exceptions", *flags, "-DOK_ARCH_TARGET_X86_64", f"-I{root / 'include'}", f"-I{root / 'src'}",
+                        str(root / "tests/host/pci_bus_tests.cpp"), str(root / "src/boot/fdt.cpp"),
+                        str(root / "src/arch/x86_64/ops.cpp"), "-o", str(bus)], check=True)
+        subprocess.run([str(bus)], check=True)
         for debug in ([], ["-DOK_LOCK_DEBUG"]):
             output = Path(directory) / f"pci-config{len(debug)}"
             subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",

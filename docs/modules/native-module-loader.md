@@ -111,7 +111,13 @@ The required modules are checked in step 2, from the file bytes.
 
 Any failure before `init` releases the frames and leaves no table entry. A
 failed `init` closes RCU submissions and checks callback ownership before
-unwinding. A clean unwind withdraws published devices, runs destructors,
+unwinding. Once producers are gone the loader retires any remaining
+managed PCI claims before inspecting IRQ handlers, mappings and charged
+memory. A failed retirement keeps the module defunct. The shutdown stop
+phase retires claims after each successful callback and restores the bridge
+configuration once every module has stopped.
+
+A clean unwind withdraws published devices, runs destructors,
 drops dependencies and releases frames. The returned status keeps its code
 and a message that pointed into the released module is replaced.
 
@@ -158,8 +164,13 @@ type check. `unload(name)` is refused (`busy`) while:
 
 - another live module imported one of its symbols (dependency count);
 - a consumer holds a reference to one of its devices;
-- a bound interrupt handler or handler context lies in its memory
-  (`IrqRouter::handlers_within`).
+- an interrupt handler or context in its memory belongs to an unmanaged
+  binding or another owner (`IrqRouter::handlers_within`).
+
+The pre-exit check permits this generation's PCI-managed handlers so
+`exit` can quiesce and release them. The driver must drain callbacks before
+destroying their state. After PCI cleanup the final image check includes
+every binding, regardless of owner.
 
 An absent `exit` returns `denied`. The module can drain callbacks during
 `exit`. If that call fails the module stays live and can still submit.
@@ -197,8 +208,10 @@ CPU once its device is acquired.
   objects;
 - libgcc helpers on the 32-bit profiles;
 - the clock and the CPU index (inline on AArch64);
-- serialized PCI configuration access and typed device IRQ binding. Debug builds add the
-in-guest check's callback. Adding an export widens the module ABI; the SDK
+- serialized configuration access, [PCI function ownership and resource
+  services](drivers.md#native-pci-attachment) and typed device IRQ binding.
+
+Debug builds add the in-guest check's callback. The SDK
 exporter reads the table back from the shipped `kernel.elf` into
 `module/exports.txt`.
 

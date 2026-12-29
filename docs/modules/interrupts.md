@@ -27,7 +27,15 @@ four per line) and unmask the line; the kernel loop drains them and waits for
 an interrupt when no thread is runnable and no device event is left to serve.
 `TrapKind::interrupt` reports a device line that preempted user code.
 `virtio_mmio_line()` and `pci_intx_line()` give drivers their board's line.
-PCI drivers read the pin and line registers through `ok/arch/pci_config.hpp`.
+For a claimed PCI function use [the native PCI calls](drivers.md#native-pci-attachment).
+They swizzle INTx through bridges and resolve FDT interrupt maps on virt.
+MSI and MSI-X use exclusive edge lines on the same router. x86 reserves
+vectors 64 through 95 for local APIC messages, GICv2m supplies SPIs and
+LoongArch uses EIOINTC vectors 64 through 255 for PCH-MSI. The PLIC,
+Malta PIC and e500 MPIC paths support INTx. A shared INTx source is
+masked at its function so its peers can keep receiving interrupts.
+
+Bus-zero drivers read the pin and line registers through `ok/arch/pci_config.hpp`.
 This includes the LoongArch rescue input devices. Their bottom halves
 acknowledge INTx by reading the Virtio ISR in device MMIO.
 The native runtime initializes its backend (the trap vectors) and starts the
@@ -183,7 +191,8 @@ both mask ports untouched, including when routing uses the 8259 fallback.
 
 ### x86_64: the I/O APIC
 
-`arch::x86::PcIrqChip` (`src/arch/x86_64/ioapic.hpp`) is x86_64's chip. When
+`arch::x86::PcMessages` handles direct messages and delegates wired lines
+to `arch::x86::PcIrqChip` on x86_64 or the PIC on i386. When
 `smp::discover()` finds the xAPIC page `boot.S` maps, it keeps the MADT's I/O
 APIC entries and ISA interrupt source overrides (`boot::MadtInterrupts`,
 `ok/boot/acpi.hpp`), on uniprocessor boots too. A malformed one (a short

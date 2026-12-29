@@ -1,5 +1,6 @@
 #include "ok/core/module_loader.hpp"
 
+#include "../driver/pci_internal.hpp"
 #include "module_elf.hpp"
 #include "ok/arch/arch.hpp"
 #include "ok/arch/code_publication.hpp"
@@ -18,10 +19,14 @@ namespace
 // Hosted model builds of the kernel sources (scripts/test_*.py link src/core)
 // never execute module code: they have no platform interrupt router and no
 // instruction fetch to publish to.
-[[nodiscard]] usize interrupt_handlers_within([[maybe_unused]] uptr begin, [[maybe_unused]] usize size)
+[[nodiscard]] usize interrupt_handlers_within(
+    [[maybe_unused]] uptr begin,
+    [[maybe_unused]] usize size,
+    [[maybe_unused]] u32 exiting = 0
+)
 {
 #if defined(OK_KERNEL_FREESTANDING)
-    return interrupt::platform_irq_handlers_within(begin, size);
+    return interrupt::platform_irq_handlers_within(begin, size, exiting);
 #else
     return 0;
 #endif
@@ -706,6 +711,13 @@ Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
         console("\n");
         return Status::busy("native module tasks or callbacks still own live objects");
     }
+#if defined(OK_KERNEL_FREESTANDING)
+    if (auto status = pci::cleanup({static_cast<u32>(slot), entry.generation}); !status)
+    {
+        entry.state = NativeModuleState::defunct;
+        return status;
+    }
+#endif
     if (entry.base != 0 && interrupt_handlers_within(entry.base, entry.bytes) != 0)
     {
         entry.state = NativeModuleState::defunct;
@@ -875,7 +887,7 @@ Status NativeModuleLoader::unload(std::string_view name)
     {
         return Status::busy("native module objects are referenced");
     }
-    if (interrupt_handlers_within(entry->base, entry->bytes) != 0)
+    if (interrupt_handlers_within(entry->base, entry->bytes, entry->generation) != 0)
     {
         return Status::busy("native module memory is bound to an interrupt line");
     }
@@ -961,12 +973,24 @@ Status NativeModuleLoader::shutdown_stop()
         if (entry.state == NativeModuleState::live)
         {
             auto status = invoke_shutdown(entry.name.view(), entry.shutdown, ModuleShutdownPhase::stop);
+#if defined(OK_KERNEL_FREESTANDING)
+            if (status)
+            {
+                status = pci::cleanup({static_cast<u32>(index - 1), entry.generation});
+            }
+#endif
             if (!status && first)
             {
                 first = status;
             }
         }
     }
+#if defined(OK_KERNEL_FREESTANDING)
+    if (first)
+    {
+        first = pci::shutdown();
+    }
+#endif
     return first;
 }
 
