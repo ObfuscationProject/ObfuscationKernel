@@ -2796,4 +2796,17 @@ Status Kernel::shutdown_verify_producers_stopped() const
     return display::settle_rescue_console(false);
 }
 
+template <usize KernelSize, usize Memory, usize Files, usize Scheduler, usize Posix, usize Network>
+void KernelLayout<KernelSize, Memory, Files, Scheduler, Posix, Network>::agreed() noexcept
+{
+}
+
+template struct KernelLayout<
+    sizeof(Kernel),
+    sizeof(memory::MemoryManager),
+    sizeof(fs::VirtualFileSystem),
+    sizeof(sched::Scheduler),
+    sizeof(posix::PosixService),
+    sizeof(net::EthernetInterface)>;
+
 } // namespace ok

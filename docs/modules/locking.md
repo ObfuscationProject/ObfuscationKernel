@@ -411,9 +411,17 @@ wake; timer, work and RCU callbacks run with no lock held; no lock is held
 across a task switch. The IPI to the task CPU is sent after `module_tasks` is
 dropped.
 
+**Macros and layouts.** `FineLock` is a spin lock where `OK_ARCH_SMP_START` is
+defined and a smaller word elsewhere, so the macro decides the layout of
+exported objects such as `memory::FrameAllocator`. The SDK carries it since
+2026-12-29; the export stops when the library has a macro the SDK lacks.
+Every freestanding unit that includes `kernel.hpp` refers to
+`CurrentKernelLayout::agreed`: with other sizes than the kernel's it does
+not link.
+
 **Module files (GPU plan K2).** `ModuleFileTable` (`module-files.md`) takes
 `module_files` (45) alone, a `RankedSpinLock` on every profile (its layout
-must not follow `OK_ARCH_SMP_START`, which the SDK does not define).
+does not follow `OK_ARCH_SMP_START`).
 Module operations and wakes run after the lock is dropped. A fresh ioctl,
 scalar or vectored transfer on a module file runs free even beside sibling
 threads. The route pins the description.
