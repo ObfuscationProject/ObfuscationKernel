@@ -1891,7 +1891,7 @@ Result<u32> Ext4FileSystem::preflight_insert(const Inode& directory, std::string
     auto staged = directory;
     if (auto status = append(staged, size / block_size_, available.value()); !status)
     {
-        return status;
+        return status.code() == StatusCode::overflow ? Status::no_space(status.message()) : status;
     }
     return available.value();
 }
@@ -2222,7 +2222,7 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
 
 Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino, FileAttributes* times) const
 {
-    if (failed_)
+    if (failed_ && (durable() || maintained()))
     {
         return Status::io_error("ext4 is quarantined");
     }
@@ -3153,7 +3153,8 @@ Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::directory_block(
                 }
                 const auto end = indexed && !logical ? block_size_ : directory_end();
                 return ext4_detail::valid_directory_records(out.data(), end, ino, inodes_, !logical)
-                           ? Status{} : io_status(corrupt());
+                           ? Status{}
+                           : io_status(corrupt());
             }
         );
         !status)
@@ -3443,7 +3444,7 @@ Status Ext4FileSystem::insert(
                 {
                     static_cast<void>(free_number(physical, false));
                 }
-                return status;
+                return status.code() == StatusCode::overflow ? Status::no_space(status.message()) : status;
             }
             w16(data.data() + 4, static_cast<u16>(block_size_));
             w32(directory.data() + 4, (logical + 1) * block_size_);
@@ -5197,9 +5198,7 @@ Result<Node*> Ext4Node::create_active(
         auto available_inode = fs_->available_number(true);
         if (!available_inode)
         {
-            return available_inode.status().code() == StatusCode::no_memory
-                       ? Status::no_space(available_inode.status().message())
-                       : available_inode.status();
+            return available_inode.status();
         }
         u32 after = 0;
         if (directory)
@@ -5207,19 +5206,14 @@ Result<Node*> Ext4Node::create_active(
             auto available = fs_->available_number(false);
             if (!available)
             {
-                return available.status().code() == StatusCode::no_memory
-                           ? Status::no_space(available.status().message())
-                           : available.status();
+                return available.status();
             }
             after = available.value();
         }
         auto insertion = grow_parent ? fs_->preflight_insert(parent.value(), name, after) : Result<u32>{0};
         if (!insertion)
         {
-            return insertion.status().code() == StatusCode::no_memory
-                           || insertion.status().code() == StatusCode::overflow
-                       ? Status::no_space(insertion.status().message())
-                       : insertion.status();
+            return insertion.status();
         }
     }
     Ext4FileSystem::TimestampEvent event;
@@ -5237,15 +5231,13 @@ Result<Node*> Ext4Node::create_active(
         return status;
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_);
-    const auto storage_status = [](Status status)
-    { return status.code() == StatusCode::no_memory ? Status::no_space(status.message()) : status; };
     if (fs_->durable())
     {
         // One transaction: a failure anywhere aborts every staged block.
         auto allocated = fs_->allocate(true, directory);
         if (!allocated)
         {
-            return storage_status(allocated.status());
+            return allocated.status();
         }
         const auto ino = allocated.value();
         if (directory)
@@ -5253,7 +5245,7 @@ Result<Node*> Ext4Node::create_active(
             auto allocation = fs_->allocate(false);
             if (!allocation)
             {
-                return storage_status(allocation.status());
+                return allocation.status();
             }
             if (auto status = fs_->extent_insert(ino, data, 0, allocation.value()); !status.ok())
             {
@@ -5282,7 +5274,7 @@ Result<Node*> Ext4Node::create_active(
         }
         if (auto status = fs_->insert(ino_, parent.value(), name, ino, type, plan); !status.ok())
         {
-            return storage_status(status);
+            return status;
         }
         smp::ScopedSpinLock guard(fs_->identity_lock_);
         fs_->publish_locked(*result, ino);
@@ -5306,7 +5298,7 @@ Result<Node*> Ext4Node::create_active(
     auto allocated = fs_->allocate(true, directory);
     if (!allocated)
     {
-        return storage_status(allocated.status());
+        return allocated.status();
     }
     const auto ino = allocated.value();
     u32 child_block = 0, parent_block = 0;
@@ -5337,7 +5329,7 @@ Result<Node*> Ext4Node::create_active(
             return status;
         }
         mutation.committed = true;
-        return storage_status(cause);
+        return cause;
     };
     if (directory)
     {
@@ -5999,7 +5991,8 @@ Status Ext4Node::link_active(std::string_view name, Node& target, const ResolveC
     {
         return existing.status();
     }
-    if (fs_->maintained() && !fs_->durable())
+    // Without a journal nothing takes back a half finished change.
+    if (!fs_->durable())
     {
         auto insertion = fs_->preflight_insert(parent.value(), name);
         if (!insertion)
@@ -6257,7 +6250,7 @@ Result<bool> Ext4Node::rename_active(
             return Status::link_limit("destination directory link count exceeded");
         }
     }
-    if (fs_->maintained() && !fs_->durable() && !target_number)
+    if (!fs_->durable() && !target_number)
     {
         auto insertion = fs_->preflight_insert(to.value(), new_name);
         if (!insertion)
