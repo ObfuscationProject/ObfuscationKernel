@@ -33,8 +33,9 @@ bool copy_callback();
 
 struct
 {
-    unsigned dispatches{}, pinned_signals{}, unqueued_signals{}, mapping_pins{}, scalar{}, paths{}, path_words{}, ram_calls{}, tty{}, udp{}, display{},
-        storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{}, mask_pairs{}, poll_pairs{};
+    unsigned dispatches{}, pinned_signals{}, unqueued_signals{}, mapping_pins{}, scalar{}, paths{}, path_words{},
+        ram_calls{}, tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{},
+        mask_pairs{}, poll_pairs{};
 } services;
 } // namespace
 
