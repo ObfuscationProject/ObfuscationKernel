@@ -25,8 +25,9 @@ constexpr std::array<std::string_view, ProcFileSystem::system_file_count> system
     "sys"
 };
 constexpr std::array<std::string_view, ProcFileSystem::pid_file_count> pid_names{
-    "stat", "statm", "status",       "cmdline", "comm", "exe",    "task",    "fd",   "fdinfo",    "cwd",
-    "root", "io",    "smaps_rollup", "wchan",   "maps", "limits", "environ", "auxv", "mountinfo", "oom_score_adj"
+    "stat", "statm",  "status",  "cmdline", "comm",      "exe",          "task",
+    "fd",   "fdinfo", "cwd",     "root",    "io",        "smaps_rollup", "wchan",
+    "maps", "limits", "environ", "auxv",    "mountinfo", "smaps",        "oom_score_adj"
 };
 constexpr std::array<std::string_view, ProcFileSystem::control_count> control_names{
     "kernel",
@@ -1555,7 +1556,7 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         {
             return Status::denied("private process detail");
         }
-        if (kind_ >= Kind::maps && kind_ <= Kind::mountinfo)
+        if (kind_ >= Kind::maps && kind_ <= Kind::smaps)
         {
             if (!source.detail)
             {

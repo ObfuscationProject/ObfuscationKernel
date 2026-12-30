@@ -234,7 +234,8 @@ enum class ProcDetail : u8
     limits,
     environ,
     auxv,
-    mountinfo
+    mountinfo,
+    smaps
 };
 
 // Where the facts come from: the kernel (kernel_proc_source), or a hosted
@@ -355,6 +356,7 @@ public:
         environ,
         auxv,
         mountinfo,
+        smaps,
         oom_adj,
         link,
         info

@@ -248,7 +248,7 @@ are in ticks of 1/100 second, `statm` uses pages and memory lines marked
 from the storage work visible to this kernel.
 
 Process listings, status, stat, statm, comm and cmdline are public.
-Reading io, smaps_rollup, cwd, exe, root, fd or fdinfo requires access
+Reading io, smaps, smaps_rollup, cwd, exe, root, fd or fdinfo requires access
 to the target. Descriptor entries use decimal numbers. Read links with
 readlink and parse fdinfo flags as octal Linux flags for the target ABI,
 including the descriptor's close-on-exec bit. Socket and pipe identifiers
