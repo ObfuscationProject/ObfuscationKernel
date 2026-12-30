@@ -14,7 +14,7 @@ modules, applications and desktop buffers. All page counts use 4 KiB pages.
 
 ## Linked release images
 
-The input was `/media/data1/tab-work/alpha2/krel/kernel-batch4/<profile>/build/linux/<profile>/release/kernel.elf`.
+The input was the build directory's `build/linux/<profile>/release/kernel.elf`.
 For each target I used the compiler prefix in its xmake dependency file
 under `build/.deps/okernel/linux/<profile>/release/src/core/kernel.cpp.o.d`
 and the matching tools under `~/.cache/systoolchain-0.1.0/tc`.

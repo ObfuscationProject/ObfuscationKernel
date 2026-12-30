@@ -20,6 +20,8 @@ jobs:
         run: python3 scripts/test_kernel_memory.py
       - name: Check the native runtime split ratchet
         run: python3 scripts/check_runtime_split.py
+      - name: Check that no file names a developer's directories
+        run: python3 scripts/check_source_paths.py
       - name: Check the source format
         run: |
           python3 -m venv "$RUNNER_TEMP/format"

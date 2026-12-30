@@ -49,7 +49,8 @@ report writable space when a whole slot is free. A short write can still
 fit in the unused end of a mergeable slot.
 
 A write of at most PIPE_BUF (4096) reserves space for the whole request
-before publishing any byte. A larger write can merge its remainder into
+before publishing any byte. For a list of more than 16 vectors that are not
+empty, this holds for the first 16 of them. A larger write can merge its remainder into
 the last slot before filling whole slots. File-to-pipe splice needs
 fresh slots. Reads can cross slots, including inside a single iovec.
 
