@@ -514,7 +514,19 @@ mounted metadata provider makes the same checks for the creation and
 unlink operations it supports, before preparing the transaction.
 If a multi-write rename or link fails after changing metadata, the mount is
 quarantined and a later sync cannot mark it clean. Quarantine detects failure
-without providing rollback or power-loss atomicity.
+without providing rollback or power-loss atomicity. The legacy writer therefore
+looks for the blocks and the extent a new entry needs before its first write:
+a full volume or directory answers `no_space` with nothing changed. This holds
+for creation, links and renames under every timestamp policy.
+
+A name is reported missing (`not_found`) only after every block that could hold
+it was read and found sound. An I/O error, a damaged directory or index, an
+entry whose inode is not in use, or a lack of memory keeps its own error, also
+when only the cleanup after an unsuccessful search fails. Nothing remembers a
+missing name: the VFS asks the filesystem on every walk. Names with equal
+hashes can fill several leaves of an indexed directory whose index entries
+then share one key. After a miss in such a chain the remaining leaves are read
+one by one.
 
 Symlink creation initializes its target and inode before directory publication.
 Ordinary pre-publication allocation/capacity failures reclaim its own block and
@@ -949,13 +961,29 @@ generated inode flags/accounting/bytes, and includes legacy direct-block unlink,
 replacement and retained reference release. A separate hosted cache/durable-disk
 model injects read, partial-write and flush failures across the three block
 sizes, including symlink creation, link, unlink, rename, replacement and capacity
-rollback. Logical extent-capacity
-failures also verify quarantine after a partial namespace change. It also checks malformed metadata, pinned/unlinked node lifetime and
-32-bit owner IDs. Its first case drives a device timeout through a write and
-checks the latch record's site and message, that the EIO answers after it do
-not repeat the message, that the report claims it once and that a later
-latch keeps it; a second run (`namespace-latch`) checks the
-`namespace_mutation` site in a fresh process. These are failure models, not physical power-loss tests.
+rollback. A link and a rename into a directory without a free extent must be
+refused before the first write and leave the mount writable. It also checks
+malformed metadata, pinned/unlinked node lifetime and 32-bit owner IDs. Its
+first case drives a device timeout through a write and checks the latch
+record's site and message, that the EIO answers after it do not repeat the
+message, that the report claims it once and that a later latch keeps it; a
+second run (`namespace-latch`) checks the `namespace_mutation` site in a fresh
+process. These are failure models, not physical power-loss tests.
+
+`python3 scripts/test_ext4_reliability.py` compares random namespace and file
+calls through the VFS with a flat reference model, on volumes with and without
+a journal, checksums, a directory index and inline data. More names than node
+slots and few page frames force eviction; some calls run without a free frame.
+Volumes run with and without timestamp maintenance. An injected write error
+leaves a part of the sectors written.
+Other sequences keep the volume without free blocks or inodes, inject one I/O
+error, and run on three hosted CPUs. An existing name may answer with an error
+only while that error is explained, and never with `not_found`. After an I/O
+error a journalled volume must mount with the names of one state since the last
+sync. Every volume is then checked with `e2fsck -fn`. Fixed cases fail every
+read of a cold walk, damage directory and index fields without a checksum to
+catch it, exhaust memory, and spread names of equal hash over several leaves.
+The sequences are fixed; `--seed` selects others. This is a hosted model.
 
 `python3 scripts/test_ext4_gate_concurrency.py` is a model test of the operation
 gate with host threads standing in for CPUs. It checks an overlapping writer
