@@ -1848,30 +1848,6 @@ Result<DirectoryListing> RamNode::list_from(usize start, DirectoryReadIntent int
 
 // The pools and the storage are shared by every RAM filesystem of the VFS, so
 // each reports the same counts.
-Result<FilesystemStatistics> Node::filesystem_statistics() const
-{
-    const auto data = query_metadata();
-    if (!data)
-    {
-        return data.status();
-    }
-    FilesystemStatistics out{.block_size = 4096, .name_max = max_path_segment - 1};
-    switch (data.value().provider.type)
-    {
-        case ProviderType::devfs:
-            out.type = 0x01021994; // devtmpfs answers as tmpfs.
-            return out;
-        case ProviderType::proc:
-            out.type = 0x9fa0;
-            return out;
-        case ProviderType::sysfs:
-            out.type = 0x62656572;
-            return out;
-        default:
-            return Status::unsupported("filesystem statistics unavailable");
-    }
-}
-
 Result<FilesystemStatistics> RamNode::filesystem_statistics() const
 {
     if (!owner_)
