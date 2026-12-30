@@ -77,7 +77,8 @@ public:
             return Status::busy("recursive Linux UDP receive scratch entry");
         }
         Scope scope{*this};
-        if (output.flags & ~(peek | trunc | dontwait | (output.message ? errqueue : 0)))
+        if (output.flags
+            & ~(abi::linux_user::UdpConstants<Target>::receive_flags_mask() | (output.message ? errqueue : 0)))
         {
             return Status::unsupported("Linux UDP receive flag outside this profile");
         }

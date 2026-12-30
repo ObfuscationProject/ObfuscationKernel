@@ -27,7 +27,8 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
   thread CPU clocks and the negative PROF, VIRT and SCHED clock IDs accepted by
   `clock_gettime`. A thread clock names a live thread in the creator's group.
   A process clock can name another live process. The clock is resolved at
-  creation independently of the notification target.
+  creation independently of the notification target. MONOTONIC_RAW,
+  REALTIME_COARSE and MONOTONIC_COARSE return EOPNOTSUPP at creation.
   Notification supports `SIGEV_SIGNAL`, `SIGEV_NONE`, `SIGEV_THREAD`
   (process-directed, as the kernel sees it) and `SIGEV_THREAD_ID` with a live
   thread of the caller. A NULL `sigevent` is `SIGALRM` with the timer id as
@@ -41,7 +42,9 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
   time. Runtime housekeeping samples owners running or just charged for a
   completed slice and sends SIGVTALRM or SIGPROF in the profile's
   numbering. Periodic deadlines advance across
-  missed intervals while standard signals coalesce.
+  missed intervals while standard signals coalesce. A zero initial value
+  disarms either CPU timer and preserves the supplied interval for
+  `getitimer`. Disarming ITIMER_REAL clears its interval.
 - Bases: `ITIMER_REAL` and `CLOCK_MONOTONIC` timers run on the monotonic clock,
   as does a relative `CLOCK_REALTIME` timer (`common_hrtimer_arm`). A
   `TIMER_ABSTIME` `CLOCK_REALTIME` timer runs on the wall clock, so

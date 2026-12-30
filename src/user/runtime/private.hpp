@@ -4726,15 +4726,19 @@ private:
                         io.peek,
                         [&](net::wire::Bytes first, net::wire::Bytes tail) -> Status
                         {
-                            if (auto status = access.write(address, first); !status)
+                            // Linux TCP MSG_TRUNC counts bytes without copying the payload.
+                            if (!io.discard)
                             {
-                                return status;
-                            }
-                            if (!tail.empty())
-                            {
-                                if (auto status = access.write(address + first.size(), tail); !status)
+                                if (auto status = access.write(address, first); !status)
                                 {
                                     return status;
+                                }
+                                if (!tail.empty())
+                                {
+                                    if (auto status = access.write(address + first.size(), tail); !status)
+                                    {
+                                        return status;
+                                    }
                                 }
                             }
                             // A fault publishing the source length must not consume data.

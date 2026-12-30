@@ -1698,6 +1698,10 @@ ModeChangeResult RamNode::change_mode(u32 mode, user::Credentials caller)
     {
         return ModeChangeResult::failure(Status::not_found("RAM node is unlinked and closed"));
     }
+    if (metadata_.type == NodeType::symlink)
+    {
+        return ModeChangeResult::unavailable();
+    }
     const auto decision = mode_change_policy(metadata_.uid, metadata_.gid, mode, caller);
     if (!decision.authorized)
     {
@@ -3751,7 +3755,21 @@ Status VirtualFileSystem::link(
     }
     auto source_walk = source_context;
     source_walk.for_change = true;
-    auto source = resolve_unlocked(source_walk, oldpath, policy);
+    // For linkat(AT_EMPTY_PATH) the caller pins the open description
+    // across this operation. Never re-resolve its potentially renamed path.
+    auto source = [&]() -> Result<Resolution>
+    {
+        if (!oldpath.empty() || !source_walk.start.node)
+        {
+            return resolve_unlocked(source_walk, oldpath, policy);
+        }
+        auto held = PathReference::retain(source_walk.start);
+        if (!held)
+        {
+            return held.status();
+        }
+        return Resolution{.object = source_walk.start, .retained = std::move(held.value())};
+    }();
     if (!source)
     {
         return source.status();

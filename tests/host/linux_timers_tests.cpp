@@ -539,7 +539,7 @@ void posix_timers(Kernel& kernel)
     // Ids count up per process; a NULL sigevent means SIGALRM carrying the id.
     expect(call(kernel, g, g.pid, Op::timer_create, {1, 0, id_out}) == 0 && get(id_out, 4) == 0);
     expect(call(kernel, g, g.pid, Op::timer_create, {1, 0, id_out}) == 0 && get(id_out, 4) == 1);
-    expect(call(kernel, g, g.pid, Op::timer_create, {4, 0, id_out}) == -22);
+    expect(call(kernel, g, g.pid, Op::timer_create, {4, 0, id_out}) == -95);
     expect(call(kernel, g, g.pid, Op::timer_create, {1, 8, id_out}) == -14);
     // A refused sigevent still consumes its id, as in Linux.
     sigevent(0x55, 40, 3);

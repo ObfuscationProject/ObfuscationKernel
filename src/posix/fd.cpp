@@ -425,6 +425,10 @@ Result<Fd> PosixService::openat_limited(
         }
     }
     auto metadata = queried.value();
+    if ((flags & o_DIRECTORY) != 0 && metadata.type != fs::NodeType::directory)
+    {
+        return Status::not_directory("path is not a directory");
+    }
     if (!path_only && metadata.type == fs::NodeType::socket)
     {
         return Status::unsupported("filesystem socket nodes require the socket interface");
@@ -432,10 +436,6 @@ Result<Fd> PosixService::openat_limited(
     if (!path_only && metadata.type == fs::NodeType::symlink)
     {
         return Status::too_many_symlinks("open refuses the final symlink");
-    }
-    if ((flags & o_DIRECTORY) != 0 && metadata.type != fs::NodeType::directory)
-    {
-        return Status::not_directory("path is not a directory");
     }
     if (metadata.type == fs::NodeType::directory && (is_writable(flags) || (flags & (o_CREAT | o_TRUNC))))
     {

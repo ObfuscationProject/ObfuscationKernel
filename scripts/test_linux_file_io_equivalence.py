@@ -33,7 +33,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     sources = [root/'tests/host/linux_file_io_equivalence_tests.cpp']
     if differential:
-        sources.append(root/'tests/host/linux_differential.cpp')
+        sources.extend(sorted((root/'tests/host').glob('linux_differential*.cpp')))
     for directory in ('core', 'rescue', 'driver', 'fs', 'gui', 'interrupt', 'ipc', 'memory',
                       'net', 'posix', 'sched', 'smp', 'syscall', 'user'):
         sources.extend(path for path in sorted((root/'src'/directory).rglob('*.cpp'))

@@ -40,15 +40,16 @@ public:
     }
 
     // timer_settime/setitimer after the caller read the old setting: a zero
-    // value disarms and clears the interval; overrun accounting restarts.
-    constexpr void set(u64 now, TimerSetting next, bool absolute)
+    // value disarms. ITIMER_VIRTUAL and ITIMER_PROF keep the interval for
+    // readback even while disarmed. Overrun accounting restarts.
+    constexpr void set(u64 now, TimerSetting next, bool absolute, bool retain_interval = false)
     {
         overrun_ = -1;
         overrun_last_ = 0;
         if (!next.value)
         {
             state_ = State::disarmed;
-            interval_ = 0;
+            interval_ = retain_interval ? next.interval : 0;
             return;
         }
         interval_ = next.interval > timer_horizon ? timer_horizon : next.interval;

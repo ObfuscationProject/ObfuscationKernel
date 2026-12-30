@@ -116,7 +116,9 @@ public:
 
     [[nodiscard]] static constexpr u32 receive_flags_mask()
     {
-        return *message(UdpMessage::dontwait) | *message(UdpMessage::peek) | *message(UdpMessage::trunc);
+        // WAITALL is accepted but a datagram read always ends at the record boundary.
+        return *message(UdpMessage::dontwait) | *message(UdpMessage::peek) | *message(UdpMessage::trunc)
+               | *message(UdpMessage::waitall);
     }
 
     // Decoder failures only; operation/usercopy status translation is separate.

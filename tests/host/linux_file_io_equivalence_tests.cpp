@@ -1,5 +1,9 @@
 #define OK_SYSCALL_ORIGIN_MODEL 1
-#include "unavailable_realtime.hpp"
+#ifdef OK_LINUX_DIFFERENTIAL
+#define OK_NATIVE_SIGNAL_RUNTIME 1
+#endif
+#include "ok/arch/realtime.hpp"
+#include "ok/fs/devfs.hpp"
 // Model coverage only: the free path of the Linux file-I/O calls (route_linux
 // and free_file_call, src/user/runtime/entry.cpp) against the kernel-lock
 // path, which share the bodies of ok/user/linux_file_io.hpp, over all ten
@@ -74,6 +78,27 @@ std::function<void()> after_copy_in;
 
 namespace ok::arch
 {
+// A fixed RTC paired with the stationary monotonic sample. Nothing here
+// advances the clock or measures elapsed host time.
+Result<time::EpochTime> realtime()
+{
+    if (!mock::use_mapping_records)
+    {
+        return Status::not_initialized("hosted RTC unavailable");
+    }
+    return time::EpochTime{1700000000, 42};
+}
+
+Result<time::MonotonicPoint> monotonic_sample()
+{
+    return time::MonotonicPoint{monotonic_nanoseconds().value(), 1};
+}
+
+Status set_realtime_now(time::EpochTime)
+{
+    return Status::unsupported();
+}
+
 Status initialize_clock()
 {
     return Status::success();
@@ -146,6 +171,12 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
     {
         return Status::invalid_argument("hosted entry requires a live lease");
     }
+    if (mock::use_mapping_records)
+    {
+        Trap trap{TrapKind::syscall, 256};
+        trap.kernel_stack_pointer = view.lower();
+        return trap;
+    }
     return enter(space, frame);
 }
 
@@ -159,6 +190,13 @@ UserFrame initial_frame(uptr pc, uptr sp)
 
 Syscall syscall(const UserFrame& f)
 {
+    if (mock::use_mapping_records)
+    {
+        return {
+            f.registers[14],
+            {f.registers[9], f.registers[10], f.registers[11], f.registers[5], f.registers[7], f.registers[6]}
+        };
+    }
     Syscall call{};
     call.number = mock::native_number;
     call.arguments[0] = f.registers[mock::first_argument_slot];
@@ -1445,11 +1483,87 @@ void differential(Kernel& kernel, sched::ProcessId pid, unsigned sequences)
     t.native_active = true;
     process.resources().personality = sched::UserPersonality::linux;
     kernel.scheduler().bind_pipe_pages(native::page_pool);
-    auto call = [&](long number, std::array<unsigned long, 6> args)
+    CHECK(native::entry_stacks.activate(native::entry_stack_arena) && native::prepare_native_thread(t));
+    kernel.vfs().set_ram_clock(
+        [](fs::EpochTimestamp& now)
+        {
+            auto time = arch::realtime();
+            if (!time)
+            {
+                return false;
+            }
+            now.seconds = time.value().seconds;
+            now.nanoseconds = time.value().nanoseconds;
+            return true;
+        }
+    );
+    native::runtime_kernel = &kernel;
+    auto* actions = native::private_signal_table(kernel, pid);
+    CHECK(actions);
+    actions->find(13)->handler = sched::SignalAction::ignored_handler;
+    auto call = [&](long number, std::array<unsigned long, 6> args) -> long
     {
         auto frame = model.frame(lu::Operation::read, {args[0], args[1], args[2], args[3], args[4], args[5]});
         frame.registers[model.number_slot] = number;
-        return model.locked(frame);
+        auto& caller = model.thread();
+        frame.pc = hw::user_begin + 256;
+        caller.native_frame = frame;
+        // Network dispatch consumes a captured operation and original file
+        // description. Present a synthetic trap through the normal capture path.
+        if (model.pid == pid
+            && (native::tcp_immediate_frame(kernel, process, t) || native::linux_udp_frame(kernel, process, t)))
+        {
+            auto active = native::entry_stacks.activate_entry(t.entry_stack, {pid, t.tid}, 0);
+            CHECK(
+                active
+                && native::shared_capture.enter(
+                    native::syscall_origins,
+                    native::vfs_continuations,
+                    process,
+                    t,
+                    active.value(),
+                    kernel.scheduler()
+                )
+            );
+            CHECK(native::entry_stacks.deactivate_entry(t.entry_stack, {pid, t.tid}, 0));
+            if (native::syscall_origins.has_tcp_immediate(t) || native::syscall_origins.has_linux_udp_immediate(t))
+            {
+                t.syscall_pending = true;
+                std::optional<native::SignalHold> signals;
+                if (native::syscall_origins.has_tcp_immediate(t))
+                {
+                    signals.emplace();
+                }
+                native::dispatch_captured_socket(kernel, process, t);
+                if (const auto status = native::runtime_status(); !status || t.syscall_pending)
+                {
+                    std::fprintf(
+                        stderr,
+                        "network call %ld(%ld, , %ld, %#lx) %s: %.*s\n",
+                        number,
+                        long(args[0]),
+                        long(args[2]),
+                        args[3],
+                        t.syscall_pending ? "is still pending" : "failed",
+                        int(status.message().size()),
+                        status.message().data()
+                    );
+                    std::exit(1);
+                }
+                return static_cast<long>(t.native_frame.registers[model.number_slot]);
+            }
+            // A UNIX socket takes the ordinary path.
+            native::syscall_origins.revoke(t);
+            native::vfs_continuations.revoke(t);
+        }
+        caller.syscall_pending = true;
+        i64 result{};
+        if (model.pid != pid || !native::private_timer_call(kernel, process, t, result))
+        {
+            result = model.locked(frame);
+        }
+        caller.syscall_pending = false;
+        return result;
     };
     // Exercise fork inheritance and exec's descriptor pass. No guest image is loaded.
     auto child = [&](int fd, int alias, Child mode)
@@ -1492,7 +1606,31 @@ void differential(Kernel& kernel, sched::ProcessId pid, unsigned sequences)
         CHECK(service.exit(made.value(), code) && service.activate(pid));
         return int(made.value());
     };
-    linux_differential({hw::user_begin, mock::memory.data(), call, child}, sequences);
+    auto fork_call = [&](long number, std::array<unsigned long, 6> args)
+    {
+        auto& service = kernel.posix();
+        auto made = service.fork(pid);
+        CHECK(made && service.activate(made.value()));
+        model.pid = made.value();
+        const auto result = call(number, args);
+        model.pid = pid;
+        CHECK(service.exit(made.value(), 0) && service.activate(pid) && service.wait(pid, made.value()));
+        return result;
+    };
+    static fs::DeviceFileSystem devices;
+    CHECK(devices.attach_terminals(kernel.vfs()) && kernel.vfs().mount("/dev", devices.root()));
+    CHECK(kernel.vfs().mount_shm(native::shared_files.storage()));
+    auto owner = [&](bool same)
+    {
+        auto ids = user::default_user_credentials();
+        if (!same)
+        {
+            ids.uid = ids.euid = ids.suid = ids.uid + 1;
+        }
+        process.set_credentials(ids);
+    };
+    linux_differential({hw::user_begin, mock::memory.data(), call, child, fork_call, owner}, sequences);
+    CHECK(native::retire_native_thread(t));
 }
 
 int main(int argc, char** argv)

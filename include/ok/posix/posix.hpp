@@ -480,6 +480,7 @@ public:
     Result<usize> writev(Fd fd, std::span<const IoVector> vectors);
     Result<usize> seek(Fd fd, i64 offset, SeekWhence whence);
     Status mkdir(std::string_view path, u32 mode = 0755);
+    Status mknodat(Fd dirfd, std::string_view path, u32 mode);
     Status mkfifoat(Fd dirfd, std::string_view path, u32 mode);
     Status mkdirat(Fd dirfd, std::string_view path, u32 mode = 0755);
     Status symlinkat(std::string_view target, Fd dirfd, std::string_view path);

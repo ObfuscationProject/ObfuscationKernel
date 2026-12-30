@@ -150,7 +150,11 @@ class ImmediatePoll
                 }
                 auto ready =
                     file.native_tcp_handle
-                        ? net::native_tcp_descriptor_readiness(kernel.native_tcp(), file.native_tcp_handle, both)
+                        ? net::native_tcp_descriptor_readiness(
+                              kernel.native_tcp(),
+                              file.native_tcp_handle,
+                              both | posix::ReadyEvents::read_hangup
+                          )
                         : net::native_udp_descriptor_readiness(
                               kernel.native_udp_executor().readiness(kernel.native_udp(), file.native_udp_handle),
                               file.readable,

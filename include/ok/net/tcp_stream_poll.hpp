@@ -69,7 +69,7 @@ namespace ok::net
     }
     if (receive_shutdown)
     {
-        ready.events |= requested & E::readable;
+        ready.events |= requested & (E::readable | E::read_hangup);
     }
     if (t.state != tcp::State::syn_sent && t.state != tcp::State::syn_received)
     {

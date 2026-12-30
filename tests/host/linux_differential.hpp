@@ -18,6 +18,8 @@ struct LinuxModel
     void* memory;
     std::function<long(long, std::array<unsigned long, 6>)> call;
     std::function<int(int, int, Child)> child;
+    std::function<long(long, std::array<unsigned long, 6>)> fork_call;
+    std::function<void(bool)> owner;
 };
 
 void linux_differential(const LinuxModel&, unsigned sequences);

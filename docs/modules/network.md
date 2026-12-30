@@ -213,7 +213,9 @@ Layers:
   from the send ring, which retains the data until acknowledged.
 - Linux TCP reads, including vector and message receives, wait for bytes,
   EOF or an error. `MSG_WAITALL` asks for the full length. `MSG_PEEK` leaves
-  bytes queued and a peek stops at the receive window. If another reader
+  bytes queued and a peek stops at the receive window. `MSG_TRUNC` counts
+  received bytes without copying the payload. Combining it with `MSG_PEEK`
+  also preserves those bytes. If another reader
   consumes bytes while a partial peek sleeps, the peek wakes and returns
   the contiguous prefix already copied. Writes wait until
   all bytes are queued. `MSG_NOSIGNAL` suppresses SIGPIPE on EPIPE.
@@ -286,6 +288,10 @@ Layers:
   | Room again | Disarm persist. Resume within current credit at the first unaccepted byte or FIN and start a fresh RTO on submission. |
   | Silence after eight retries | Report timeout or the saved soft error. |
 
+- Two explicit TCP binds with mutual `SO_REUSEADDR` can share an address
+  before either starts a protocol endpoint. Listener and protocol
+  reservations still apply. A received FIN reports requested
+  `POLLRDHUP` and `EPOLLRDHUP` alongside read readiness.
 - TCP releases an implicit binding if listen or connect fails before
   allocating an endpoint. Explicit bindings survive. Shutdown validates the
   state and directions together. During a handshake it returns `ENOTCONN`
@@ -696,7 +702,7 @@ port ID and request sequence in their netlink headers.
 | Socket calls | Supported behavior |
 | --- | --- |
 | socket, bind, getsockname, connect, getpeername | RAW or DGRAM, kernel peer, unicast requests and group subscriptions at bind. An occupied explicit port returns EADDRINUSE. Sending or connecting binds an unnamed socket. |
-| sendto, recvfrom, sendmsg, recvmsg, read, write, readv, writev | Up to eight vectors per message. PEEK preserves the datagram. TRUNC returns its full length. recvmsg sets MSG_TRUNC on short copies. |
+| sendto, recvfrom, sendmsg, recvmsg, read, write, readv, writev | Up to eight vectors per message. PEEK preserves the datagram. TRUNC returns its full length. recvmsg sets MSG_TRUNC on short copies. WAITALL still ends at the first datagram. |
 | sendmmsg, recvmmsg | One datagram per message, per-message lengths, partial batch counts and receive timeout. |
 | poll, select, epoll | Writable, readable with queued data. Empty nonblocking receives and DONTWAIT return EAGAIN. |
 | setsockopt, getsockopt | SO_SNDBUF and SO_RCVBUF double and clamp the requested byte count. SO_RCVTIMEO supports legacy and time64 layouts. SOL_NETLINK accepts integer NETLINK_CAP_ACK, NETLINK_EXT_ACK and NETLINK_GET_STRICT_CHK. ADD_MEMBERSHIP and DROP_MEMBERSHIP are set-only. |

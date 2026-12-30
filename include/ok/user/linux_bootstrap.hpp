@@ -511,18 +511,6 @@ i64 linux_utimensat(Kernel& kernel, const hw::AddressSpace& space, const std::ar
     constexpr u64 utime_now = (u64{1} << 30) - 1, utime_omit = (u64{1} << 30) - 2;
     const i32 dirfd = static_cast<i32>(static_cast<u32>(a[0]));
     const u32 flags = static_cast<u32>(a[3]);
-    PathString path;
-    if (a[1])
-    {
-        if (auto status = copy_pathname(space, static_cast<uptr>(a[1]), path); !status.ok())
-        {
-            return -syscall::ErrnoMapper::errno_for(status);
-        }
-        if (path.view().empty() && !(flags & posix::at_EMPTY_PATH))
-        {
-            return -2;
-        }
-    }
     std::array<fs::TimestampChange, 2> times{};
     times[0].kind = times[1].kind = fs::TimestampChange::Kind::now;
     if (a[2])
@@ -556,16 +544,42 @@ i64 linux_utimensat(Kernel& kernel, const hw::AddressSpace& space, const std::ar
             {
                 times[i].kind = fs::TimestampChange::Kind::now;
             }
-            else if (nanoseconds >= 1000000000ULL)
-            {
-                return -22;
-            }
             else
             {
                 const i64 seconds = field == 8 ? static_cast<i64>(raw_seconds)
                                                : static_cast<i64>(static_cast<i32>(static_cast<u32>(raw_seconds)));
-                times[i] = {fs::TimestampChange::Kind::value, seconds, static_cast<u32>(nanoseconds)};
+                times[i] = {
+                    fs::TimestampChange::Kind::value,
+                    seconds,
+                    nanoseconds >= 1000000000ULL ? 1000000000u : static_cast<u32>(nanoseconds)
+                };
             }
+        }
+    }
+    // Two omitted fields need neither an accessible pathname nor an fd.
+    if (times[0].kind == fs::TimestampChange::Kind::omit && times[1].kind == fs::TimestampChange::Kind::omit)
+    {
+        return 0;
+    }
+    const bool descriptor = !a[1] && dirfd != posix::at_FDCWD;
+    if (flags & (descriptor ? ~0u : ~(posix::at_EMPTY_PATH | posix::at_SYMLINK_NOFOLLOW)))
+    {
+        return -22;
+    }
+    if (!a[1] && !descriptor)
+    {
+        return -14;
+    }
+    PathString path;
+    if (a[1])
+    {
+        if (auto status = copy_pathname(space, static_cast<uptr>(a[1]), path); !status.ok())
+        {
+            return -syscall::ErrnoMapper::errno_for(status);
+        }
+        if (path.view().empty() && !(flags & posix::at_EMPTY_PATH))
+        {
+            return -2;
         }
     }
     const auto status = kernel.posix().utimensat(dirfd, path.view(), times[0], times[1], flags);
@@ -1455,6 +1469,15 @@ i64 dispatch(
                 }
                 else
                 {
+                    if (!uaccess::copy_from_user(
+                            space,
+                            bytes.data(),
+                            static_cast<uptr>(d[2] & Codec::word_mask),
+                            record
+                        ))
+                    {
+                        return -14;
+                    }
                     const auto flags = static_cast<u32>(d[1]);
                     if (flags & ~(D::tfd_timer_abstime | D::tfd_timer_cancel_on_set))
                     {
@@ -1464,15 +1487,6 @@ i64 dispatch(
                     if (flags & D::tfd_timer_cancel_on_set)
                     {
                         return -22;
-                    }
-                    if (!uaccess::copy_from_user(
-                            space,
-                            bytes.data(),
-                            static_cast<uptr>(d[2] & Codec::word_mask),
-                            record
-                        ))
-                    {
-                        return -14;
                     }
                     auto setting = Timer::decode_itimerspec(std::span<const u8>{bytes}.first(record), format);
                     if (!setting)
@@ -3081,7 +3095,8 @@ i64 dispatch(
             return -95;
         }
         const bool review = cpu_clock(clock) || (clock == 11 && absolute);
-        if (!review && clock != 1 && clock != 7 && clock != 11 && (clock != 0 || absolute))
+        const bool alarm = clock == 8 || clock == 9;
+        if (!review && !alarm && clock != 1 && clock != 7 && clock != 11 && (clock != 0 || absolute))
         {
             return -22;
         }
@@ -3098,6 +3113,11 @@ i64 dispatch(
         if (!request || request.value().seconds < 0)
         {
             return -22;
+        }
+        if (alarm)
+        {
+            // The caller has no wake-alarm capability, just as for timerfd.
+            return static_cast<u32>(a[1]) & ~1u ? -22 : -1;
         }
         auto now = arch::monotonic_nanoseconds();
         if (!now)
@@ -3803,7 +3823,8 @@ i64 dispatch(
     {
         const bool at = is(Operation::mknodat);
         const u16 mode = static_cast<u16>(a[at ? 2 : 1]);
-        if ((mode & fs::mode_type_mask) != fs::mode_fifo)
+        const auto type = mode & fs::mode_type_mask;
+        if (type && type != fs::mode_fifo && type != fs::mode_regular)
         {
             return -38;
         }
@@ -3812,11 +3833,7 @@ i64 dispatch(
         {
             return -syscall::ErrnoMapper::errno_for(status);
         }
-        const auto status = kernel.posix().mkfifoat(
-            at ? static_cast<i32>(a[0]) : posix::at_FDCWD,
-            path.view(),
-            mode & fs::mode_permission_mask
-        );
+        const auto status = kernel.posix().mknodat(at ? static_cast<i32>(a[0]) : posix::at_FDCWD, path.view(), mode);
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
     if (is(Operation::openat) || is(Operation::open) || is(Operation::creat))
