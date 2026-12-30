@@ -35,6 +35,16 @@ struct UdpRequest
     u64 message{}, vectors{};
     u32 vector_count{};
     u64 control{}, control_length{};
+    // A read, readv or writev of no bytes: Linux answers 0 and leaves the
+    // datagrams alone, where recvfrom takes one and sendto sends one.
+    bool nothing{};
+
+    // The bytes lie in vectors: a message, readv or writev.
+    [[nodiscard]] constexpr bool vectored() const
+    {
+        return message || vectors;
+    }
+
     [[nodiscard]] bool operator==(const UdpRequest&) const = default;
 };
 
@@ -319,23 +329,53 @@ public:
         }
         result.vectors = field(Message::vectors_offset);
         result.vector_count = static_cast<u32>(vectors);
-        if (!Message::range(result.vectors, vectors * 2 * Message::word_bytes))
+        if (auto status = count_vectors(result, copy); !status)
         {
-            return Status::fault("Linux UDP message vectors are null or wrap");
+            return status;
         }
-        for (u32 index = 0; index < result.vector_count; ++index)
+        return result;
+    }
+
+    // read, readv, write or writev on a UDP endpoint: a recvfrom or sendto with
+    // neither flags nor a name. Linux refuses a long list with EINVAL here.
+    template <UdpArgumentCopy Copy>
+    [[nodiscard]] static Result<UdpRequest> decode_transfer(
+        const RegisterFile& frame,
+        bool receive,
+        bool vectored,
+        Copy& copy
+    )
+    {
+        const auto raw = Target::decode_call(frame, 3);
+        if (!raw)
         {
-            const auto vector = message_vector(result.vectors, index, copy);
-            if (!vector)
-            {
-                return vector.status();
-            }
-            if (vector.value().length > (Target::word_mask >> 1) - result.count)
-            {
-                return Status::invalid_argument("Linux UDP message total exceeds the target ssize range");
-            }
-            result.count += vector.value().length;
+            return raw.status();
         }
+        if (auto status = validate_words(raw.value(), 3); !status)
+        {
+            return status;
+        }
+        const auto& a = raw.value().arguments;
+        UdpRequest result{.call = receive ? UdpCall::recvfrom : UdpCall::sendto};
+        result.fd = signed32(a[0]);
+        if (!vectored)
+        {
+            result.payload = a[1];
+            result.count = a[2];
+            result.nothing = receive && !result.count;
+            return result;
+        }
+        if (a[2] > maximum_vectors)
+        {
+            return Status::invalid_argument("Linux UDP transfer has too many vectors");
+        }
+        result.vectors = a[1];
+        result.vector_count = static_cast<u32>(a[2]);
+        if (auto status = count_vectors(result, copy); !status)
+        {
+            return status;
+        }
+        result.nothing = !result.count;
         return result;
     }
 
@@ -364,6 +404,31 @@ public:
     }
 
 private:
+    // Adds the lengths of the request's vectors to its count.
+    template <UdpArgumentCopy Copy>
+    [[nodiscard]] static Status count_vectors(UdpRequest& request, Copy& copy)
+    {
+        using Message = UnixMessageCodec<Selected>;
+        if (!Message::range(request.vectors, u64{request.vector_count} * 2 * Message::word_bytes))
+        {
+            return Status::fault("Linux UDP message vectors are null or wrap");
+        }
+        for (u32 index = 0; index < request.vector_count; ++index)
+        {
+            const auto vector = message_vector(request.vectors, index, copy);
+            if (!vector)
+            {
+                return vector.status();
+            }
+            if (vector.value().length > (Target::word_mask >> 1) - request.count)
+            {
+                return Status::invalid_argument("Linux UDP message total exceeds the target ssize range");
+            }
+            request.count += vector.value().length;
+        }
+        return {};
+    }
+
     [[nodiscard]] static constexpr usize arguments(UdpCall call)
     {
         return call == UdpCall::sendto || call == UdpCall::recvfrom ? 6 : 3;

@@ -20,6 +20,8 @@ TESTS = (
     'tcp_accept_transaction_tests',
     'tcp_streams_tests',
     'native_udp_receive_tests',
+    'linux_udp_captured_decode_tests',
+    'linux_udp_immediate_access_tests',
     'linux_udp_operation_body_tests',
     'linux_udp_receive_order_tests',
     'linux_udp_address_tests',

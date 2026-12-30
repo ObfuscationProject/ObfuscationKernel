@@ -400,8 +400,12 @@ private:
         {
             return immediate(linux_udp_receive_errno<Selected>(abi::linux_user::UdpErrno::e_fault));
         }
-        // A message's vectors are checked as the bytes reach them.
-        if (auto status = request.message ? Status{} : access.range(request.payload, request.count, true); !status)
+        if (request.nothing)
+        {
+            return immediate(0);
+        }
+        // Vectors are checked as the bytes reach them.
+        if (auto status = request.vectored() ? Status{} : access.range(request.payload, request.count, true); !status)
         {
             return access.live() ? Result<Preparation>{immediate(linux_udp_receive_status<Selected>(status))}
                                  : Result<Preparation>{status};
