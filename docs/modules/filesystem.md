@@ -149,6 +149,15 @@ retains its 31-byte on-disk field. Lookup and creation return ENAMETOOLONG
 for longer components. The boot archive parser treats a component over 255
 bytes or path over 4095 bytes as malformed input and returns EINVAL.
 
+`statfs` of `/dev`, `/proc` and `/sys` gives their Linux type numbers and
+no blocks. A path that ends in the root, `.` or `..` names a directory that
+exists: making it is EEXIST, `unlink` EISDIR, `rename` EBUSY, and `rmdir`
+EBUSY, EINVAL or ENOTEMPTY in that order. `poll` finds regular files,
+directories and devices such as `/dev/null` always ready, and `epoll_ctl`
+refuses them with EPERM, `/dev/random` too, which Linux accepts.
+[file_answers.c](../../tests/linux/file_answers.c) compares these answers
+with Linux.
+
 ## RAM timestamps
 
 A RAM node carries the epoch time of its creation, its last change of contents
