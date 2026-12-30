@@ -53,7 +53,7 @@ enum
 struct queue
 {
     int fd;
-    uint64_t next;
+    uint32_t next; // Not every profile has 64-bit atomic operations.
 };
 
 typedef struct
