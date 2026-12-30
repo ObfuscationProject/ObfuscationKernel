@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/kernel_entry_stack.hpp"
 #include "ok/core/types.hpp"
 #include "ok/memory/owner_rows.hpp"
@@ -93,7 +94,7 @@ public:
 
     static constexpr usize page_size = 4096;
 #ifdef OK_HOSTED_LOCK_MODEL
-    static inline thread_local usize full_checks{};
+    static inline thread_local usize full_checks{}, guard_words{}, guard_blocks{};
 #endif
     static constexpr usize usable_bytes = 65536;
     static constexpr usize canary_bytes = page_size;
@@ -393,6 +394,33 @@ public:
         friend class KernelEntryStackPool;
         KernelEntryStackHandle lease_{};
         std::array<u64, 8> words_{};
+
+        [[gnu::always_inline]] bool intact(uptr lower, uptr top) const
+        {
+            const auto intact = [&](usize i) __attribute__((always_inline))
+            {
+                u64 low, high;
+                __builtin_memcpy(&low, reinterpret_cast<const void*>(lower - 32 + 8 * i), sizeof(low));
+                __builtin_memcpy(&high, reinterpret_cast<const void*>(top + 8 * i), sizeof(high));
+                return low == words_[i] && high == words_[i + 4];
+            };
+            return intact(0) && intact(1) && intact(2) && intact(3);
+        }
+
+    public:
+        // Only after can_repeat on this activation. The pinned owner alone
+        // can end it, change its bounds or replace the lease.
+        [[nodiscard, gnu::always_inline]] bool still_active(
+            const arch::execution::KernelEntryStackView& view,
+            uptr capture,
+            uptr top
+        ) const
+        {
+            const auto* record = view.record_;
+            return record && record->state == arch::execution::KernelEntryStackView::State::active
+                   && record->epoch == view.epoch_ && record->generation == view.generation_ && record->top == top
+                   && capture >= record->lower && capture < top && intact(record->lower, top);
+        }
     };
 
     [[nodiscard]] bool can_repeat(
@@ -428,20 +456,26 @@ public:
                     edges->words_[i + 4] = canary(handle.slot, handle.generation, 8 * i);
                 }
             }
-            const auto intact = [&](usize i)
-            {
-                u64 low, high;
-                __builtin_memcpy(&low, reinterpret_cast<const void*>(record.lower - 32 + 8 * i), sizeof(low));
-                __builtin_memcpy(&high, reinterpret_cast<const void*>(record.top + 8 * i), sizeof(high));
-                return low == edges->words_[i] && high == edges->words_[i + 4];
-            };
-            return intact(0) && intact(1) && intact(2) && intact(3);
+            return edges->intact(record.lower, record.top);
         }
 #endif
         return check_edges(record, handle.slot).ok();
     }
 
     Status release(KernelEntryStackHandle handle, KernelEntryStackOwner owner, const uptr* expected_top = nullptr)
+    {
+        return release_with(handle, owner, expected_top, [] {});
+    }
+
+    // Once detached the lease cannot reactivate. Its retiring owner can
+    // finish using the row outside the pool lock, before the full scrub.
+    template <class Retire>
+    Status release_with(
+        KernelEntryStackHandle handle,
+        KernelEntryStackOwner owner,
+        const uptr* expected_top,
+        Retire retire
+    )
     {
         {
             const Guard guard(lock_);
@@ -466,10 +500,12 @@ public:
             {
                 indexes_.set_active(handle.slot, false);
             }
-            if (prepare_)
-            {
-                rows_.set(handle.slot, 0);
-            }
+        }
+        retire();
+        if (prepare_)
+        {
+            const Guard guard(lock_);
+            rows_.set(handle.slot, 0);
         }
         const auto base = records_[handle.slot].lower - canary_bytes;
         scrub(base, provider_ ? run_pages() * page_size : slot_stride);
@@ -681,7 +717,7 @@ private:
         {
             return Status::not_found("entry stack handle is stale");
         }
-        if (owner.pid != record.pid || owner.tid != record.tid)
+        if (!owner.pid || !owner.tid || owner.pid != record.pid || owner.tid != record.tid)
         {
             return Status::denied("entry stack handle belongs to another thread");
         }
@@ -703,12 +739,20 @@ private:
     void set_canaries(usize slot, u64 generation)
     {
         auto* bytes = reinterpret_cast<std::byte*>(records_[slot].lower - canary_bytes);
-        for (usize i = 0; i < canary_bytes; i += sizeof(u64))
+        constexpr usize period = 256;
+        for (usize i = 0; i < period; i += sizeof(u64))
         {
             const auto word = canary(slot, generation, i);
+#ifdef OK_HOSTED_LOCK_MODEL
+            ++guard_words;
+#endif
             __builtin_memcpy(bytes + i, &word, sizeof(word));
-            __builtin_memcpy(bytes + canary_bytes + usable_bytes + i, &word, sizeof(word));
         }
+        for (usize size = period; size < canary_bytes; size *= 2)
+        {
+            bulk::copy(bytes + size, bytes, size);
+        }
+        bulk::copy(bytes + canary_bytes + usable_bytes, bytes, canary_bytes);
     }
 
     [[nodiscard]] Status check_canaries(usize slot) const
@@ -722,18 +766,20 @@ private:
         static_assert(canary_bytes % period == 0);
         const auto* low = reinterpret_cast<const std::byte*>(record.lower - canary_bytes);
         const auto* high = reinterpret_cast<const std::byte*>(record.top);
-        for (usize lane = 0; lane < period; lane += sizeof(u64))
+        std::array<u64, period / sizeof(u64)> expected;
+        for (usize lane = 0; lane < expected.size(); ++lane)
         {
-            const auto word = canary(slot, record.generation, lane);
-            for (usize i = lane; i < canary_bytes; i += period)
+            expected[lane] = canary(slot, record.generation, lane * sizeof(u64));
+        }
+        for (usize i = 0; i < canary_bytes; i += period)
+        {
+#ifdef OK_HOSTED_LOCK_MODEL
+            ++guard_blocks;
+#endif
+            if (!bulk::equal_words<period>(low + i, expected.data())
+                || !bulk::equal_words<period>(high + i, expected.data()))
             {
-                u64 prefix, suffix;
-                __builtin_memcpy(&prefix, low + i, sizeof(prefix));
-                __builtin_memcpy(&suffix, high + i, sizeof(suffix));
-                if (prefix != word || suffix != word)
-                {
-                    return Status::fault("entry stack canary corruption detected");
-                }
+                return Status::fault("entry stack canary corruption detected");
             }
         }
         return {};
@@ -825,6 +871,11 @@ private:
 
     static void scrub(uptr base, usize bytes)
     {
+        if constexpr (bulk::detail::strings)
+        {
+            bulk::fill(reinterpret_cast<void*>(base), 0, bytes);
+            return;
+        }
         using Word [[gnu::may_alias]] = uptr;
         auto* words = reinterpret_cast<volatile Word*>(base);
         for (usize i = 0; i < bytes / sizeof(Word); i += 8)

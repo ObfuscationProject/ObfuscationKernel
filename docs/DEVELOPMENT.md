@@ -50,9 +50,10 @@ Boot RAM and reservations are discovered on every profile and the frame
 metadata is carved from them. `SlabAllocator` is the kernel object allocator
 under this contract: owned by the `MemoryManager`, charged per page and per
 owner, with `boot`/`kernel`/`atomic` contexts and an atomic frame reserve, and
-returning empty pages to the frame allocator. Further work includes blocking
-reclaim, an OOM policy beyond fallible failure, and synchronized
-reference/TLB/DMA retirement for IRQ and SMP callers.
+returning empty pages to the frame allocator. Keep device work out of direct reclaim.
+The optional [pressure policy](modules/memory-pressure.md) handles
+unfunded user faults at housekeeping boundaries. IRQ and SMP callers
+remain responsible for synchronized reference, TLB and DMA retirement.
 
 ## Architecture Work
 
@@ -103,6 +104,24 @@ files they name (`hosted_closure.include_closure`), never the checkout root.
 When a runner lists kernel sources explicitly, check the link closure when a
 generic `src/` unit gains a dependency, and give hosted execution mocks every
 function of `ok::arch::execution` the runtime calls.
+
+### Hosted build time
+
+The suite shares GCC objects under `OUTPUT/objects`. Pass `--no-cache` to
+`scripts/hosted_suite.py` for a direct build, or `--object-store DIR` to
+reuse a trusted directory outside the checkout. Standalone runners opt in
+with `OK_HOSTED_OBJECTS` set to an absolute directory. Use `--cache-mib N`
+only for a private job store, once the suite owns all its writers.
+All links, executions and result checks run on cache hits.
+
+The eleven CI shards use `scripts/hosted_times.json`. Update cold seconds
+from the uploaded `hosted-times-*` summaries, summing the ten rows for a
+split runner. Move a newly measured name out of its estimate group.
+Keep `PROFILE_GROUPS` in `scripts/hosted_schedule.py` limited to runners
+whose ten separate `--arch` invocations cover the entire default invocation.
+Use `--only NAME --shard I/11 --ext4-fixture` to repeat the CI selection
+or omit `--shard` to run the whole model. See the
+[timing and coverage notes](qualification/HOSTED_CI_TIME.md).
 
 ## Repository boundaries
 

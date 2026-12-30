@@ -9,8 +9,9 @@ virtual interface.
 ## Supported interface
 
 - `mmap`: exactly one of `MAP_PRIVATE` and `MAP_SHARED`, optionally with
-  `MAP_ANONYMOUS`, `MAP_POPULATE` and `MAP_FIXED`. Anonymous mappings require file descriptor
-  `-1` and offset zero. `MAP_SHARED | MAP_ANONYMOUS` retains the same backing
+  `MAP_ANONYMOUS`, `MAP_POPULATE` and `MAP_FIXED`. The Linux adapter also
+  admits `MAP_FIXED_NOREPLACE` and [placement hints](../modules/memory.md#linux-file-mappings).
+  `MAP_SHARED | MAP_ANONYMOUS` retains the same backing
   frames across `fork`; private mappings are shared copy-on-write
   ([NATIVE_COW_FORK](NATIVE_COW_FORK.md)), or copied eagerly with
   `--native_cow_fork=n`.
@@ -33,17 +34,19 @@ virtual interface.
   reserves demand-zero read/write pages and shrink retires complete pages. Growth rejects
   collisions, including `PROT_NONE` mappings. Failed Linux raw `brk` returns
   the unchanged break; the native operation retains its explicit error.
-- `mprotect`: page-aligned address, nonzero page-rounded length and a completely
-  allocated range. Supported protection values are `PROT_NONE`, `PROT_READ` and
-  `PROT_READ | PROT_WRITE`; Linux-personality processes may also use
+- `mprotect` requires a page-aligned address and a completely mapped range.
+  Native requests require nonzero length. Linux accepts zero length.
+  Supported protections include `PROT_NONE`, `PROT_READ` and
+  `PROT_READ | PROT_WRITE`. Linux also accepts `PROT_WRITE` as read/write,
   `PROT_EXEC` and `PROT_READ | PROT_EXEC` (see below). A range containing a
   hole fails with `ENOMEM` without partially changing existing pages.
 - `munmap`: page-aligned address and nonzero page-rounded length in the user
   window. Partial unmap splits existing mapped ranges. Already-unmapped pages
   are harmless, including a range spanning both mapped pages and holes.
 
-Unknown flags, ambiguous private/shared selection and invalid anonymous
-fd/offset fail with `EINVAL`. A shared file mapping with write authority
+Unknown flags and ambiguous private/shared selection give `EINVAL`.
+Native anonymous mappings require fd -1 and offset zero. Linux ignores
+the fd and any aligned offset. A shared file mapping with write authority
 accepts `PROT_WRITE` as read/write. Ordinary files require a provider
 with mapped-file support. Only cached durable ext4 opts in today.
 
@@ -78,21 +81,29 @@ as a new charge. Shared anonymous backing is materialized at fork.
 Anonymous mremap growth reserves its tail. MADV_DONTNEED returns private
 anonymous contents to demand-zero state and skips an already cold range.
 
-A touch commits the requested page first. Up to seven following anonymous
-pages of equal mode can join the same table update. On allocation pressure
-the optional batch can shrink to the requested page. A read-only linked
+A native first touch or withheld write classifies the record under one mm
+hold. A missing record or a revoked page can need a module or file provider.
+The runtime drops mm and revalidates under the provider's lock order.
+Up to 15 following anonymous reservations of equal mode can join the
+requested page. The pool uses a single page when unpromised RAM or user
+quota headroom is smaller than the proposed window. Contiguous physical
+runs are cleared once, before the table update. A read-only linked
 archive fault maps up to 16 consecutive pages within the area, with the
 same mode and contiguous file bytes. Up to eight preceding hits may join.
 Only a miss permits copying up to three following pages. Mixed batches
 cancel the redundant reservations for hits after publication and publish
-new weak cache entries only once the table update succeeds.
+new weak cache entries only once the table update succeeds. A warm window
+retains one generation-checked prefix under the cache and pool locks.
+See [fault work counts](astra-faultcost.md) for the pressure cases.
 
 Exec prepares the program and interpreter entry pages and the initialized
 bytes of their admitted TLS templates before table creation. The initial
 stack covers the argument record, auxiliary data and at least 2 KiB of
 working space. Other stack pages and whole BSS pages use demand zero.
 File-backed bytes of writable segments and mutable files keep their
-private snapshots. Partial pages have zero padding. Private anonymous
+private snapshots. A staged file snapshot skips the preliminary clear for
+file bytes and zeroes EOF padding. A private shared-file snapshot reads
+directly into the unpublished destination. Private anonymous
 protection changes of up to 48 pages can use an in-place undo log, including
 a thread stack next to a guard region.
 
@@ -126,7 +137,11 @@ after all pins retire.
 Hardware backends receive the same kernel-accessible backing addresses as the
 ELF loader; the MIPS backend retains its existing alias-to-physical translation.
 
-`PROT_NONE` pages keep their reservation or existing backing in `native_pages`. The
+Large new Linux private anonymous `PROT_NONE` reservations may use only
+[VM areas](../modules/memory.md#linux-file-mappings). The Linux adapter
+also accepts aligned zero-length mprotect and normalizes write-only
+protection to read/write. Other `PROT_NONE` pages keep their reservation
+or existing backing in `native_pages`. The
 backend view includes their records, but each backend omits their user
 translation. Restoring protection remaps the same contents. Fork shares
 private pages copy-on-write (or copies them eagerly), including inaccessible
@@ -151,8 +166,11 @@ its storage for small edits. Changes of length shift the trailing records.
 A growing directory, a moving mremap and multi-owner revocation can still
 require a full candidate. A metadata clone validates resident frame
 generations in batches of up to 64 and checks that reservations carry
-empty tokens. It acquires no extra references. Areas outside the edited
-range are taken over by `updated_memory_map`.
+empty tokens. It acquires no extra references. A small anonymous edit,
+a small private protection change, a one-page replacement or a native
+unmap prepares up to three coalesced areas at the two boundaries.
+Capacity is checked before table publication. Only a change in area count
+shifts the suffix. Complex replacements still use `updated_memory_map`.
 
 Unmap validates the removed slice before the table update. After the drain,
 it releases ordinary frame references in runs of up to 64. The same path

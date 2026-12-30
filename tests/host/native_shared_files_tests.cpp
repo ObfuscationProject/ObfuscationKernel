@@ -1,3 +1,4 @@
+#include "ok/ipc/sysv.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <functional>
@@ -8,7 +9,8 @@ namespace ok::user::native
 struct SharedFileWork
 {
     using Lock = smp::FineLock<smp::LockRank::shared_files>;
-    static inline thread_local usize holds{}, entries{}, old_entries{}, published{}, locked{}, longest{}, scans{};
+    static inline thread_local usize holds{}, entries{}, old_entries{}, published{}, locked{}, longest{}, scans{},
+        cleared{}, private_copies{};
     static inline thread_local bool held{};
     static inline thread_local std::function<void()> staged{};
 
@@ -44,7 +46,7 @@ struct SharedFileWork
 
     static void reset()
     {
-        holds = entries = old_entries = published = locked = longest = scans = 0;
+        holds = entries = old_entries = published = locked = longest = scans = cleared = private_copies = 0;
     }
 };
 } // namespace ok::user::native
@@ -394,8 +396,118 @@ void ownership_and_retry(Fixture& f)
     CHECK(f.pool.unpin(first));
 }
 
+void named_cost(Fixture& f)
+{
+    const auto storage = f.store.storage();
+    Work::reset();
+    const auto file = storage.create(f.store, "first", 20, 21).value();
+    CHECK(Work::holds == 1 && !f.pool.object_count());
+    std::array<std::byte, page_size> data;
+    data.fill(std::byte{33});
+    Work::reset();
+    CHECK(f.store.write(file, 0, data).value() == page_size);
+    CHECK(Work::holds == 2 && Work::entries == 1 && !Work::cleared);
+    Work::reset();
+    CHECK(f.store.write(file, 0, data).value() == page_size);
+    CHECK(Work::holds == 1 && Work::entries == 1 && !Work::cleared && Work::private_copies == 1);
+    const auto frame = f.store.page(file, 0).value();
+    CHECK(f.pool.pin(frame) && f.store.write(file, 0, data).value() == page_size);
+    CHECK(f.pool.unpin(frame) && Work::private_copies == 1);
+    CHECK(f.store.write(file, 2 * page_size + 7, bytes("ok")).value() == 2);
+    CHECK(Work::cleared == 2 * page_size - 2);
+    CHECK(f.store.read(file, page_size + 9, data).value() == page_size);
+    CHECK(data[page_size - 2] == std::byte{'o'} && data.back() == std::byte{'k'});
+    for (usize i = 0; i < page_size - 2; ++i)
+    {
+        CHECK(data[i] == std::byte{});
+    }
+    const auto second = storage.create(f.store, "second", 1, 1).value();
+    const auto third = storage.create(f.store, "third", 1, 1).value();
+    CHECK(f.store.release_description(second) && f.store.release_description(file));
+    const auto reused = storage.create(f.store, "again", 1, 1).value();
+    CHECK(reused.slot == file.slot && !f.store.valid(file) && !f.store.info(reused).value().size);
+    FixedString<256> name;
+    u64 inode{};
+    CHECK(f.store.describe(reused, name, inode) && name.view() == "again" && inode);
+    CHECK(!f.store.describe(file, name, inode));
+    CHECK(f.store.release_description(third) && f.store.release_description(reused));
+    CHECK(!f.pool.object_count() && !f.pool.user_count());
+}
+
+template <usize Frames>
+void segment_work(Store<Frames, 1024>& f)
+{
+    const auto limits = ipc::sysv::ShmLimits::from_pool(f.pool.user_capacity_count());
+    const auto count = limits.shmmax / page_size;
+    CHECK(Frames == 16384 ? count < 4096 : count >= 8192);
+    const auto handle = f.file();
+    CHECK(f.pool.reserve_user(f.pool.user_capacity_count() - count + 1));
+    CHECK(!f.store.initialize_segment(handle, count));
+    CHECK(f.pool.cancel_user(f.pool.user_capacity_count() - count + 1));
+    CHECK(f.store.initialize_segment(handle, count));
+    CHECK(f.pool.charged() == count && f.pool.reserved_count() == count && !f.pool.user_count());
+    CHECK(!f.store.info(handle).value().allocated);
+    CHECK(!f.store.resize(handle, page_size) && !f.store.punch(handle, 0, page_size));
+    // Fill the maximum on a small machine. Leave holes in the large one.
+    const auto touched = Frames == 16384 ? count : 2;
+    for (usize i = 0; i < touched; ++i)
+    {
+        const auto index = count - 1 - i;
+        const auto frame = f.store.page(handle, index).value();
+        auto* word = reinterpret_cast<u32*>(frame.address);
+        CHECK(!*word);
+        *word = 42;
+        CHECK(f.store.page(handle, index).value().address == frame.address && *word == 42);
+    }
+    CHECK(f.pool.user_count() == touched && f.pool.charged() == count);
+    CHECK(f.store.info(handle).value().allocated == touched);
+    CHECK(f.pool.reserve_user(f.pool.user_capacity_count() / 2));
+    CHECK(f.pool.cancel_user(f.pool.user_capacity_count() / 2));
+    CHECK(f.store.release_description(handle) && !f.pool.charged());
+}
+
 int main()
 {
+    test<Store<16384, 1024>>(segment_work<16384>);
+    test<Store<69632, 1024>>(segment_work<69632>);
+    test(
+        [](Fixture& f)
+        {
+            const auto file = f.file();
+            std::array<std::byte, page_size> data{};
+            data.back() = std::byte{73};
+            CHECK(f.store.write(file, 0, data).value() == page_size);
+            data.back() = {};
+            Work::reset();
+            CHECK(f.store.read(file, 0, data).value() == page_size && data.back() == std::byte{73});
+            CHECK(Work::holds == 1 && Work::entries == 1);
+            CHECK(f.store.release_description(file));
+        }
+    );
+    test<Store<64, 12>>(
+        [](auto& f)
+        {
+            const auto file = f.file();
+            std::array<std::byte, 65536> buffer{};
+            CHECK(f.store.resize(file, buffer.size()));
+            for (usize length : {1u, 4096u, 65536u})
+            {
+                const auto pages = (length + page_size - 1) / page_size;
+                auto chunk = std::span{buffer}.first(length);
+                chunk.back() = std::byte{71};
+                Work::reset();
+                CHECK(f.store.write(file, 0, chunk).value() == length);
+                CHECK(Work::holds == 1 && Work::entries == pages);
+                chunk.back() = {};
+                Work::reset();
+                CHECK(f.store.read(file, 0, chunk).value() == length && chunk.back() == std::byte{71});
+                CHECK(Work::holds == 1 && Work::entries == pages);
+                std::printf("RAM bytes=%zu read/write holds=%zu indices=%zu\n", length, Work::holds, Work::entries);
+            }
+            CHECK(f.store.release_description(file));
+        }
+    );
+    test(named_cost);
     test(ownership_and_retry);
     test<Store<1024, 32>>(fragmented_growth);
     test<Store<512, 16>>(allocation_boundaries);
@@ -467,6 +579,7 @@ int main()
             CHECK(f.store.info(handle).value().seals == 6);
             CHECK(f.store.release_alias(frame));
             CHECK(f.store.add_seals(handle, 8 | 16).code() == StatusCode::unsupported);
+            CHECK(f.store.add_linux_seals(handle, 8 | 0x80000000u).code() == StatusCode::unsupported);
             CHECK(f.store.info(handle).value().seals == 6);
             CHECK(f.store.add_seals(handle, 8));
             CHECK(f.store.check_write(handle, 1).code() == StatusCode::permission);

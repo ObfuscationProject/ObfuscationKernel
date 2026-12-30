@@ -158,6 +158,16 @@ void profile(usize number_slot, std::array<usize, 6> slots, usize return_slot)
     CHECK(result && result.value().value == 0x5678 && !result.value().error);
     CHECK(!Bridge::encode_return(frame, Return{1, 5}) && same(frame, expected));
     CHECK(!Bridge::encode_return(frame, Return{0, 4096}) && same(frame, expected));
+    auto boundary = frame;
+    constexpr bool negative = C::profile.error_convention == ErrorConvention::negative;
+    constexpr u64 highest = negative ? C::word_mask - 4095 : C::word_mask;
+    CHECK(Bridge::encode_return(boundary, Return{highest, 0}));
+    auto success = Bridge::decode_return(boundary);
+    CHECK(success && !success.value().error && success.value().value == highest);
+    if constexpr (negative || C::profile.word_bytes == 4)
+    {
+        CHECK(!Bridge::encode_return(frame, Return{highest + 1, 0}) && same(frame, expected));
+    }
     // Literal timeout goldens also preserve every non-result saved-frame field.
     constexpr u32 timeout = Selected == Profile::mips || Selected == Profile::mips64 ? 145 : 110;
     CHECK(C::errno_number(Error::e_timedout) == timeout);

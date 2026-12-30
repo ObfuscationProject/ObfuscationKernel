@@ -13,7 +13,8 @@ inline Status begin_sleep(
     u64 now,
     posix::ClockTime request,
     bool absolute,
-    bool& complete
+    bool& complete,
+    std::optional<u64> review = {}
 )
 {
     auto* process = kernel.scheduler().find(pid);
@@ -45,7 +46,11 @@ inline Status begin_sleep(
         thread.native_deadline.cancel();
         return ticket.status();
     }
-    static_cast<void>(kernel.scheduler().arm_wait_deadline(ticket.value(), thread.native_deadline.deadline()));
+    static_cast<void>(kernel.scheduler().arm_wait_deadline(
+        ticket.value(),
+        review.value_or(thread.native_deadline.deadline()),
+        review ? sched::DeadlineAction::probe : sched::DeadlineAction::timeout
+    ));
     // Successful sleep leaves remainder untouched. The pending syscall frame
     // retains the original remainder address for qualified Linux interruption.
     complete = false;

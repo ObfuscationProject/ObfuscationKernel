@@ -7,6 +7,8 @@ import shlex
 import subprocess
 import tempfile
 
+from hosted_objects import build
+
 ARCHITECTURES = ("i386", "x86_64", "aarch64", "arm32", "rv64", "rv32",
                  "loongarch64", "mips", "mips64", "ppc")
 
@@ -18,8 +20,8 @@ def main():
     parser.add_argument("--sanitize", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    sources = ("tests/host/vfs_mount_preflight_tests.cpp", "src/fs/vfs.cpp",
-               "src/smp/smp.cpp", "src/arch/arch.cpp", "src/arch/terminal_power.cpp", "src/memory/memory.cpp")
+    sources = ("tests/host/vfs_mount_preflight_tests.cpp", "src/fs/vfs.cpp", "src/memory/memory.cpp",
+               "src/smp/smp.cpp", "src/arch/arch.cpp", "src/arch/terminal_power.cpp")
     with tempfile.TemporaryDirectory(prefix="ok-vfs-mount-preflight-") as directory:
         for arch in ARCHITECTURES if args.arch == "all" else (args.arch,):
             output = Path(directory) / arch
@@ -31,7 +33,7 @@ def main():
                        f"-DOK_ARCH_TARGET_{arch.upper()}", f"-I{root / 'include'}",
                        *(str(root / source) for source in sources),
                        str(root / f"src/arch/{arch}/ops.cpp"), "-o", str(output)]
-            subprocess.run(command, check=True)
+            build(command)
             environment = dict(os.environ)
             if args.sanitize:
                 # The app host uses ptrace; LeakSanitizer cannot run there.

@@ -13,6 +13,17 @@ RCU protects the lifetime of objects reached through replaceable pointers.
 this domain when immutable indexes are enabled. A hosted model can give
 `BasicRcu` its own platform and `RcuState`.
 
+On SMP, the [archive page cache](../../src/user/runtime/image_cache.hpp)
+publishes immutable keys and
+weak frame handles. The reader copies the entry, leaves RCU and asks the
+page pool to retain the exact live generation. A local copy can outlive a
+publication because the archive is permanent and the handle alone never
+permits a page access. A writer reserves a snapshot before taking the
+cache lock and queues retirement after dropping it. The pool has 512 slots plus 64 spare
+records with a 64 KiB charge limit. If full, the writer skips shared
+publication. A miss, including a transient empty slot during replacement,
+can always use the original page reservation.
+
 ## Readers
 
 Use a short `smp::RcuReadGuard` in non-preemptible kernel code with interrupts

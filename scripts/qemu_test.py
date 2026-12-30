@@ -803,6 +803,9 @@ def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: 
         print("debug kernel did not run debug test points", file=sys.stderr)
         return 7
 
+    if not any("OK_PCI config=virtio-blk bar=assigned master=off" in line for line in lines):
+        print("debug kernel did not discover the PCI test disk", file=sys.stderr)
+        return 14
     problem = (module_loader_problem(arch, lines) or module_services_problem(arch, lines) or
                module_mappings_problem(arch, lines) or module_tasks_problem(arch, lines) or
                module_files_problem(arch, lines))

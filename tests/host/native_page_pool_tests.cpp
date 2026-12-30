@@ -539,7 +539,44 @@ void promised_frames_survive_pressure()
     const memory::MemoryRegion region{0x100000, 1024 * 4096, memory::RegionType::usable};
     CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
     CHECK(pool.activate(frames, NativePagePool::Source::qualified_firmware, 256, 768, true));
+    std::array<memory::PhysicalFrame, 16> window;
+    CHECK(pool.reserve_user(16));
+#if defined(OK_HOSTED_LOCK_MODEL) && defined(OK_LOCK_DEBUG)
+    const smp::ScopedHostedCpu cpu(0);
+    const auto holds = []
+    {
+        return std::pair{
+            smp::lock_stat_total(smp::LockStat::frame, false),
+            smp::lock_stat_total(smp::LockStat::page_pool, false)
+        };
+    };
+    const auto before = holds();
+#endif
+    auto committed_window = pool.commit_user(window, true);
+    CHECK(committed_window && committed_window.value() == window.size());
+#if defined(OK_HOSTED_LOCK_MODEL) && defined(OK_LOCK_DEBUG)
+    const auto after = holds();
+    CHECK(after.first == before.first + 1 && after.second == before.second + 1);
+#endif
+    CHECK(!pool.reserved_count() && pool.user_count() == 16 && frames.used_frames() == 16);
+    for (const auto& token : window)
+    {
+        CHECK(pool.is_shared(token.address) && pool.reference_count(token.address) == 1);
+    }
+    usize consumed{};
+#if defined(OK_HOSTED_LOCK_MODEL) && defined(OK_LOCK_DEBUG)
+    const auto releasing = holds();
+#endif
+    CHECK(pool.release_unmapped(window, consumed) && consumed == 16);
+#if defined(OK_HOSTED_LOCK_MODEL) && defined(OK_LOCK_DEBUG)
+    const auto released = holds();
+    CHECK(released.first == releasing.first + 1 && released.second == releasing.second + 1);
+#endif
+    CHECK(!pool.charged() && !frames.used_frames());
     CHECK(pool.reserve_user(768));
+    auto limited = pool.commit_user(window, false);
+    CHECK(limited && limited.value() == 1 && !pool.is_shared(window[0].address));
+    CHECK(pool.reserved_count() == 767 && pool.undo_commit(window[0]));
     CHECK(!frames.initialize({&region, 1}, 4096, metadata.bytes));
     std::array<uptr, 256> objects{};
     for (auto& address : objects)
@@ -614,6 +651,95 @@ void object_runs_are_aligned_zeroed_and_reserve_bounded()
     CHECK(pool.allocations() == pool.releases() && frames.free_frames() == frames.total_frames());
 }
 #if defined(OK_HOSTED_LOCK_MODEL)
+void promise_pressure()
+{
+    constexpr usize count = 16384;
+    static memory::FrameMetadataStorage<count> metadata;
+    memory::FrameAllocator frames;
+    memory::ChargeAccount direct;
+    NativePagePool pool;
+    const memory::MemoryRegion region{0x100000, count * 4096, memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, NativePagePool::Source::qualified_firmware));
+    auto cycle = [&](unsigned) { CHECK(pool.reserve_user(8) && pool.cancel_user(8)); };
+    test::race(8, cycle);
+    const auto pools = smp::lock_stat_total(smp::LockStat::page_pool, false);
+    const auto physical = smp::lock_stat_total(smp::LockStat::frame, false);
+    test::race(
+        8,
+        [&](unsigned cpu)
+        {
+            for (usize i = 0; i < 128; ++i)
+            {
+                cycle(cpu);
+            }
+        }
+    );
+    CHECK(pools == smp::lock_stat_total(smp::LockStat::page_pool, false));
+    CHECK(physical == smp::lock_stat_total(smp::LockStat::frame, false));
+    auto run = frames.allocate_contiguous(count, direct);
+    CHECK(run && !pool.reserve_user(1));
+    CHECK(frames.release_contiguous(run.value(), count, direct));
+    test::race(8, cycle);
+    {
+        smp::ScopedHostedCpu cpu(2);
+        CHECK(pool.reserve_user(1));
+    }
+    CHECK(!frames.allocate_contiguous(count, direct));
+    run = frames.allocate_contiguous(count - 1, direct);
+    CHECK(run && !pool.reserve_user(1));
+    std::array<memory::PhysicalFrame, 1> page{};
+    CHECK(pool.commit_user(page) && !pool.cancel_user(1));
+    CHECK(pool.undo_commit(page[0]) && pool.cancel_user(1));
+    CHECK(frames.release_contiguous(run.value(), count - 1, direct));
+    CHECK(pool.reserve_user(count) && !pool.reserve_user(1) && pool.cancel_user(count));
+    CHECK(!pool.charged() && frames.free_frames() == count);
+}
+
+void concurrent_fault_batches()
+{
+    static memory::FrameMetadataStorage<128> metadata;
+    memory::FrameAllocator frames;
+    NativePagePool pool;
+    const memory::MemoryRegion region{0x100000, 128 * 4096, memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, NativePagePool::Source::qualified_firmware));
+    std::array<memory::PhysicalFrame, 8> batch{};
+    CHECK(pool.reserve_user(3));
+    CHECK(pool.commit_user(batch, true).value() == 3 && pool.is_shared(batch[0].address));
+    CHECK(pool.charged() == 3 && !pool.reserved_count() && !pool.commit_user(batch));
+    CHECK(pool.undo_commit(batch[2]) && pool.reserved_count() == 1 && pool.cancel_user(1));
+    usize consumed{};
+    CHECK(!pool.release_unmapped(batch, consumed) && consumed == 2 && !pool.charged());
+    const auto acquisitions = [](smp::LockStat rank) { return smp::lock_stat_total(rank, false); };
+    const auto pools = acquisitions(smp::LockStat::page_pool);
+    const auto physical = acquisitions(smp::LockStat::frame);
+    constexpr usize rounds = 128;
+    test::race(
+        8,
+        [&](unsigned cpu)
+        {
+            std::array<memory::PhysicalFrame, 8> pages{};
+            for (usize i = 0; i < rounds; ++i)
+            {
+                CHECK(pool.reserve_user(pages.size()));
+                CHECK(pool.commit_user(pages, cpu % 2).value() == pages.size());
+                usize released{};
+                CHECK(pool.release_unmapped(pages, released) && released == pages.size());
+            }
+        }
+    );
+    // Reserve, commit and release each acquire both locks once.
+    if constexpr (smp::lock_debug_enabled)
+    {
+        CHECK(acquisitions(smp::LockStat::page_pool) - pools == 8 * rounds * 3);
+        CHECK(acquisitions(smp::LockStat::frame) - physical == 8 * rounds * 3);
+    }
+    CHECK(!pool.charged() && frames.free_frames() == 128 && pool.allocations() == pool.releases());
+    CHECK(pool.reserve_user(128) && !frames.allocate());
+    CHECK(pool.cancel_user(128) && !test::lock_violations() && !test::lock_checks());
+}
+
 // Four CPUs take frames and move their references, pins and shared marks at
 // once (fork sharing, waiter pins, pending release). Counts stay exact per
 // frame and every frame and counter returns to zero.
@@ -686,6 +812,8 @@ void concurrent_references()
 int main()
 {
 #if defined(OK_HOSTED_LOCK_MODEL)
+    promise_pressure();
+    concurrent_fault_batches();
     concurrent_references();
 #endif
     promised_frames_survive_pressure();

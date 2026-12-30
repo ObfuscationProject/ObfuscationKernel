@@ -112,7 +112,8 @@ template <abi::linux_user::Profile Selected>
     using Op = LinuxUdpImmediateOperation;
     if (raw
         && ((operation == Op::socket && raw.value().arguments[0] == 16)
-            || ((operation == Op::sendto || operation == Op::recvfrom)
+            || ((operation == Op::sendto || operation == Op::recvfrom || operation == Op::bind
+                 || operation == Op::connect || operation == Op::getsockname || operation == Op::getpeername)
                 && scheduler.socket_provider(process.resources(), static_cast<i32>(raw.value().arguments[0]))
                        == sched::SchedulerState::SocketProvider::route)))
     {

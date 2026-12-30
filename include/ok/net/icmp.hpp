@@ -225,7 +225,7 @@ inline constexpr IcmpErrorClass classify_icmp_error(const Icmp& message)
     }
     else
     {
-        if (message.type == icmpv6::packet_too_big)
+        if (message.type == icmpv6::packet_too_big && !message.code)
         {
             return {K::mtu, false, message.rest};
         }
@@ -343,6 +343,19 @@ enum class NdKind : u8
     neighbor_advertisement
 };
 
+struct RouteInformation
+{
+    Ipv6 prefix{};
+    u8 length{}, preference{};
+    u32 lifetime{};
+};
+
+struct RecursiveServer
+{
+    Ipv6 address{};
+    u32 lifetime{};
+};
+
 struct NdMessage
 {
     static constexpr usize max_prefixes = 4;
@@ -355,6 +368,10 @@ struct NdMessage
     std::optional<Mac> source_link{}, target_link{};
     std::optional<u32> mtu{};
     std::array<PrefixInformation, max_prefixes> prefixes{};
+    std::array<RouteInformation, 4> routes{};
+    std::array<RecursiveServer, 4> servers{};
+    usize route_count{}, server_count{};
+    u8 preference{};
     usize prefix_count{}, prefixes_ignored{};
 };
 
@@ -407,13 +424,51 @@ inline Status options(Bytes options, NdMessage& message)
             // RFC 4862 section 5.5.3 ignores an option whose preferred lifetime
             // exceeds its valid lifetime; link-local prefixes are not on-link data.
             if (prefix.length > 128 || prefix.preferred_lifetime > prefix.valid_lifetime || link_local(prefix.prefix)
-                || message.prefix_count == NdMessage::max_prefixes)
+                || multicast(prefix.prefix) || message.prefix_count == NdMessage::max_prefixes)
             {
                 ++message.prefixes_ignored;
             }
             else
             {
                 message.prefixes[message.prefix_count++] = prefix;
+            }
+        }
+        else if (type == 24)
+        {
+            const u8 bits = byte(option, 2), preference = (byte(option, 3) >> 3) & 3;
+            if (length > 24 || bits > (length - 8) * 8)
+            {
+                return Status::invalid_argument("invalid RA route size");
+            }
+            if (preference != 2 && message.route_count < message.routes.size())
+            {
+                auto& route = message.routes[message.route_count++];
+                route.length = bits;
+                route.preference = preference;
+                route.lifetime = tcp_detail::be32(option, 4);
+                for (usize i = 8; i < length; ++i)
+                {
+                    route.prefix[i - 8] = byte(option, i);
+                }
+            }
+        }
+        else if (type == 25)
+        {
+            if (length < 24 || (length - 8) % 16)
+            {
+                return Status::invalid_argument("invalid RA server list");
+            }
+            for (usize i = 8; i < length && message.server_count < message.servers.size(); i += 16)
+            {
+                Ipv6 server{};
+                for (usize j = 0; j < 16; ++j)
+                {
+                    server[j] = byte(option, i + j);
+                }
+                if (!unspecified(server) && !multicast(server) && !ipv4_mapped(server) && !loopback(server))
+                {
+                    message.servers[message.server_count++] = {server, tcp_detail::be32(option, 4)};
+                }
             }
         }
         else if (type == 5)
@@ -463,6 +518,7 @@ inline Result<NdMessage> neighbor_discovery(const Ipv6Packet& ip, const Icmp& me
         view.kind = NdKind::router_advertisement;
         fixed = 16;
         view.hop_limit = byte(bytes, 4);
+        view.preference = (byte(bytes, 5) >> 3) & 3;
         view.managed = byte(bytes, 5) & 0x80u;
         view.other = byte(bytes, 5) & 0x40u;
         view.router_lifetime = be16(bytes, 6);

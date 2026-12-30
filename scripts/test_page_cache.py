@@ -22,7 +22,7 @@ def main():
         flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []
         subprocess.run([
             *shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-            "-fno-exceptions", *flags, f"-I{root / 'include'}",
+            "-fno-exceptions", "-DOK_MEMORY_PRESSURE", *flags, f"-I{root / 'include'}",
             str(root / "tests/host/page_cache_tests.cpp"), str(root / "src/fs/page_cache.cpp"), str(root / "src/memory/slab.cpp"),
             str(root / "src/memory/physical_map.cpp"), str(root / "src/memory/memory.cpp"),
             "-o", str(output)], check=True)

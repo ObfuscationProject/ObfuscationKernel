@@ -12,6 +12,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from bios_image import assemble
 
 PROFILES = {
     "i386": ("i386-elf", ["-mno-sse", "-mno-sse2"]),
@@ -188,12 +192,8 @@ def main():
             elf = source / build_record("x86_64-" + mode)["target"]
             payload = output / (mode + "-payload.bin")
             run([str(prefix) + "objcopy", "-O", "binary", elf, payload], mode + "-payload")
-            data = payload.read_bytes()
-            capacity = 1024 * 32 * 512  # boot16.S BIOS_CHUNKS * 32 sectors (16 MiB)
-            if sector.stat().st_size != 512 or len(data) > capacity:
-                raise RuntimeError("BIOS fixture dimensions are invalid")
             disk = output / (mode + "-boot.img")
-            disk.write_bytes(sector.read_bytes() + data + bytes(capacity - len(data)))
+            disk.write_bytes(assemble(sector.read_bytes(), payload.read_bytes()))
             text = run([qemu, "-m", "128M", "-drive", f"file={disk},format=raw,if=ide", "-boot", "c",
                         "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
                         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"], mode + "-qemu", expected=33, timeout=30)

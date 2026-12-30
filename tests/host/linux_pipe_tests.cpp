@@ -28,6 +28,8 @@ usize copies{};
 usize outputs{}, output_bytes{};
 bool fail_output{};
 usize fail_output_at{};
+posix::PosixService* replace_on_input{};
+i32 source{}, target{};
 } // namespace mock
 
 namespace ok::arch
@@ -134,6 +136,10 @@ bool user_range(const AddressSpace&, uptr address, usize size, bool)
 Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size)
 {
     ++mock::copies;
+    if (auto* service = std::exchange(mock::replace_on_input, nullptr))
+    {
+        CHECK(service->duplicate_to(mock::source, mock::target));
+    }
     if (!user_range(s, address, size, false))
     {
         return Status::fault();
@@ -187,6 +193,8 @@ usize descriptor_count(const sched::ProcessResources& resources)
     return count;
 }
 
+#include "linux_sysv_calls.hpp"
+
 template <lu::Profile P>
 void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<usize, 4> slots)
 {
@@ -195,7 +203,7 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     auto& resources = kernel.scheduler().find(pid)->resources();
     const usize original_descriptions = kernel.scheduler().open_description_count();
     hw::UserFrame returned_frame{};
-    auto call = [&](lu::Operation operation, std::array<uptr, 4> arguments)
+    auto call = [&](lu::Operation operation, std::array<uptr, 4> arguments, uptr fifth = 0)
     {
         auto number = lu::Codec<P>::syscall_number(operation);
         CHECK(number);
@@ -204,6 +212,21 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
         for (usize i = 0; i < arguments.size(); ++i)
         {
             frame.registers[slots[i]] = arguments[i];
+        }
+        if (operation == lu::Operation::ipc || operation == lu::Operation::msgrcv)
+        {
+            if constexpr (P == lu::Profile::mips)
+            {
+                frame.sp = hw::user_begin + 512;
+                lu::SysvWire::target<P>().store(reinterpret_cast<u8*>(mock::memory.data() + 528), fifth, 4);
+            }
+            else
+            {
+                constexpr usize slot = P == lu::Profile::i386     ? 0
+                                       : P == lu::Profile::x86_64 ? 7
+                                                                  : lu::Codec<P>::profile.argument_registers[4];
+                frame.registers[slot] = fifth;
+            }
         }
         bool done = true;
         const i64 result = user::linux_bootstrap::dispatch<P>(
@@ -222,7 +245,10 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
         }
         else
         {
-            CHECK(returned.value().error == static_cast<u32>(-result));
+            const auto expected = result == -42   ? *lu::Codec<P>::errno_number(lu::Error::e_nomsg)
+                                  : result == -75 ? *lu::Codec<P>::errno_number(lu::Error::e_overflow)
+                                                  : static_cast<u32>(-result);
+            CHECK(returned.value().error == expected);
         }
         returned_frame = frame;
         return result;
@@ -318,6 +344,85 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     CHECK(duplicate && kernel.posix().close(duplicate.value()));
     conflict = {key, 123, &other, 0, 20, 1};
     CHECK(kernel.scheduler().record_lock(conflict, true, false) && conflict.type == 2);
+    // The OFD commands always carry 64-bit offsets, including on O32.
+    {
+        constexpr usize owner = start + 16;
+        auto record = [&](u16 type, i64 offset = 0, i64 length = 0)
+        {
+            flock.fill(0);
+            lockfield(0, 2, type);
+            lockfield(start, 8, offset);
+            lockfield(start + 8, 8, length);
+        };
+        auto field = [&](usize at, usize n)
+        { return lu::UnixPathCodec<P>::load({reinterpret_cast<const u8*>(mock::memory.data()) + 256 + at, n}); };
+        auto& service = kernel.posix();
+        auto file = service.open("/ofd-model", posix::o_CREAT | posix::o_RDWR, 0600);
+        CHECK(file);
+        auto alias = service.duplicate(file.value());
+        auto reopen = service.open("/ofd-model", posix::o_RDWR);
+        CHECK(alias && reopen);
+        const auto a = static_cast<uptr>(file.value()), b = static_cast<uptr>(alias.value());
+        const auto c = static_cast<uptr>(reopen.value());
+        constexpr usize bytes = P == lu::Profile::i386 ? 24 : 32;
+        record(2);
+        mock::forbidden = data + bytes - 1;
+        CHECK(call(fcntl, {a, 36, data}) == -14);
+        mock::forbidden = data + bytes;
+        CHECK(call(fcntl, {a, 36, data}) == 0 && field(0, 2) == 2);
+        CHECK(mock::output_bytes == bytes);
+        mock::forbidden = 0;
+        record(1);
+        lockfield(owner, 4, 1);
+        for (uptr command : {36, 37, 38})
+        {
+            CHECK(call(fcntl, {a, command, data}) == -22);
+        }
+        record(1, -1);
+        CHECK(call(fcntl, {a, 37, data}) == -22);
+        record(1, __INT64_MAX__, 2);
+        CHECK(call(fcntl, {a, 37, data}) == -75);
+        constexpr i64 base = i64{1} << 34;
+        record(1, base + 20, -20);
+        CHECK(call(fcntl, {a, 37, data}) == 0);
+        CHECK(call(fcntl, {c, 37, data}) == -11 && call(fcntl, {b, set, data}) == -11);
+        CHECK(call(fcntl, {b, 36, data}) == 0 && field(0, 2) == 2);
+        record(2, base + 5, 5);
+        CHECK(call(fcntl, {b, 37, data}) == 0);
+        record(0, base + 5, 5);
+        CHECK(call(fcntl, {c, set, data}) == 0);
+        record(1, base + 5, 1);
+        CHECK(call(fcntl, {a, 36, data}) == 0 && field(owner, 4) == pid && field(0, 2) == 0);
+        record(1, base + 10, 1);
+        CHECK(call(fcntl, {a, query, data}) == 0 && field(owner, 4) == 0xffffffffu);
+        CHECK(field(start, 8) == base + 10 && field(start + 8, 8) == 10);
+        close(file.value());
+        record(1, base + 5, 5);
+        CHECK(call(fcntl, {b, 36, data}) == 0 && field(0, 2) == 2);
+        record(0, base);
+        CHECK(call(fcntl, {c, 36, data}) == 0 && field(0, 2) == 1 && field(owner, 4) == 0xffffffffu);
+        CHECK(field(start, 8) == base && field(start + 8, 8) == 5);
+        record(0, base);
+        CHECK(call(fcntl, {b, 38, data}) == 0 && call(fcntl, {c, 37, data}) == 0);
+        record(1, base);
+        CHECK(call(fcntl, {c, 37, data}) == -11);
+        close(alias.value());
+        CHECK(call(fcntl, {c, 37, data}) == 0);
+        // dup2 in the copy-in window must not redirect the lock. Keep
+        // the original alive through c and query it from another open.
+        auto other_open = service.open("/ofd-model", posix::o_RDWR);
+        auto target = service.duplicate(reopen.value());
+        CHECK(other_open && target);
+        record(1, 0, 1);
+        mock::source = other_open.value();
+        mock::target = target.value();
+        mock::replace_on_input = &service;
+        CHECK(call(fcntl, {static_cast<uptr>(target.value()), 37, data}) == 0 && !mock::replace_on_input);
+        CHECK(call(fcntl, {static_cast<uptr>(other_open.value()), 36, data}) == 0 && field(owner, 4) == 0xffffffffu);
+        close(target.value());
+        close(reopen.value());
+        close(other_open.value());
+    }
     CHECK(call(fcntl, {4, 1032}) == 65536);
     CHECK(call(fcntl, {3, 1031, 4097}) == 8192);
     CHECK(call(fcntl, {4, 1031, 65537}) == -1);
@@ -491,6 +596,7 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     close(3);
     close(4);
     clean();
+    sysv_calls<P>(call);
     std::printf(
         "PASS Linux pipes %s: target codec, two-register ABI, flags, EAGAIN/EOF/EPIPE, references, copy rollback and "
         "capacity\n",

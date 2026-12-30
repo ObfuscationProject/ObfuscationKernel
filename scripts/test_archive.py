@@ -14,7 +14,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="ok-archive-") as directory:
         output = Path(directory) / "archive"
-        sources = ("tests/host/archive_tests.cpp", "src/fs/archive.cpp", "src/fs/vfs.cpp", "src/smp/smp.cpp", "src/memory/memory.cpp")
+        sources = ("tests/host/archive_tests.cpp", "src/fs/archive.cpp", "src/fs/vfs.cpp", "src/memory/memory.cpp", "src/smp/smp.cpp")
         subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", f"-I{root / 'include'}", *(str(root / source) for source in sources), "-o", str(output)], check=True)
         subprocess.run([str(output)], check=True)
 

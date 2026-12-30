@@ -454,7 +454,8 @@ void polls(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<i
         CHECK(!kernel.scheduler().open_description(desc));
         fd(0, wr, static_cast<u16>(4 | write_normal));
         stamp(0, 0, width);
-        CHECK(invoke() == 1 && get(134, 2) == (8 | 4 | write_normal));
+        // This one-page pipe still holds a byte. No slot is writable.
+        CHECK(invoke() == 1 && get(134, 2) == 8);
         CHECK(kernel.posix().close(rd) && kernel.posix().close(wr));
         pair = kernel.posix().pipe();
         CHECK(pair);

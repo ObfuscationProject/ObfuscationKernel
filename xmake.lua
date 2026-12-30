@@ -28,6 +28,12 @@ option("native_exit_reports")
     set_description("Print per-process exit accounting for guest qualification")
 option_end()
 
+option("memory_pressure")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Enable native pressure reclaim, compressed anonymous pages and OOM handling")
+option_end()
+
 option("native_cow_fork")
     set_default(true)
     set_showmenu(true)
@@ -130,6 +136,9 @@ local function add_ok_terminal_poweroff_policy()
 end
 
 local function add_ok_native_fork_policy()
+    if get_config("memory_pressure") then
+        add_defines("OK_MEMORY_PRESSURE")
+    end
     if get_config("native_cow_fork") then
         add_defines("OK_NATIVE_COW_FORK")
     end
@@ -298,15 +307,7 @@ local function build_kernel_image(target)
         os.execv(ld, {"-Ttext=0x7c00", "--oformat=binary", boot_object, "-o", boot_sector})
         os.cp(boot_sector, path.join(target:targetdir(), "boot16.bin"))
 
-        local payload_size = os.filesize(payload_bin)
-        -- The loader's fixed extent (boot16.S BIOS_CHUNKS * 32 sectors): 16 MiB.
-        local payload_capacity = 1024 * 32 * 512
-        if payload_size > payload_capacity then
-            raise("kernel payload is too large: %d bytes > %d bytes", payload_size, payload_capacity)
-        end
-        os.cp(boot_sector, kernel_bin)
-        os.execv("truncate", {"-s", tostring(512 + payload_capacity), kernel_bin})
-        os.execv("dd", {"if=" .. payload_bin, "of=" .. kernel_bin, "bs=512", "seek=1", "conv=notrunc", "status=none"})
+        os.execv("python3", {"-B", path.join(os.projectdir(), "tools/bios_image.py"), boot_sector, payload_bin, kernel_bin})
 end
 
 -- Debug builds embed fixture modules for the in-guest loader and module

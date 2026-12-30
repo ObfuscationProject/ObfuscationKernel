@@ -146,7 +146,12 @@ Status ModuleMemory::free(usize slot, void* object, usize size)
     return Status::success();
 }
 
-Result<PhysicalFrame> ModuleMemory::allocate_pages(usize slot, usize order, AllocationContext context)
+Result<PhysicalFrame> ModuleMemory::allocate_pages(
+    usize slot,
+    usize order,
+    AllocationContext context,
+    uptr maximum_start
+)
 {
     if (auto status = valid_slot(slot); !status)
     {
@@ -163,7 +168,7 @@ Result<PhysicalFrame> ModuleMemory::allocate_pages(usize slot, usize order, Allo
     auto& account = accounts_[slot];
     const usize count = usize{1} << order;
     const usize page = frames_->page_size();
-    auto head = frames_->allocate_contiguous(count, account.pages, count * page);
+    auto head = frames_->allocate_contiguous(count, account.pages, count * page, 0, maximum_start);
     if (!head)
     {
         return head.status();

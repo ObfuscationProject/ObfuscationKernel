@@ -221,11 +221,13 @@ public:
         void* context,
         smp::CpuId target = 0,
         uptr callback = 0,
-        const void* binding = nullptr
+        const void* binding = nullptr,
+        bool exclusive = false,
+        u32 pci_generation = 0
     )
     {
         Guard guard(lock_);
-        return bind_locked(line, trigger, handler, context, target, callback, binding);
+        return bind_locked(line, trigger, handler, context, target, callback, binding, exclusive, pci_generation);
     }
 
     struct PairLine
@@ -316,6 +318,20 @@ public:
     }
 
 private:
+    // A message destination belongs to the live binding, including during
+    // CPU removal. Do not cache its table pointer in the controller.
+    Status route_locked(IrqLine line, smp::CpuId target, const void* message)
+    {
+        if constexpr (requires { chip_.route(line, target, message); })
+        {
+            return chip_.route(line, target, message);
+        }
+        else
+        {
+            return chip_.route(line, target);
+        }
+    }
+
     Status bind_locked(
         IrqLine line,
         IrqTrigger trigger,
@@ -323,7 +339,9 @@ private:
         void* context,
         smp::CpuId target,
         uptr callback,
-        const void* binding
+        const void* binding,
+        bool exclusive = false,
+        u32 pci_generation = 0
     )
     {
         if (line >= chip_.line_count() || line >= max_irq_lines || handler == nullptr)
@@ -331,6 +349,10 @@ private:
             return Status{StatusCode::invalid_argument, "irq line out of range or without handler"};
         }
         auto& entry = lines_[line];
+        if (entry.count && (exclusive || entry.exclusive))
+        {
+            return Status::busy("exclusive IRQ already in use");
+        }
         for (usize i = 0; i < entry.count; ++i)
         {
             if (entry.handlers[i].handler == handler && entry.handlers[i].context == context)
@@ -353,21 +375,23 @@ private:
                 return configured;
             }
             entry.trigger = trigger;
+            entry.exclusive = exclusive;
             entry.target.store(0, std::memory_order_relaxed);
             entry.pinned = false;
             if constexpr (RoutableIrqChip<Chip>)
             {
-                if (target != 0 && chip_.route(line, target).ok())
+                const void* message = exclusive ? binding : nullptr;
+                if (target != 0 && route_locked(line, target, message).ok())
                 {
                     entry.target.store(target, std::memory_order_relaxed);
                 }
-                else if (auto routed = chip_.route(line, 0); !routed.ok())
+                else if (auto routed = route_locked(line, 0, message); !routed.ok())
                 {
                     return routed;
                 }
             }
         }
-        entry.handlers[entry.count++] = {handler, context, callback, binding};
+        entry.handlers[entry.count++] = {handler, context, callback, binding, pci_generation};
         if (entry.count == 1)
         {
             if (auto unmasked = chip_.unmask(line); !unmasked.ok())
@@ -447,7 +471,7 @@ public:
         }
         if constexpr (RoutableIrqChip<Chip>)
         {
-            if (auto routed = chip_.route(line, target); !routed.ok())
+            if (auto routed = route_locked(line, target, entry.message()); !routed.ok())
             {
                 return routed;
             }
@@ -474,7 +498,7 @@ public:
             Guard guard(lock_);
             auto& entry = lines_[line];
             if (entry.count == 0 || entry.pinned || entry.target.load(std::memory_order_relaxed) == target
-                || !chip_.route(line, target).ok())
+                || !route_locked(line, target, entry.message()).ok())
             {
                 return false;
             }
@@ -508,7 +532,7 @@ public:
                     continue;
                 }
                 const smp::CpuId next = pick(static_cast<IrqLine>(line));
-                if (next != cpu && chip_.route(static_cast<IrqLine>(line), next).ok())
+                if (next != cpu && route_locked(static_cast<IrqLine>(line), next, entry.message()).ok())
                 {
                     entry.target.store(next, std::memory_order_relaxed);
                     ++moved;
@@ -526,7 +550,7 @@ public:
 
     // Handlers whose function or context lies in [begin, begin + size): the
     // module loader refuses to free memory a bound line can still enter.
-    [[nodiscard]] usize handlers_within(uptr begin, usize size)
+    [[nodiscard]] usize handlers_within(uptr begin, usize size, u32 exiting = 0)
     {
         Guard guard(lock_);
         usize found = 0;
@@ -534,6 +558,12 @@ public:
         {
             for (usize i = 0; i < entry.count; ++i)
             {
+                // Only the pre-exit check may defer this owner's managed
+                // handlers. The final image check counts every binding.
+                if (exiting && entry.handlers[i].pci_generation == exiting)
+                {
+                    continue;
+                }
                 const auto handler = reinterpret_cast<uptr>(entry.handlers[i].handler);
                 const auto context = reinterpret_cast<uptr>(entry.handlers[i].context);
                 const auto callback = entry.handlers[i].callback;
@@ -595,8 +625,45 @@ public:
         return claimed;
     }
 
-    // Bottom half: runs every pending line's handlers once and re-enables it.
+    [[nodiscard]] bool polling_here(IrqLine line, const void* binding) const
+    {
+        return binding && smp::current_cpu() < smp::max_cpus && running_here(line)
+               && invoking_[smp::current_cpu()].binding == binding;
+    }
+
+    // Defer only this sharer. A concurrent removal takes its work with it.
+    Status defer(IrqLine line, const void* binding)
+    {
+        Guard guard(lock_);
+        if (!polling_here(line, binding))
+        {
+            return Status::denied("IRQ poll outside its handler");
+        }
+        auto& entry = lines_[line];
+        for (usize i = 0; i < entry.count; ++i)
+        {
+            if (entry.handlers[i].binding == binding)
+            {
+                entry.deferred |= 1u << i;
+                entry.pending.store(true, std::memory_order_release);
+                return {};
+            }
+        }
+        return Status::not_found("IRQ poll binding removed");
+    }
+
     usize drain()
+    {
+        return drain([](IrqLine) {});
+    }
+
+    usize drain(auto completed)
+    {
+        return drain(completed, [](IrqLine) {});
+    }
+
+    // Complete under running ownership. Publish retries outside the lock.
+    usize drain(auto completed, auto republished)
     {
         if (smp::current_cpu() >= smp::max_cpus || !any_pending_.exchange(false, std::memory_order_acq_rel))
         {
@@ -607,6 +674,7 @@ public:
         for (IrqLine line = 0; line < max_irq_lines; ++line)
         {
             auto& entry = lines_[line];
+            bool retry = false;
             // The recheck after the handlers: an edge that arrived while they
             // ran (an unmasked I/O APIC line), or a pending flag a concurrent
             // drain left pending, is served now, once. A line that is pending
@@ -616,13 +684,14 @@ public:
             {
                 if (pass == drain_passes)
                 {
-                    republish();
+                    retry = true;
                     break;
                 }
                 // This CPU owns the line until it unmasks it and clears
                 // `running`. The handlers run from a snapshot, without the lock.
                 std::array<Handler, max_line_handlers> handlers{};
                 usize count = 0;
+                u32 eligible{};
                 {
                     Guard guard(lock_);
                     // An unbind may have dropped the event since the scan.
@@ -634,7 +703,7 @@ public:
                     {
                         // Another CPU (or this one, from inside a handler)
                         // runs the line: it serves the flag at its recheck.
-                        republish();
+                        retry = true;
                         break;
                     }
                     entry.pending.store(false, std::memory_order_relaxed);
@@ -642,28 +711,47 @@ public:
                     entry.running.store(self, std::memory_order_relaxed);
                     running_lines_.store(running_lines_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                     handlers = entry.handlers;
-                    count = entry.pending_count;
+                    count = entry.count;
+                    eligible = ((1u << entry.pending_count) - 1) | entry.deferred;
+                    entry.pending_count = entry.deferred = 0;
                 }
                 // A handler may be module code bound since this CPU last
                 // synchronized (ok/arch/code_publication.hpp).
                 arch::synchronize_published_code();
                 for (usize i = 0; i < count; ++i)
                 {
+                    if (!(eligible & (1u << i)))
+                    {
+                        continue;
+                    }
                     auto& current = invoking_[smp::current_cpu()];
                     const auto previous = current;
                     current = handlers[i];
                     handlers[i].handler(handlers[i].context, line);
                     current = previous;
                 }
+                completed(line);
                 Guard guard(lock_);
                 bump(serviced_[line]);
                 ++serviced;
-                if (!entry.retired && !entry.pending.load(std::memory_order_relaxed) && !chip_.unmask(line).ok())
+                // A polled device suppresses its own notifications. Keep peers live.
+                if (!entry.retired && !entry.pending_count && !chip_.unmask(line).ok())
                 {
                     bump(controller_errors_);
                 }
                 running_lines_.store(running_lines_.load(std::memory_order_relaxed) - 1, std::memory_order_relaxed);
                 entry.running.store(0, std::memory_order_release);
+                if (entry.deferred)
+                {
+                    retry = true;
+                    break;
+                }
+            }
+            if (retry)
+            {
+                any_pending_.store(true, std::memory_order_seq_cst);
+                smp::return_work[0].post();
+                republished(line);
             }
         }
         return serviced;
@@ -726,13 +814,6 @@ public:
     }
 
 private:
-    // CPU 0 may have checked while a drain owned the pending bit.
-    void republish()
-    {
-        any_pending_.store(true, std::memory_order_seq_cst);
-        smp::return_work[0].post();
-    }
-
     using Guard = smp::RankedSpinGuard<smp::LockRank::irq_router>;
 
     struct Handler
@@ -741,6 +822,7 @@ private:
         void* context{nullptr};
         uptr callback{}; // A module callback behind a kernel wrapper.
         const void* binding{};
+        u32 pci_generation{};
     };
 
     struct Line
@@ -752,11 +834,19 @@ private:
         std::atomic<smp::CpuId> target{0};
         // Placed by retarget(), which follow() leaves alone.
         bool pinned{false};
+        bool exclusive{};
         // The last unbind sets it: a drain that still runs the old handlers
         // must not unmask the line, which may have a new binding by then.
         bool retired{false};
+
+        const void* message() const
+        {
+            return exclusive && count ? handlers[0].binding : nullptr;
+        }
+
         // The first handlers, those bound when the pending event arrived.
         usize pending_count{0};
+        u32 deferred{};
         std::atomic<bool> pending{false};
         // The CPU running the handlers (running_value), 0 when none. Set and
         // cleared under the lock; unbind() waits for it without the lock.
@@ -824,6 +914,8 @@ private:
         {
             --entry.pending_count;
         }
+        const auto lower = (1u << i) - 1;
+        entry.deferred = (entry.deferred & lower) | ((entry.deferred >> 1) & ~lower);
         entry.handlers[--entry.count] = {};
         if (entry.count == 0)
         {
@@ -840,6 +932,7 @@ private:
         entry.pinned = false;
         entry.retired = true;
         entry.pending_count = 0;
+        entry.deferred = 0;
         entry.pending.store(false, std::memory_order_relaxed);
     }
 

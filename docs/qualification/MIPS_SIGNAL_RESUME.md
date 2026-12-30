@@ -22,9 +22,11 @@ failure (`OK_TEST_FAIL native-runtime=private MIPS handler resume unverified`,
   that capture for page faults too; the capture kinds and readiness states
   `timer_non_bd`/`timer_bd` are renamed `interrupted_non_bd`/`interrupted_bd`.
   The runtime consumes the capture for a page fault taken on the owned entry
-  stack, so a resolved fault keeps the thread's readiness. A delay-slot fault
-  defers the handler to the next capture exactly as a delay-slot timer does.
-  Faults that are not resolved still terminate the process with `SIGSEGV`.
+  stack, so a resolved fault keeps the thread's readiness. An asynchronous
+  handler at a delay-slot interrupt waits for the next verified capture.
+  Address errors, break, trap, instruction and arithmetic exceptions now
+  publish a synchronous capture with the original EPC. Linux handlers
+  receive [fault-specific siginfo](LINUX_PROGRAMS.md#linux-613-interface-checks).
 - A handler gate refusal (`unverified`) now terminates only that process with
   `SIGSEGV`, as Linux `force_sigsegv` does for an unusable frame, and prints
   `OK_NATIVE_SIGNAL_FRAME_REFUSED pid=<pid> signal=11`. The runtime keeps

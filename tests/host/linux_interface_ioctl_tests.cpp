@@ -82,7 +82,7 @@ struct Harness
     net::EthernetInterface nic{};
     Memory memory{};
 
-    i64 call(Op op, u64 argument = request, bool privileged = true)
+    i64 call(Op op, u64 argument = request, bool privileged = true, bool ipv6 = false)
     {
         return user::native::linux_interface_ioctl<P>(
             nic,
@@ -90,7 +90,8 @@ struct Harness
             op,
             argument,
             [&](u64 address, std::span<u8> out) { return memory.read(address, out); },
-            [&](u64 address, std::span<const u8> in) { return memory.write(address, in); }
+            [&](u64 address, std::span<const u8> in) { return memory.write(address, in); },
+            ipv6
         );
     }
 
@@ -183,6 +184,69 @@ void requests()
     h.ifreq();
     CHECK(h.call(Op::get_flags) == enodev);
     CHECK(h.nic.configure(net::InterfaceConfig{mac, 1500, {}, true}));
+    CHECK(lu::interface_ioctl(0x8936) == Op::delete_address);
+    const auto six = [&](Op op, bool admin = true) { return h.call(op, h.request, admin, true); };
+    CHECK(L::in6_ifreq_size == 24 && L::in6_rtmsg_size == (L::word == 8 ? 80 : 72));
+    auto ip = h.memory.at(h.request, 24);
+    ip[0] = 0x20;
+    ip[1] = 1;
+    ip[15] = 9;
+    L::store_int(ip, 16, 64);
+    L::store_int(ip, 20, 1);
+    CHECK(h.call(Op::set_address, 0x2000 - 23, true, true) == efault);
+    CHECK(six(Op::set_address, false) == eperm);
+    CHECK(h.call(Op::delete_address) == eopnotsupp);
+    CHECK(six(Op::set_address) == 0 && h.nic.routes6().size() == 2);
+    CHECK(six(Op::set_address) == eexist);
+    CHECK(six(Op::delete_address, false) == eperm);
+    L::store_int(ip, 16, 0x10040);
+    CHECK(six(Op::set_address) == einval);
+    L::store_int(ip, 16, 128);
+    CHECK(six(Op::delete_address) == eaddrnotavail);
+    L::store_int(ip, 16, 64);
+    CHECK(six(Op::delete_address) == 0 && h.nic.routes6().size() == 1);
+    CHECK(six(Op::delete_address) == eaddrnotavail);
+    ip[0] = 255;
+    CHECK(six(Op::set_address) == einval);
+    L::store_int(ip, 20, 9);
+    CHECK(six(Op::set_address) == enodev);
+    auto rt6 = h.memory.at(h.request, L::in6_rtmsg_size);
+    std::memset(rt6.data(), 0, rt6.size());
+    const usize flags6 = L::word == 8 ? 72 : 64;
+    rt6[32] = 0xfe;
+    rt6[33] = 0x80;
+    rt6[47] = 1;
+    L::store_int(rt6, 56, 321);
+    L::store_int(rt6, flags6, 3);
+    L::store_int(rt6, flags6 + 4, 1);
+    CHECK(h.call(Op::add_route, 0x2001 - rt6.size(), true, true) == efault);
+    CHECK(six(Op::add_route, false) == eperm);
+    CHECK(six(Op::add_route) == 0);
+    CHECK(six(Op::add_route) == eexist);
+    CHECK(h.nic.routes6().lookup({}, 0).value().metric == 321);
+    CHECK(six(Op::delete_route, false) == eperm);
+    CHECK(six(Op::delete_route) == 0);
+    CHECK(six(Op::delete_route) == esrch);
+    rt6[32] = 0x20;
+    CHECK(six(Op::add_route) == enetunreach);
+    L::store16(rt6, 52, 129);
+    CHECK(six(Op::add_route) == einval);
+    L::store16(rt6, 52, 128);
+    L::store_int(rt6, flags6, lu::rtf_reject);
+    CHECK(six(Op::add_route) == eopnotsupp);
+    L::store16(rt6, 54, 64);
+    L::store_int(rt6, flags6, 1);
+    CHECK(six(Op::add_route) == eopnotsupp);
+    L::store16(rt6, 54, 0);
+    L::store_int(rt6, flags6 + 4, 3);
+    CHECK(six(Op::add_route) == enodev);
+    L::store_int(rt6, flags6 + 4, 1);
+    L::store_int(rt6, flags6, 5);
+    CHECK(six(Op::add_route) == 0 && six(Op::delete_route) == 0);
+    CHECK(lu::interface_ioctl(0x89f0) == Op::probe_lease);
+    h.address_request({192, 0, 2, 4});
+    CHECK(h.call(Op::probe_lease, h.request, false) == eperm);
+    CHECK(h.call(Op::probe_lease) == -11);
     // Without an address: no listing, no address queries.
     auto conf = h.memory.at(h.request, L::ifconf_size);
     L::store_int(conf, 0, 1000);
@@ -284,6 +348,22 @@ void requests()
     );
     L::store(conf, L::ifconf_buffer, L::word, Memory::base + 0x2000);
     CHECK(h.call(Op::get_config) == efault);
+    const wire::Ipv4 alias{192, 0, 2, 51};
+    L::put_ipv4(h.ifreq("eth0:1"), L::ifreq_union, alias);
+    CHECK(h.call(Op::set_address) == 0 && h.nic.addresses4().size() == 2);
+    h.ifreq("eth0:1");
+    CHECK(h.call(Op::get_address) == 0 && h.reply_ipv4() == alias);
+    L::store(conf, L::ifconf_buffer, L::word, 0);
+    CHECK(h.call(Op::get_config) == 0 && L::load_int(conf, 0) == 2 * L::ifreq_size);
+    L::store(conf, L::ifconf_buffer, L::word, h.list);
+    L::store_int(conf, 0, 2 * L::ifreq_size - 1);
+    CHECK(h.call(Op::get_config) == 0 && L::load_int(conf, 0) == L::ifreq_size);
+    L::store_int(conf, 0, 2 * L::ifreq_size);
+    CHECK(h.call(Op::get_config) == 0 && L::load_int(conf, 0) == 2 * L::ifreq_size);
+    auto second = h.memory.at(h.list + L::ifreq_size, L::ifreq_size);
+    CHECK(!std::memcmp(second.data(), "eth0:1", 7) && L::ipv4(second, L::ifreq_union) == alias);
+    L::put_ipv4(h.ifreq("eth0:1"), L::ifreq_union, {});
+    CHECK(h.call(Op::set_address) == 0 && !h.nic.local(alias) && h.nic.routes4().size() == 1);
     // Routes: the copy, then EPERM, then the request.
     h.route({}, {}, wire::Ipv4{192, 0, 2, 1}, lu::rtf_up | lu::rtf_gateway);
     CHECK(h.call(Op::add_route, Memory::base + 0x2000, false) == efault);
@@ -325,6 +405,14 @@ void requests()
     h.route({}, {}, std::nullopt, lu::rtf_up);
     CHECK(h.call(Op::delete_route, h.request, false) == eperm);
     CHECK(h.call(Op::delete_route) == 0 && !h.nic.config().ipv4->gateway && h.call(Op::delete_route) == esrch);
+    // An unplugged cable leaves the interface up but not running.
+    h.nic.set_carrier(false, 0);
+    auto unplugged = h.ifreq();
+    CHECK(
+        h.call(Op::get_flags) == 0
+        && L::load16(unplugged, L::ifreq_union) == (lu::iff_up | lu::iff_broadcast | lu::iff_multicast)
+    );
+    h.nic.set_carrier(true, 0);
     // SIOCSIFFLAGS: down flushes the IPv4 routes; up restores the connected one.
     auto down = h.ifreq();
     L::store16(down, L::ifreq_union, lu::iff_broadcast);

@@ -24,7 +24,7 @@ namespace ok::user::native
 // EOF. Writes, resizes and seals wait for it. Readers and mappings can use
 // the old extent until the size and index root are published together.
 //
-// Sizes are bytes (Linux memfd): a file holds ceil(size / page) pages. It may
+// Sizes are bytes (Linux memfd): a file indexes ceil(size / page) slots. It may
 // be resized any number of times unless sealed, by ftruncate or by a write past
 // its end. Shrink refuses aliases and pins. The named mount revokes affected
 // mappings before requesting a shrink. A memfd simply returns busy.
@@ -69,7 +69,7 @@ class SharedMemoryFiles final : private NonCopyable
 public:
     static constexpr usize max_files = usize{1} << 16;
     static constexpr usize page_size = NativePagePool::page_size;
-    static constexpr u32 seal_seal = 1, seal_shrink = 2, seal_grow = 4, seal_write = 8;
+    static constexpr u32 seal_seal = 1, seal_shrink = 2, seal_grow = 4, seal_write = 8, seal_future_write = 16;
     static constexpr u32 supported_seals = seal_seal | seal_shrink | seal_grow | seal_write;
 
     class Reservation final
@@ -124,7 +124,7 @@ public:
             const Guard guard(owner_->lock_);
             if (auto* file = owner_->reserved(handle_))
             {
-                *file = {};
+                owner_->free_slot(*file);
                 owner_->trim_files();
             }
             owner_ = nullptr;
@@ -151,6 +151,7 @@ public:
         u32 uid{}, gid{};
         u64 inode{};
         bool named{};
+        usize allocated{};
     };
 
     struct LedgerInfo
@@ -182,6 +183,17 @@ public:
     [[nodiscard]] Result<Reservation> reserve(std::string_view name, u32 uid = 0, u32 gid = 0, bool named = false)
     {
         const Guard guard(lock_);
+        auto result = reserve_locked(name, uid, gid, named);
+        if (!result)
+        {
+            return result.status();
+        }
+        return Reservation{*this, result.value()};
+    }
+
+private:
+    Result<SharedFileHandle> reserve_locked(std::string_view name, u32 uid, u32 gid, bool named)
+    {
         if (!pool_)
         {
             return Status::not_initialized("shared file page owner is unavailable");
@@ -190,11 +202,13 @@ public:
         {
             return Status::name_too_long("shared file name exceeds bound");
         }
-        usize index = 0;
-        while (index < file_capacity_ && files_[index].state != State::free)
+        // A lone named file need not allocate a table on every create/unlink.
+        if (!file_capacity_ && named)
         {
-            ++index;
+            files_ = &first_;
+            file_capacity_ = 1;
         }
+        const usize index = free_ == no_file ? unused_ : free_;
         if (index == file_capacity_)
         {
             if (file_capacity_ >= max_files)
@@ -208,22 +222,26 @@ public:
         }
         if (next_generation_ == ~u64{0})
         {
+            trim_files();
             return Status::overflow("shared file generation sequence exhausted");
         }
         auto& file = files_[index];
-        if (auto status = file.name.assign(name); !status)
-        {
-            file = {};
-            trim_files();
-            return status;
-        }
         auto inode = inode_sequence_.next();
         if (!inode)
         {
-            file = {};
             trim_files();
             return inode.status();
         }
+        if (free_ == no_file)
+        {
+            ++unused_;
+        }
+        else
+        {
+            free_ = file.next_free;
+        }
+        ++occupied_;
+        static_cast<void>(file.name.assign(name));
         file.state = State::reserved;
         file.uid = uid;
         file.gid = gid;
@@ -234,13 +252,41 @@ public:
             file.generation,
             static_cast<u16>(index)
         };
-        return Reservation{*this, handle};
+        return handle;
     }
 
+    Result<SharedFileHandle> create_named(std::string_view name, u32 uid, u32 gid)
+    {
+        const Guard guard(lock_);
+        auto handle = reserve_locked(name, uid, gid, true);
+        if (handle)
+        {
+            auto& file = files_[handle.value().slot];
+            file.state = State::live;
+            file.named = file.description = true;
+            file.seals = seal_seal;
+        }
+        return handle;
+    }
+
+public:
     [[nodiscard]] bool valid(SharedFileHandle handle) const
     {
         const Guard guard(lock_);
         return live(handle) != nullptr;
+    }
+
+    [[nodiscard]] Status describe(SharedFileHandle handle, FixedString<256>& name, u64& inode) const
+    {
+        const Guard guard(lock_);
+        const auto* file = live(handle);
+        if (!file)
+        {
+            return Status::bad_descriptor("shared file retired");
+        }
+        name = file->name;
+        inode = file->inode;
+        return {};
     }
 
     [[nodiscard]] Result<FileInfo> info(SharedFileHandle handle) const
@@ -260,7 +306,8 @@ public:
             file->uid,
             file->gid,
             file->inode,
-            file->named
+            file->named,
+            file->pages - file->holes
         };
     }
 
@@ -269,19 +316,12 @@ public:
         return {
             this,
             [](SharedMemoryFiles& files, std::string_view name, u32 uid, u32 gid) -> Result<SharedFileHandle>
-            {
-                auto reserved = files.reserve(name, uid, gid, true);
-                if (!reserved)
-                {
-                    return reserved.status();
-                }
-                return reserved.value().publish(true);
-            },
+            { return files.create_named(name, uid, gid); },
             [](SharedMemoryFiles& files, SharedFileHandle handle) { return files.release_description(handle); },
             [](SharedMemoryFiles& files, SharedFileHandle handle)
             {
                 auto info = files.info(handle);
-                return info ? ShmStorage::Extent{info.value().size, info.value().pages} : ShmStorage::Extent{};
+                return info ? ShmStorage::Extent{info.value().size, info.value().allocated} : ShmStorage::Extent{};
             },
             [](SharedMemoryFiles& files) { return files.mount_usage(); },
             [](SharedMemoryFiles& files, SharedFileHandle handle, usize offset, std::span<std::byte> out)
@@ -365,6 +405,15 @@ public:
 
     Status add_seals(SharedFileHandle handle, u32 seals)
     {
+        if (seals & ~supported_seals)
+        {
+            return Status::unsupported("native seal is not admitted");
+        }
+        return add_linux_seals(handle, seals);
+    }
+
+    Status add_linux_seals(SharedFileHandle handle, u32 seals)
+    {
         return settled(
             *this,
             handle,
@@ -374,7 +423,7 @@ public:
                 {
                     return Status::bad_descriptor("shared file handle is foreign or stale");
                 }
-                if (seals & ~supported_seals)
+                if (seals & ~(supported_seals | seal_future_write))
                 {
                     return Status::unsupported("shared file seal is not admitted");
                 }
@@ -395,6 +444,10 @@ public:
                     }
                     for (usize index = 0; index < file->pages; ++index)
                     {
+                        if (file->holes && hole(file->frames[index]))
+                        {
+                            continue;
+                        }
                         auto pins = pool_->pin_count(file->frames[index]);
                         if (!pins)
                         {
@@ -434,18 +487,114 @@ public:
         return {};
     }
 
+    // A segment owns the promises, independently of its attachment count.
+    // The caller holds the unpublished file's only description.
+    Status initialize_segment(SharedFileHandle handle, usize pages)
+    {
+        const Guard guard(lock_);
+        auto* file = live(handle);
+        if (!file || file->named || file->size || !pages || pages > ~usize{} / page_size)
+        {
+            return Status::invalid_argument("invalid shared segment");
+        }
+        if (auto status = pool_->reserve_user(pages); !status)
+        {
+            return status;
+        }
+        for (usize i = 0; i < pages; ++i)
+        {
+            Status status{};
+            if (i % leaf_pages == 0)
+            {
+                status = file->frames.extend(*pool_);
+            }
+#if defined(OK_ENABLE_TEST_POINTS)
+            if (i == refuse_allocation_after_)
+            {
+                status = Status::no_memory("injected segment reservation refusal");
+            }
+#endif
+            if (!status)
+            {
+                const auto cancelled = pool_->cancel_user(pages);
+                const auto trimmed = file->frames.trim(*pool_, 0);
+                return !cancelled ? cancelled : !trimmed ? trimmed : status;
+            }
+            file->frames[i] = {.generation = hole_marker};
+        }
+        file->segment = true;
+        file->pages = file->holes = pages;
+        file->size = pages * page_size;
+        return {};
+    }
+
     Status initialize_size(SharedFileHandle handle, usize size)
     {
         return resize(handle, size);
     }
 
-    Status allocate_to(SharedFileHandle handle, usize end, bool keep)
+    Status punch(SharedFileHandle handle, usize start, usize end)
+    {
+        return settled(
+            *this,
+            handle,
+            [&](File* file) -> Status
+            {
+                if (auto allowed = check_write_locked(handle, end - start); !allowed)
+                {
+                    return allowed;
+                }
+                if (file->segment)
+                {
+                    return Status::denied("cannot punch a System V segment");
+                }
+                // Aliases and pins keep their canonical frame and see zeros in place.
+                if (end > file->size)
+                {
+                    end = file->size;
+                }
+                if (start >= end)
+                {
+                    return {};
+                }
+                if (auto valid = check_frames(file->frames, start, end - start); !valid)
+                {
+                    return valid;
+                }
+                while (start < end)
+                {
+                    const usize offset = start % page_size;
+                    const usize n = end - start < page_size - offset ? end - start : page_size - offset;
+                    const usize page = start / page_size;
+                    auto& frame = file->frames[page];
+                    if (!hole(frame))
+                    {
+                        if (n == page_size && !file->frames.aliases(page) && pool_->discard_file_page(frame))
+                        {
+                            frame = {.generation = hole_marker};
+                            ++file->holes;
+                            mount_pages_ -= file->named;
+                        }
+                        else
+                        {
+                            bulk::zero_shared(reinterpret_cast<std::byte*>(frame.address) + offset, n);
+                        }
+                    }
+                    start += n;
+                }
+                return {};
+            }
+        );
+    }
+
+    Status allocate_to(SharedFileHandle handle, usize end, bool keep, usize start = 0)
     {
         return change_size(
             handle,
             [=](const File& file) -> Result<usize>
             {
-                if ((file.seals & seal_write) || (!keep && end > file.size && (file.seals & seal_grow)))
+                if ((file.seals & (seal_write | seal_future_write))
+                    || (!keep && end > file.size && (file.seals & seal_grow)))
                 {
                     return Status::permission("shared file is sealed");
                 }
@@ -456,7 +605,9 @@ public:
                 return keep || end < file.size ? file.size : end;
             },
             {},
-            {}
+            {},
+            start,
+            end
         );
     }
 
@@ -479,10 +630,10 @@ public:
         );
     }
 
-    [[nodiscard]] Result<memory::PhysicalFrame> page(SharedFileHandle handle, usize index) const
+    [[nodiscard]] Result<memory::PhysicalFrame> page(SharedFileHandle handle, usize index, usize* resident = nullptr)
     {
         const Guard guard(lock_);
-        const auto* file = live(handle);
+        auto* file = live(handle);
         if (!file)
         {
             return Status::bad_descriptor("shared file handle is foreign or stale");
@@ -491,9 +642,36 @@ public:
         {
             return Status::invalid_argument("shared file mapping is beyond EOF");
         }
+        if (file->holes && hole(file->frames[index]))
+        {
+            if (file->segment)
+            {
+                auto fresh = pool_->commit_user();
+                if (!fresh)
+                {
+                    return fresh.status();
+                }
+                if (auto marked = pool_->mark_file(fresh.value(), handle.slot, index); !marked)
+                {
+                    const auto undone = pool_->undo_commit(fresh.value());
+                    return undone ? marked : undone;
+                }
+                zero_new(reinterpret_cast<std::byte*>(fresh.value().address), page_size);
+                file->frames[index] = fresh.value();
+                --file->holes;
+            }
+            else if (auto status = fill_holes(*file, handle, index * page_size, (index + 1) * page_size); !status)
+            {
+                return status;
+            }
+        }
         if (!valid_frame(file->frames[index]))
         {
             return Status::fault("shared file lost its canonical page");
+        }
+        if (resident)
+        {
+            *resident = file->pages - file->holes;
         }
         return file->frames[index];
     }
@@ -619,11 +797,21 @@ public:
                 const usize count = offset < file->size
                                         ? (output.size() < file->size - offset ? output.size() : file->size - offset)
                                         : 0;
+                if (count && !file->holes && count <= range_limit)
+                {
+                    if (auto status = transfer<false>(*file, offset, output.first(count)); !status)
+                    {
+                        return status;
+                    }
+                    return count;
+                }
+                // Validate the full range before changing any destination byte.
                 if (count)
                 {
                     for (usize index = offset / page_size; index <= (offset + count - 1) / page_size; ++index)
                     {
-                        if (!valid_frame(file->frames[index]))
+                        const auto& frame = file->frames[index];
+                        if (!hole(frame) && !valid_frame(frame))
                         {
                             return Status::fault("shared file read lost its canonical page");
                         }
@@ -637,7 +825,14 @@ public:
                     const usize length = count - done < page_size - within ? count - done : page_size - within;
                     // settled excludes file writes. A mapped writer may still change
                     // bytes, so sample aligned words without widening either edge.
-                    bulk::read_shared(output.data() + done, bytes + within, length);
+                    if (hole(frame))
+                    {
+                        bulk::fill(output.data() + done, 0, length);
+                    }
+                    else
+                    {
+                        bulk::read_shared(output.data() + done, bytes + within, length);
+                    }
                     done += length;
                 }
                 return count;
@@ -766,15 +961,95 @@ private:
     }
 
     // A shared mapping can dirty the rest of the old partial page past EOF.
-    static void clear_extension(File& file, usize size)
+    static void clear_extension(File& file, usize size, const Appended& write)
     {
-        if (!file.named || size <= file.size || !(file.size % page_size))
+        if (write.count && write.offset < size)
+        {
+            size = write.offset;
+        }
+        if (!file.named || size <= file.size || !(file.size % page_size) || hole(file.frames[file.pages - 1]))
         {
             return;
         }
         auto* bytes = reinterpret_cast<std::byte*>(file.frames[file.pages - 1].address);
         const usize end = size < file.pages * page_size ? size % page_size : page_size;
         bulk::zero_shared(bytes + file.size % page_size, end - file.size % page_size);
+    }
+
+    static constexpr usize range_limit = 65536;
+
+    template <bool writing, typename Bytes>
+    Status transfer(const File& file, usize offset, Bytes buffer) const
+    {
+        const usize count = (offset % page_size + buffer.size() + page_size - 1) / page_size;
+        const auto copy = [&](std::span<const memory::PhysicalFrame> frames) -> Status
+        {
+            auto checked = pool_->file_range(frames);
+            if (!checked)
+            {
+                return checked.status();
+            }
+            const bool exclusive = checked.value() && !file.aliases && !file.mappings;
+            usize within = offset % page_size;
+            for (usize i = 0; i < count;)
+            {
+                const auto first = frames[i++].address;
+                usize length = page_size;
+                while (i < count && frames[i].address == first + length)
+                {
+                    ++i;
+                    length += page_size;
+                }
+                auto* memory = reinterpret_cast<std::byte*>(first + within);
+                const auto n = length - within < buffer.size() ? length - within : buffer.size();
+                if constexpr (writing)
+                {
+                    if (exclusive)
+                    {
+#if defined(OK_HOSTED_SHARED_FILE_TEST)
+                        ++SharedFileWork::private_copies;
+#endif
+                        bulk::copy(memory, buffer.data(), n);
+                    }
+                    else
+                    {
+                        bulk::write_shared(memory, buffer.data(), n);
+                    }
+                }
+                else
+                {
+                    if (exclusive)
+                    {
+                        bulk::copy(buffer.data(), memory, n);
+                    }
+                    else
+                    {
+                        bulk::read_shared(buffer.data(), memory, n);
+                    }
+                }
+                buffer = buffer.subspan(n);
+                within = 0;
+            }
+            return {};
+        };
+        if (count == 1)
+        {
+            return copy({&file.frames[offset / page_size], 1});
+        }
+        std::array<memory::PhysicalFrame, 1 + range_limit / page_size> frames;
+        for (usize i = 0; i < count; ++i)
+        {
+            frames[i] = file.frames[offset / page_size + i];
+        }
+        return copy({frames.data(), count});
+    }
+
+    static void zero_new(std::byte* bytes, usize length)
+    {
+#if defined(OK_HOSTED_SHARED_FILE_TEST)
+        SharedFileWork::cleared += length;
+#endif
+        bulk::fill(bytes, 0, length);
     }
 
     static void copy_write(const Index& index, usize offset, std::span<const std::byte> input)
@@ -796,7 +1071,8 @@ private:
         {
             for (usize page = offset / page_size; page <= (offset + count - 1) / page_size; ++page)
             {
-                if (!valid_frame(index[page]))
+                const auto& frame = index[page];
+                if (!hole(frame) && !valid_frame(frame))
                 {
                     return Status::fault("shared file write lost its canonical page");
                 }
@@ -805,12 +1081,88 @@ private:
         return {};
     }
 
+    // A missing canonical frame is a fault unless a punch explicitly marked it.
+    static constexpr u64 hole_marker = ~u64{0};
+
+    static bool hole(const memory::PhysicalFrame& frame)
+    {
+        return !frame.owner && frame.generation == hole_marker;
+    }
+
+    Status fill_holes(File& file, SharedFileHandle handle, usize start, usize end)
+    {
+        if (!file.holes || start >= end)
+        {
+            return {};
+        }
+        const usize first = start / page_size;
+        usize page = first;
+        Status status{};
+        // 65535 is outside the alias counter's range. Only this lock holder
+        // sees the provisional pages until the entire reservation succeeds.
+        constexpr u16 staged = 65535;
+        for (; page < file.pages && page <= (end - 1) / page_size; ++page)
+        {
+            auto& frame = file.frames[page];
+            if (!hole(frame))
+            {
+                continue;
+            }
+            if (file.named && charged_pages() >= pool_->total_count() / 2)
+            {
+                status = Status::no_space("shared memory mount is full");
+                break;
+            }
+            auto fresh = pool_->allocate_frame();
+            if (!fresh)
+            {
+                status = fresh.status();
+                break;
+            }
+            if (auto marked = pool_->mark_file(fresh.value(), handle.slot, page); !marked)
+            {
+                static_cast<void>(pool_->release_reference(fresh.value()));
+                status = marked;
+                break;
+            }
+            frame = fresh.value();
+            zero_new(reinterpret_cast<std::byte*>(frame.address), page_size);
+            file.frames.aliases(page) = staged;
+            --file.holes;
+            mount_pages_ += file.named;
+        }
+        for (usize i = first; i < page; ++i)
+        {
+            auto& aliases = file.frames.aliases(i);
+            if (aliases != staged)
+            {
+                continue;
+            }
+            aliases = 0;
+            if (!status && pool_->discard_file_page(file.frames[i]))
+            {
+                file.frames[i] = {.generation = hole_marker};
+                ++file.holes;
+                mount_pages_ -= file.named;
+            }
+        }
+        return status;
+    }
+
     // The plan fixes both the append position and the extent under one hold.
     template <typename Plan>
-    Status change_size(SharedFileHandle handle, Plan plan, const Appended& write, std::span<const std::byte> input)
+    Status change_size(
+        SharedFileHandle handle,
+        Plan plan,
+        const Appended& write,
+        std::span<const std::byte> input,
+        usize start = 0,
+        usize end = 0
+    )
     {
         usize count{}, base{};
         usize size{};
+        bool sparse{};
         auto reserved = settled(
             *this,
             handle,
@@ -819,6 +1171,10 @@ private:
                 if (!file)
                 {
                     return Status::bad_descriptor("shared file handle is foreign or stale");
+                }
+                if (file->segment)
+                {
+                    return Status::denied("System V segments have a fixed extent");
                 }
                 if (file->pending_end)
                 {
@@ -838,6 +1194,26 @@ private:
                     return Status::overflow("shared file size overflows its pages");
                 }
                 const usize pages = (size + page_size - 1) / page_size;
+                if (write.count)
+                {
+                    start = write.offset;
+                    end = start + write.count;
+                }
+                if (pages <= file->pages && file->holes)
+                {
+                    if (auto status = fill_holes(*file, handle, start, end); !status)
+                    {
+                        return status;
+                    }
+                }
+                if (write.count && size == file->size && write.count <= range_limit)
+                {
+                    if (auto status = transfer<true>(*file, write.offset, input.first(write.count)); !status)
+                    {
+                        return status;
+                    }
+                    return Status::already_exists();
+                }
                 const bool long_write = write.count > page_size;
                 if (pages < file->pages || (pages == file->pages && !long_write))
                 {
@@ -847,7 +1223,7 @@ private:
                     }
                     if (size > file->size)
                     {
-                        clear_extension(*file, size);
+                        clear_extension(*file, size, write);
                         file->size = size;
                     }
                     else if (size < file->size)
@@ -869,6 +1245,7 @@ private:
                 {
                     return Status::no_memory("shared file size exceeds the user page quota");
                 }
+                sparse = file->holes != 0;
                 base = file->pages;
                 count = pages;
                 if (file->named)
@@ -919,8 +1296,22 @@ private:
             {
                 break;
             }
+            // The staged page is private until publish. Initialize each byte once.
             auto* bytes = reinterpret_cast<std::byte*>(frame.address);
-            bulk::fill(bytes, 0, page_size);
+            const usize start = (acquired - 1) * page_size;
+            const usize begin = write.offset > start ? write.offset - start : 0;
+            const usize end = write.offset + write.count;
+            if (begin >= page_size || end <= start || !write.count)
+            {
+                zero_new(bytes, page_size);
+            }
+            else
+            {
+                const usize stop = end > start + page_size ? page_size : end - start;
+                zero_new(bytes, begin);
+                bulk::copy(bytes + begin, input.data() + (start + begin - write.offset), stop - begin);
+                zero_new(bytes + stop, page_size - stop);
+            }
         }
 #if defined(OK_HOSTED_SHARED_FILE_TEST)
         if (auto staged = std::exchange(SharedFileWork::staged, nullptr))
@@ -930,22 +1321,29 @@ private:
 #endif
         const usize overlap = write.offset < base * page_size ? base * page_size - write.offset : 0;
         const usize prefix = write.count < overlap ? write.count : overlap;
-        if (status)
+        if (status && !sparse)
         {
             status = check_frames(index, write.offset, prefix);
         }
         if (status)
         {
-            copy_write(index, write.offset + prefix, input.subspan(prefix, write.count - prefix));
             const Guard guard(lock_);
             auto& file = files_[handle.slot];
             if (!file.owned())
             {
                 status = Status::bad_descriptor("shared file retired while sized");
             }
+            else if (auto checked = sparse ? check_frames(index, write.offset, prefix) : Status{}; !checked)
+            {
+                status = checked;
+            }
+            else if (auto restored = fill_holes(file, handle, start, end); !restored)
+            {
+                status = restored;
+            }
             else
             {
-                clear_extension(file, size);
+                clear_extension(file, size, write);
                 if (prefix <= page_size)
                 {
                     copy_write(index, write.offset, input.first(prefix));
@@ -972,7 +1370,7 @@ private:
 
         // Unpublished slots double as rollback storage. Keep refused frames
         // charged and unreachable beyond EOF until the next retirement pass.
-        usize retained{}, end = base;
+        usize retained{}, retained_end = base;
         Status cleanup{};
         for (usize page = base; page < acquired; ++page)
         {
@@ -981,7 +1379,7 @@ private:
             if (auto released = release_staged(frame); !released)
             {
                 cleanup = released;
-                end = page + 1;
+                retained_end = page + 1;
                 ++retained;
             }
             else
@@ -989,7 +1387,7 @@ private:
                 frame = {};
             }
         }
-        if (auto trimmed = index.trim(*pool_, end); !trimmed && cleanup)
+        if (auto trimmed = index.trim(*pool_, retained_end); !trimmed && cleanup)
         {
             cleanup = trimmed;
         }
@@ -1010,7 +1408,7 @@ private:
         {
             file.retained = retained;
             retained_frames_ += retained;
-            set_pending(file, end);
+            set_pending(file, retained_end);
         }
         if (!file.owned())
         {
@@ -1047,9 +1445,9 @@ private:
                 {
                     return file.size;
                 }
-                if (auto allowed = check_write_locked(handle, done.count); !allowed)
+                if (file.seals & seal_write)
                 {
-                    return allowed;
+                    return Status::permission("shared file contents are write sealed");
                 }
                 if (done.offset > limit || done.count > limit - done.offset)
                 {
@@ -1087,7 +1485,7 @@ private:
         }
         // Linux zero-length writes are no-ops even with WRITE sealing; preserve
         // the canonical open-description offset as well as every file byte.
-        if (count && (file->seals & seal_write))
+        if (count && (file->seals & (seal_write | seal_future_write)))
         {
             return Status::permission("shared file contents are write sealed");
         }
@@ -1253,11 +1651,12 @@ private:
         State state{};
         bool description{};
         bool named{};
-        bool sizing{}, writing{};
-        usize size{}, pages{}, aliases{}, mappings{}, pending_end{}, retained{};
+        bool sizing{}, writing{}, segment{};
+        usize size{}, pages{}, aliases{}, mappings{}, pending_end{}, retained{}, holes{};
         u32 seals{};
         u32 uid{}, gid{};
         u64 inode{}, generation{};
+        usize next_free{};
         FixedString<256> name{};
         Index frames{};
 
@@ -1277,7 +1676,7 @@ private:
             wanted = limit;
         }
         const usize grown_pages = (wanted * sizeof(T) + page_size - 1) / page_size;
-        auto run = pool_->allocate_object_run(grown_pages);
+        auto run = pool_->allocate_object_run(grown_pages, page_size, false);
         if (!run)
         {
             return run.status();
@@ -1299,18 +1698,26 @@ private:
         return previous_pages ? retire_run(previous, previous_pages) : Status{};
     }
 
-    // An empty table goes back to the pool; generations outlive it.
+    void free_slot(File& file)
+    {
+        const auto index = static_cast<usize>(&file - files_);
+        file = {};
+        file.next_free = std::exchange(free_, index);
+        --occupied_;
+    }
+
+    // Reservations and refused retirements also keep the table alive.
     void trim_files()
     {
-        for (usize index = 0; index < file_capacity_; ++index)
+        if (occupied_)
         {
-            if (files_[index].state != State::free)
-            {
-                return;
-            }
+            return;
         }
+        free_ = no_file;
+        unused_ = 0;
         if (file_pages_)
         {
+            first_ = {};
             static_cast<void>(retire_run(reinterpret_cast<uptr>(files_), file_pages_));
         }
         files_ = nullptr;
@@ -1369,8 +1776,7 @@ private:
 
     [[nodiscard]] bool valid_frame(const memory::PhysicalFrame& frame) const
     {
-        const auto actual = pool_->handle(frame.address);
-        return actual && same_frame(frame, *actual) && pool_->reference_count(frame.address);
+        return pool_->referenced(frame);
     }
 
     [[nodiscard]] Location locate(const memory::PhysicalFrame& frame) const
@@ -1455,6 +1861,10 @@ private:
     {
         for (usize index = pages; index < file.pages; ++index)
         {
+            if (file.holes && hole(file.frames[index]))
+            {
+                continue;
+            }
             auto pins = pool_->pin_count(file.frames[index]);
             if (!pins)
             {
@@ -1482,10 +1892,14 @@ private:
         {
             return status;
         }
+        for (usize i = pages; file.holes && i < file.pages; ++i)
+        {
+            file.holes -= hole(file.frames[i]);
+        }
         set_pending(file, file.pages);
         file.pages = pages;
         static_cast<void>(release_tail(file));
-        if (pages && size % page_size && size < file.size)
+        if (pages && size % page_size && size < file.size && !hole(file.frames[pages - 1]))
         {
             auto* bytes = reinterpret_cast<std::byte*>(file.frames[pages - 1].address);
             const usize end =
@@ -1504,6 +1918,14 @@ private:
             return {};
         }
         file.state = State::retiring;
+        if (file.segment && file.holes)
+        {
+            if (auto status = pool_->cancel_user(file.holes); !status)
+            {
+                return status;
+            }
+            file.holes = 0;
+        }
         if (!file.pending_end)
         {
             set_pending(file, file.pages);
@@ -1514,7 +1936,7 @@ private:
         const auto result = release_tail(file);
         if (!file.pending_end)
         {
-            file = {};
+            free_slot(file);
         }
         return result;
     }
@@ -1532,7 +1954,9 @@ private:
 
     mutable Lock lock_{};
     NativePagePool* pool_{};
+    File first_{};
     File* files_{};
+    usize occupied_{}, unused_{}, free_{no_file};
     usize mount_pages_{};
     usize file_capacity_{}, file_pages_{};
     usize reserved_cells_{}, retained_frames_{};

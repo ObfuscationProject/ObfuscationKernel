@@ -9,10 +9,10 @@
 
 #include "ok/arch/clock.hpp"
 #include "ok/arch/native.hpp"
-#include "ok/arch/pci_config.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/display/device.hpp"
+#include "ok/driver/pci.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/lock.hpp"
@@ -234,6 +234,9 @@ namespace
     OK_MODULE_EXPORT(interrupt::drain_platform_irqs);
     OK_MODULE_EXPORT(interrupt::wait_for_interrupt);
     OK_MODULE_EXPORT(interrupt::wait_for_line);
+    OK_MODULE_EXPORT(interrupt::wait_for_event);
+    OK_MODULE_EXPORT(interrupt::signal_event);
+    OK_MODULE_EXPORT(interrupt::poll_device_irq);
     OK_MODULE_EXPORT(interrupt::count_device_wait);
     OK_MODULE_EXPORT(interrupt::pci_intx_line);
     OK_MODULE_EXPORT(interrupt::virtio_mmio_line);
@@ -251,6 +254,22 @@ namespace
     OK_MODULE_EXPORT(arch::pci_config_read);
     OK_MODULE_EXPORT(arch::pci_config_write);
     OK_MODULE_EXPORT(arch::pci_config_update);
+    OK_MODULE_EXPORT(native_module_pci_device);
+    OK_MODULE_EXPORT(native_module_pci_capability);
+    OK_MODULE_EXPORT(native_module_pci_intx);
+    OK_MODULE_EXPORT(native_module_pci_claim);
+    OK_MODULE_EXPORT(native_module_pci_release);
+    OK_MODULE_EXPORT(native_module_pci_bar);
+    OK_MODULE_EXPORT(native_module_pci_map);
+    OK_MODULE_EXPORT(native_module_pci_unmap);
+    OK_MODULE_EXPORT(native_module_pci_allocate_coherent);
+    OK_MODULE_EXPORT(native_module_pci_free_coherent);
+    OK_MODULE_EXPORT(native_module_pci_master);
+    OK_MODULE_EXPORT(native_module_pci_reset);
+    OK_MODULE_EXPORT(native_module_pci_irq);
+    OK_MODULE_EXPORT(native_module_pci_mask);
+    OK_MODULE_EXPORT(native_module_pci_route);
+    OK_MODULE_EXPORT(native_module_pci_free_irq);
 
     // Kernel state that header-inline code shares with modules
     // (ok/core/kernel_state.hpp): a module build declares it extern and

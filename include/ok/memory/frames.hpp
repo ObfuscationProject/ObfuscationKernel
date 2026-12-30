@@ -3,6 +3,7 @@
 #include "ok/core/concepts.hpp"
 #include "ok/core/types.hpp"
 #include "ok/memory/charges.hpp"
+#include "ok/memory/pressure.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>
@@ -75,6 +76,7 @@ enum class PageKind : u8
     // order and the head bit, pins the owning module slot + 1, and the head's
     // references the run's reference count (under the module_pages lock).
     module_page = 6,
+    compressed = 7,
 };
 
 // Physical frame ownership over runtime-sized metadata. The caller supplies the
@@ -93,6 +95,9 @@ enum class PageKind : u8
 class FrameAllocator final : private NonCopyable
 {
 public:
+#ifdef OK_HOSTED_LOCK_MODEL
+    static inline thread_local usize run_charges{}, run_ranges{};
+#endif
     struct FrameRange
     {
         uptr base{0};
@@ -121,7 +126,8 @@ public:
         usize count,
         ChargeAccount& account,
         usize alignment = 0,
-        usize reserve = 0
+        usize reserve = 0,
+        uptr maximum_start = ~uptr{0}
     );
     Status release_contiguous(PhysicalFrame first, usize count, ChargeAccount& account);
     Status release(PhysicalFrame frame);
@@ -136,7 +142,22 @@ public:
         usize (*evict)(Cache&){};
         const bool* busy{};
         bool requested{};
+        usize goal{};
+        bool second_chance{};
     };
+
+    PressureCounters counters{};
+
+    [[nodiscard]] usize available() const
+    {
+        const Guard guard(lock_);
+        return free_frames() - promised_;
+    }
+
+    bool trim_clean(usize goal)
+    {
+        return reclaim_clean(goal);
+    }
 
     void register_cache(Cache& cache);
     void unregister_cache(Cache& cache);
@@ -151,9 +172,20 @@ public:
     Status visit_descriptors(std::span<const PhysicalFrame> frames, Visit visit)
     {
         const Guard guard(lock_);
+        // Cache only the address calculation. Each token still needs its own
+        // allocator, generation and exact physical address check under lock.
+        const FrameRange* range = nullptr;
         for (const auto& frame : frames)
         {
-            if (!exact(frame))
+            if (!range || frame.index - range->first_index >= range->count)
+            {
+#ifdef OK_FRAME_RANGE_SEARCH
+                OK_FRAME_RANGE_SEARCH();
+#endif
+                range = range_for(frame.index);
+            }
+            if (!range || !current_generation(frame)
+                || range->base + (frame.index - range->first_index) * page_size_ != frame.address)
             {
                 return Status::fault("frame batch lost exact authority");
             }
@@ -206,21 +238,39 @@ public:
 
 private:
     friend class user::native::NativePagePool;
+    using CreditLock = smp::RankedSpinLock<smp::LockRank::promise>;
+
+    struct alignas(64) Credit
+    {
+        CreditLock lock{};
+        std::atomic<bool> populated{};
+        const user::native::NativePagePool* owner{};
+        usize active{}, spare{}, recalled{};
+    };
+
+    static constexpr usize credit_limit = 8;
+    std::array<Credit, smp::shared_smp_state ? smp::max_cpus : 0> credits_{};
+    bool exchange_credit(const user::native::NativePagePool* owner, usize count, bool reserve);
+    bool cache_cancelled(const user::native::NativePagePool* owner, usize count);
+    usize collect_credits(const user::native::NativePagePool* owner);
+    bool admits_locked(usize count, usize reserve = 0);
     Status promise(usize count);
     Status cancel(usize count);
-    Result<PhysicalFrame> commit();
+    Result<PhysicalFrame> commit_locked();
+    Status release_contiguous_locked(PhysicalFrame first, usize count, ChargeAccount& account);
     Status restore(PhysicalFrame frame);
 
     using Lock = smp::FineLock<smp::LockRank::frame>;
     using Guard = Lock::Guard;
     using ReclaimLock = smp::FineLock<smp::LockRank::reclaim>;
 
-    bool reclaim_clean();
+    bool reclaim_clean(usize goal = 1);
     void finish_request(Cache& cache);
 
     template <typename Operation>
-    Result<PhysicalFrame> with_reclaim(usize count, ChargeAccount* account, Operation operation)
+    Result<PhysicalFrame> with_reclaim(usize count, ChargeAccount* account, Operation operation, usize reserve = 0)
     {
+        usize goal = count;
         for (bool retry = false;; retry = true)
         {
             {
@@ -231,9 +281,14 @@ private:
                 {
                     return result;
                 }
+                const auto free = free_frames() - promised_;
+                if (reserve > free && reserve - free <= ~usize{0} - count)
+                {
+                    goal += reserve - free;
+                }
             }
             // A cache returns frames under its own lock, outside lock_.
-            if (!reclaim_clean())
+            if (!reclaim_clean(goal))
             {
                 return Status::no_memory("no reclaimable physical frames");
             }
@@ -242,12 +297,49 @@ private:
 
     [[nodiscard]] bool used(usize index) const;
     void mark(usize index, bool value);
+
+    [[nodiscard]] bool current_generation(const PhysicalFrame& frame) const
+    {
+        return frame.owner == this && frame.index < frame_count_ && frame.generation != 0
+               && descriptors_[frame.index].generation == frame.generation;
+    }
+
+    [[nodiscard]] const FrameRange* range_for(usize index) const
+    {
+        usize low = 0;
+        usize high = ranges_.size();
+        while (low < high)
+        {
+            const usize middle = low + (high - low) / 2;
+            const auto& range = ranges_[middle];
+            if (index < range.first_index)
+            {
+                high = middle;
+            }
+            else if (index - range.first_index >= range.count)
+            {
+                low = middle + 1;
+            }
+            else
+            {
+                return &range;
+            }
+        }
+        return nullptr;
+    }
+
     [[nodiscard]] uptr address_for(usize index) const;
     [[nodiscard]] bool exact(const PhysicalFrame& frame) const;
     PhysicalFrame take(usize index);
     // The caller holds lock_.
     Result<PhysicalFrame> allocate_locked(usize reserve = 0);
-    Result<PhysicalFrame> contiguous_locked(usize count, ChargeAccount& account, usize alignment, usize reserve);
+    Result<PhysicalFrame> contiguous_locked(
+        usize count,
+        ChargeAccount& account,
+        usize alignment,
+        usize reserve,
+        uptr maximum_start
+    );
     Status release_locked(PhysicalFrame frame);
     [[nodiscard]] Result<PhysicalFrame> handle_at_locked(usize index) const;
     void add_used(usize count, bool take);
@@ -261,6 +353,16 @@ private:
     usize page_size_{4096};
     usize frame_count_{0};
     std::atomic<usize> used_count_{0};
+
+    // Weak free-frame cache. Another CPU or a contiguous run can take
+    // any entry via the bitmap, even after this CPU goes offline.
+    struct LocalFrames
+    {
+        std::array<u32, 8> indices{};
+        u32 count{};
+    };
+
+    std::array<LocalFrames, smp::shared_smp_state ? smp::max_cpus : 0> local_{};
     usize next_free_hint_{0}, next_run_{};
     u64 next_generation_{1};
     std::span<u64> bitmap_{};

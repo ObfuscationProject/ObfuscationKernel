@@ -17,6 +17,12 @@
 #include "ok/arch/task_switch.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
+
+namespace ok::user::native
+{
+// Images without a native runtime have no scheduler tickets to expire.
+bool wait_for_module_event(interrupt::EventSequence&, usize, u64) __attribute__((weak));
+} // namespace ok::user::native
 #endif
 
 #include <new>
@@ -74,6 +80,33 @@ struct Platform
         if (interrupt::platform_irqs_started())
         {
             interrupt::serve_local_interrupts();
+        }
+    }
+
+    // Outside tasks there is no task record for wake_up to enqueue.
+    static inline constinit interrupt::EventSequence progress{};
+
+    static usize observe()
+    {
+        return progress.observe();
+    }
+
+    static void notify()
+    {
+        interrupt::signal_event(progress);
+    }
+
+    static void await(usize expected, u64 deadline)
+    {
+        const bool owner = cpu() == 0 && &user::native::wait_for_module_event != nullptr;
+        if (owner ? user::native::wait_for_module_event(progress, expected, deadline)
+                  : interrupt::wait_for_event(progress, expected, deadline))
+        {
+            interrupt::service_slice_interrupts();
+        }
+        else
+        {
+            relax();
         }
     }
 

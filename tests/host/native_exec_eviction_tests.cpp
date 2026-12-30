@@ -536,6 +536,69 @@ void kill_from_other_cpu(Kernel& kernel, sched::ProcessId pid)
     native::request_group_exit(kernel, pid, {0, 9});
 }
 
+// The reader sees the frozen image until commit. A kill during the
+// unlocked load supersedes it before the replacement becomes visible.
+void inspect_unpublished_exec(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    static Kernel* instance;
+    static sched::ProcessId target;
+    static usize pages, loads, drains;
+    instance = &kernel;
+    target = g.pid;
+    pages = process(kernel, g.pid).resources().native_pages.size();
+    loads = drains = 0;
+    EXPECT(pages && kernel.scheduler().activate_thread(g.pid, g.pid));
+    EXPECT(kernel.posix().activate(g.pid));
+    smp::hosted_process_work = [](smp::ProcessPhase phase)
+    {
+        EXPECT(!smp::kernel_lock.owned_by_current_cpu() && !native::signal_gate.owned_by_current_cpu());
+        std::thread reader(
+            [phase]
+            {
+                const smp::ScopedHostedCpu peer{other_cpu};
+                const auto source = kernel_proc_source(*instance);
+                fs::ProcProcess view;
+                EXPECT(source.process(source.context, target, view));
+                EXPECT(view.pid == target && view.virtual_pages == pages && view.state != 'Z');
+                const smp::BklGuard lock;
+                const native::SignalHold signals;
+                EXPECT(instance->scheduler().frozen(target));
+                if (phase == smp::ProcessPhase::image)
+                {
+                    ++loads;
+                    EXPECT(
+                        view.threads == 2 && instance->scheduler().transition(target) == sched::GroupTransition::exec
+                    );
+                    kill_from_other_cpu(*instance, target);
+                }
+                else
+                {
+                    EXPECT(phase == smp::ProcessPhase::destroy);
+                    ++drains;
+                    EXPECT(instance->scheduler().transition(target) == sched::GroupTransition::exit);
+                }
+            }
+        );
+        reader.join();
+    };
+    bool complete = true;
+    {
+        const smp::BklGuard lock;
+        const native::SignalHold signals;
+        EXPECT(
+            native::dispatch(kernel, g.pid, {OK_SYS_EXECVE, {path_address, 0, 0, 0, 0, 0}}, complete) == 0 && !complete
+        );
+    }
+    smp::hosted_process_work = nullptr;
+    EXPECT(loads == 1 && drains == 2);
+    const auto source = kernel_proc_source(kernel);
+    fs::ProcProcess view;
+    EXPECT(source.process(source.context, g.pid, view) && view.state == 'Z' && !view.virtual_pages);
+    EXPECT(process(kernel, g.pid).wait_status() == 9 && kernel.scheduler().reap_orphans());
+    EXPECT(!source.process(source.context, g.pid, view));
+}
+
 void exit_beats_exec(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -1215,6 +1278,7 @@ void thread_cost(Kernel& kernel)
     EXPECT(!r.memory.allows_user_access(stack.value(), 1, memory::page_write));
     EXPECT(r.memory.allows_user_access(stack.value() + 2 * page, size - 2 * page, memory::page_write));
     EXPECT(native::resolve_user_access(r.native_space, stack.value() + size - 2 * page, 1, true, nullptr));
+    const auto words = native::entry_stacks.guard_words;
     const auto before = native::entry_stacks.full_checks;
     auto result = kernel.scheduler().create_thread_prepared(
         group.pid,
@@ -1228,7 +1292,8 @@ void thread_cost(Kernel& kernel)
     EXPECT(native::retire_native_thread(created));
     const auto retired = native::entry_stacks.full_checks;
     std::printf("cost model=thread prepare_checks=%zu retire_checks=%zu\n", prepared - before, retired - prepared);
-    EXPECT(prepared - before == 2 && retired - prepared == 1);
+    EXPECT(prepared - before == 1 && retired - prepared == 1);
+    EXPECT(native::entry_stacks.guard_words - words == 32);
     EXPECT(!native::entry_stacks.validate_inactive(lease, {group.pid, result.value()}));
     EXPECT(native::native_munmap(r, stack.value(), size));
     EXPECT(native::page_pool.charged() == charges);
@@ -1243,7 +1308,7 @@ void thread_cost(Kernel& kernel)
         cost.owner_batches,
         cost.release_batches
     );
-    EXPECT(!protection_runs && !cost.areas && !cost.owners && !cost.retirement);
+    EXPECT(!protection_runs && !cost.map_rebuilds && !cost.areas && !cost.owners && !cost.retirement);
     EXPECT(cost.owner_batches == 1 && cost.checked_frames == 1 && cost.release_batches == 1);
     retire(kernel, group.pid);
 }
@@ -1291,6 +1356,7 @@ void lifecycle_cost(Kernel& kernel, bool dynamic)
         const bool fork = number == OK_SYS_FORK;
         const bool exec = number == OK_SYS_EXECVE;
         EXPECT(complete == fork);
+        EXPECT(!exec || c.lookups <= (dynamic ? 2u : 1u));
         EXPECT(!f.leaves && f.slots <= (fork ? 6u : exec ? 0u : 9u));
         EXPECT(!c.areas && !c.aliases);
         constexpr usize cold = 15;
@@ -1542,6 +1608,13 @@ void vfork_shared_retry(Kernel& kernel, bool stop)
     {
         native::process_cost.after_snapshot = [](sched::ProcessResources&) { mock::after_sample_ns = 100'000'000; };
     }
+    constexpr uptr tid_address = hw::user_begin + 1024;
+    constexpr uptr pidfd_address = tid_address + 4;
+    user::linux_bootstrap::fork_attributes[smp::current_cpu()] =
+        {.child_tid = tid_address, .set_tid = true, .clear_tid = true, .pidfd_address = pidfd_address, .pidfd = true};
+    i32 fd = -1;
+    auto* output = mock::memory.data() + (pidfd_address - hw::user_begin);
+    std::memcpy(output, &fd, sizeof(fd));
     bool complete{};
     constexpr uptr stack = hw::user_end - 512;
     const auto child = user::linux_bootstrap::linux_vfork<lu::configured_native_profile()>(
@@ -1551,13 +1624,14 @@ void vfork_shared_retry(Kernel& kernel, bool stop)
         [&] { return call(kernel, group.pid, group.pid, OK_SYS_FORK, 0, complete); }
     );
     native::process_cost = {};
+    std::memcpy(&fd, output, sizeof(fd));
     auto& scheduler = kernel.scheduler();
     const auto* page = vm.native_pages.view().find(area.value());
     if (stop)
     {
         cpu->join();
         EXPECT(cpu->frozen_seen() && parent.job_control().stopped);
-        EXPECT(!child && !complete && !scheduler.frozen(group.pid));
+        EXPECT(!child && !complete && !scheduler.frozen(group.pid) && fd == -1);
         EXPECT(parent.children().empty() && !parent.leader().vfork_child && page->reservation());
         EXPECT(native::page_pool.reserved_count() == reserved && native::page_pool.user_count() == resident);
         scheduler.put_prev(0);
@@ -1568,6 +1642,13 @@ void vfork_shared_retry(Kernel& kernel, bool stop)
         EXPECT(child > 0 && complete && !scheduler.frozen(group.pid));
         auto& copy = process(kernel, child);
         EXPECT(!copy.resources().vfork_memory && copy.leader().native_frame.sp == stack);
+        EXPECT(copy.leader().tls.set_tid_address == tid_address && copy.leader().tls.clear_tid_address == tid_address);
+        EXPECT(fd >= 3);
+        auto* slot = parent.fd_table().entry(fd);
+        EXPECT(slot && slot->used && slot->close_on_exec && slot->open->pid_target == static_cast<u64>(child));
+        auto* inherited = copy.fd_table().entry(fd);
+        EXPECT(!inherited || !inherited->used);
+        EXPECT(kernel.posix().close(fd));
         EXPECT(!page->reservation() && native::page_pool.is_shared(page->physical_address));
         EXPECT(copy.resources().native_pages.view().find(area.value())->physical_address == page->physical_address);
         EXPECT(scheduler.current_tid(other_cpu) == group.sibling);
@@ -1760,10 +1841,12 @@ void cached_text(Kernel& kernel)
     const auto reads = native::process_cost.image_bytes;
     const auto generation = b.mm.translation_sequence.load();
     const auto warm_before = native::page_pool.reserved_count();
+    native::process_cost.image_batches = native::process_cost.image_hits = 0;
     EXPECT(fault(b, 9) == native::ModuleFaultResult::resolved);
     const auto warm = warm_before - native::page_pool.reserved_count();
     const usize updates = b.mm.translation_sequence.load() - generation;
     EXPECT(warm == 16 && updates == 1);
+    EXPECT(native::process_cost.image_batches == 1 && native::process_cost.image_hits == 16);
     for (usize i = 1; i <= 16; ++i)
     {
         EXPECT(b.native_pages[i].physical_address == a.native_pages[i].physical_address);
@@ -1970,6 +2053,7 @@ int main()
     exec_quiesces_sibling(kernel);
     exec_quiesces_leader(kernel);
     exec_without_other_cpu(kernel);
+    inspect_unpublished_exec(kernel);
     exit_beats_exec(kernel);
     exit_group_quiesces_sibling(kernel);
     breach_after_quiesce_stops(kernel);

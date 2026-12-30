@@ -37,9 +37,10 @@ struct Endpoint
     u16 port{};
     bool operator==(const Endpoint&) const = default;
 
-    [[nodiscard]] bool overlaps(Endpoint other) const
+    [[nodiscard]] bool overlaps(Endpoint other, bool dual = false, bool other_dual = false) const
     {
-        return port == other.port && address.overlaps(other.address);
+        return port == other.port
+               && (address.covers(other.address, dual) || (other_dual && other.address.covers(address, true)));
     }
 };
 enum class State : u8
@@ -83,6 +84,14 @@ struct PreparedPacket
     u64 token{};
 };
 
+struct KeepAlive
+{
+    u16 idle{7200}, interval{75};
+    u8 count{9};
+    bool enabled{};
+    friend constexpr bool operator==(const KeepAlive&, const KeepAlive&) = default;
+};
+
 struct Snapshot
 {
     State state{};
@@ -102,6 +111,10 @@ struct Snapshot
     bool error_pending{};
     u64 receive_consumed{};
     usize send_capacity{}, receive_capacity{};
+    u32 rtt_us{}, variance_us{};
+    u16 send_mss{}, local_mss{};
+    u8 probes{};
+    u32 total_retransmissions{};
 };
 
 // One executor owns this noncopyable control block. Input and write bytes are
@@ -142,6 +155,32 @@ public:
     Connection(Connection&&) = delete;
     Connection& operator=(Connection&&) = delete;
 
+    void configure_output(bool cork, bool quick, u32 timeout, KeepAlive keep = {}, bool flush = false)
+    {
+        if (quick && ack_deadline_)
+        {
+            pending_ack_ = true;
+        }
+        if (cork && !cork_ && tx_size_ > sent_data())
+        {
+            cork_until_ = deadline(last_now_, 200);
+        }
+        if (flush)
+        {
+            cork_until_ = 0;
+        }
+        if (keep.enabled != keep_.enabled)
+        {
+            probes_ = 0;
+            last_receive_ = last_now_;
+        }
+        keep_ = keep;
+        cork_ = cork;
+        quick_ack_ = quick;
+        user_timeout_ = timeout;
+        timed_.reset();
+    }
+
     [[nodiscard]] Snapshot snapshot() const
     {
         return {
@@ -173,7 +212,13 @@ public:
             failure_ != Failure::none && !error_reported_,
             receive_consumed_,
             tx_.size(),
-            rx_.size()
+            rx_.size(),
+            static_cast<u32>(srtt8_ * 125),
+            static_cast<u32>(variance4_ * 250),
+            static_cast<u16>(segment()),
+            local_mss_,
+            probes_,
+            total_retransmissions_
         };
     }
 
@@ -318,6 +363,10 @@ public:
             return Status::would_block("TCP send buffer is full");
         }
         copy_in(tx_, tx_head_ + tx_size_, input.first(count));
+        if (cork_ && tx_size_ == sent_data())
+        {
+            cork_until_ = deadline(last_now_, 200);
+        }
         tx_size_ += count;
         return count;
     }
@@ -409,6 +458,10 @@ public:
             if (auto status = copy(ring.subspan(start, first), ring.first(count - first)); !status)
             {
                 return status;
+            }
+            if (cork_ && tx_size_ == sent_data())
+            {
+                cork_until_ = deadline(last_now_, 200);
             }
             tx_size_ += count;
             return count;
@@ -693,6 +746,7 @@ private:
             {
                 acknowledge(f.acknowledgment, now);
                 state_ = State::established;
+                last_receive_ = now;
                 if (syn_retried_ && rto_ < 3000)
                 {
                     rto_ = 3000;
@@ -737,6 +791,23 @@ private:
         {
             return receive_syn(seg, now);
         }
+        // RFC 5961 tests SEG.SEQ alone, even if a reset carries data.
+        if (f.flags & tcp_rst)
+        {
+            if (f.sequence != rcv_nxt_)
+            {
+                return acceptable(f.sequence, 0) ? challenge(now) : Ingress::ignored;
+            }
+            if (state_ == State::syn_received && passive_)
+            {
+                return_to_listen();
+            }
+            else
+            {
+                terminate(Failure::reset);
+            }
+            return Ingress::reset;
+        }
         const u32 length =
             static_cast<u32>(seg.payload.size()) + ((f.flags & tcp_syn) ? 1u : 0u) + ((f.flags & tcp_fin) ? 1u : 0u);
         if (!acceptable(f.sequence, length))
@@ -752,27 +823,11 @@ private:
                     return challenge(now);
                 }
             }
-            else if (!(f.flags & tcp_rst))
+            else
             {
                 pending_ack_ = true;
             }
             return Ingress::ignored;
-        }
-        if (f.flags & tcp_rst)
-        {
-            if (f.sequence != rcv_nxt_)
-            {
-                return challenge(now);
-            }
-            if (state_ == State::syn_received && passive_)
-            {
-                return_to_listen();
-            }
-            else
-            {
-                terminate(Failure::reset);
-            }
-            return Ingress::reset;
         }
         // A simultaneous-open SYN|ACK may repeat the already consumed peer SYN.
         // It is handled below by the dedicated duplicate-SYN path in receive_syn.
@@ -826,6 +881,8 @@ private:
         {
             return Ingress::accepted;
         }
+        last_receive_ = now;
+        probes_ = 0;
         if (between(f.acknowledgment, snd_una_, snd_max_)
             && (after(f.sequence, wl1_) || (f.sequence == wl1_ && !before(f.acknowledgment, wl2_))))
         {
@@ -959,9 +1016,28 @@ public:
     }
 
 private:
+    [[nodiscard]] u64 keep_deadline() const
+    {
+        if (!keep_.enabled || tx_size_ || write_shutdown_
+            || (state_ != State::established && state_ != State::close_wait))
+        {
+            return ~u64{0};
+        }
+        return probes_ ? deadline(last_probe_, u64{keep_.interval} * 1000)
+                       : deadline(last_receive_, u64{keep_.idle} * 1000);
+    }
+
     [[nodiscard]] u64 timer_deadline() const
     {
-        u64 next = ~u64{0};
+        u64 next = keep_deadline();
+        if (next <= last_now_)
+        {
+            next = ~u64{0};
+        }
+        if (cork_ && cork_until_ > last_now_ && tx_size_ > sent_data())
+        {
+            next = cork_until_;
+        }
         if (state_ == State::time_wait)
         {
             next = time_wait_deadline_;
@@ -974,6 +1050,10 @@ private:
         {
             next = min64(next, rtx_.deadline);
         }
+        if (user_timeout_ && rtx_.active && sending())
+        {
+            next = min64(next, deadline(progress_at_, user_timeout_));
+        }
         if (ack_deadline_ && !pending_ack_)
         {
             next = min64(next, ack_deadline_);
@@ -983,7 +1063,8 @@ private:
 
     [[nodiscard]] u64 output_deadline() const
     {
-        if (reset_pending_ || pending_syn_ || pending_ack_ || rtx_.due)
+        if (reset_pending_ || pending_syn_ || pending_ack_ || rtx_.due
+            || (keep_.enabled && last_now_ >= keep_deadline()))
         {
             return route_.deadline;
         }
@@ -1014,6 +1095,17 @@ public:
         }
         timed_ = now;
         last_now_ = now;
+        if (keep_.enabled && probes_ && now >= keep_deadline()
+            && (user_timeout_ ? now - last_receive_ >= user_timeout_ : probes_ >= keep_.count))
+        {
+            terminate(Failure::timed_out);
+            return {};
+        }
+        if (user_timeout_ && rtx_.active && sending() && now >= deadline(progress_at_, user_timeout_))
+        {
+            terminate(Failure::timed_out);
+            return {};
+        }
         if (ack_deadline_ && now >= ack_deadline_)
         {
             pending_ack_ = true;
@@ -1091,9 +1183,10 @@ public:
         next.fields.window = static_cast<u16>(syn ? min(rx_.size(), 65535) : window() >> receive_shift_);
         std::array<std::byte, 40> header;
         const auto options = output_options(header, next.fields.flags);
-        if (!syn && !options.empty() && next.payload && segment() > options.size())
+        const auto budget = next.fallback_mss ? next.fallback_mss : segment();
+        if (!syn && !options.empty() && next.payload && budget > options.size())
         {
-            next.payload = min(next.payload, segment() - options.size());
+            next.payload = min(next.payload, budget - options.size());
         }
         const usize start = next.payload ? (tx_head_ + next.offset) % tx_.size() : 0;
         const usize first = min(next.payload, tx_.size() - start);
@@ -1178,6 +1271,15 @@ private:
                 backed_window_ = false;
             }
         }
+        if (sent.kind == Kind::keepalive)
+        {
+            if (probes_ < 255)
+            {
+                ++probes_;
+            }
+            last_probe_ = now;
+            return {};
+        }
         if (sent.kind == Kind::probe)
         {
             // SND.MAX accepts an advancing ACK. Keep SND.NXT usable for replies.
@@ -1220,6 +1322,10 @@ private:
             pending_syn_ = false;
             return Status::success();
         }
+        if (sent.kind == Kind::retry || sent.kind == Kind::fast || sent.kind == Kind::rescue)
+        {
+            ++total_retransmissions_;
+        }
         if (sent.kind == Kind::retry)
         {
             ++rtx_.retries;
@@ -1236,6 +1342,10 @@ private:
             // RFC 5681 section 3.1 and RFC 6582 section 3.2 step 4: collapse the
             // window, end recovery and resend everything after this segment. A
             // probe of a zero window is not a loss and keeps the window.
+            if (sent.fallback_mss)
+            {
+                path_mss_ = sent.fallback_mss;
+            }
             if (peer_window_)
             {
                 cc_.timeout(outstanding(), segment());
@@ -1249,6 +1359,12 @@ private:
         }
         if (sent.kind == Kind::fast || sent.kind == Kind::rescue)
         {
+            // Give a resubmitted head a full RTO. Sending later holes
+            // must not keep postponing the oldest byte's timer.
+            if (sent.fields.sequence == snd_una_ && rtx_.active)
+            {
+                rtx_.deadline = deadline(now, rto_);
+            }
             if (sack_recovery_)
             {
                 score_.retransmitted(sent.fields.sequence - snd_una_, end - snd_una_, sent.kind == Kind::rescue);
@@ -1290,6 +1406,7 @@ private:
         reset,
         fast,
         rescue,
+        keepalive,
         probe
     };
 
@@ -1309,12 +1426,11 @@ private:
 
     struct Timer
     {
+        u64 deadline{}, interval{};
         bool active{};
-        u64 deadline{};
         u8 retries{};
         bool due{};
         Persist persist{};
-        u64 interval{};
     };
 
     struct RouteRetry
@@ -1328,6 +1444,7 @@ private:
         bool active{};
         u64 token{};
         Kind kind{};
+        u16 fallback_mss{};
         Endpoint destination{};
         TcpFields fields{};
         usize payload{}, offset{};
@@ -1597,7 +1714,11 @@ private:
             dupacks_ = 0;
             snd_nxt_ = snd_una_;
             rtt_timing_ = retransmit_head_ = false;
-            rtx_ = {true, deadline(now, rto_), 0, false, state, rto_};
+            if (!rtx_.active)
+            {
+                progress_at_ = now;
+            }
+            rtx_ = {.deadline = deadline(now, rto_), .interval = rto_, .active = true, .persist = state};
         }
         else if (previous != Persist::off && state == Persist::off)
         {
@@ -1629,7 +1750,8 @@ private:
 #ifdef OK_NET_POINT
             OK_NET_POINT(arms, 1);
 #endif
-            rtx_ = {true, deadline(now, rto_), 0};
+            progress_at_ = now;
+            rtx_ = {.deadline = deadline(now, rto_), .active = true};
         }
     }
 
@@ -1641,6 +1763,14 @@ private:
         if (data)
         {
             next.payload = next.kind == Kind::retry ? data : score_.head(static_cast<u32>(data));
+            // Two consecutive data timeouts without feedback may mean
+            // ICMP is filtered. Retry at the family's base packet size.
+            const u16 base = local_.address.v6() ? 1220 : 536;
+            if (next.kind == Kind::retry && rtx_.retries && data > base && !local_.address.loopback())
+            {
+                next.fallback_mss = base;
+                next.payload = base;
+            }
             next.offset = 0;
             next.fields.flags = tcp_ack | tcp_psh;
             return true;
@@ -1751,6 +1881,13 @@ private:
                 next.fields.sequence = tx_size_ ? snd_una_ : snd_una_ - 1;
                 next.fields.flags = tx_size_ ? tcp_ack | tcp_psh : tcp_ack;
             }
+            else if (keep_.enabled && now >= keep_deadline())
+            {
+                // An old sequence elicits a fresh ACK without consuming send credit.
+                next.kind = Kind::keepalive;
+                next.fields.sequence = snd_una_ - 1;
+                next.fields.flags = tcp_ack;
+            }
             else
             {
                 return false;
@@ -1801,6 +1938,10 @@ private:
         next.fields.sequence = snd_nxt_;
         if (unsent && usable)
         {
+            if (cork_ && !write_shutdown_ && unsent < segment() && last_now_ < cork_until_)
+            {
+                return false;
+            }
             next.kind = Kind::data;
             next.fields.flags = tcp_ack | tcp_psh;
             next.offset = sent;
@@ -1946,6 +2087,7 @@ private:
         {
             acknowledge(f.acknowledgment, now);
             state_ = State::established;
+            last_receive_ = now;
             pending_syn_ = false;
             peer_window_ = f.window;
             wl1_ = f.sequence;
@@ -2010,6 +2152,7 @@ private:
         {
             score_.advance(ack - snd_una_);
         }
+        progress_at_ = now;
         snd_una_ = ack;
         // A late ACK can retire the last work that needed the failed route.
         if (snd_una_ == snd_max_ && !tx_size_ && (!write_shutdown_ || fin || fin_acknowledged_) && !pending_ack_
@@ -2051,7 +2194,9 @@ private:
             cc_.acknowledged(static_cast<u32>(released), segment());
         }
         // Keep the recovery guard in serial range on long transfers.
-        if (!recovery_ && after(ack, recover_))
+        // recover_ is the exclusive end of the old flight. Its ACK
+        // already permits recovery of the next flight.
+        if (!recovery_ && !before(ack, recover_))
         {
             recover_ = ack - 1;
         }
@@ -2127,7 +2272,7 @@ private:
             return;
         }
         // RFC 5681 4.2: ACK above a hole and on every partial or complete fill.
-        if (local_.address.loopback() || pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_
+        if (quick_ack_ || local_.address.loopback() || pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_
             || f.sequence != rcv_nxt_ || seg.payload.size() < local_mss_ || !can_delay_ack(seg.payload.size())
             || seg.payload.size() >= 2u * local_mss_)
         {
@@ -2318,6 +2463,13 @@ private:
         rtx_ = {};
         plan_ = {};
         rto_ = 1000;
+        keep_ = {};
+        probes_ = 0;
+        total_retransmissions_ = 0;
+        last_receive_ = last_probe_ = 0;
+        cork_ = quick_ack_ = false;
+        user_timeout_ = 0;
+        progress_at_ = cork_until_ = 0;
         srtt8_ = variance4_ = time_wait_deadline_ = fin_wait_deadline_ = 0;
         passive_ = pending_syn_ = pending_ack_ = reset_pending_ = eof_ = write_shutdown_ = rtt_known_ = syn_retried_ =
             false;
@@ -2358,6 +2510,12 @@ private:
     bool scaled_{}, sack_{}, sack_recovery_{}, backed_window_{};
     Scoreboard score_{};
     u64 receive_consumed_{};
+    KeepAlive keep_{};
+    u8 probes_{};
+    bool cork_ : 1 {}, quick_ack_ : 1 {};
+    u32 total_retransmissions_{}, user_timeout_{};
+    u64 last_receive_{}, last_probe_{};
+    u64 progress_at_{}, cork_until_{};
     u64 rtt_sent_at_{}, ack_deadline_{};
     bool read_shutdown_{}, orphaned_{};
     bool passive_{}, pending_syn_{}, pending_ack_{}, reset_pending_{}, eof_{}, write_shutdown_{}, rtt_known_{},

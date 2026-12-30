@@ -7,8 +7,9 @@ namespace ok::sched
 {
 struct RecordLock
 {
+    static constexpr u64 ofd_pid = ~u64{};
     u64 key{}, pid{};
-    const ProcessResources* owner{};
+    const void* owner{};
     i64 first{}, last{};
     u16 type{2};
     u32 uid{};
@@ -84,6 +85,7 @@ public:
             }
             if (held.type == request.type && held.first - 1 <= request.last && request.first - 1 <= held.last)
             {
+                request.uid = held.uid;
                 if (held.first < request.first)
                 {
                     request.first = held.first;
@@ -101,6 +103,12 @@ public:
                     return false;
                 }
                 continue;
+            }
+            // Reuse the charge of a wholly replaced interval, even if
+            // another UID now holds this description through SCM_RIGHTS.
+            if (held.first >= request.first && held.last <= request.last)
+            {
+                request.uid = held.uid;
             }
             if (held.first < request.first)
             {
@@ -141,7 +149,8 @@ public:
         return true;
     }
 
-    bool close(const ProcessResources& owner, u64 key)
+    template <class Owner>
+    bool close(const Owner& owner, u64 key)
     {
         usize kept{};
         for (usize i = 0; i < count_; ++i)
@@ -161,7 +170,7 @@ public:
     template <class Pending>
     bool cycle(const RecordLock& request, Pending pending)
     {
-        std::array<const ProcessResources*, limit + 1> reached{};
+        std::array<const void*, limit + 1> reached{};
         usize total = 1;
         reached[0] = request.owner;
         for (auto& wait : waits)
@@ -171,11 +180,15 @@ public:
                 wait = {};
             }
         }
+        if (request.pid == RecordLock::ofd_pid)
+        {
+            return false; // OFD waits do not participate in deadlock detection.
+        }
         auto visit = [&](const RecordLock& wanted)
         {
             for (usize i = 0; i < count_; ++i)
             {
-                if (locks_[i].conflicts(wanted))
+                if (locks_[i].pid != RecordLock::ofd_pid && locks_[i].conflicts(wanted))
                 {
                     auto owner = locks_[i].owner;
                     if (owner == request.owner)

@@ -148,11 +148,15 @@ public:
             {
                 return retire(tcp, waits, Status::io_error("Ethernet TX ledger exceeds its contract"));
             }
-            if (!credit_ && reaped.value().credit)
+            // Free descriptors on an unplugged device are not transmit
+            // credit. A carrier event reopens output with the next sample.
+            const auto usable = reaped.value().carrier ? reaped.value().credit : 0;
+            if (!credit_ && usable)
             {
                 ++credit_returns_;
             }
-            credit_ = reaped.value().credit;
+            credit_ = usable;
+            nic->set_carrier(reaped.value().carrier, now);
         }
         usize remaining = budget;
         std::array<bool, NativeTcpStreamService::Table::connection_slots> skipped{};
@@ -264,8 +268,9 @@ public:
                 // Errors sent to a broadcast or multicast address are ignored (Linux icmp_rcv).
                 const bool taken =
                     !packet.multicast
-                    && (packet.family == Delivery::ipv4 ? icmp_error<wire::Ipv4Family>(tcp, udp, packet.message, now)
-                                                        : icmp_error<wire::Ipv6Family>(tcp, udp, packet.message, now));
+                    && (packet.family == Delivery::ipv4
+                            ? icmp_error<wire::Ipv4Family>(tcp, udp, packet.message, now, packet.v4.source)
+                            : icmp_error<wire::Ipv6Family>(tcp, udp, packet.message, now, packet.v6.source));
                 add(taken ? icmp_errors_ : dropped_);
                 continue;
             }
@@ -411,7 +416,13 @@ private:
 
     // Routes an ICMP error to the transport endpoint of the packet it quotes.
     template <wire::AddressFamily Family>
-    static bool icmp_error(NativeTcpStreamService& tcp, NativeUdpService& udp, const wire::Icmp& message, u64 now)
+    static bool icmp_error(
+        NativeTcpStreamService& tcp,
+        NativeUdpService& udp,
+        const wire::Icmp& message,
+        u64 now,
+        IpAddress offender
+    )
     {
         if (message.message.empty() || !wire::icmp_error<Family>(message.type))
         {
@@ -435,12 +446,7 @@ private:
                     .icmp_error({q.source, q.source_port}, {q.destination, q.destination_port}, error, q.sequence, now);
             return taken && taken.value();
         }
-        if (q.protocol != wire::protocol_udp)
-        {
-            return false;
-        }
-        auto taken = udp.icmp_error(q.source, q.source_port, q.destination, q.destination_port, error);
-        return taken && taken.value();
+        return udp.quoted_error<Family>(message, q, error, offender);
     }
 
     std::array<std::byte, 1514> incoming_{}, outgoing_{};

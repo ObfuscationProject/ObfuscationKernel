@@ -577,6 +577,47 @@ void test_child_exit_wake()
     CHECK(!f.scheduler.complete_wait(ticket, WaitCompletion::ready));
 }
 
+void test_record_wait_owners()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    auto& boot = s.boot_resources();
+    const auto* out = s.open_description(1);
+    const auto key = lock_file_key(1, *out);
+    RecordLock held{key, RecordLock::ofd_pid, out, 0, 9, 1};
+    CHECK(s.record_lock(held, false, false) && s.flock(key, 1, 2, false));
+    CHECK(s.close_descriptor(boot, 1) && !s.flock_count());
+    RecordLock probe{key, 1, &boot, 0, 9, 1};
+    CHECK(s.record_lock(probe, true, false) && !probe.owner);
+
+    const auto a = f.create(), b = f.create();
+    auto& owner = s.find(a)->resources();
+    RecordLock classic{key, a, &owner, 10, 19, 1};
+    CHECK(s.record_lock(classic, false, false));
+    CHECK(s.record_lock(held, false, false));
+    // An OFD wait must not complete a cycle in a classic waiter's graph.
+    auto forward = held;
+    forward.last = 19;
+    CHECK(s.activate(b) && s.record_lock(forward, false, true).code() == StatusCode::would_block);
+    const auto ticket = s.current_thread()->wait_registration.ticket();
+    auto reverse = classic;
+    reverse.first = 0;
+    CHECK(s.activate(a) && s.record_lock(reverse, false, true).code() == StatusCode::would_block);
+    CHECK(s.complete_wait(ticket, WaitCompletion::cancelled));
+    held.type = 2;
+    CHECK(s.record_lock(held, false, false));
+    held = {key, b, &s.find(b)->resources(), 0, 9, 1};
+    CHECK(s.record_lock(held, false, false));
+    forward = held;
+    forward.last = 19;
+    CHECK(s.activate(b) && s.record_lock(forward, false, true).code() == StatusCode::would_block);
+    CHECK(s.activate(a) && s.record_lock(reverse, false, true).code() == StatusCode::busy);
+    CHECK(s.exit_process(b, 0));
+    CHECK(s.record_lock(reverse, false, true));
+    CHECK(s.exit_process(a, 0));
+    CHECK(s.drain_all_resources());
+}
+
 void test_lock_admission()
 {
     Fixture f;
@@ -608,8 +649,16 @@ void test_lock_admission()
         if (n + 1 == locks_per_uid)
         {
             CHECK(s.flock(n + 2, ids[n + 1], 2, false).code() == StatusCode::no_memory);
+            // A different UID converting an interval does not free the
+            // original charge. A failed split leaves all three bytes locked.
+            account(owner, 2000);
+            RecordLock conversion{1, owner, &resources, 0, 2, 0};
+            CHECK(s.record_lock(conversion, false, false));
+            account(owner, uid);
             RecordLock split{1, owner, &resources, 1, 1, 2};
             CHECK(s.record_lock(split, false, false).code() == StatusCode::no_memory);
+            RecordLock query{1, owner + 1, &s, 1, 1, 1};
+            CHECK(s.record_lock(query, true, false) && query.type == 0 && query.first == 0 && query.last == 2);
         }
     }
     account(owner, 2000);
@@ -1090,7 +1139,7 @@ void test_resource_visits()
         CHECK(r.files.open_count() == n && visits(r.files) == n);
         auto* open = s.open_description(1);
         const auto refs = open->references;
-        const auto drains = s.resource_drain_report().operations;
+        const auto closed = s.resource_drain_report().descriptors_consumed;
         if (n > 3)
         {
             open->references = ~usize{0} - 1;
@@ -1102,7 +1151,8 @@ void test_resource_visits()
         }
         const auto child = s.fork_process(pid);
         CHECK(child && open->references == refs + n - 2);
-        CHECK(s.resource_drain_report().operations == drains);
+        // Discarding the embryo drains its record, but no descriptor of it.
+        CHECK(s.resource_drain_report().descriptors_consumed == closed && !s.resource_drain_report().failed_releases);
         CHECK(visits(s.processes().indices()) == 2);
         auto& copy = s.find(child.value())->resources();
         CHECK(visits(copy.files) == n);
@@ -1305,6 +1355,7 @@ int main()
     test_resource_visits();
     test_sparse_slots();
     test_exiting_slice();
+    test_record_wait_owners();
     test_lock_admission();
     test_cpu_stats_publication();
     test_queue_path_transitions();

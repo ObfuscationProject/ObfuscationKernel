@@ -498,15 +498,17 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         outer.fds[0] = {fd.value(), OK_POLLIN, 0};
         outer.descriptions[0] = id;
         native::ChannelScan channels{};
-        // The socket's own channels end at the epoll registration, which wakes the outer poll.
+        // The epoll instance owns both UDP channels.
         expect(native::poll_channels(kernel, outer, channels) == 1);
         expect(channels.instance_count == 1 && channels.instances[0].revision == scheduler.epoll_revision(id));
         expect(channels.channels[0].key == sched::epoll_wait_key(epoll.value()));
         bool timer{};
         auto quiet = native::nested_epoll_events(kernel, outer, id, timer);
         expect(quiet && !quiet.value());
+        const auto before = scheduler.wake_sequence(sched::ThreadWaitReason::device_read, channels.channels[0].key);
         CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
         CHECK(native::notify_udp_receives(kernel));
+        expect(scheduler.wake_sequence(sched::ThreadWaitReason::device_read, channels.channels[0].key) != before);
         auto ready = native::nested_epoll_events(kernel, outer, id, timer);
         expect(ready && ready.value() == OK_POLLIN && !timer);
         CHECK(observer.observe_shared_link(0, 0, 0, returns));

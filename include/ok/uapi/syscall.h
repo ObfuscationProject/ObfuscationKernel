@@ -175,6 +175,8 @@
 #define OK_SYS_RSEQ 334ULL
 #define OK_SYS_CLOSE_RANGE 436ULL
 #define OK_SYS_FACCESSAT2 439ULL
+/* Reserved for the kernel table. Native user calls to either number return
+ * -ENOSYS (-38), even for root. No user arguments are accepted. */
 #define OK_SYS_OK_DEBUG 1024ULL
 #define OK_SYS_LOAD_MODULE 1025ULL
 #define OK_SYS_FSTAT_V2 1026ULL

@@ -3,6 +3,7 @@
 #include "ok/arch/execution.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/lowest_bit.hpp"
+#include "ok/core/path.hpp"
 #include "ok/fs/control_node.hpp"
 #include "ok/fs/notice.hpp"
 #include "ok/fs/terminal_node.hpp"
@@ -11,6 +12,7 @@
 #include "ok/sched/desktop_objects.hpp"
 #include "ok/sched/file_limits.hpp"
 #include "ok/sched/module_file_handle.hpp"
+#include "ok/sched/mqueue_limits.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/user/native_mapping_pages.hpp"
@@ -98,6 +100,7 @@ struct UnixSocketReadiness
     u16 incoming{invalid_description}, outgoing{invalid_description};
 };
 
+inline constexpr u64 socket_inode_base = 0x0a120000;
 struct OpenFileDescription;
 
 struct FileDescriptor
@@ -175,7 +178,69 @@ struct RouteDump
     u16 type{};
     u8 family{};
     bool socket{};
+    u32 port{}, groups{};
+    static constexpr u32 supported_groups = 0x551;
+    using Buffer = std::array<u8, FilePages::page_size>;
+    Buffer* buffer{};
+    FilePages* pool{};
+    usize queued{};
+
+    struct Packet
+    {
+        Packet* next{};
+        u32 length{}, group{};
+        std::array<u8, FilePages::page_size - 16> bytes{};
+    };
+
+    static constexpr u32 max_packets = 16;
+    static constexpr u32 capacity = max_packets * FilePages::page_size;
+    Packet *head{}, *tail{};
+    u64 timeout_us{};
+    u32 sndbuf{FilePages::page_size + 32}, rcvbuf{capacity};
+    u32 packets{};
+    bool overflow{};
+    u8 events{};
+    bool cap_ack{}, ext_ack{}, strict_check{};
+
+    void publish()
+    {
+        __atomic_store_n(&events, static_cast<u8>((head ? 1 : 0) | (overflow ? 8 : 0)), __ATOMIC_RELEASE);
+    }
+
+    void consume()
+    {
+        auto* packet = head;
+        head = head->next;
+        if (!head)
+        {
+            tail = nullptr;
+        }
+        queued -= packet->length;
+        --packets;
+        publish();
+        release_file_page(pool, packet);
+    }
+
+    void clear()
+    {
+        while (head)
+        {
+            consume();
+        }
+        release_file_page(pool, buffer);
+        buffer = nullptr;
+    }
+
+    u8 ready() const
+    {
+        return __atomic_load_n(&events, __ATOMIC_ACQUIRE);
+    }
 };
+
+constexpr u64 route_wait_key(u16 id)
+{
+    return 0x4e4c000000000000ULL | id;
+}
 
 struct OpenFileDescription
 {
@@ -192,6 +257,15 @@ struct OpenFileDescription
     u32 pid_target{}; // Process IDs are never recycled.
     DescriptionFlags flags{};
     usize offset{0};
+    u64 proc_inode{};
+
+    // Position writers already serialize. Observing a second description
+    // from fdinfo must never nest two position locks.
+    void set_position(usize value)
+    {
+        __atomic_store_n(&offset, value, __ATOMIC_RELAXED);
+    }
+
     usize references{0};
     usize unix_queue_references{0}; // Included in references, but never an external collection root.
     u16 pipe{invalid_description};
@@ -220,7 +294,15 @@ struct OpenFileDescription
     fs::Node* node{nullptr};
     usize mount_id{0};
     fs::notify::Alias* alias{};
-    FixedString<96> path{}; // For /proc/PID/fd only; empty when it was longer.
+    FixedString<96> path{};
+    using LongPath = std::array<char, path_capacity>;
+    LongPath* long_path{};
+    FilePages* path_pool{};
+
+    [[nodiscard]] std::string_view open_path() const
+    {
+        return long_path ? std::string_view{long_path->data()} : path.view();
+    }
 
     [[nodiscard]] bool process_local() const
     {
@@ -527,9 +609,100 @@ public:
     }
 
     Status add_area(memory::VmArea area);
+
+    // A uniform native edit needs at most two surviving edges and one new
+    // area. Preflight capacity before the backend changes any translation.
+    template <typename Publish>
+    Status edit_native(FilePages& pool, uptr begin, uptr end, usize permissions, Publish publish)
+    {
+        if (begin >= end)
+        {
+            return Status::invalid_argument("invalid memory map edit");
+        }
+        usize first = begin ? above(begin - 1) : 0;
+        if (first && areas_[first - 1].base + areas_[first - 1].length >= begin)
+        {
+            --first;
+        }
+        const auto last = above(end);
+        std::array<memory::VmArea, 3> edges;
+        usize n = 0;
+        auto add = [&](uptr base, uptr limit, usize access)
+        {
+            if (n && edges[n - 1].base + edges[n - 1].length == base && edges[n - 1].permissions == access)
+            {
+                edges[n - 1].length += limit - base;
+            }
+            else
+            {
+                edges[n++] = {base, limit - base, access};
+            }
+        };
+        if (first < last && areas_[first].base < begin)
+        {
+            const auto& left = areas_[first];
+            add(left.base, begin, left.permissions);
+        }
+        if (permissions)
+        {
+            add(begin, end, permissions);
+        }
+        if (first < last)
+        {
+            const auto& right = areas_[last - 1];
+            if (right.base + right.length > end)
+            {
+                add(end, right.base + right.length, right.permissions);
+            }
+        }
+        const usize total = count_ - (last - first) + n;
+        if (count_ <= local)
+        {
+            pool_ = &pool;
+        }
+        if (!areas_.ensure(pool_, total))
+        {
+            areas_.trim(count_);
+            return Status::no_memory("native VM area capacity exceeded");
+        }
+        if (auto status = publish(); !status)
+        {
+            areas_.trim(count_);
+            return status;
+        }
+        if (total < count_)
+        {
+            for (usize i = last; i < count_; ++i)
+            {
+                areas_[i - (count_ - total)] = areas_[i];
+            }
+        }
+        else if (total > count_)
+        {
+            for (usize i = count_; i > last; --i)
+            {
+                areas_[i - 1 + (total - count_)] = areas_[i - 1];
+            }
+        }
+        for (usize i = 0; i < n; ++i)
+        {
+            areas_[first + i] = edges[i];
+        }
+        count_ = total;
+        areas_.trim(count_);
+        return {};
+    }
+
+    [[nodiscard]] usize first_ending_after(uptr address) const
+    {
+        const auto index = above(address);
+        return index && areas_[index - 1].contains(address) ? index - 1 : index;
+    }
+
     void merge_neighbours();
     Status clone_from(const MemoryMap& source);
     Status replace_with(memory::VmArea area);
+    [[nodiscard]] usize unbacked_bytes(uptr begin = 0, uptr end = ~uptr{0}) const;
     [[nodiscard]] bool contains(uptr address, usize length) const;
     [[nodiscard]] bool allows_user_access(uptr address, usize length, usize permissions) const;
     [[nodiscard]] Status require_user_access(uptr address, usize length, usize permissions) const;
@@ -592,6 +765,16 @@ struct ResourceLimits
     ResourceLimit data{};
     ResourceLimit stack{default_stack_limit, ~u64{0}};
     ResourceLimit open_files{max_process_fds, max_process_fds};
+    // Retain Linux policy values even for resources without an accounting hook.
+    std::array<ResourceLimit, 16> other = []()
+    {
+        std::array<ResourceLimit, 16> values{};
+        values.fill(ResourceLimit{});
+        values[4] = {0, ~u64{0}};
+        values[mqueue::resource] = {mqueue::user_bytes, mqueue::user_bytes};
+        values[13] = values[14] = {0, 0};
+        return values;
+    }();
 
     // Common UAPI resource numbers (x86_64 Linux): RLIMIT_DATA 2,
     // RLIMIT_STACK 3, RLIMIT_NPROC 6, RLIMIT_NOFILE 7, RLIMIT_AS 9.
@@ -612,6 +795,12 @@ struct ResourceLimits
             default:
                 return nullptr;
         }
+    }
+
+    [[nodiscard]] ResourceLimit& linux_limit(usize index)
+    {
+        auto* enforced = find(index);
+        return enforced ? *enforced : other[index];
     }
 
     [[nodiscard]] Status admit(usize pages, usize page_size) const
@@ -695,6 +884,11 @@ public:
     void leave() noexcept
     {
         gate_.leave();
+    }
+
+    [[nodiscard]] bool try_enter() noexcept
+    {
+        return gate_.try_enter();
     }
 
     [[nodiscard]] bool owned_by_current_cpu() const noexcept
@@ -786,8 +980,27 @@ private:
     Lock lock_{};
 };
 
+struct ExecVectors
+{
+    uptr environment{};
+    usize environment_bytes{}, auxiliary_bytes{};
+    std::array<u8, 30 * sizeof(uptr)> auxiliary{};
+};
+
 struct ProcessResources
 {
+    memory::OomPolicy oom{};
+    u64 age_round{};
+    usize age_cursor{};
+    bool age_revisit{};
+    enum class LockFuture : u8
+    {
+        none,
+        populate,
+        on_fault
+    };
+    LockFuture lock_future{}; // Under mm. Neither fork nor exec inherits it.
+    uptr unfunded{};
     usize unix_receive_operations{};        // Prepared UNIX receives/accepts prevent resource retirement.
     usize prepared_descriptor_operations{}; // PID-resolved TCP admission shares descriptor tokens with UNIX receive.
     UserPersonality personality{UserPersonality::native};
@@ -801,7 +1014,7 @@ struct ProcessResources
     MemoryMap memory{};
     std::array<MemoryMapping, 32> mappings{};
     fs::Node* cwd_node{nullptr};
-    FixedString<96> cwd_path{}; // For the saved paths of open files; empty until needed.
+    FixedString<path_capacity> cwd_path{};
     usize cwd_mount_id{0};
     uptr program_break_base{0x1000'0000};
     uptr program_break{0x1000'0000};
@@ -809,11 +1022,13 @@ struct ProcessResources
     // The main thread's stack, [stack_begin, stack_end): it grows down on
     // demand (docs/modules/process-resources.md). Guarded by mm.
     uptr stack_begin{}, stack_end{};
+    ExecVectors vectors{};
     uptr next_mapping_address{0x2000'0000};
     u32 file_mode_mask{0022};
     ResourceLimits limits{};
     bool nproc_exceeded{};
     AddressSpaceGate mm{};
+    bool replacing_image{}; // Under mm, from scheduler commit through command publication.
     mutable FilesLock files_lock{};
 
     // The scheduler keeps the lender frozen until exec or exit.
@@ -861,6 +1076,9 @@ struct ProcessResources
 inline void publish_native_space(ProcessResources& resources, const arch::execution::AddressSpace& space) noexcept
 {
     smp::check_held(resources.mm, "publish_native_space");
+    resources.unfunded = 0;
+    resources.age_cursor = 0;
+    resources.age_revisit = false;
     auto& sequence = resources.mm.space_sequence;
     const auto start = sequence.load(std::memory_order_relaxed);
     sequence.store(start + 1, std::memory_order_relaxed);
@@ -926,6 +1144,7 @@ struct PipeBuffer
     u16 writers{0};
     u16 closing{}; // Keep the channel reserved until all endpoint wakes finish.
     bool shut{};
+    bool splice_read{};
     fs::Node* fifo{};
     u64 reader_generation{1}, writer_generation{1};
     bool datagram{};
@@ -985,6 +1204,7 @@ struct PipeBuffer
     u64 inode{};
     u32 uid{}, gid{};
     bool paged{};
+    u8 extra_pages{};
     std::array<uptr, max_pipe_capacity / pipe_capacity - 1> pages{};
     // The first page. It belongs to the slot (SchedulerState::pipe_rings_).
     std::byte* data{};

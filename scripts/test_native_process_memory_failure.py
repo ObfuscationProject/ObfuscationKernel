@@ -12,9 +12,13 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import sys
 import time
 
 import test_native_firmware_handoff as firmware
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from bios_image import assemble
 
 SUPPORTED = ("i386", "x86_64", "aarch64", "arm32", "rv32", "rv64", "ppc")
 
@@ -73,10 +77,7 @@ def main():
             run([tools["objcopy"], "-O", "binary", folder / "missing.elf", folder / "payload.bin"])
             image = (folder / "payload.bin").read_bytes()
             if manifest["image_format"] == "bios-disk":
-                capacity = manifest.get("bios_payload_bytes", 4 * 1024 * 1024)
-                if capacity not in (4 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024) or len(image) > capacity:
-                    raise ValueError("BIOS payload exceeds loader bound")
-                image = (sdk / "boot/boot16.bin").read_bytes() + image + bytes(capacity - len(image))
+                image = assemble((sdk / "boot/boot16.bin").read_bytes(), image)
         (folder / "missing.bin").write_bytes(image)
         symbols = {parts[-1]: int(parts[0], 16)
                    for line in subprocess.check_output([str(tools["nm"]), "-n", str(sdk / "image/kernel.elf")], text=True).splitlines()

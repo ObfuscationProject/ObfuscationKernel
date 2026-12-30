@@ -2,6 +2,7 @@
 // FADT PM1 control blocks (32-bit ports and 64-bit X_ fields), the reset
 // register gated by RESET_REG_SUP, the hardware-reduced sleep control
 // register, the DSDT \_S5_ package forms and refusals. No port is touched.
+#include "../../src/boot/pci.hpp"
 #include "ok/boot/acpi.hpp"
 
 #include <cassert>
@@ -278,6 +279,26 @@ int main()
             boot::parse_acpi_cmos_clock(missing.memory.reader(), missing.rsdp_address, clock).code()
             == StatusCode::not_found
         );
+    }
+    {
+        Layout l;
+        Bytes body(8);
+        le(body, 0x400000000, 8);
+        le(body, 2, 2);
+        le(body, 0x0703, 2);
+        le(body, 0, 4);
+        l.install(sdt("MCFG", body), {});
+        boot::PciHosts hosts{};
+        CHECK(boot::parse_acpi_mcfg(l.memory.reader(), l.rsdp_address, hosts));
+        CHECK(hosts.count == 1 && hosts.find(2, 3) && hosts.find(2, 7) && !hosts.find(2, 8) && !hosts.find(0, 3));
+        CHECK(hosts.hosts[0].ecam == 0x400300000);
+        auto twice = body;
+        twice.insert(twice.end(), body.begin() + 8, body.end());
+        l.install(sdt("MCFG", twice), {});
+        CHECK(!boot::parse_acpi_mcfg(l.memory.reader(), l.rsdp_address, hosts) && hosts.count == 1);
+        body.pop_back();
+        l.install(sdt("MCFG", body), {});
+        CHECK(!boot::parse_acpi_mcfg(l.memory.reader(), l.rsdp_address, hosts));
     }
     if (failures)
     {

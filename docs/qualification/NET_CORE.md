@@ -1,5 +1,11 @@
 # Network core
 
+This records the original net-core slices and their evidence. For the
+current behaviour see [Network](../modules/network.md). The
+[Astra networking follow-up](astra-net6.md) covers the later address,
+multicast, fragmentation and socket changes. Earlier guest results do
+not qualify those changes.
+
 WT2.3 `feat/net-core`. Slice 1: the family-generic wire layer. Slice 2: the
 neighbour cache and routing tables. Slice 3: the Ethernet interface and the
 executor running through it. Slice 4: general TCP. Slice 5: IPv6 transport
@@ -25,7 +31,8 @@ also honours the receive timeout.
   and `tcp_wire.hpp` are unchanged, and for IPv4 the generic builders emit
   the same bytes. The IPv6 parser skips hop-by-hop, destination-options and
   exhausted routing headers whose options may be skipped, and refuses
-  fragments, as the IPv4 parser does.
+  fragments. IPv4 fragments now go through bounded interface reassembly
+  before the transport parser sees them.
 - `include/ok/net/icmp.hpp` has ICMPv4/ICMPv6 messages, echo and error
   builders (an error quotes what fits in 576 or 1280 bytes) and the neighbour
   discovery messages with RFC 4861 validity checks: hop limit 255, code 0,
@@ -123,7 +130,8 @@ also honours the receive timeout.
   is 1 for a link-local address, else 0; input flowinfo and scope_id are
   ignored. The native `ok_sockaddr_in6` has the same layout and requires
   exactly 28 bytes.
-- IPv6 sockets behave like Linux sockets with `IPV6_V6ONLY` set. Linux
+- The following checks cover the default `IPV6_V6ONLY` setting. Clearing
+  it before bind enables mapped IPv4 peers on Linux UDP and TCP. Linux
   personality: a record shorter than 24 bytes is EINVAL; bind and connect
   refuse a non-`AF_INET6` record with EAFNOSUPPORT; sendto with an
   `AF_INET` record is ENETUNREACH, with an unknown family EINVAL and with
@@ -156,8 +164,8 @@ also honours the receive timeout.
     report during the handshake survives the SYN-ACK. Failures map to
     ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, EACCES and EPROTO, with per-profile
     numbers in `linux_tcp_data.hpp`.
-  - UDP follows Linux `__udp4_lib_err`. Only a hard port-unreachable on a
-    connected socket is kept. It wakes the socket's waiters, makes poll report
+  - UDP can learn a path limit and queue extended errors. A hard port
+    unreachable on a connected socket also wakes waiters, makes poll report
     POLLERR, and is reported once as ECONNREFUSED by the next receive (before
     any queued datagram) or send.
 - Poll and select over TCP streams have a readiness provider
@@ -399,6 +407,10 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
     not the gateway, as on Linux. IPv6 addresses and routes are kept across
     both (Linux would restart autoconfiguration), and so is the neighbour
     cache.
+  - A lost carrier clears IFF_RUNNING only. When it returns, neighbours are
+    resolved again and routers solicited; advertised routes, DNS servers and
+    preferred lifetimes end after 15 s unless a router repeats them (Linux
+    leaves this to its network daemons).
   - Without an IPv4 address only limited broadcasts are delivered; unicast
     to an address the interface does not hold is filtered as on Linux, so a
     client without an address asks for broadcast replies (the RFC 2131
@@ -424,9 +436,9 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   EFAULT) and `SO_BROADCAST`, `SO_REUSEADDR` and `SO_KEEPALIVE` are stored,
   `SO_SNDBUF` and `SO_RCVBUF` accepted, read-only and unknown names
   ENOPROTOOPT; `SO_BINDTODEVICE` takes at most IFNAMSIZ - 1 name bytes, binds
-  to "eth0", unbinds on "" or a zero length, is ENODEV for another name and
+  to "eth0" or "lo", unbinds on "" or zero length, returns ENODEV for other names and
   EPERM when an unprivileged caller rebinds; `SOL_UDP` reads the int and
-  names nothing; other levels are ENOPROTOOPT without reading. getsockopt
+  names nothing. See the network guide for IP options. getsockopt
   reports the stored flags and `SO_BINDTODEVICE` (length 0 unbound, IFNAMSIZ
   required bound). `SO_BROADCAST` is 0x20 on MIPS, `SO_BINDTODEVICE` 25
   everywhere (`ok/abi/linux_tcp_data.hpp`). Sending to, or connecting to,
@@ -434,8 +446,8 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   otherwise, as `udp_sendmsg` and `ip4_datagram_connect`); the datagram
   leaves on the Ethernet broadcast address. With one interface a limited
   broadcast always leaves through it (Linux needs a route or
-  `SO_BINDTODEVICE` when the device has no address). `SO_REUSEADDR` is
-  reported only. The native UAPI gains no option names:
+  `SO_BINDTODEVICE` when the device has no address). UDP sockets may now
+  share an overlapping bind with mutual `SO_REUSEADDR`. The native UAPI gains no option names:
   native UDP has no `SO_BROADCAST` (the native ABI has no setsockopt call)
   and its broadcasts stay EACCES.
 - **Source address.** An IPv4 datagram's source is the socket's address,
@@ -462,20 +474,22 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   | --- | --- |
   | `SIOCGIFCONF` | the interface while it has an IPv4 address (size query with a null buffer) |
   | `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFMTU`, `SIOCGIFHWADDR` | index 1, MTU, `ARPHRD_ETHER` and the MAC |
-  | `SIOCGIFFLAGS` / `SIOCSIFFLAGS` | `IFF_UP`, `IFF_BROADCAST`, `IFF_RUNNING`, `IFF_MULTICAST`; only `IFF_UP` changes |
+  | `SIOCGIFFLAGS` / `SIOCSIFFLAGS` | `IFF_UP`, `IFF_BROADCAST`, `IFF_RUNNING`, `IFF_MULTICAST`; only `IFF_UP` changes; `IFF_RUNNING` needs the device's carrier too |
   | `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR` | EADDRNOTAVAIL without an address; the broadcast is 0 for /31 and /32 |
-  | `SIOCSIFADDR` | the classful prefix (`inet_abc_len`); 0.0.0.0 removes the address; class D/E EINVAL; the same address changes nothing |
+  | AF_INET6 `SIOCSIFADDR` / `SIOCDIFADDR` | 24-byte in6_ifreq with a 32-bit prefix length and index. Duplicate EEXIST, missing EADDRNOTAVAIL |
+  | AF_INET6 `SIOCADDRT` / `SIOCDELRT` | 72-byte ILP32 or 80-byte LP64 in6_rtmsg. On-link and gateway routes. Missing ESRCH |
+  | IPv4 `SIOCSIFADDR` | the classful prefix (`inet_abc_len`); 0.0.0.0 removes the address; class D/E EINVAL; the same address changes nothing |
   | `SIOCSIFNETMASK` | contiguous masks only (EINVAL); EADDRNOTAVAIL without an address |
-  | `SIOCADDRT` / `SIOCDELRT` | EEXIST, ENETUNREACH (off-link gateway), ENETDOWN (down), ENODEV (on-link route without `rt_dev`, or another device), ESRCH; `rt_metric` - 1 is the metric; `RTF_REJECT` EOPNOTSUPP |
+  | IPv4 `SIOCADDRT` / `SIOCDELRT` | EEXIST, ENETUNREACH (off-link gateway), ENETDOWN (down), ENODEV (on-link route without `rt_dev`, or another device), ESRCH; `rt_metric` - 1 is the metric; `RTF_REJECT` EOPNOTSUPP |
 
   The request is copied first (EFAULT), then changes need euid 0 (EPERM,
-  Linux CAP_NET_ADMIN), then `SIOCSIFADDR`/`SIOCSIFNETMASK` need `AF_INET`
+  Linux CAP_NET_ADMIN), then IPv4 `SIOCSIFADDR`/`SIOCSIFNETMASK` need `AF_INET`
   (EINVAL), then the name must be "eth0" (ENODEV; alias labels such as
   "eth0:1" included). `SIOCSIFMTU`, `SIOCSIFHWADDR`, `SIOCSIFBRDADDR` and the
   destination and metric requests are EOPNOTSUPP; other requests and other
   descriptors keep the terminal path (ENOTTY). The native personality has no
-  interface ioctls. There is no route listing (Linux has rtnetlink and
-  `/proc/net/route`), and rtnetlink stays out of scope.
+  interface ioctls. The [network module](../modules/network.md#linux-interface-enumeration-and-socket-options)
+  lists the current rtnetlink requests and limits.
 - **Boot without IPv4.** A distribution's `network_interface` may return a
   configuration without IPv4; the link activates with IPv6 only and the
   address comes later from user space. The OS DHCP fixture does this; the
@@ -484,7 +498,11 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   big kernel lock, as the network executor does; the changes touch only the
   interface and UDP service objects.
 
-## Not yet
+## Limits at the original qualification
+
+The following list describes the historical slice. In particular, the
+Astra changes add IPv6 route dumps, IP options, UDP error queues and
+overlapping UDP binds.
 
 - TCP has no timestamps or PAWS. Delayed ACKs and
   receive-window reopening use the current local MSS. Path MTU discovery

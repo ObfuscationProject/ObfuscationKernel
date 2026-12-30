@@ -6,6 +6,7 @@
 // Linux profiles with a hosted mapping/copy backend. No guest executes; the
 // hardware lane is the OS SMP stress gate.
 #include "native_runtime_units.hpp"
+#include "ok/fs/procfs.hpp"
 #include "tcp_test_storage.hpp"
 
 #include <atomic>
@@ -63,6 +64,7 @@ alignas(16) std::array<std::byte, 96 * 1024> memory{};
 // The register the profile under test passes its first argument in, as the
 // native trap decoder reports it.
 ok::usize first_argument_slot{};
+bool use_mapping_records{};
 ok::uptr native_number{};
 // Runs once after the next copy to user memory: between two chunks of a read.
 std::function<void()> after_copy_out;
@@ -117,6 +119,13 @@ Result<AddressSpace> create_space(MappingView)
 
 Status update_space(const AddressSpace&, MappingView, MappingView)
 {
+#ifdef OK_LINUX_DIFFERENTIAL
+    // In the VM comparisons the native mapping records are the translation model.
+    if (mock::use_mapping_records)
+    {
+        return {};
+    }
+#endif
     return Status::unsupported();
 }
 
@@ -825,8 +834,8 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(seek(0, 0) == 0);
     CHECK(both(O::write, {0, memory_end - 5000, 9000}) == 4096 && seek(0, 1) == 4096);
     CHECK(both(O::write, {0, memory_end - 5, 9000}) == -14 && seek(0, 1) == 4096);
-    CHECK(both(O::pwrite64, {0, memory_end - 5000, 9000, 0}, 3) == 4096);
-    CHECK(both(O::pread64, {0, memory_end - 5000, 9000, 0}, 3) == 4096);
+    CHECK(both(O::pwrite64, {0, memory_end - 5000, 9000, 0}, 3) == 5000);
+    CHECK(both(O::pread64, {0, memory_end - 5000, 9000, 0}, 3) == 5000);
     // Vectored calls through the locked dispatcher: chunks cross the ranges, and
     // empty ranges anywhere are skipped.
     {
@@ -1422,8 +1431,81 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
 }
 } // namespace
 
-int main()
+#ifdef OK_LINUX_DIFFERENTIAL
+#include "linux_differential.hpp"
+
+void differential(Kernel& kernel, sched::ProcessId pid, unsigned sequences)
 {
+    Model<lu::Profile::x86_64> model{kernel, pid, 14, {9, 10, 11, 5, 7, 6}};
+    mock::first_argument_slot = model.slots[0];
+    mock::use_mapping_records = true;
+    auto& process = *kernel.scheduler().find(pid);
+    auto& t = model.thread();
+    t.state = sched::ProcessState::running;
+    t.native_active = true;
+    process.resources().personality = sched::UserPersonality::linux;
+    kernel.scheduler().bind_pipe_pages(native::page_pool);
+    auto call = [&](long number, std::array<unsigned long, 6> args)
+    {
+        auto frame = model.frame(lu::Operation::read, {args[0], args[1], args[2], args[3], args[4], args[5]});
+        frame.registers[model.number_slot] = number;
+        return model.locked(frame);
+    };
+    // Exercise fork inheritance and exec's descriptor pass. No guest image is loaded.
+    auto child = [&](int fd, int alias, Child mode)
+    {
+        auto& service = kernel.posix();
+        auto made = service.fork(pid);
+        CHECK(made);
+        auto& resources = kernel.scheduler().find(made.value())->resources();
+        if (mode == Child::exec)
+        {
+            CHECK(kernel.scheduler().close_on_exec_descriptors(resources));
+        }
+        int changes = 0;
+        if (mode == Child::group || mode == Child::session)
+        {
+            CHECK(service.activate(made.value()));
+            if (mode == Child::group)
+            {
+                changes = service.setpgid(0, 0).ok() ? 4 : 0;
+            }
+            else
+            {
+                changes = service.setsid() ? 4 : 0;
+            }
+            if (service.getpgid().value() == made.value())
+            {
+                changes += 8;
+            }
+            if (service.getsid().value() == made.value())
+            {
+                changes += 16;
+            }
+        }
+        auto present = [&](int number)
+        {
+            const auto* slot = resources.files.entry(number);
+            return slot && slot->used;
+        };
+        const int code = present(fd) + 2 * present(alias) + changes;
+        CHECK(service.exit(made.value(), code) && service.activate(pid));
+        return int(made.value());
+    };
+    linux_differential({hw::user_begin, mock::memory.data(), call, child}, sequences);
+}
+
+int main(int argc, char** argv)
+#else
+int main()
+#endif
+{
+#ifdef OK_LINUX_DIFFERENTIAL
+    if (argc == 4 && std::string_view(argv[1]) == "--child")
+    {
+        return linux_child_status(std::atoi(argv[2]), std::atoi(argv[3]));
+    }
+#endif
     static Kernel kernel;
     CHECK(kernel.boot({}));
     HostedTcpStorage tcp_storage(kernel.native_tcp());
@@ -1437,6 +1519,13 @@ int main()
     CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
     native::started = true;
+#ifdef OK_LINUX_DIFFERENTIAL
+    if (argc == 2)
+    {
+        differential(kernel, pid, std::strtoul(argv[1], nullptr, 10));
+        return 0;
+    }
+#endif
     equivalence<lu::Profile::i386>(kernel, pid, 7, {4, 6, 5, 1, 0, 2});
     equivalence<lu::Profile::x86_64>(kernel, pid, 14, {9, 10, 11, 5, 7, 6});
     equivalence<lu::Profile::aarch64>(kernel, pid, 8, {0, 1, 2, 3, 4, 5});

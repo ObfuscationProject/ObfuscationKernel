@@ -1,10 +1,12 @@
 #include "../arch/clock_counter.hpp"
 #include "../smp/cpu_time.hpp"
 #include "event_counter.hpp"
+#include "housekeeping.hpp"
 #include "idle_deadline.hpp"
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/audio/node.hpp"
+#include "ok/core/lowest_bit.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/idle_window.hpp"
@@ -12,10 +14,12 @@
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/smp/return_work.hpp"
+#include "pci_irq.hpp"
 #include "seat_wake.hpp"
 #include "shutdown.hpp"
 
 #if defined(OK_KERNEL_FREESTANDING) && (defined(__x86_64__) || defined(__i386__))
+#include "../arch/x86_common/pci_irq.hpp"
 #include "../arch/x86_common/timer.hpp"
 #endif
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
@@ -48,15 +52,86 @@ extern "C" void ok_ppc_idle(ok::u32 msr);
 
 namespace ok::interrupt
 {
+// Standalone SMP execution probes may omit the kernel lock configuration.
+#if defined(OK_ISOLATED_EXECUTION_PROBE)                                                                               \
+    && (defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64))
+constexpr bool shared_events = true;
+#else
+constexpr bool shared_events = smp::concurrent_locks || __STDC_HOSTED__;
+#endif
+
+// The mask publication and final sequence load are ordered against the
+// increment and mask scan. A later IPI stays pending through masked entry.
+class EventWait final : private NonCopyable
+{
+public:
+    EventWait(EventSequence& event, usize expected)
+        : event_(event)
+        , expected_(expected)
+    {
+        if constexpr (shared_events)
+        {
+            event_.waiters_.fetch_or(bit_, std::memory_order_seq_cst);
+        }
+    }
+
+    ~EventWait()
+    {
+        if constexpr (shared_events)
+        {
+            event_.waiters_.fetch_and(~bit_, std::memory_order_seq_cst);
+        }
+    }
+
+    bool unchanged() const
+    {
+        return event_.observe() == expected_;
+    }
+
+private:
+    EventSequence& event_;
+    const usize expected_;
+    const u32 bit_{1u << smp::current_cpu()};
+};
+
+void signal_event(EventSequence& event)
+{
+    if constexpr (shared_events)
+    {
+        event.sequence_.fetch_add(1, std::memory_order_seq_cst);
+        auto others = event.waiters_.load(std::memory_order_seq_cst) & ~(1u << smp::current_cpu());
+        while (others)
+        {
+            smp::send_ipi(static_cast<smp::CpuId>(lowest_bit(others)), smp::ipi_device);
+            others &= others - 1;
+        }
+    }
+    else
+    {
+        // i386 has no atomic add.
+        const auto saved = smp::KernelInterruptMask::save_and_disable_interrupts();
+        event.sequence_.store(event.observe() + 1, std::memory_order_release);
+        smp::KernelInterruptMask::restore_interrupts(saved);
+    }
+}
+
 namespace
 {
+constinit std::array<EventSequence, max_irq_lines> line_events{};
+
+struct HaltDeadline : IdleDeadline
+{
+    const EventWait& event;
+    bool loop;
+};
+
 // Static dispatch: each profile names its controller here. Profiles without a
 // controller driver keep the model chip and never idle on interrupts.
 #if defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
 // The I/O APIC, or the 8259 pair when the MADT describes none.
-using PlatformIrqChip = arch::x86::PcIrqChip;
+using PlatformIrqChip = arch::x86::PcMessages<arch::x86::PcIrqChip>;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__i386__)
-using PlatformIrqChip = Pic8259<X86PortIo>;
+using PlatformIrqChip = arch::x86::PcMessages<Pic8259<X86PortIo>>;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__))
 using PlatformIrqChip = arch::arm::GicV2;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv)
@@ -116,6 +191,8 @@ using PlatformIrqChip = ModelIrqChip;
     return true;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
     return arch::x86::ioapic::active();
+#elif defined(OK_IRQ_WAIT_TIME_MODEL)
+    return model_routed;
 #else
     return false;
 #endif
@@ -174,7 +251,7 @@ void bump(std::atomic<usize>& counter, usize amount = 1)
 // The fence orders the pending store before the `waiting_line` loads, against
 // the waiter's opposite order.
 // Follow a sole waiter so the next completion ends its halt directly.
-void wake_waiters(smp::CpuId self, IrqLine line)
+void wake_waiters(smp::CpuId self, IrqLine line, bool follow)
 {
     const u32 others = smp::online_mask() & ~(u32{1} << self);
     if (others == 0)
@@ -194,7 +271,7 @@ void wake_waiters(smp::CpuId self, IrqLine line)
             ++woken;
         }
     }
-    if (woken == 1)
+    if (follow && woken == 1)
     {
         static_cast<void>(router.follow(line, waiter));
     }
@@ -232,22 +309,19 @@ smp::CpuId spread_target(IrqLine line, u32 allowed)
     return interrupt::idle_arm(idle, timer, arch::detail::monotonic_at_counter, arch::detail::read_clock_counter);
 }
 
-void begin_idle_wait(const IdleDeadline* idle)
+void begin_idle_wait(const HaltDeadline* idle)
 {
     // Device waits inside syscalls still belong to the caller.
-    if (idle)
+    if (idle && idle->loop)
     {
         smp::cpu_time[smp::current_cpu()].begin_idle_wait();
     }
 }
 
-bool idle_clear()
-{
-    return sched::idle_window.valid() && !smp::return_work[smp::current_cpu()].pending() && !router.pending()
-           && !events_posted() && !local_interrupts().woken.load(std::memory_order_relaxed);
-}
+#endif
 
-[[maybe_unused]] bool admit_halt(const IdleDeadline* idle)
+#if defined(OK_PLATFORM_IRQ_WAIT) || defined(OK_IRQ_WAIT_TIME_MODEL)
+bool admit_halt(const HaltDeadline* idle)
 {
     if (!idle)
     {
@@ -261,12 +335,25 @@ bool idle_clear()
             return false;
         }
     }
-    return idle_clear();
+    if (!idle->loop && smp::current_cpu() == 0 && sched::idle_window.cancelled())
+    {
+        return false;
+    }
+    if (idle->loop
+        && (!sched::idle_window.valid() || smp::return_work[smp::current_cpu()].pending() || events_posted()))
+    {
+        return false;
+    }
+    return !router.pending() && !local_interrupts().woken.load(std::memory_order_relaxed) && idle->event.unchanged();
 }
 #endif
 
+#if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__))
+void disarm_idle_tick();
+#endif
+
 #if defined(OK_PLATFORM_IRQ_WAIT) && defined(__arm__)
-// The physical timer (PPI 30) with a one-shot idle limit of 1/100 s. The native
+// The physical timer (PPI 30) is a one-shot. The native
 // backend reprograms it around each user entry and leaves it disabled.
 // CNTP_CVAL keeps the expiry, so the latency is the count past it.
 u64 idle_tick_late()
@@ -278,11 +365,16 @@ u64 idle_tick_late()
     return count > compare ? count - compare : 0;
 }
 
-bool arm_idle_tick(IdleDeadline* idle)
+bool arm_idle_tick(HaltDeadline* idle)
 {
     u32 frequency;
     asm volatile("mrc p15, 0, %0, c14, c0, 0" : "=r"(frequency));
     const auto arm = idle_arm(idle, IdleTimer::generic(frequency));
+    if (arm.disarmed)
+    {
+        disarm_idle_tick();
+        return true;
+    }
     const auto compare = arm.compare();
     if (!arm.ticks || !compare)
     {
@@ -309,12 +401,17 @@ u64 idle_tick_late()
     return count > compare ? count - compare : 0;
 }
 
-bool arm_idle_tick(IdleDeadline* idle)
+bool arm_idle_tick(HaltDeadline* idle)
 {
     u64 frequency;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
     // The boot path sets CNTVOFF to zero on the retained profile.
     const auto arm = idle_arm(idle, IdleTimer::generic(frequency));
+    if (arm.disarmed)
+    {
+        disarm_idle_tick();
+        return true;
+    }
     const auto compare = arm.compare();
     if (!arm.ticks || !compare)
     {
@@ -335,8 +432,7 @@ using arch::ppc::timebase;
 #endif
 
 #if defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv)
-// This hart's CLINT compare register as a one-shot idle tick: up to 100,000 ticks of
-// the 10 MHz virt timebase. The native backend saves and restores it around
+// This hart's CLINT compare register uses the 10 MHz virt timebase. The native backend saves and restores it around
 // each user entry; the wait leaves it at its maximum.
 using arch::riscv::Clint;
 using arch::riscv::mie_meie, arch::riscv::mie_msie, arch::riscv::mie_mtie;
@@ -349,7 +445,7 @@ void finish_idle_wait()
 #endif
 }
 
-bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
+bool halt_until_interrupt([[maybe_unused]] HaltDeadline* idle)
 {
 #if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || defined(__i386__))
     using arch::x86::Shot;
@@ -419,8 +515,8 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     // In M-mode WFI wakes when mip & mie is nonzero whatever mstatus.MIE says;
     // MIE stays clear, so nothing traps and the wait claims from the PLIC.
     const auto arm = idle_arm(idle, IdleTimer::clint());
-    const u64 deadline = arm.compare();
-    if (!arm.ticks || !deadline)
+    const u64 deadline = arm.disarmed ? ~u64{0} : arm.compare();
+    if (!arm.disarmed && (!arm.ticks || !deadline))
     {
         return false;
     }
@@ -435,7 +531,10 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
         return false;
     }
     begin_idle_wait(idle);
-    asm volatile("csrw mie, %0\nwfi\ncsrw mie, zero" : : "r"(mie_mtie | mie_meie | mie_msie) : "memory");
+    asm volatile("csrw mie, %0\nwfi\ncsrw mie, zero"
+                 :
+                 : "r"((arm.disarmed ? 0 : mie_mtie) | mie_meie | mie_msie)
+                 : "memory");
     finish_idle_wait();
     smp::rcu_resume();
     uptr pending;
@@ -478,13 +577,13 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     const auto timer = IdleTimer::stable(hz);
     const auto arm = idle_arm(idle, timer);
     const auto deadline = arm.compare();
-    if (!arm.ticks || !deadline)
+    if (!arm.disarmed && (!arm.ticks || !deadline))
     {
         arch::ArchOperations::restore_interrupts(saved);
         return false;
     }
     // CSRWR swaps, so each write goes through a scratch register.
-    uptr sources = (uptr{1} << 11) | PlatformIrqChip::hwi0;
+    uptr sources = (arm.disarmed ? 0 : uptr{1} << 11) | PlatformIrqChip::hwi0;
     asm volatile("csrwr %0, 0x4" : "+r"(sources) : : "memory");
     const auto load = [](u32 count)
     {
@@ -492,13 +591,13 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
         asm volatile("csrwr %0, 0x41" : "+r"(compare) : : "memory");
     };
     bool sleep = true;
-    if (idle)
+    if (!idle)
     {
-        sleep = arm.countdown(timer, arch::detail::read_clock_counter, load) && idle_clear();
+        load(timer.watchdog);
     }
     else
     {
-        load(timer.maximum);
+        sleep = (arm.disarmed || arm.countdown(timer, arch::detail::read_clock_counter, load)) && admit_halt(idle);
     }
     if (sleep)
     {
@@ -519,12 +618,12 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     }
     if (estat & PlatformIrqChip::hwi0)
     {
-        if (const u32 line = PlatformIrqChip::claim(); line < 32)
+        if (const u32 line = PlatformIrqChip::claim(); line < 256)
         {
             ok_interrupt_top_half(static_cast<IrqLine>(line));
         }
     }
-    else if (estat & (uptr{1} << 11))
+    else if (!arm.disarmed && (estat & (uptr{1} << 11)))
     {
         uptr now;
         asm volatile("rdtime.d %0, $zero" : "=r"(now));
@@ -541,11 +640,12 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     u32 compare;
     if (!idle)
     {
-        compare = arch::mips::arm_compare(timer.maximum);
+        compare = arch::mips::arm_compare(timer.watchdog);
     }
     else if (
         const auto arm = idle_arm(idle, timer);
-        !arm.ticks || !arch::mips::try_arm_compare(static_cast<u32>(arm.origin), arm.ticks, compare) || !idle_clear()
+        !arm.ticks || !arch::mips::try_arm_compare(static_cast<u32>(arm.origin), static_cast<u32>(arm.ticks), compare)
+        || !admit_halt(idle)
     )
     {
         asm volatile("mtc0 %0, $11\n\tehb" : : "r"(u32{0}) : "memory");
@@ -578,7 +678,7 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     // vector returns past it with EE clear. The wait then claims from the MPIC.
     constexpr auto timer = IdleTimer::booke();
     const auto arm = idle_arm(idle, timer);
-    if (!arm.ticks)
+    if (!arm.ticks && !arm.disarmed)
     {
         return false;
     }
@@ -591,14 +691,14 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     u64 deadline = arm.origin + arm.ticks;
     if (!idle)
     {
-        deadline = arch::ppc::arm_decrementer(timer.maximum);
+        deadline = arch::ppc::arm_decrementer(timer.watchdog);
     }
-    else if (!arm.countdown(timer, timebase, arch::ppc::load_decrementer) || !idle_clear())
+    else if ((!arm.disarmed && !arm.countdown(timer, timebase, arch::ppc::load_decrementer)) || !admit_halt(idle))
     {
         asm volatile("mtspr 336, %0\n\tmtspr 1008, %1\n\tisync" : : "r"(dis), "r"(hid0) : "memory");
         return false;
     }
-    asm volatile("mtspr 340, %0\n\tisync" : : "r"(die) : "memory");
+    asm volatile("mtspr 340, %0\n\tisync" : : "r"(arm.disarmed ? 0u : die) : "memory");
     begin_idle_wait(idle);
     ok_ppc_idle(msr | 0x8000u | 0x00040000u);
     finish_idle_wait();
@@ -612,12 +712,19 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     {
         ok_interrupt_top_half(static_cast<IrqLine>(vector));
     }
-    else if (tsr & dis)
+    else if (!arm.disarmed && (tsr & dis))
     {
         const u64 now = timebase();
         record_timer_latency(TimerWake::idle, now > deadline ? now - deadline : 0, arch::clock_frequency());
         ok_interrupt_tick();
     }
+#elif defined(OK_IRQ_WAIT_TIME_MODEL)
+    model_wait(WaitStage::armed);
+    if (!admit_halt(idle))
+    {
+        return false;
+    }
+    model_wait(WaitStage::admitted);
 #endif
     return true;
 }
@@ -667,6 +774,8 @@ bool platform_irqs_supported()
 {
 #if defined(OK_PLATFORM_IRQ_WAIT)
     return true;
+#elif defined(OK_IRQ_WAIT_TIME_MODEL)
+    return model_wait != nullptr;
 #else
     return false;
 #endif
@@ -687,10 +796,74 @@ Status bind_line(
     {
         return Status::not_initialized("platform interrupts are not started");
     }
+#if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || defined(__i386__))
+    if (line >= 32)
+    {
+        return Status::denied("reserved local APIC vector");
+    }
+#endif
     return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}), callback, binding);
 }
 
 } // namespace
+
+Result<Message> pci_message([[maybe_unused]] const boot::PciHost& host, [[maybe_unused]] usize index)
+{
+#if defined(OK_PLATFORM_IRQ_WAIT)
+    bool apic = false;
+    u32 typer = 0;
+#if defined(__x86_64__) || defined(__i386__)
+    apic = arch::x86::local_hz != 0;
+#elif defined(__aarch64__) || defined(__arm__)
+    if (host.v2m && host.v2m < 0x10000000 && !(host.v2m & 4095))
+    {
+        typer = *reinterpret_cast<volatile u32*>(static_cast<uptr>(host.v2m) + 8);
+    }
+#endif
+    return controller_message<arch::configured_architecture()>(index, apic, host.v2m, typer);
+#else
+    return Status::unsupported("hosted interrupt model");
+#endif
+}
+
+Status bind_pci_irq(
+    PlatformLine source,
+    smp::CpuId cpu,
+    IrqHandler handler,
+    void* data,
+    MessageTarget* message,
+    u32 generation
+)
+{
+    if (!platform_irqs_started())
+    {
+        return Status::not_initialized("PCI needs platform interrupts");
+    }
+    if (!smp::check_class_wait("PCI IRQ attachment may need to undo a binding"))
+    {
+        return Status::denied("cannot bind PCI IRQ in this context");
+    }
+    if (auto status =
+            router.bind(source.line, source.trigger, handler, data, cpu, 0, message, message != nullptr, generation);
+        !status)
+    {
+        return status;
+    }
+    if (message)
+    {
+        if (auto status = retarget_platform_irq(source.line, cpu); !status)
+        {
+            static_cast<void>(router.unbind(source.line, handler, data, message));
+            return status;
+        }
+    }
+    return {};
+}
+
+Status unbind_pci_irq(IrqLine line, IrqHandler handler, void* context, MessageTarget* message)
+{
+    return router.unbind(line, handler, context, message);
+}
 
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
 {
@@ -731,7 +904,65 @@ Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger)
     binding.line_ = line;
     auto status = bind_line(line, trigger, binding.handler_, binding.device_, 0, &binding);
     binding.bound_ = status.ok();
+    if (status)
+    {
+        binding.progress_ = &line_events[line];
+    }
     return status;
+}
+
+Status poll_device_irq(DeviceBinding& binding, IrqPoll poll)
+{
+    if (!router.polling_here(binding.line_, &binding))
+    {
+        return Status::denied("poll requires the bound handler");
+    }
+    if (!poll.notify || !poll.one || !poll.pending || !poll.budget || !poll.duration_ns)
+    {
+        return Status::invalid_argument("invalid IRQ poll");
+    }
+#if defined(OK_PLATFORM_IRQ_WAIT) || defined(OK_IRQ_WAIT_TIME_MODEL)
+    constexpr usize max_records = 256;
+    constexpr u64 max_ns = 1'000'000;
+    const auto start = arch::monotonic_nanoseconds();
+    if (!start)
+    {
+        return start.status();
+    }
+    const auto duration = poll.duration_ns < max_ns ? poll.duration_ns : max_ns;
+    auto* device = binding.device_;
+    poll.notify(device, false);
+    for (usize work = 0; work < poll.budget && work < max_records; ++work)
+    {
+        // Even suppression and its MMIO flush may consume the time budget.
+        if (work)
+        {
+            const auto now = arch::monotonic_nanoseconds();
+            if (!now || now.value() - start.value() >= duration)
+            {
+                break;
+            }
+        }
+        if (!poll.one(device))
+        {
+            break;
+        }
+    }
+    if (!poll.pending(device))
+    {
+        poll.notify(device, true);
+        // A completion while notifications were off need not raise an edge.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!poll.pending(device))
+        {
+            return {};
+        }
+        poll.notify(device, false);
+    }
+    return router.defer(binding.line_, &binding);
+#else
+    return Status::unsupported("IRQ polling requires a clock");
+#endif
 }
 
 Status unbind_device_irq(DeviceBinding& binding)
@@ -922,7 +1153,9 @@ void InputIrq::post(InputCount count) const
     }
 }
 
-usize drain_platform_irqs()
+namespace
+{
+usize drain_pending_irqs()
 {
     if (retired.load(std::memory_order_acquire))
     {
@@ -931,7 +1164,20 @@ usize drain_platform_irqs()
     // Bottom halves run on any CPU, with or without the kernel lock (spec 2,
     // WP7a): a line's handlers run on one CPU at a time (the router's running
     // flag) and take only ranks from `device` up.
-    const usize serviced = router.drain();
+    const usize serviced = router.drain(
+        [](IrqLine line)
+        {
+            signal_event(line_events[line]);
+            signal_event(housekeeping_event);
+#if defined(OK_IRQ_WAIT_TIME_MODEL)
+            if (model_completed)
+            {
+                model_completed(line);
+            }
+#endif
+        },
+        [](IrqLine line) { wake_waiters(smp::current_cpu(), line, false); }
+    );
     if (serviced != 0)
     {
         bump(local_interrupts().serviced, serviced);
@@ -939,6 +1185,7 @@ usize drain_platform_irqs()
     }
     return serviced;
 }
+} // namespace
 
 smp::CpuId platform_irq_target(IrqLine line)
 {
@@ -970,7 +1217,8 @@ namespace
     asm volatile("mrs %0, isr_el1" : "=r"(status));
     return (status & 0x80) != 0;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
-    return arch::x86::lapic::reg(arch::x86::lapic::request_32_63) != 0;
+    return arch::x86::lapic::reg(arch::x86::lapic::request_32_63) != 0
+           || arch::x86::lapic::reg(arch::x86::lapic::request_64_95) != 0;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv) && __riscv_xlen == 64
     uptr pending;
     asm volatile("csrr %0, mip" : "=r"(pending));
@@ -1067,12 +1315,21 @@ void serve_local_interrupts()
 #endif
 }
 
-void service_slice_interrupts()
+namespace
+{
+// A software backlog may keep every halt and user entry closed.
+void serve_controller()
 {
     if (!platform_irqs_started())
     {
         return;
     }
+#if defined(OK_IRQ_WAIT_TIME_MODEL)
+    if (model_controller)
+    {
+        model_controller();
+    }
+#endif
     if (secondary_device_lines())
     {
         serve_local_interrupts();
@@ -1102,7 +1359,7 @@ void service_slice_interrupts()
             ok_interrupt_top_half(static_cast<IrqLine>(source));
         }
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__loongarch64)
-        if (const u32 line = PlatformIrqChip::claim(); line < 32)
+        if (const u32 line = PlatformIrqChip::claim(); line < 256)
         {
             ok_interrupt_top_half(static_cast<IrqLine>(line));
         }
@@ -1117,9 +1374,25 @@ void service_slice_interrupts()
         claim_platform_irq();
 #endif
     }
+}
+} // namespace
+
+usize drain_platform_irqs()
+{
+    if (!platform_irq_pending())
+    {
+        return 0;
+    }
+    serve_controller();
+    return drain_pending_irqs();
+}
+
+void service_slice_interrupts()
+{
+    serve_controller();
     if (platform_irq_pending())
     {
-        static_cast<void>(drain_platform_irqs());
+        static_cast<void>(drain_pending_irqs());
     }
 }
 
@@ -1178,9 +1451,8 @@ void claim_platform_irq()
 namespace
 {
 // `waits`: the line (waiting_value) or waiting_any a device waiter drains
-// itself, so top halves of it on other CPUs end the wait (wake_waiters); 0
-// for the kernel loop's idle.
-bool wait_here(u32 waits, IdleDeadline* idle = nullptr)
+// itself. Zero skips line subscription for idle and software-only waits.
+bool wait_here(u32 waits, HaltDeadline* idle = nullptr)
 {
     auto& self = local_interrupts();
     // Published before the pending check, against a top half on another CPU
@@ -1193,10 +1465,13 @@ bool wait_here(u32 waits, IdleDeadline* idle = nullptr)
         self.waiting_line.store(waits, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
     }
-    // A device waiter does not halt while another CPU runs a bottom half: the
-    // completion that handler raises sends no interrupt to end the halt.
-    if (router.pending() || (waits != 0 && router.running())
-        || (!waits && smp::current_cpu() == event_consumer && seat_work_pending.load(std::memory_order_acquire)))
+#if defined(OK_IRQ_WAIT_TIME_MODEL)
+    model_wait(WaitStage::published);
+#endif
+    // Only legacy waits lack a completion notification.
+    if (router.pending() || (waits != 0 && !idle && router.running())
+        || (idle && idle->loop && smp::current_cpu() == event_consumer
+            && seat_work_pending.load(std::memory_order_acquire)))
     {
         self.waiting_line.store(0, std::memory_order_relaxed);
         return true;
@@ -1206,7 +1481,7 @@ bool wait_here(u32 waits, IdleDeadline* idle = nullptr)
     // spurious claim) halts again rather than returning with nothing to do.
     while (!self.woken.load(std::memory_order_relaxed))
     {
-        if (idle
+        if (idle && idle->loop
             && (!sched::idle_window.valid() || smp::return_work[smp::current_cpu()].pending() || router.pending()
                 || events_posted()))
         {
@@ -1229,7 +1504,7 @@ bool wait_here(u32 waits, IdleDeadline* idle = nullptr)
     return true;
 }
 
-bool wait_device(u32 waits)
+bool wait_device(u32 waits, HaltDeadline* deadline = nullptr)
 {
     // A device wait never holds a spin lock (I2).
     if (!smp::check_class_wait("device wait under a spin lock"))
@@ -1238,16 +1513,15 @@ bool wait_device(u32 waits)
     }
     // A free syscall waits like a kernel-lock holder and drains its bottom
     // halves itself (WP7a).
-    // Where device lines reach CPU 0 only, a secondary CPU waiting for a
-    // device (a driver inside a syscall, holding the kernel lock) polls.
+    // A software signal needs only an IPI. A device needs a CPU serving its line.
     if (!platform_irqs_started() || !platform_irqs_supported()
-        || (smp::current_cpu() != 0 && !secondary_device_lines()))
+        || (waits && smp::current_cpu() != 0 && !secondary_device_lines()))
     {
         return false;
     }
     // A halt that keeps the kernel lock is a wait, not kernel work.
     const smp::SpinningScope spinning;
-    return wait_here(waits);
+    return wait_here(waits, deadline);
 }
 } // namespace
 
@@ -1261,6 +1535,30 @@ bool wait_for_line(IrqLine line)
     return wait_device(line < max_irq_lines ? waiting_value(line) : waiting_any);
 }
 
+bool wait_for_event(EventSequence& event, usize expected, u64 deadline, IrqLine line)
+{
+    if (smp::current_cpu() >= smp::max_cpus)
+    {
+        return false;
+    }
+#if defined(OK_PLATFORM_IRQ_WAIT) || defined(OK_IRQ_WAIT_TIME_MODEL)
+    if (!arch::monotonic_nanoseconds())
+    {
+        return false;
+    }
+#endif
+    const auto saved = smp::KernelInterruptMask::save_and_disable_interrupts();
+    bool result;
+    {
+        const EventWait subscription(event, expected);
+        HaltDeadline halt{{deadline}, subscription, false};
+        const auto waits = line == software_event ? 0 : line < max_irq_lines ? waiting_value(line) : waiting_any;
+        result = wait_device(waits, &halt);
+    }
+    smp::KernelInterruptMask::restore_interrupts(saved);
+    return result;
+}
+
 bool idle_until_interrupt(u64 deadline)
 {
     if (!platform_irqs_started() || !platform_irqs_supported())
@@ -1271,7 +1569,8 @@ bool idle_until_interrupt(u64 deadline)
     {
         return false;
     }
-    IdleDeadline idle{deadline};
+    const EventWait event(housekeeping_event, housekeeping_sample);
+    HaltDeadline idle{{deadline}, event, true};
     return wait_here(0, &idle);
 }
 
@@ -1285,9 +1584,9 @@ bool platform_irq_bound(IrqLine line)
     return router.bound(line);
 }
 
-usize platform_irq_handlers_within(uptr begin, usize size)
+usize platform_irq_handlers_within(uptr begin, usize size, u32 exiting)
 {
-    return router.handlers_within(begin, size);
+    return router.handlers_within(begin, size, exiting);
 }
 
 Result<PlatformLine> virtio_mmio_line(usize slot)
@@ -1338,6 +1637,17 @@ Result<PlatformLine> pci_intx_line(u8 device, u8 pin, u8 interrupt_line)
     }
 #endif
     return PlatformLine{interrupt_line, IrqTrigger::level};
+#elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__) || defined(__riscv))
+    static_cast<void>(interrupt_line);
+    static_cast<void>(intx);
+    if (const auto* h = boot::pci_hosts.find(0, 0))
+    {
+        if (const auto* route = h->route(0, device, 0, pin))
+        {
+            return PlatformLine{route->line, route->edge ? IrqTrigger::edge : IrqTrigger::level};
+        }
+    }
+    return Status::not_found("PCI pin absent from firmware interrupt map");
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__loongarch64)
     // GPEX swizzles INTx onto PCH-PIC inputs 16..19.
     static_cast<void>(interrupt_line);
@@ -1611,7 +1921,7 @@ extern "C" void ok_interrupt_top_half(ok::interrupt::IrqLine line)
     if (pending)
     {
         ok::smp::return_work[0].post();
-        wake_waiters(ok::smp::current_cpu(), line);
+        wake_waiters(ok::smp::current_cpu(), line, true);
     }
 }
 

@@ -1,17 +1,15 @@
-# Exclusive synchronous block sessions
+# Exclusive block sessions
 
-Storage plan section 6 requires explicit ownership and truthful synchronous
-completion before a journalled mount. The existing scratch probes supply these
-conditions locally; this slice makes their request admission, stale-handle and
-error retirement rules a reusable Kernel service. It does not enable a mount or
-replace the old sector cache with a transaction cache.
+`BlockSessions` in `include/ok/block/sessions.hpp` controls access to
+registered devices. The [ext4 transaction owner](ext4-owned-transaction.md)
+uses a session to bound I/O and exclude other registered users.
 
 One authoritative `BlockSessions<Capacity>` service owns registration/publication
 for its devices. The boot/device owner registers each raw device once, supplies a
 stable nonzero identity, retains its storage, and stops publishing raw aliases.
 Duplicate device pointers or identities reject, including quarantined entries.
 Independent service instances and pre-existing raw aliases are outside the
-enforcement boundary; geometry cannot discover them. Future caches and mounts
+enforcement boundary; geometry cannot discover them. Participating caches and mounts
 must obtain this service's views rather than retain an independent raw writer.
 
 The service reserves fixed caller-owned metadata for a bounded number of devices;
@@ -30,7 +28,9 @@ acquisition/destruction is not concurrent object construction or reclamation.
 | --- | --- | --- |
 | Unregistered | Reserve -> Registering -> Ready | Reserve unique device/identity before unlocked geometry query; invalid geometry releases the slot |
 | Ready | Acquire -> Owned | Valid generation, bounded partition, fresh session |
-| Owned | Submit synchronous request | Same owner/serial, no request in flight |
+| Owned | Submit guarded or legacy request | Same owner/serial, no request in flight |
+| Owned | Submit tagged read or write | Same owner/serial, free slot, no barrier or guarded call |
+| Owned | Submit flush or FUA write | Same owner/serial, no request in flight |
 | Owned | Close -> Ready | No request in flight, no unflushed writes, no error |
 | Owned | Abort/error/dirty abandonment -> Quarantined | Immediate admission stop |
 | Ready | Detach -> Unregistered | No active owner or request |
@@ -39,34 +39,59 @@ acquisition/destruction is not concurrent object construction or reclamation.
 Every session is exclusive, including readonly sessions. Partitions are bounded
 relative device views, but exclusivity applies to their entire registered raw
 device; overlapping and disjoint partitions cannot accidentally create separate
-writers. Invalid bounds, readonly writes and concurrent submissions reject before
+writers. Invalid bounds, readonly writes and excess submissions reject before
 calling the device. Session geometry stays immutable for its lifetime. Geometry
 changes before/after a device operation quarantine the registration.
 
 A short spinlock protects metadata only. It is released before geometry queries,
 read/write/flush calls and reacquired for completion. A request pin survives that
-unlocked interval. Concurrent or reentrant admission/close/detach returns busy;
-there is no implicit queue or sleep under a spinlock. This is task-context
-synchronous ownership, not IRQ-driven queues or proven hardware SMP execution.
+unlocked interval. Close and detach reject while a call or tag is live.
+Guarded calls still exclude all other requests for their entire dispatch.
+
+## Tagged transfers
+
+Registration samples the optional [device queue](drivers.md#tagged-block-io).
+The session exposes at most eight slots and caps each transfer at the
+lesser of the registration and driver limits. Its synchronous methods
+submit and wait for their own tag when a queue is present. A device with
+no queue uses the synchronous driver methods directly.
+
+A raw device can share slots with another registered device. On `busy`
+or `would_block` a synchronous call with no earlier tag waits for a slot
+and repeats only the refused request. The pin, translated block number and
+attempt count stay fixed. Each retry rechecks geometry and any borrowed
+guard. Waiters [poll parked peers](drivers.md#shared-slots) outside the
+session lock. Guard failures and local admission conflicts stay visible.
+The asynchronous queue still returns refusals so its caller can poll
+outstanding tags. Once a tag is accepted, only polling can finish it.
+Neither drain nor shutdown restarts a transfer.
+
+Each slot records the operation, a nonwrapping session-service tag and
+the underlying device tag. The service checks the partition, translates
+the starting block and reserves the slot before calling the driver.
+Only one poller enters the driver for a given slot at a time. A late
+poll cannot consume a reused slot. A transport error closes admission
+immediately. Other accepted tags still retire individually with their
+own results, even after quarantine. The owner must keep every span live
+until terminal poll. Overlapping dependent transfers need caller ordering.
+
+Flush and FUA writes run alone. FUA does not clear earlier unflushed
+writes. Stop submitters and ordinary pollers before calling
+`Session::drain()` for shutdown. It waits through the last completion
+and reports the first error it sees. Destruction also drains before
+abandonment. Neither path issues an implicit flush.
 
 Session attempted/completed READ, WRITE and FLUSH history uses the fixed
 `SessionCounter = u64` type on every architecture. Storage capacities, spans,
 transfer sizes and indices keep native `usize`. The metadata spinlock protects
 all six counters and report snapshots, including on 32-bit targets. Before any
 selected dispatch, both its attempted and completed counters must have one
-remaining credit; refusal causes no runtime device callback or transport. An
+remaining credit. Insufficient credit prevents any device callback or transport. An
 attempt is counted before callbacks and successful completion is credited only
 after the original guarded authority remains exact. Pure finite-width policies
 use checked `capacity <= limit - used` arithmetic without changing a Session.
 
-This source-only accounting successor changes native C++ report/result and
-embedded service layouts on 32-bit profiles. Export requires a separately
-coordinated native module ABI revision, matching exporter/OS validator changes,
-and rebuilt architecture/mode/compiler SDK artifacts. Existing ABI51 artifacts
-must not be mixed with these headers. No export or installation is qualified by
-the hosted accounting model.
-
-Each submitted write marks pending durability before the device call. Successful
+Each accepted write marks pending durability. Successful
 flush clears that pending state only after all preceding admitted requests have
 completed; concurrent new requests reject rather than queue behind a flush.
 Successful transfer and successful persistence remain distinct. Close never
@@ -83,10 +108,9 @@ and DMA backing remain owned until the transport's enclosing lifetime ends. A
 fresh QEMU boot gives the probe a new device lifetime for on-disk recovery.
 
 Readonly and flushed sessions may close or leave scope without mutation. An
-active call still requires its caller-owned spans and session/service lifetimes;
-this synchronous API is not asynchronous buffer ownership or a defense against
-arbitrary C++ lifetime violations. Reentrant explicit abandonment records a
-quarantine and retains the request pin until the call returns.
+active call still requires its caller-owned spans and session/service lifetimes.
+Reentrant explicit abandonment records a quarantine and retains each request
+pin until retirement.
 
 ## Integration and validation boundary
 
@@ -94,15 +118,12 @@ Registration reserves its identity/slot under the metadata lock before querying
 geometry outside the lock. Concurrent duplicate first admission and duplicates
 of owned/in-flight/quarantined devices reject without any raw virtual call.
 
-The native consumer runs the reviewed ext4 writer and recovery through an SDK
-session view and checks alias/bounds/readonly/quarantine rejection.
-The ext4 format, metadata whitelist and mount rejection remain unchanged. Old
-sector-cache tests remain with their original implementation; no unaware generic
-writeback cache is inserted beneath the journal.
+See [metadata buffers](metadata-buffers.md) for transaction pins and
+[the mounted move](ext4-regular-move-mounted.md) for one VFS path.
 
 Hosted tests exercise lifecycle, stale generations, capacity, every transfer and
 flush error, reentrant admission/retirement, geometry changes and concurrent
 request exclusion with real host threads. All-ten freestanding compilation and
 native QEMU device consumption are separate evidence from host concurrency.
-Physical DMA fencing, cancellation, IRQ/SMP device operation, shared-storage MMP,
-canonical transaction buffers and mount integration remain later prerequisites.
+The hosted tests cannot establish physical DMA fencing, cancellation
+or IRQ delivery.

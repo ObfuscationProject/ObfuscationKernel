@@ -89,7 +89,8 @@ inline constexpr std::array converted_families{
     Family::net,
     Family::poll,
     Family::hotplug,
-    Family::signal
+    Family::signal,
+    Family::timer
 };
 
 // The I/O families WP7a converts (the OS gate requires them free on two or
@@ -413,7 +414,7 @@ inline constexpr std::array converted_families{
         case O::rt_tgsigqueueinfo:
             return true;
         default:
-            return wp7a_family(linux_family(operation));
+            return linux_family(operation) == Family::timer || wp7a_family(linux_family(operation));
     }
 }
 

@@ -35,6 +35,28 @@ bool is_dx_root(const std::byte* block, usize block_size)
            && block[29] == std::byte{8};
 }
 
+bool valid_index(const std::byte* block, usize base, usize limit, u32 blocks)
+{
+    const u16 count = le16(block + base + 2);
+    if (le16(block + base) != limit || !count || count > limit)
+    {
+        return false;
+    }
+    u32 previous = 0;
+    for (usize i = 0; i < count; ++i)
+    {
+        const auto* entry = block + base + i * 8;
+        const u32 key = i ? le32(entry) : 0;
+        const u32 logical = le32(entry + 4);
+        if (!logical || logical >= blocks || key < previous || (i && key == previous && !(key & 1)))
+        {
+            return false;
+        }
+        previous = key;
+    }
+    return true;
+}
+
 u8 directory_type(NodeType type)
 {
     return type == NodeType::directory ? 2
@@ -132,8 +154,8 @@ Status Ext4FileSystem::verify_directory_block(u32 ino, const Inode& owner, u32 l
     const usize extra = metadata_csum_ ? 8 : 0;
     const auto check_dx = [&](usize count_offset, usize limit) -> Status
     {
-        const u16 found = le16(block.data() + count_offset), count = le16(block.data() + count_offset + 2);
-        if (found != limit || !count || count > limit)
+        const u16 count = le16(block.data() + count_offset + 2);
+        if (!valid_index(block.data(), count_offset, limit, le32(owner.data() + 4) / block_size_))
         {
             return io_status(corrupt_htree());
         }
@@ -150,8 +172,11 @@ Status Ext4FileSystem::verify_directory_block(u32 ino, const Inode& owner, u32 l
     };
     if (indexed && !logical)
     {
-        if (!is_dx_root(block.data(), block_size_) || std::to_integer<u8>(block[28]) > 2
-            || std::to_integer<u8>(block[30]) > (largedir_ ? 2 : 1))
+        if (!is_dx_root(block.data(), block_size_) || std::to_integer<u8>(block[30]) > (largedir_ ? 2 : 1))
+        {
+            return io_status(corrupt_htree());
+        }
+        if (std::to_integer<u8>(block[28]) > 2)
         {
             return Status::unsupported("ext4 htree root layout");
         }
@@ -229,7 +254,8 @@ Result<u32> Ext4FileSystem::htree_leaf(u32 ino, const Inode& directory, std::str
         {
             return node_info.status();
         }
-        if (!node_info.value().skip)
+        if (!node_info.value().skip
+            || (!metadata_csum_ && !valid_index(node.data(), node_count_offset, (block_size_ - 8) / 8, blocks)))
         {
             return io_status(corrupt_htree());
         }
@@ -517,7 +543,8 @@ Status Ext4FileSystem::htree_insert(u32 parent, Inode& directory, std::string_vi
             {
                 return node.status();
             }
-            if (!node.value().skip)
+            if (!node.value().skip
+                || (!metadata_csum_ && !valid_index(block.data(), node_count_offset, (block_size_ - 8) / 8, blocks)))
             {
                 return io_status(corrupt_htree());
             }

@@ -1,11 +1,11 @@
 # Mounted cross-parent regular-file move
 
-This private successor connects the distinct regular-move writer and strict
-completion to the original mounted metadata owner. The finite VFS operation
+`Ext4MountedMetadata` in `include/ok/fs/ext4/mount.hpp` includes
+`detail/mounted_regular_move.inc`. Its VFS operation
 accepts an ordinary regular file, two different directories in the same mount,
 and an absent destination. Replacement and cross-parent directory move remain
 outside this operation. Existing same-parent file/directory rename retains its
-separate qualified implementation.
+separate implementation.
 
 The source uses the original address-bound Node mutation role. Both parents
 retain separate original I/O leases across physical generation checks, writer
@@ -28,15 +28,13 @@ through recovery and ordinary root admission. All actual cold READ/WRITE/FLUSH
 operations remain guarded by that cursor. The strict proof retains the
 independently empty orphan chain; it grants no namespace-replacement authority.
 
-The authored hosted model covers mounted healthy movement, lifetime holds
+The hosted model covers mounted healthy movement, lifetime holds
 during actual journal I/O, descriptor release during movement, rejection of a
 concurrent operation/drain, duplicate-target and invalid-name refusal, immutable
 name views, payload identity, populated-parent rename and strict cold startup
 after publication FLUSH reports failure following persistence. A foreign marker
 with a valid descriptor checksum must fail before any write or FLUSH.
 
-Source preparation and hosted acceptance remain separate. Hosted transport
-faults are synthetic. Native SDK-only consumer qualification, real user-mode
-Files/Notes actions, hardware acceptance and full M0-M12 completion require
-their own results. The installed default SDK and preserved successful commands
-remain unchanged while this private successor is being qualified.
+`tests/host/ext4_regular_move_mounted_tests.cpp` exercises the mounted
+path with synthetic transport faults. Check user calls and disk
+persistence separately.

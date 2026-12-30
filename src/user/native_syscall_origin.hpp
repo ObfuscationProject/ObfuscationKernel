@@ -32,6 +32,10 @@ class SharedNativeCapture;
 template <abi::linux_user::Profile Selected>
 class LinuxUdpReceiveCoordinator;
 
+template <abi::linux_user::Profile Selected>
+requires abi::linux_user::SupportedProfile<Selected>
+class VfsStatContinuation;
+
 // Private runtime authority. No TCB, frame or resource pointer survives entry.
 // A record is its thread's: the thread's own CPU or the kernel lock's holder
 // changes it. It names its address space, whose handle lasts until exec or exit.
@@ -724,6 +728,25 @@ public:
         return Status::success();
     }
 
+    // No callback or lease transition separates the two preparations.
+    Status prepare_image(const sched::ThreadControlBlock& thread, VfsStatContinuation<Selected>& continuation)
+    {
+        if (continuation.pool_ != pool_)
+        {
+            return Status::invalid_argument("image tables disagree on entry stack owner");
+        }
+        if (auto status = prepare(thread); !status)
+        {
+            return status;
+        }
+        if (auto status = continuation.prepare_validated(thread); !status)
+        {
+            retire(thread);
+            return status;
+        }
+        return {};
+    }
+
     // The checks prepare makes of a lease's record, for exec to make before it
     // evicts sibling threads; prepare itself runs once the old image retired.
     [[nodiscard]] Status preflight_prepare(Handle lease) const
@@ -772,6 +795,12 @@ public:
             result.bound = record->bound;
         }
         return result;
+    }
+
+    [[nodiscard]] bool borrowed(const sched::ThreadControlBlock& thread) const
+    {
+        const auto* record = owned(thread);
+        return record && record->linux_udp_borrows;
     }
 
     Status retire_checked(const sched::ThreadControlBlock& thread)

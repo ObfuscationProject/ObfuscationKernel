@@ -4,8 +4,10 @@
 #define OK_FILE_IRQ_MODEL 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_FRAME_SYSCALL_MODEL 1
+#include "../../src/fs/path_metrics.hpp"
 #include "native_child_exit_runtime_fixture.hpp"
 #include "ok/fs/ext4/layout.hpp"
+#include "ok/fs/fat_fs.hpp"
 #include "ok/memory/physical_map.hpp"
 
 #include <memory>
@@ -193,6 +195,15 @@ void exercise(Kernel& kernel)
     std::memset(user(input), 'A', 3 * page);
     std::memset(user(output), 'B', 2 * page);
     CHECK(submit(first, N::write, fd, input, 3 * page) == 3 * page && !first.syscall_pending);
+#ifdef OK_HOST_PATH_METRICS
+    fs::path_metrics = {};
+    const auto references = original->references;
+    CHECK(submit(first, N::pread64, fd, output, page) == page && !first.syscall_pending);
+    CHECK(original->references == references && !io::owners && !fs::path_metrics.description_retains);
+    CHECK(!std::memcmp(user(output), user(input), page));
+    std::printf("pread bytes=%zu extra description retains=%u\n", page, fs::path_metrics.description_retains);
+    std::memset(user(output), 'B', page);
+#endif
     file.size = 0;
     const auto tid = peer(kernel, pid);
     auto& second = *scheduler.find_thread(pid, tid);
@@ -615,6 +626,25 @@ void path_truncation(Kernel& kernel, const char* path, i64 expected)
             CHECK(result == 0);
         }
         CHECK(kernel.posix().close(fd) && kernel.posix().close(fresh.value()) && kernel.posix().unlink(path));
+    }
+    {
+        const auto fd = kernel.posix().open(path, posix::o_CREAT | posix::o_RDWR).value();
+        const auto pin = kernel.posix().pin(fd);
+        const auto refs = pin->references;
+        bool finished = true;
+        fs::path_metrics = {};
+        CHECK(io::begin(kernel, p, pin, fd, {io::Kind::sequential, true, input, page}, finished) == page);
+        CHECK(io::sync(kernel, p, fd, false, finished) == 0);
+        CHECK(io::sync(kernel, p, fd, true, finished) == -95);
+        CHECK(
+            io::begin(kernel, p, pin, fd, {io::Kind::linux_positioned, true, input, page, 0, page}, finished) == page
+        );
+        CHECK(io::begin(kernel, p, pin, fd, {io::Kind::positioned, true, 0, page, 0, page}, finished) == -14);
+        CHECK(!fs::path_metrics.file_requests && !fs::path_metrics.description_retains);
+        CHECK(
+            finished && !io::owners && !native::file_request_count() && pin->offset == page && pin->references == refs
+        );
+        CHECK(kernel.posix().close(fd) && kernel.posix().unlink(path));
     }
     // A missing target must stay absent until exec reopens admission.
     const auto count = kernel.posix().open_file_count();
@@ -1220,7 +1250,7 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
         CHECK(kernel.posix().activate(0));
         if (scenario == Case::immediate)
         {
-            CHECK(complete && result == 2 * page && open->offset == 2 * page && disk.submits == 22);
+            CHECK(complete && result == 2 * page && open->offset == 2 * page && disk.submits == 14);
             t.syscall_pending = false;
         }
         else
@@ -1619,6 +1649,25 @@ void joined_read(Kernel& kernel, const std::vector<std::byte>& image)
         CHECK(!std::memcmp(user(output), user(input), 2 * page));
         CHECK(s.open_description(id.value())->offset == 2 * page && other.poll(true) && !io::owners);
     }
+    // A short pread that meets a checkpoint must keep its original pin.
+    activate(kernel, pid, pid);
+    s.settle_wait_links(0);
+    fs::SyncTicket barrier{};
+    {
+        const fs::SyncScope scope(node, barrier);
+        CHECK(!node->sync() && barrier.waiting);
+    }
+    std::memset(user(output), 0, page);
+    t.syscall_pending = true;
+    bool complete = true;
+    CHECK(native::dispatch(kernel, pid, {OK_SYS_PREAD64, {4, output, page, 0}}, complete) == 0 && !complete);
+    CHECK(kernel.posix().close(4) && s.open_description(id.value()) && kernel.posix().activate(0));
+    for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
+    {
+        CHECK(native::step(kernel));
+    }
+    CHECK(!t.syscall_pending && t.native_frame.registers[14] == page && !s.open_description(id.value()));
+    CHECK(!std::memcmp(user(output), user(input), page) && barrier.poll(true) && !io::owners);
     release(kernel, pid);
 }
 
@@ -1663,7 +1712,7 @@ void passed_by(Kernel& kernel, const std::vector<std::byte>& image)
             commit();
             CHECK(native::step(kernel));
         }
-        CHECK(passed == fs::SyncTicket::join_limit);
+        CHECK(passed == (operation == N::fsync ? 0 : fs::SyncTicket::join_limit));
         for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
         {
             // The second page waits for commits again.
@@ -1707,7 +1756,7 @@ void synced_writes(Kernel& kernel, const std::vector<std::byte>& image)
         CHECK(native::dispatch(kernel, pid, {static_cast<uptr>(operation), {4, input, page}}, complete) == 0);
         CHECK(!complete && kernel.posix().activate(0));
         auto& request = io::requests[p.thread_index(t)];
-        CHECK(request.sync.retry);
+        CHECK(request.sync.retry == failing);
         const auto before = volume->durable_report().commits;
         if (failing)
         {
@@ -1719,7 +1768,7 @@ void synced_writes(Kernel& kernel, const std::vector<std::byte>& image)
             io::stop_signal(request).store(true);
         }
         CHECK(other.poll(true));
-        CHECK(failing || node->write(0, {user(input), page})); // What the sync still has to save.
+        const auto barriers = disk.barriers;
         for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
         {
             if (failing && request.call.kind == io::Kind::sync && !disk.fail_at)
@@ -1731,7 +1780,7 @@ void synced_writes(Kernel& kernel, const std::vector<std::byte>& image)
         }
         CHECK(!t.syscall_pending);
         CHECK(static_cast<i64>(t.native_frame.registers[14]) == (failing ? -5 : static_cast<i64>(page)));
-        CHECK(failing || volume->durable_report().commits > before);
+        CHECK(failing || (volume->durable_report().commits == before && disk.barriers == barriers));
         CHECK(!disk.active && !io::owners && !io::polling);
         release(kernel, pid);
     }
@@ -2024,7 +2073,7 @@ void checkpoint_helpers(const std::vector<std::byte>& image, memory::MemoryManag
     std::thread reader(read, 1);
     read(0);
     reader.join();
-    CHECK(cold.reads == 6); // Two inode reads, one fill of four blocks.
+    CHECK(cold.reads == 5); // One inode read, one fill of four blocks.
     std::puts("PASS concurrent pollers, migration, late tickets, unlink, freeze and one cold fill (hosted)");
 }
 
@@ -2104,6 +2153,21 @@ void mixed_mappings(Kernel& kernel, fs::Node& node)
     CHECK(map_picture(view));
     auto* mapped = native::disk::find(node);
     CHECK(mapped && mapped->aliases == 1);
+    {
+        auto* page_zero = native::disk::lookup(*mapped, 0);
+        CHECK(page_zero);
+        auto* visible = native::disk::bytes(*page_zero);
+        auto saved = *visible;
+        *visible = std::byte{'m'};
+        sched::OpenFileDescription open{.used = true, .readable = true, .writable = true, .node = &node};
+        CHECK(!io::Slice::try_page(open, parent.native_space, false, output, 1, 0));
+        CHECK(kernel.posix().pread(open, {user(output), 1}, 0) && *user(output) == std::byte{'m'});
+        *user(output) = saved;
+        const posix::FileWriteGuard guard(&open);
+        CHECK(guard.status());
+        auto written = io::Slice::try_page(open, parent.native_space, true, output, 1, 0);
+        CHECK(written && *written && written->value() == 1 && *visible == saved);
+    }
     CHECK(native::native_mprotect(parent, data, 2 * hw::page_size, 3).code() == StatusCode::denied);
     const auto child_pid = fork(kernel, pid);
     const auto* child = &kernel.scheduler().find(child_pid)->resources();
@@ -2131,6 +2195,309 @@ void mixed_mappings(Kernel& kernel, fs::Node& node)
     CHECK(table.unregister_region(slot, region.value()));
     CHECK(kernel.posix().activate(0));
     release(kernel, pid);
+}
+
+#ifdef OK_HOST_PATH_METRICS
+void positioned_work(Kernel& kernel, fs::Node* file, Disk* device, bool ext4 = false)
+{
+    namespace fio = ok::user::linux_file_io;
+    const char* type = ext4 ? "ext4" : device ? "FAT" : "RAM";
+    constexpr auto start = hw::user_begin;
+    std::memset(user(start), 73, 65536);
+    CHECK(file && file->write(0, {user(start), 65536}));
+    if (ext4)
+    {
+        CHECK(file->sync());
+    }
+    auto& scheduler = kernel.scheduler();
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& process = *scheduler.find(pid);
+    const auto id = scheduler.allocate_description({.readable = true, .writable = true, .node = file});
+    CHECK(id && scheduler.install_descriptor(process.resources(), 4, id.value()));
+    const auto call = [&](N number, usize length)
+    {
+        activate(kernel, pid, pid);
+        bool done = true;
+        process.leader().syscall_pending = true;
+        fio::positioned_calls = fio::positioned_fallbacks = 0;
+        mock::copies = mock::outputs = 0;
+        fs::path_metrics = {};
+        const auto result = native::dispatch(kernel, pid, {static_cast<uptr>(number), {4, start, length, 0}}, done);
+        CHECK(done && kernel.posix().activate(0));
+        process.leader().syscall_pending = false;
+        return result;
+    };
+    CHECK(call(N::pread64, page) == page);
+    const auto reads = device ? device->reads : 0;
+    for (usize length : {1u, 4096u, 65536u})
+    {
+        for (auto number : {N::pwrite64, N::pread64})
+        {
+            const bool writing = number == N::pwrite64;
+            user(start)[length - 1] = writing ? std::byte{69} : std::byte{};
+            CHECK(call(number, length) == static_cast<i64>(length) && user(start)[length - 1] == std::byte{69});
+            const auto work = fs::path_metrics;
+            std::printf(
+                "%s %s bytes=%zu calls=%zu copies=%zu admissions=%u ranges=%u provider copies=%u retains=%u\n",
+                type,
+                writing ? "pwrite" : "pread",
+                length,
+                fio::positioned_calls,
+                static_cast<usize>(mock::copies + mock::outputs),
+                work.operations,
+                work.range_reads + work.range_writes,
+                work.provider_copies,
+                work.description_retains
+            );
+            CHECK(fio::positioned_calls == 1 && mock::copies + mock::outputs == 1 && !fio::positioned_fallbacks);
+            CHECK(writing || length > page || !work.description_retains);
+            if (ext4)
+            {
+                CHECK(work.operations == 1 && !work.inode_stores && !work.page_probes);
+                if (length <= page)
+                {
+                    CHECK(work.direct_copies == 1 && work.file_lookups == 1 && !work.provider_copies);
+                }
+                else
+                {
+                    CHECK((writing ? work.range_writes : work.range_reads) == 1);
+                }
+                CHECK(work.page_lookups == 1 && !work.metadata);
+            }
+            else if (device)
+            {
+                CHECK(work.fat_hits == 1);
+            }
+            else
+            {
+                CHECK(work.read_locks == static_cast<unsigned>(writing));
+            }
+        }
+    }
+    CHECK(!device || device->reads == reads);
+    mock::write_forbidden = start + page;
+    CHECK(call(N::pread64, 2 * page) == page && fio::positioned_fallbacks == 1);
+    mock::write_forbidden = 0;
+    CHECK(file->sync());
+    CHECK(file->truncate(1) && call(N::pread64, page) == 1);
+    CHECK(file->sync());
+    release(kernel, pid);
+}
+#endif
+void borrowed_writeback(const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    Disk disk(image);
+    auto volume = std::make_unique<fs::Ext4FileSystem>();
+    CHECK(volume->mount(disk, fs::Ext4MountOptions{.page_memory = &memory, .submission = &disk}));
+    CHECK(volume->root()->create("borrow", fs::NodeType::regular));
+    auto* node = volume->root()->lookup("borrow");
+    std::array<std::byte, page> data{};
+    CHECK(node && node->write(0, data) && node->sync());
+    data.fill(std::byte{'b'});
+    CHECK(node->write(0, data));
+    const auto frame = node->page_cache()->lookup(0);
+    CHECK(frame);
+    const auto* bytes = reinterpret_cast<const std::byte*>(frame.value().address);
+    fs::SyncTicket owner{};
+    {
+        const fs::SyncScope scope(node, owner);
+        CHECK(!node->sync() && owner.mount);
+    }
+    // The four 1 KiB submissions must borrow this page until completion.
+    usize submitted{};
+    for (usize turns = 0; owner.mount && turns < 64; ++turns)
+    {
+        if (disk.active && submitted < page && disk.borrowed.size() == 1
+            && disk.borrowed.front().bytes.data() == bytes + submitted)
+        {
+            CHECK(disk.borrowed.front().bytes.size() == 1024);
+            fs::SyncTicket contender{};
+            const fs::SyncScope scope(node, contender);
+            usize at = submitted;
+            const std::byte replacement{'c'};
+            CHECK(!node->write_some(at, {&replacement, 1}, false) && contender.retry);
+            CHECK(!std::memcmp(bytes, data.data(), page));
+            submitted += 1024;
+        }
+        auto status = owner.poll();
+        CHECK(status || status.code() == StatusCode::would_block);
+    }
+    CHECK(!owner.mount && submitted == page && !volume->durable_report().dirty_pages);
+    std::puts("PASS delayed writeback borrows the dirty frame and excludes writers (hosted)");
+}
+
+void declined_transfer_error(fs::Node& node)
+{
+    // A failed gate handoff supersedes an earlier request for staging.
+    const auto* saved = fs::mapped::provider;
+    auto provider = *saved;
+    provider.transfer = [](fs::Node&, usize, fs::mapped::Transfer& transfer) -> Result<usize>
+    {
+        static_cast<void>(transfer.decline());
+        return Status::io_error("checkpoint failed");
+    };
+    fs::mapped::provider = &provider;
+    const sched::OpenFileDescription entry{.readable = true, .writable = true, .node = &node};
+    for (bool writing : {false, true})
+    {
+        auto result = io::Slice::try_page(entry, {}, writing, input, page, 0);
+        CHECK(result && !*result && result->status().code() == StatusCode::io_error);
+    }
+    fs::mapped::provider = saved;
+}
+
+void cached_transfers(Kernel& kernel, const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    using S = smp::FreeSyscall;
+    for (u32 batch : {32u, 2u, 1u})
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(
+            disk,
+            fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = batch, .submission = &disk}
+        ));
+        auto* root = volume->root();
+        CHECK(root->create("cached", fs::NodeType::regular));
+        auto* node = root->lookup("cached");
+        std::memset(user(input), 'a', page);
+        CHECK(node && node->write(0, {user(input), page}) && node->sync());
+        if (batch == 1)
+        {
+            declined_transfer_error(*node);
+        }
+        auto frame = node->page_cache()->lookup(0);
+        CHECK(frame);
+        auto* bytes = reinterpret_cast<std::byte*>(frame.value().address);
+
+        const auto pid = create(kernel);
+        activate(kernel, pid, pid);
+        auto& s = kernel.scheduler();
+        auto& p = *s.find(pid);
+        auto& t = p.leader();
+        const auto id = s.allocate_description({.readable = true, .writable = true, .offset = 17, .node = node});
+        CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+        auto& request = io::requests[p.thread_index(t)];
+        native::ReturnBudget budget{mock::now, ~u64{0}, 0};
+        auto call = [&](S name, uptr address)
+        {
+            auto& registers = t.native_frame.registers;
+            registers[14] = name == S::fsync ? 74 : name == S::pwrite64 ? 18 : 17;
+            registers[9] = 4;
+            registers[10] = address;
+            registers[11] = page;
+            registers[5] = 0;
+            budget.sample = mock::now;
+            fs::path_metrics = {};
+            return native::repeat_file(kernel, p, t, t.native_frame, name, budget);
+        };
+        auto check_copy = [&]
+        {
+            CHECK(fs::path_metrics.operations == 1 && fs::path_metrics.file_lookups == 1);
+            CHECK(fs::path_metrics.direct_copies == 1 && !fs::path_metrics.staged_copies);
+        };
+        const auto outputs = mock::outputs;
+        CHECK(call(S::pread64, output + 1) == page);
+        CHECK(mock::outputs == outputs + 1 && mock::output_source == bytes);
+        CHECK(!std::memcmp(user(output + 1), user(input), page));
+        check_copy();
+
+        io::Request blocker{};
+        blocker.caller = {pid, t.tid};
+        blocker.index = p.thread_index(t);
+        blocker.writer = sched::lock_file_key(id.value(), *s.open_description(id.value()));
+        CHECK(io::acquire(s, blocker) && blocker.owns);
+        CHECK(!call(S::pwrite64, input) && !t.wait_registration.active() && !request.caller.tid);
+        io::drop_claims(s, blocker);
+
+        mock::forbidden = input;
+        CHECK(call(S::pwrite64, input) == -14 && !volume->durable_report().dirty_pages);
+        mock::forbidden = 0;
+        CHECK(!std::memcmp(bytes, user(input), page));
+        std::memset(user(output), 'x', page * 2);
+        mock::write_forbidden = output + page;
+        CHECK(call(S::pread64, output + page / 2) == page / 2);
+        mock::write_forbidden = 0;
+        CHECK(!std::memcmp(bytes, user(output + page / 2), page / 2) && *user(output + page) == std::byte{'x'});
+
+        if (batch > 1)
+        {
+            const auto inputs = mock::copies;
+            std::memset(user(input), 'b', page);
+            mock::input_hook = [](uptr, usize) { CHECK(fs::mapped::gate.owned_by_current_cpu()); };
+            CHECK(call(S::pwrite64, input) == page);
+            mock::input_hook = nullptr;
+            CHECK(mock::copies == inputs + 1 && mock::input_destination == bytes);
+            check_copy();
+            CHECK(!std::memcmp(bytes, user(input), page));
+            CHECK(call(S::fsync, 0) == 0);
+        }
+        else
+        {
+            // Only half the input is readable when the checkpoint takes ownership.
+            std::memset(user(input), 'c', page);
+            mock::forbidden = input + page;
+            CHECK(call(S::pwrite64, input + page / 2) == 0);
+            mock::forbidden = 0;
+            CHECK(request.sync.accepted == page / 2);
+        }
+        CHECK(budget.file_pending && request.sync.mount && request.owns);
+        const auto before = t.io.read();
+        CHECK(s.open_description(id.value())->offset == 17);
+        const auto inputs = mock::copies;
+        std::memset(user(input), 'd', page * 2);
+        CHECK(s.close_descriptor(p.resources(), 4) && s.open_description(id.value()));
+        t.syscall_pending = true;
+        bool complete = true;
+        CHECK(!io::park_sync(s, request, complete) && !complete);
+        CHECK(kernel.posix().activate(0));
+        for (usize turns = 0; turns < 128 && t.syscall_pending; ++turns)
+        {
+            mock::now += 2'000'000;
+            CHECK(native::step(kernel));
+        }
+        CHECK(!t.syscall_pending && !s.open_description(id.value()) && !request.caller.tid && !io::owners);
+        CHECK(mock::copies == inputs && t.native_frame.registers[14] == (batch > 1 ? 0 : page / 2));
+        const auto after = t.io.read();
+        CHECK(after.syscw - before.syscw == (batch == 1));
+        CHECK(after.wchar - before.wchar == (batch > 1 ? 0 : page / 2));
+        CHECK(!volume->durable_report().dirty_pages);
+        auto data = node->read(0, page);
+        CHECK(data && data.value().size == page);
+        CHECK(data.value().data[0] == (batch > 1 ? std::byte{'b'} : std::byte{'c'}));
+        CHECK(data.value().data[page - 1] == (batch > 1 ? std::byte{'b'} : std::byte{'a'}));
+        if (batch == 2)
+        {
+            CHECK(root->create("prime", fs::NodeType::regular));
+            // A wide input can fault after a full page. Never read the suffix on resume.
+            activate(kernel, pid, pid);
+            auto wide = s.allocate_description({.writable = true, .node = node});
+            CHECK(wide && s.install_descriptor(p.resources(), 4, wide.value()));
+            t.syscall_pending = true;
+            t.native_frame.registers[14] = 18;
+            complete = true;
+            mock::forbidden = input + 2 * page;
+            CHECK(!native::dispatch(
+                kernel,
+                pid,
+                {static_cast<uptr>(N::pwrite64), {4, input + page / 2, 2 * page, 0}},
+                complete
+            ));
+            mock::forbidden = 0;
+            CHECK(!complete && request.sync.accepted == page + page / 2 && kernel.posix().activate(0));
+            const auto copied = mock::copies;
+            for (usize turns = 0; turns < 128 && t.syscall_pending; ++turns)
+            {
+                mock::now += 2'000'000;
+                CHECK(native::step(kernel));
+            }
+            CHECK(!t.syscall_pending && t.native_frame.registers[14] == page + page / 2);
+            CHECK(mock::copies == copied && node->query_metadata().value().size == page + page / 2);
+        }
+        release(kernel, pid);
+    }
+    std::puts("PASS single cache copy, fault prefix, writer conflict and parked checkpoint (hosted)");
 }
 
 void checkpoints(Kernel& kernel, const char* path, const char* legacy)
@@ -2369,6 +2736,8 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
         map.add({reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable}, memory::MapSource::fdt)
     );
     CHECK(map.normalize(page) && memory.initialize(map, page) && memory.initialize_objects());
+    borrowed_writeback(image, memory);
+    cached_transfers(kernel, image, memory);
     {
         Disk disk(image);
         auto mount = std::make_unique<fs::Ext4FileSystem>();
@@ -2424,6 +2793,18 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
         CHECK(volume->durable_report().commits == before + 1 && !file->sync());
         release(kernel, pid);
     }
+#ifdef OK_HOST_PATH_METRICS
+    {
+        Disk disk(image);
+        auto mount = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(mount->mount(disk, fs::Ext4MountOptions{.page_memory = &memory}));
+        auto* root = mount->root();
+        CHECK(root->create("ranges", fs::NodeType::regular));
+        auto* file = root->lookup("ranges");
+        positioned_work(kernel, file, &disk, true);
+        CHECK(!mount->durable_report().dirty_pages);
+    }
+#endif
     automatic_writes(kernel, image, memory);
     competing_calls(kernel, image, memory);
     copied_files(kernel, image, memory);
@@ -2629,7 +3010,26 @@ int main(int argc, char** argv)
     masked_writer(kernel);
     fork_and_count(kernel);
     sibling_exec(kernel);
-    CHECK(argc == 3);
+#ifdef OK_HOST_PATH_METRICS
+    CHECK(argc == 4);
+    {
+        Disk disk(read_image(argv[3]));
+        disk.image.resize(131072 * 512);
+        auto mount = std::make_unique<fs::FatFileSystem>();
+        CHECK(mount->mount(disk));
+        auto* root = mount->root();
+        CHECK(root->create("ranges", fs::NodeType::regular));
+        positioned_work(kernel, root->lookup("ranges"), &disk);
+    }
+    {
+        auto& tree = kernel.vfs();
+        CHECK(tree.create("/dev/shm/ranges", fs::NodeType::regular));
+        positioned_work(kernel, tree.lookup("/dev/shm/ranges"), nullptr);
+        CHECK(tree.unlink("/dev/shm/ranges"));
+    }
+#else
+    CHECK(argc >= 3);
+#endif
     checkpoints(kernel, argv[1], argv[2]);
     interrupt_service(kernel);
     CHECK(smp::lock_violation_count(0) == violations);

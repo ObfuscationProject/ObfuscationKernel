@@ -205,9 +205,11 @@ public:
 
     Status flush() override
     {
+        ++flushes;
         return {};
     }
 
+    usize flushes{};
     bool reject{};
     std::FILE* file;
     u64 sectors{};
@@ -1008,6 +1010,46 @@ void economy()
     assert(!pool.object_count());
 }
 
+void late_watch(Files& fixture)
+{
+    auto& files = fixture.files;
+    for (bool move : {false, true})
+    {
+        assert(!n::watches.load());
+        fs::path_metrics = {};
+        auto opened = files.open("/initial", posix::o_CREAT | posix::o_RDWR);
+        assert(opened && !fs::path_metrics.notify_names && !fs::path_metrics.notify_keys);
+        if (move)
+        {
+            assert(files.rename("/initial", "/current"));
+            assert(fs::path_metrics.notify_slots == 1);
+        }
+        Stream s(lu::profiles[0]);
+        auto wd = fixture.watch(s.h, "/", n::modify | n::close_write);
+        assert(fs::path_metrics.notify_names == 1);
+        std::byte byte{};
+        assert(files.write(opened.value(), {&byte, 1}) && files.close(opened.value()));
+        s.expect(wd, n::modify, move ? "current" : "initial");
+        s.expect(wd, n::close_write, move ? "current" : "initial");
+        assert(files.unlink(move ? "/current" : "/initial"));
+    }
+}
+
+void ext4_names(fs::Node& root)
+{
+    for (auto name : {"source", "target"})
+    {
+        auto file = root.create_child_retained(name, {fs::NodeType::regular, 0600, 0, 0});
+        assert(file && file.value()->release());
+    }
+    fs::path_metrics = {};
+    assert(root.rename("source", root, "target"));
+    assert(fs::path_metrics.directory_searches == 2);
+    fs::path_metrics = {};
+    assert(root.remove("target", false));
+    assert(fs::path_metrics.directory_searches == 1);
+}
+
 void providers(const char* path)
 {
     Disk disk(path);
@@ -1032,12 +1074,14 @@ void providers(const char* path)
         Stream s(lu::profiles[1]);
         if (provider)
         {
+            ext4_names(*f->ext4.root());
             f->watch(s.h, "/", n::created);
             disk.reject = true;
             assert(!f->files.mkdir("/fail"));
         }
         else
         {
+            late_watch(*f);
             assert(f->files.mkdir("/mount"));
             auto mount = f->vfs.mount_ram_owned("/mount");
             assert(mount);
@@ -1068,9 +1112,21 @@ void fat(const char* path)
     const auto fd = f.files.open("/fat/file", posix::o_CREAT | posix::o_RDWR).value();
     const auto other = f.files.open("/fat/FILE", posix::o_RDWR).value();
     const auto dir = f.watch(s.h, "/fat", n::events | n::excl_unlink);
+    fs::path_metrics = {};
     assert(f.files.unlink("/fat/File"));
+    assert(fs::path_metrics.fat_searches == 1);
     s.expect(dir, n::deleted, "file");
+    // A retained empty file can grow after a successful clean publication.
+    assert(volume.sync());
+    assert(f.files.ftruncate(fd, 512));
+    const auto before = disk.flushes;
+    fs::path_metrics = {};
+    assert(volume.sync().code() == StatusCode::busy);
+    assert(fs::path_metrics.orphan_checks == 1 && disk.flushes == before);
     assert(f.files.close(fd) && f.files.close(other));
+    fs::path_metrics = {};
+    assert(volume.sync() && !fs::path_metrics.orphan_checks && disk.flushes == before + 2);
+    assert(volume.sync() && !fs::path_metrics.orphan_checks && disk.flushes == before + 3);
     assert(n::Batch{}.remove(s.h, dir));
     s.expect(dir, n::ignored);
 }

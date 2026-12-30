@@ -29,8 +29,11 @@ private reservations without copying bytes.
   when the faulting space holds the last reference, or moves the record to a
   private copy of the frame (`MappingPages::replace`) and drops one reference
   on the original. Single-page faults use `remap`. Kernel writes resolve
-  adjacent private COW pages in groups of up to eight with one table
-  update and drain per group. Resolution runs
+  adjacent private COW pages in groups of up to 16 within the checked
+  range. Each group inspects exact frame tokens together, performs one
+  table update and drops the old references after the drain. A user
+  fault resolves just its page because neighbouring copies have no
+  physical reservation. Resolution runs
   for
   - user write faults: the native loop resolves a `page_fault` trap at the
     fault address and re-enters the thread at the faulting instruction;
@@ -44,16 +47,18 @@ private reservations without copying bytes.
 - The process limit counts every mapped page. Untouched private reservations
   consume pool quota in each process. A COW copy needs an additional frame
   at write time. Exhaustion during a user fault leads to `SIGSEGV` and a
-  checked kernel write fails with `EFAULT`. There is no reclaim or OOM policy.
+  checked kernel write fails with `EFAULT`. A deferred cache reclaim can
+  trigger a bounded retry after mm is dropped. There is no OOM killer.
 - A refused COW `remap` restores the old record and token and drops the
   unpublished copy. A backend error other than memory exhaustion still
   stops native execution. A failed parent protect during fork is fatal.
 
-`remap` per backend: x86_64/i386 rewrite the PTE (native entry reloads CR3);
-AArch64 performs break-before-make (entry invalidates the TLB); ARM32 and
-RISC-V rewrite the leaf entry (entry runs `TLBIALL`/`sfence.vma`); LoongArch,
-MIPS and PPC refill from the records, which native entry invalidates, and PPC
-publishes a new executable frame to the instruction cache.
+On x86_64, AArch64 and RV64 the old translation must drain before a
+different frame becomes visible. AArch64 uses break-before-make.
+[Tag selection](../modules/smp.md#user-tlb-tags) controls local invalidation.
+i386 reloads CR3. ARM32 and RV32 rewrite the leaf and invalidate before
+reusing the changed context. LoongArch, MIPS and PPC refill from records.
+PPC also publishes new executable frames to the instruction cache.
 
 `OK_NATIVE_COW version=1 shared=<n> copied=<n> reused=<n>` follows the
 `OK_NATIVE_FRAMES`/`OK_NATIVE_SHARED_FILES_LEDGER` pair in copy-on-write builds

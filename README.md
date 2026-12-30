@@ -1,25 +1,23 @@
 # ObfuscationKernel
 
-ObfuscationKernel is a C++23 multi-architecture kernel framework built with xmake.
-The current tree is a working foundation: it compiles a reusable kernel library,
-builds a bootable `kernel.bin` for all ten system targets, and runs debug
-kernel tests that exercise interrupts, memory management, scheduling, IPC,
-POSIX-oriented syscalls, drivers and VFS. All ten profiles have native user
-execution, real address spaces, traps, timer preemption and fork/exec/wait/pipe.
-Core ext4 support includes a bounded non-journalled read/write filesystem;
-ObfuscationOS supplies real external Virtio block drivers and disk-root policy.
-The standalone RAM disk and SimpleFS/Virtio models remain separate from real
-media. Other foundations include SMP topology models, kernel diagnostics GUI,
-ramfb/input integration and an IPv4/UDP/TCP loopback stack. See
-[Native execution](docs/NATIVE_EXECUTION.md) and [ext4 storage](docs/modules/ext4-storage.md)
-for QEMU execution coverage and remaining limits.
+ObfuscationKernel is a freestanding C++23 kernel built with xmake.
+Start with the [source guide](docs/ARCHITECTURE.md) to trace boot,
+program loading, system calls and device I/O.
 
-This is not yet a complete production POSIX kernel. The implementation defines
-the ABI, module boundaries, architecture profiles, build flow, and regression
-test harness needed to grow into one without rewriting the project structure.
-For downstream user-space experiments, the public 0.1.x C UAPI starts at
-`include/ok/uapi/syscall.h`; kernel C++ headers remain implementation headers
-unless mirrored there.
+Each profile builds a library and a standalone image. The distribution
+can supply a boot archive, an initial program and a root filesystem.
+The kernel has native and Linux call paths, per-CPU scheduling, shared
+memory, pipes, local sockets, [System V IPC](docs/modules/sysv-ipc.md)
+and [POSIX message queues](docs/modules/mqueue.md). The
+[network stack](docs/modules/network.md) handles IPv4, IPv6, UDP, TCP
+and route netlink. [Ext4](docs/modules/ext4-storage.md) has separate
+journalled and non-journalled writers. Support depends on the volume
+features and the block provider.
+
+The public C interface starts at [syscall.h](include/ok/uapi/syscall.h)
+(UAPI 0.24.0). Kernel modules use ABI 108. Linux call numbers and data
+layouts depend on the profile. See the [program limits](docs/qualification/LINUX_PROGRAMS.md)
+before choosing a binary.
 
 ## Supported Architecture Profiles
 
@@ -42,37 +40,15 @@ xmake -y -b okernel
 xmake test
 ```
 
-Expected result:
-
-```text
-OK_TEST_PASS arch=x86_64 ...
-```
-
-Enable debug test points for the current architecture:
-
-```sh
-xmake f -c -y -m debug -a x86_64
-xmake qemu-test
-```
+The debug boot check looks for `OK_TEST_PASS arch=x86_64` and other
+serial markers. A standalone boot does not exercise an OS desktop.
 
 ## Cross Toolchains
 
-Freestanding GCC/binutils and the matching QEMU system emulator are provided by
-`systoolchain 0.1.1` from the project-owned `ObfuscationRepo`. The package
-downloads the checksum-verified SysToolchain release archive (the packaged QEMU
-needs the host GLib, Pixman and SDL2 shared libraries), and its installation
-validates the compiler, binary utilities, and QEMU before the kernel build
-starts:
-
-```sh
-xmake f -c -y -a x86_64
-xmake -y -b okernel
-```
-
-`okernel` and `okernel_image` select that package toolchain only for their
-freestanding targets. QEMU launchers receive the emulator directly from the
-resolved package; machine, CPU, device, disk, and display arguments remain
-owned by this project.
+The default build requests `systoolchain 0.1.1` from ObfuscationRepo.
+To use a local installation, set `--systoolchain_dir=DIR` at configuration.
+The selected toolchain provides the cross compiler, binutils and QEMU.
+See [xmake/arch.lua](xmake/arch.lua) for target triples and flags.
 
 ## QEMU Tests
 
@@ -80,45 +56,15 @@ owned by this project.
 xmake qemu-test
 ```
 
-`xmake test` always validates the current architecture freestanding profile. For
-bootable system targets it also builds the debug `okernel_image` target, places
-the generated `kernel.bin` in QEMU, and validates the kernel's own serial debug
-output. `qemu-test` is the direct wrapper for that booted check. Pass `-a` only
-when you want a temporary one-off test for another architecture with a bootable
-system target:
+Use debug mode. `xmake qemu-test` builds and runs `okernel_image`.
+Use `xmake qemu-test -a i386` for a temporary target change.
+`xmake qemu-window-test` opens a display. Malta and ppce500 use a
+serial virtual console. `xmake qemu-gui` enables the rescue GUI.
 
-```sh
-xmake qemu-test -a i386
-```
-
-For a visible QEMU window that displays the current bootable debug kernel output:
-
-```sh
-xmake qemu-window-test
-```
-
-In graphical mode the kernel remains interactive after the debug checks pass:
-keyboard input is handled by the kernel input stack and routed through the debug
-shell, GUI compositor, display path, and serial console. On `i386`, `x86_64`,
-`aarch64`, `arm32`, `rv64`, `rv32`, and `loongarch64`, the window path uses QEMU
-`ramfb` initialized by the guest through fw_cfg DMA. The compositor owns the final framebuffer; raw debug markers and test
-logs go to serial so they do not overwrite the diagnostics workspace or OS greeter. The ramfb console
-uses a 960x540 pixel surface with spaced bitmap glyph cells, a GUI-backed `oksh`
-terminal surface, and a fixed mouse status line. On `aarch64`, `arm32`, `rv64`,
-and `rv32`, QEMU virtio keyboard/mouse devices feed the shell and framebuffer
-pointer through a minimal virtio-mmio input path. The script reports after the
-QEMU window is closed.
-
-The window task accepts every supported architecture. `mips`, `mips64`, and
-`ppc` use QEMU Malta/ppce500 machines that do not expose fw_cfg/standalone
-`ramfb`, so their graphical window is a serial VC while they still exercise the
-kernel's generic memory framebuffer and GUI compositor state.
-
-The test scripts do not contain a kernel `main`. Debug and release builds enter
-through the same `kernel_main`; debug builds enable `OK_ENABLE_TEST_POINTS` and
-emit `OK_*` diagnostics through serial and the kernel display driver. The
-current bootable QEMU system targets are `i386`, `x86_64`, `aarch64`, `arm32`,
-`rv64`, `rv32`, `loongarch64`, `mips`, `mips64`, and `ppc`.
+Both modes enter `kernel_main`. Debug enables `OK_ENABLE_TEST_POINTS`.
+The rescue shell, file manager and task manager build with debug test
+points or `kernel_gui`. Other builds link `src/rescue/disabled.cpp`.
+The basic compositor is in `src/gui/`.
 
 ## Architecture Implementations
 
@@ -189,11 +135,9 @@ consumes this artifact and compiles its own external modules, desktop and driver
 adapters; it does not embed or rebuild kernel sources. All ten kernel profiles
 remain supported. See [Architecture](docs/ARCHITECTURE.md).
 
-CPU primitives and scheduler policy selection now use templates/static dispatch.
-Run `python3 scripts/test_static_dispatch.py` to validate all ten profile types
-and two scheduling policies on the host. These are explicitly model tests;
-native address-space protection, user execution and timer context switching
-have separate QEMU acceptance on all ten distribution profiles. The retained
-MIPS CPUs lack hardware NX; see [native coverage](docs/NATIVE_EXECUTION.md) for
-platform limits. Physical-machine validation, hardware SMP and arbitrary ELF
-module relocation remain future milestones.
+The host [static dispatch check](scripts/test_static_dispatch.py) uses
+model backends. The secondary CPU paths are x86_64, aarch64 and rv64.
+See [native execution](docs/NATIVE_EXECUTION.md) for profile limits and
+[the native loader](docs/modules/native-module-loader.md) for supported
+ET_REL relocations. Neither host checks nor QEMU establish physical
+machine support.

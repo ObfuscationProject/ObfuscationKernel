@@ -354,9 +354,7 @@ Status tty_gate(
 
 bool tty_drain_outbox(Kernel& kernel)
 {
-    // A free call leaves the outbox to the housekeeping drain (CPU 0's next
-    // pass), which also wakes a master writer stopped at a full outbox
-    // (WP7a); the drain's signals are signal state (WP7b).
+    // A free caller drains after dropping its gates and description pin.
     if (smp::in_kernel_free() || !sched::terminal_outbox_pending.load(std::memory_order_acquire))
     {
         return false;
@@ -366,11 +364,12 @@ bool tty_drain_outbox(Kernel& kernel)
 #endif
     auto& scheduler = kernel.scheduler();
     static_assert(sched::SchedulerState::terminal_count <= 32);
+    // Keep the mark through publication. A racing return must join the
+    // drain even if the last entry has already been taken.
+    const SignalHold signal_hold;
     u32 ready{};
     {
         const sched::TtyLock::Guard tty(scheduler.tty_lock());
-        // A send can append to a different outbox. Leave that post for the next pass.
-        sched::terminal_outbox_pending.store(false, std::memory_order_release);
         for (usize i = 0; i < sched::SchedulerState::terminal_count; ++i)
         {
             if (scheduler.terminal_storage(i).outbox_count)
@@ -378,12 +377,12 @@ bool tty_drain_outbox(Kernel& kernel)
                 ready |= 1u << i;
             }
         }
+        if (!ready)
+        {
+            sched::terminal_outbox_pending.store(false, std::memory_order_release);
+            return false;
+        }
     }
-    if (!ready)
-    {
-        return false;
-    }
-    const SignalHold signal_hold;
     bool drained = false;
     for (usize index = 0; index < sched::SchedulerState::terminal_count; ++index)
     {
@@ -450,6 +449,17 @@ bool tty_drain_outbox(Kernel& kernel)
         {
             scheduler.wake_waiters(sched::ThreadWaitReason::pty_write, writer_key);
         }
+    }
+    {
+        const sched::TtyLock::Guard tty(scheduler.tty_lock());
+        for (usize i = 0; i < sched::SchedulerState::terminal_count; ++i)
+        {
+            if (scheduler.terminal_storage(i).outbox_count)
+            {
+                return drained;
+            }
+        }
+        sched::terminal_outbox_pending.store(false, std::memory_order_release);
     }
     return drained;
 }
@@ -760,7 +770,7 @@ i64 tty_terminal_control(
 } // namespace runtime_detail
 
 // Linux tty_check_change callers: set_termios (TCSETS, TCSETSW, TCSETSF) and
-// tiocspgrp check the slave a master names (real_tty); TCSBRK and TCFLSH check
+// tiocspgrp check the slave a master names (real_tty); TCSBRK, TCXONC and TCFLSH check
 // the descriptor's own terminal, so a master's are never checked.
 Status terminal_request_gate(
     Kernel& kernel,
@@ -785,7 +795,7 @@ Status terminal_request_gate(
     const bool checked = operation == Op::set_now || operation == Op::set_drain || operation == Op::set_flush
                          || operation == Op::set_foreground
                          || (subject.side != sched::TerminalSide::pty_master
-                             && (operation == Op::drain_break || operation == Op::flush));
+                             && (operation == Op::drain_break || operation == Op::flow || operation == Op::flush));
     auto* process = kernel.scheduler().find(pid);
     auto* thread = kernel.scheduler().current_thread();
     if (!checked || !process || !thread || thread->owner != pid)

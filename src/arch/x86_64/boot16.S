@@ -1,13 +1,13 @@
-// Read a fixed 16 MiB payload in 16 KiB BIOS transfers. Each transfer uses a
-// low-memory bounce buffer (0x8000-0xbfff), followed by a protected-mode copy
-// to 1 MiB and up, so the payload fills [0x100000, 0x1100000). This avoids
+// Read a payload of at most 32 MiB in 16 KiB BIOS transfers. Each transfer uses
+// a low-memory bounce buffer (0x8000-0xbfff), followed by a protected-mode copy
+// to 1 MiB and up, so the payload ends at or below 0x2100000. This avoids
 // overwriting the EBDA, VGA aperture, BIOS ROM, this boot sector, the e820
-// table at 0x5000 and the stack below 0x7000. The extent was 8 MiB until the
-// x86_64 debug kernel with smp_hotplug_test outgrew it (smp-scaling WP7b).
+// table at 0x5000 and the stack below 0x7000. tools/bios_image.py lowers the
+// number of transfers to what the payload needs.
 .code16
 .section .text
 .global _start
-.equ BIOS_CHUNKS, 1024
+.equ BIOS_CHUNKS, 2048
 _start:
     cli
     xor %ax, %ax
@@ -137,8 +137,6 @@ dap_lba:
     .long 1, 0
 next_destination:
     .long 0x00100000
-chunks_left:
-    .word BIOS_CHUNKS
 boot_drive:
     .byte 0
 error_message:
@@ -188,10 +186,12 @@ kernel_entry:
     ljmp $0x08, $0x00101000
 
 // Versioned extent record consumed by the SDK exporter and OS image builder.
-// A BIOS image without this record is the earlier fixed 4 MiB format; the
-// record declares 8 MiB (earlier SDKs) or 16 MiB (this loader).
+// It names the largest payload and holds the number of transfers to make. The
+// earlier loaders (no record: 4 MiB, OKB2: 8 or 16 MiB) always read their extent.
 .org 0x1f0
-    .ascii "OKB2"
+    .ascii "OKB3"
     .long BIOS_CHUNKS * 32 * 512
+chunks_left:
+    .word BIOS_CHUNKS
 .org 510
     .word 0xaa55

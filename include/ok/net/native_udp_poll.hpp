@@ -24,16 +24,25 @@ namespace ok::net
     }
     const auto& snapshot = joined.value();
     posix::DescriptorReadiness ready{};
-    if (readable && snapshot.receive.readable())
+    if (snapshot.receive.read_shutdown)
+    {
+        ready.events |= requested & posix::ReadyEvents::read_hangup;
+        if (snapshot.receive.write_shutdown)
+        {
+            ready.events |= posix::ReadyEvents::hangup;
+        }
+    }
+    if (readable && (snapshot.receive.readable() || snapshot.receive.read_shutdown))
     {
         ready.events |= requested & posix::ReadyEvents::readable;
     }
     const bool terminal = snapshot.receive.terminal || snapshot.executor.failed;
-    if (terminal || snapshot.receive.error)
+    if (terminal || snapshot.receive.error || snapshot.receive.queued_error)
     {
         ready.events |= posix::ReadyEvents::error;
     }
-    if (writable && !terminal && (snapshot.receive.local_writable || snapshot.executor.can_transmit()))
+    if (writable && !terminal
+        && (snapshot.receive.write_shutdown || snapshot.receive.local_writable || snapshot.executor.can_transmit()))
     {
         ready.events |= requested & posix::ReadyEvents::writable;
     }

@@ -347,6 +347,22 @@ const memory::VmArea* MemoryMap::ending_at(uptr address) const
     return position > 1 && areas_[position - 2].contains(address, 0) ? &areas_[position - 2] : nullptr;
 }
 
+usize MemoryMap::unbacked_bytes(uptr begin, uptr end) const
+{
+    usize bytes = 0;
+    const usize next = above(begin);
+    for (usize i = next ? next - 1 : 0; i < count_ && areas_[i].base < end; ++i)
+    {
+        const auto& area = areas_[i];
+        const uptr limit = area.base + area.length;
+        if ((area.permissions & memory::page_unbacked) && limit > begin)
+        {
+            bytes += (limit < end ? limit : end) - (area.base > begin ? area.base : begin);
+        }
+    }
+    return bytes;
+}
+
 bool MemoryMap::contains(uptr address, usize length) const
 {
     return containing(address, length) || (!length && ending_at(address));
@@ -430,18 +446,30 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
     state_ = TaskState::created;
     exit_code_ = 0;
     termination_signal_ = 0;
+    dumpable_ = true;
+    folded_io_ = {};
+    executable_.clear();
     command_named_ = false;
     return name_.assign(name);
 }
 
-void ProcessControlBlock::set_command(std::string_view path, std::string_view arguments)
+void ProcessControlBlock::set_command(std::string_view path, std::string_view arguments, std::string_view name)
 {
     const AddressSpaceGate::Hold hold(resources_.mm);
-    if (const auto slash = path.rfind('/'); slash != std::string_view::npos)
+    executable_.clear();
+    if (path.starts_with('/'))
     {
-        path.remove_prefix(slash + 1);
+        static_cast<void>(executable_.assign(path));
     }
-    static_cast<void>(command_name_.assign(path.substr(0, max_command_name - 1)));
+    if (name.empty())
+    {
+        name = path;
+    }
+    if (const auto slash = name.rfind('/'); slash != std::string_view::npos)
+    {
+        name.remove_prefix(slash + 1);
+    }
+    static_cast<void>(command_name_.assign(name.substr(0, max_command_name - 1)));
     const usize size = arguments.size() < max_command_line ? arguments.size() : max_command_line;
     for (usize i = 0; i < size; ++i)
     {

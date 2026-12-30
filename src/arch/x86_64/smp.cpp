@@ -578,7 +578,7 @@ Status prepare_boot_cpu(const boot::CpuTopologyMap&)
 {
     execution::x86::ok_x86_cpu_locals[0].apic_id = current_hardware_id();
     boot_tsc_features = tsc_features();
-    return x86::local_hz ? Status::success() : Status::io_error("secondary CPUs need a calibrated local timer");
+    return x86::local_hz ? Status::success() : Status::io_error("local-timer-uncalibrated");
 }
 
 u64 current_hardware_id() noexcept

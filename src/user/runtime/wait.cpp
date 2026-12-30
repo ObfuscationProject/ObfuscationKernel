@@ -1,6 +1,7 @@
 // poll/select readiness waits and wait4 child waits.
 #include <ok/abi/linux_desktop.hpp>
 #include <ok/net/tcp_stream_poll.hpp>
+#include "ok/abi/linux_dispatch.hpp"
 #include "ok/abi/linux_usage.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "private.hpp"
@@ -88,7 +89,10 @@ u64 poll_syscall_number(const hw::UserFrame& frame, const PollWait& wait)
     {
         using Desktop = lu::DesktopCodec<lu::configured_native_profile()>;
         const auto number = call.value().number;
-        return number != lu::unavailable_number && (number == Desktop::epoll_wait || number == Desktop::epoll_pwait)
+        using Numbers = lu::LinuxNumbers<lu::configured_native_profile()>;
+        return number != lu::unavailable_number
+                       && (number == Desktop::epoll_wait || number == Desktop::epoll_pwait
+                           || number == Numbers::epoll_pwait2)
                    ? number
                    : 0;
     }
@@ -545,6 +549,10 @@ void description_channels(
         scan.add(Reason::device_read, module_file_wait_key(description->module_file));
         scan.unaudited = true;
     }
+    else if (description->route_socket)
+    {
+        scan.add(Reason::device_read, sched::route_wait_key(id));
+    }
     else if (description->native_tcp_handle)
     {
         const net::ServiceScope net;
@@ -584,6 +592,17 @@ void description_channels(
         {
             scan.add(Reason::device_read, sched::eventfd_wait_key(handle));
         }
+        else if (handle.kind == sched::DesktopKind::mqueue)
+        {
+            if (requested & (OK_POLLIN | read_normal))
+            {
+                scan.add(Reason::device_read, sched::mqueue_wait_key(handle, false));
+            }
+            if (output)
+            {
+                scan.add(Reason::device_read, sched::mqueue_wait_key(handle, true));
+            }
+        }
         else if (handle.kind == sched::DesktopKind::inotify)
         {
             scan.add(Reason::device_read, sched::inotify_wait_key(handle));
@@ -622,7 +641,7 @@ void description_channels(
                         kernel,
                         wait,
                         entries[i].description,
-                        static_cast<u16>(entries[i].events & 0x3c7u),
+                        static_cast<u16>(entries[i].events & 0x23c7u),
                         scan,
                         depth + 1,
                         entries.ticket(i)
@@ -770,6 +789,10 @@ Result<usize> arm_poll(
     }
     const auto previous = wait.ticket;
     wait.ticket = registration.value();
+    if (wait.linux_events && !wait.epoll && !wait.select_sets && !wait.tcp_endpoint.generation)
+    {
+        wait.continue_generation = scheduler.wait_snapshot(*scheduler.find(wait.pid), thread).continue_generation;
+    }
     if (wait.tcp_endpoint.generation && wait.transfer.request.linux)
     {
         const auto* process = scheduler.find(wait.pid);
@@ -916,6 +939,14 @@ Result<posix::DescriptorReadiness> source_readiness(
                            && (description->process_job ? !kernel.scheduler().job_status(description->process_job).live
                                                         : child_wait_probe(kernel, pid, any_exit) > 0);
         return posix::DescriptorReadiness{.events = ready ? Events::readable : Events::none};
+    }
+    if (description->route_socket)
+    {
+        using Events = posix::ReadyEvents;
+        const auto events = static_cast<Events>(description->route_ready);
+        return posix::DescriptorReadiness{
+            .events = (requested & (Events::writable | events)) | (events & Events::error)
+        };
     }
     if (!description->native_tcp_handle && !description->native_udp_handle)
     {
@@ -1095,7 +1126,7 @@ namespace
 {
 u16 requested_events(u16 mask, const auto& poll)
 {
-    u16 events{};
+    u16 events = mask & static_cast<u16>(posix::ReadyEvents::read_hangup);
     if (mask & (OK_POLLIN | poll.read_normal))
     {
         events |= OK_POLLIN;
@@ -2147,11 +2178,11 @@ i64 start_child_wait(Kernel& kernel, sched::ProcessId pid, const ChildWaitReques
 } // namespace
 } // namespace runtime_detail
 
-void finish_poll_timeout(const hw::AddressSpace& space, const PollTimeoutOutput& output, u64 now, bool resident)
+bool finish_poll_timeout(const hw::AddressSpace& space, const PollTimeoutOutput& output, u64 now, bool resident)
 {
     if (!output.address || (output.field_bytes != 4 && output.field_bytes != 8))
     {
-        return;
+        return true;
     }
     constexpr i64 second = 1000000000;
     i64 seconds = output.end.seconds - static_cast<i64>(now / second);
@@ -2178,12 +2209,10 @@ void finish_poll_timeout(const hw::AddressSpace& space, const PollTimeoutOutput&
     }
     // Linux poll_select_finish ignores timeout copyout failure when there is no
     // signal restart. It must never replace the descriptor operation's result.
-    if (resident)
-    {
-        static_cast<void>(hw::copy_to_user(space, output.address, bytes.data(), output.field_bytes * 2));
-        return;
-    }
-    static_cast<void>(uaccess::copy_to_user(space, output.address, bytes.data(), output.field_bytes * 2));
+    const usize size = output.field_bytes * 2;
+    return (resident ? hw::copy_to_user(space, output.address, bytes.data(), size)
+                     : uaccess::copy_to_user(space, output.address, bytes.data(), size))
+        .ok();
 }
 
 i64 begin_poll_signal_mask(Kernel& kernel, sched::ProcessId pid, sched::SignalMask requested)

@@ -26,7 +26,7 @@ std::string_view clock_sync_name() noexcept
 
 Status prepare_boot_cpu(const boot::CpuTopologyMap&)
 {
-    return Status::unsupported("this profile starts no secondary CPUs");
+    return Status::unsupported("no-ap-start");
 }
 
 u64 current_hardware_id() noexcept

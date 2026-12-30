@@ -290,6 +290,7 @@ void passive_and_simultaneous()
     none(b, 30);
     Connection<> zero;
     check(bool(zero.active_open(left, right, 100, 0)), "simultaneous zero-window setup");
+    zero.configure_output(false, false, 0, {1, 1, 2, true});
     take(zero, 0);
     auto peer_syn = peer_packet({0, 0, 200, 0, tcp_syn, 32});
     input(zero, peer_syn, 900);
@@ -302,6 +303,7 @@ void passive_and_simultaneous()
         "simultaneous completion refreshes peer flow-control window"
     );
     take(zero, 901);
+    check(zero.next_deadline() == 1901, "crossed SYN ACK starts the idle interval");
     check(bool(zero.write(unexpected_payload)), "zero peer window still admits bounded stream queue");
     none(zero, 902);
     auto reopened = peer_packet({0, 0, 201, 101, tcp_ack, 1});
@@ -376,6 +378,43 @@ void receive_flow_and_close()
     input(c, last, 109);
     check(c.snapshot().state == State::closed && !c.snapshot().flight, "last ACK reclaims retransmission flight");
     none(c, 110);
+}
+
+void output_options()
+{
+    Connection<> c;
+    establish(c);
+    check(c.snapshot().rtt_us == 100000 && c.snapshot().send_mss > 0, "TCP_INFO reports measured RTT and MSS");
+    c.configure_output(true, true, 80);
+    std::array<std::byte, 2> bytes{};
+    check(c.write(bytes).value() == 2, "queue corked bytes");
+    none(c, 101);
+    none(c, 299);
+    check(take(c, 300).parsed().payload.size() == 2, "cork flush deadline");
+    check(bool(c.tick(379)) && c.snapshot().state == State::established, "user timeout waits for progress");
+    check(bool(c.tick(380)) && c.snapshot().failure == Failure::timed_out, "unacknowledged data timed out");
+
+    Connection<> idle;
+    establish(idle);
+    idle.configure_output(false, false, 0, {1, 1, 2, true});
+    check(idle.next_deadline() == 1100, "keepalive starts after idle");
+    none(idle, 1099);
+    auto probe = take(idle, 1100).parsed();
+    check(probe.fields.sequence == 1000 && probe.payload.empty() && idle.snapshot().probes == 1, "old byte probe");
+    input(idle, peer_packet({0, 0, 2001, 1001, tcp_ack, 60000}), 1110);
+    check(!idle.snapshot().probes && idle.next_deadline() == 2110, "ACK restarts idle time");
+    take(idle, 2110);
+    take(idle, 3110);
+    check(bool(idle.tick(4110)) && idle.snapshot().failure == Failure::timed_out, "idle peer timeout");
+    Connection<> peer;
+    establish(peer);
+    peer.configure_output(true, false, 0);
+    check(peer.write(bytes).value() == 2, "queue second cork");
+    none(peer, 101);
+    peer.configure_output(false, true, 0);
+    check(take(peer, 102).parsed().payload.size() == 2, "uncork flush");
+    input(peer, peer_packet({0, 0, 2001, 1003, tcp_ack, 60000}, bytes), 103);
+    check(take(peer, 103).parsed().fields.acknowledgment == 2003, "quick ACK");
 }
 
 void active_close_and_time_wait()
@@ -499,6 +538,10 @@ void adversarial_and_rto()
     auto ack = peer_packet({0, 0, 2001, 1002, tcp_ack, 60000});
     input(c, ack, 3001);
     check(c.snapshot().rto_ms == 3625, "subsequent RTT variance uses old SRTT");
+    // An old reset sequence remains outside even if its data overlaps.
+    const std::array<std::byte, 2> overlap{};
+    input(c, peer_packet({0, 0, 2000, 0, tcp_rst, 0}, overlap), 3002);
+    none(c, 3002);
     auto rst = peer_packet({0, 0, 2002, 0, tcp_rst, 0});
     input(c, rst, 3002);
     check(c.snapshot().state == State::established, "in-window nonexact reset requires challenge");
@@ -632,6 +675,7 @@ int main()
     ownership_and_handshake();
     passive_and_simultaneous();
     receive_flow_and_close();
+    output_options();
     active_close_and_time_wait();
     time_wait_reset_preserves_unread_bytes();
     adversarial_and_rto();

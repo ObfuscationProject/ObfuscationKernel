@@ -46,7 +46,8 @@ struct PageMapping
     // Named tmpfs file slot or ordinary file alias across EOF invalidation.
     u8 shm{};
     u16 shm_slot{};
-    bool private_anonymous{};
+    bool private_anonymous : 1 {};
+    bool sealed_readonly : 1 {}; // FUTURE_WRITE preserves older aliases.
     // No frame or PTE yet. Low bits hold intended access.
     u8 deferred{};
     u32 shm_page{};
@@ -54,12 +55,22 @@ struct PageMapping
     u16 image_start{}, image_size{};
     const std::byte* image{};
 
-    static constexpr u8 demand_zero = 8, demand_shared = 16, demand_image = 32;
+    static constexpr u8 shm_revoked = 64;
+    u32 block_id{};
+    u8 sampled_access{};
+    bool locked{}, aged{}, recent{};
+    static constexpr u8 demand_zero = 8, demand_shared = 16, demand_image = 32, demand_packed = 64;
+
+    [[nodiscard]] constexpr bool packed() const
+    {
+        return (deferred & ~7) == demand_packed;
+    }
 
     [[nodiscard]] constexpr bool reservation() const
     {
         const auto kind = deferred & ~7;
-        return (kind == demand_zero || kind == demand_shared || kind == demand_image)
+        return (kind == demand_zero || kind == demand_shared || kind == demand_image
+                || (packed() && private_anonymous && !locked && !attribute))
                && (kind == demand_image) == (image != nullptr)
                && (!image || (image_size && usize(image_start) + image_size <= page_size)) && !physical_address
                && !flags && !copy_on_write && !shm && (deferred & 6) != 6 && virtual_address >= user_begin
@@ -286,6 +297,24 @@ Status destroy_space(AddressSpace& space);
 // the same time. A user access in that gap faults and a kernel copy fails;
 // the runtime resumes the one and retries the other holding mm.
 Status remap(const AddressSpace& space, const PageMapping& mapping);
+
+enum class Reference : u8
+{
+    cold,
+    recent,
+    probe
+};
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)                                                     \
+    && (defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64)              \
+        || defined(OK_ARCH_TARGET_RV32) || defined(OK_ARCH_TARGET_RV64))
+// Under the mm writer. A missing or stale leaf cannot be counted cold.
+Reference sample_reference(const AddressSpace& space, uptr address);
+#else
+inline Reference sample_reference(const AddressSpace&, uptr)
+{
+    return Reference::probe;
+}
+#endif
 // remap() for every record of `mappings` whose access the runtime changed in
 // place (the same frames; fork withholds write access), with one quiesce.
 // Records without access (PROT_NONE) are skipped; every other one needs its
@@ -363,6 +392,12 @@ void set_return_value(UserFrame& frame, i64 value);
 [[nodiscard]] bool user_range(const AddressSpace& space, uptr address, usize size, bool write = false);
 Status copy_from_user(const AddressSpace& space, void* destination, uptr source, usize size);
 Status copy_to_user(const AddressSpace& space, uptr destination, const void* source, usize size);
+// A refused copy of at most one page has touched neither half on this backend.
+#if defined(OK_ARCH_TARGET_X86_64)
+inline constexpr bool checks_split_copy = true;
+#else
+inline constexpr bool checks_split_copy = false;
+#endif
 #if defined(OK_NATIVE_PROBE_HOOKS)
 // Native probes only: called between a copy's range check and its own lookup
 // of the space (the rv64 retired-space regression test).

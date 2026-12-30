@@ -4,8 +4,7 @@
 Built once per architecture profile (OK_ARCH_TARGET_<ARCH>; --arch selects some), each with and
 without copy-on-write fork. Hosted model only: no guest, hardware or SMP execution.
 
-Each build compiles the whole native runtime as one translation unit (about a minute with the
-sanitizers), so the twenty builds run --jobs at a time (default: up to four, the host's CPUs).
+The twenty builds run --jobs at a time (default: up to four, the host's CPUs).
 """
 import argparse
 import concurrent.futures
@@ -14,6 +13,8 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+
+from hosted_objects import build
 
 ARCHES = ("i386", "x86_64", "aarch64", "arm32", "rv64", "rv32", "loongarch64", "mips", "mips64", "ppc")
 
@@ -35,19 +36,19 @@ def main():
         # The included runtime also contains unrelated virtual-device call sites;
         # their vptr metadata would retain driver RTTI after section collection.
         flags = ["-fsanitize=address,undefined", "-fno-sanitize=vptr",
-                 "-fno-omit-frame-pointer"] if args.sanitize else []
+                 "-fno-omit-frame-pointer"] if args.sanitize else ["-DOK_HOSTED_VM_ONLY"]
         environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:halt_on_error=1",
                            UBSAN_OPTIONS="halt_on_error=1")
         # Copy-on-write fork is the default build; native_cow_fork=n keeps eager copies.
         def build_and_run(arch, name, defines):
             output = Path(directory) / f"{name}-{arch}"
-            subprocess.run([
+            build([
                 *shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
                 "-DOK_ENABLE_TEST_POINTS", "-fno-exceptions", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *flags,
                 f"-DOK_ARCH_TARGET_{arch.upper()}", *defines, f"-I{root / 'include'}",
                 str(root / "tests/host/native_vm_tests.cpp"), str(root / "src/sched/process.cpp"),
                 str(root / "src/memory/memory.cpp"), "-o", str(output),
-            ], check=True)
+            ])
             runs = [subprocess.run([str(output), *extra], env=environment, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
                     for extra in ([], ["--modeled-qualified-pool"], ["--large-revocation"])]

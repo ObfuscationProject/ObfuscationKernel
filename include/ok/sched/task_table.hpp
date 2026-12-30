@@ -833,13 +833,14 @@ private:
 // 3.5): valid while the thread occupies the CPU, because its slot is never
 // freed while it does.
 template <typename Pcb, typename Tcb>
-struct BasicCpuSlot
+struct alignas(64) BasicCpuSlot
 {
     u64 pid{};
     u64 tid{};
     Pcb* process{};
     Tcb* thread{};
     CpuTimes times{};
+    bool parked{};
 
     [[nodiscard]] bool occupied() const
     {

@@ -1,13 +1,9 @@
 #pragma once
 
-// The network services' gate (WP7a; a deviation from spec 2, which puts the
-// services under the class A net_stack lock). The UDP and TCP services, the
-// socket waits (TcpStreamWaits, the UDP receive owners), the TCP immediate
-// runtime, the Ethernet executor and the link poller run under this one class
-// B gate instead: the Linux and native socket operations copy user memory
-// (and may resolve a page under mm) between service calls, which no class A
-// holder may do. Socket calls of every CPU serialize on it; they no longer
-// need the big kernel lock. The transmit backlog stays under net_stack,
+// Exclusive for device service, socket lifetime, errors and wait ownership.
+// Independent transfers announce a reader before taking a socket or pair.
+// A callback may fault on user memory, so these are class B holds. Neither
+// mode needs the big kernel lock. The transmit backlog stays under net_stack,
 // taken inside the gate. Rank net_service (13) sits above the signal gate
 // (12, WP7b: a signal holder may tear down socket state) and below every
 // other gate, so the holder may take mm, a provider gate or any spin lock,
@@ -20,7 +16,8 @@
 
 namespace ok::net
 {
-inline constinit smp::ServingGate<smp::LockRank::net_service> service_gate{};
+inline constinit smp::ServiceDomain<smp::LockRank::net_service> service_gate{};
+using SocketAdmission = decltype(service_gate)::Local;
 
 // How a scope meets a holder on another CPU. A holder may wait for a device
 // (the entropy of a TCP sequence number), so a caller with a deadline of its

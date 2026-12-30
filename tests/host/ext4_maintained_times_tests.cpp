@@ -1766,7 +1766,7 @@ void capacity(const Bytes& prepared, const std::filesystem::path& output)
             {
                 result = f.file->write(9000, text("no allocation capacity"));
             }
-            CHECK(!result && result.code() == (inodes || action == 0 ? StatusCode::no_space : StatusCode::no_memory));
+            CHECK(!result && result.code() == StatusCode::no_space);
             CHECK(f.disk.bytes == before && !f.disk.writes && clock_model::calls() == calls);
             checked_metadata(*f.root, f.disk.bytes);
             ++negative_count;
@@ -1906,7 +1906,7 @@ void extent_capacity(const Bytes& prepared, const std::filesystem::path& output)
         {
             result = parent->list().status();
         }
-        CHECK(result.code() == (action < 2 ? StatusCode::no_space : StatusCode::overflow));
+        CHECK(result.code() == (action < 5 ? StatusCode::no_space : StatusCode::overflow));
         CHECK(d.disk.bytes == initial && d.disk.writes == previous_writes && clock_model::calls() == samples);
         checked_metadata(*parent, d.disk.bytes);
         ++negative_count;

@@ -107,6 +107,11 @@ public:
         return {this, 0, Size};
     }
 
+    [[nodiscard]] bool test(usize index) const
+    {
+        return (words_[index / 32].load(std::memory_order_acquire) >> (index % 32)) & 1;
+    }
+
     // Mutations are serialized by the directory writer or the kernel lock.
     void set(usize index, bool present)
     {

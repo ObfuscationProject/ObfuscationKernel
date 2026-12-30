@@ -1,3 +1,4 @@
+#include "ok/block/contention.hpp"
 #include "ok/fs/ext4/journal.hpp"
 
 namespace ok::fs
@@ -98,15 +99,17 @@ Status Ext4RecoveryBinding::read_sectors(u64 relative, std::span<u8> out)
     {
         return Status::invalid_argument("ext4 recovery read bounds");
     }
-    if (const auto unchanged = stable(); !unchanged)
-    {
-        return unchanged;
-    }
-    if (const auto status = device_->read_blocks(bounds_.first_sector + relative, std::as_writable_bytes(out)); !status)
-    {
-        return status;
-    }
-    return stable();
+    const auto status = block::wait_out(
+        [&]
+        {
+            if (const auto unchanged = stable(); !unchanged)
+            {
+                return unchanged;
+            }
+            return device_->read_blocks(bounds_.first_sector + relative, std::as_writable_bytes(out));
+        }
+    );
+    return status ? stable() : status;
 }
 
 Status Ext4RecoveryBinding::read_block(u32 block)

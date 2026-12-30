@@ -39,15 +39,23 @@ inline constinit CopyOnWriteStats copy_on_write_stats{};
     {
         return page.deferred & 7;
     }
+    if (page.sampled_access)
+    {
+        return page.sampled_access;
+    }
     return static_cast<u8>(page.flags | (page.copy_on_write ? arch::execution::page_write : 0));
 }
 
 // Without copy-on-write fork every private frame has exactly one reference, so
 // this reduces to plain assignment of `access`.
-inline void settle_access(arch::execution::PageMapping& page, u8 access, bool exclusive)
+constexpr void settle_access(arch::execution::PageMapping& page, u8 access, bool exclusive)
 {
+    const auto previous = page.flags;
+    page.sampled_access = 0;
     const bool withheld = !exclusive && (access & arch::execution::page_write);
     page.flags = withheld ? static_cast<u8>(access & ~arch::execution::page_write) : access;
+    // An unchanged protection can leave a cleared hardware AF/A in place.
+    page.aged = page.aged && page.flags && page.flags == previous;
     page.copy_on_write = withheld;
 }
 
@@ -182,7 +190,12 @@ inline Result<bool> resolve_copy_on_write_at(
         return Status::fault("copy-on-write page lost its exact frame token");
     }
     const auto previous = *owner;
-    const bool exclusive = !page.image && exclusive_frame(pool, previous.address);
+    u8 sole{};
+    if (auto status = pool.inspect_private({&previous, 1}, {&sole, 1}); !status)
+    {
+        return status;
+    }
+    const bool exclusive = !page.image && sole;
     auto frame = previous;
     if (!exclusive)
     {
@@ -244,15 +257,12 @@ inline Result<bool> resolve_copy_on_write(
     NativePagePool& pool
 )
 {
-    const auto page_address = address & ~(arch::execution::page_size - 1);
-    for (usize index = 0; index < pages.size(); ++index)
+    const auto* page = arch::execution::MappingView{pages.begin(), pages.size()}.find(address);
+    if (!page)
     {
-        if (pages[index].virtual_address == page_address)
-        {
-            return resolve_copy_on_write_at(pages, space, index, pool);
-        }
+        return false;
     }
-    return false;
+    return resolve_copy_on_write_at(pages, space, static_cast<usize>(page - pages.begin()), pool);
 }
 
 // Resolves a withheld page of whichever process owns the live `space`.

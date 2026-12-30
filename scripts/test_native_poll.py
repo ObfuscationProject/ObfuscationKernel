@@ -9,6 +9,8 @@ import shlex
 import subprocess
 import tempfile
 
+from hosted_objects import build
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -24,12 +26,12 @@ def main() -> None:
     sources.extend(root / path for path in ("src/arch/arch.cpp", "src/arch/terminal_power.cpp", "src/arch/x86_64/ops.cpp"))
     with tempfile.TemporaryDirectory(prefix="ok-native-poll-") as directory:
         executable = Path(directory) / "services"
-        subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra",
-                        "-Wpedantic", "-Werror", "-ffunction-sections", "-fdata-sections",
-                        "-Wl,--gc-sections",
-                        *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []),
-                        "-DOK_ARCH_TARGET_X86_64", "-I", str(root / "include"),
-                        *(str(path) for path in sources), "-o", str(executable)], check=True)
+        build([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra",
+               "-Wpedantic", "-Werror", "-ffunction-sections", "-fdata-sections",
+               "-Wl,--gc-sections",
+               *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []),
+               "-DOK_ARCH_TARGET_X86_64", "-I", str(root / "include"),
+               *(str(path) for path in sources), "-o", str(executable)])
         subprocess.run([str(executable)], check=True)
 
 

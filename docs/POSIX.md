@@ -3,7 +3,7 @@
 The syscall namespace uses POSIX/Linux-compatible numbers for common calls such
 as `read`, `write`, `open`, `close`, `getpid`, `fork`, `execve`, and `exit`.
 
-The current kernel exposes a bounded POSIX service over RAM and mounted ext4 nodes. It is not a
+The current kernel exposes a bounded POSIX service over RAM and mounted filesystems. It is not a
 complete POSIX implementation yet, but it provides enough real file-descriptor,
 time, identity, and memory-mapping behavior for kernel debug tests, early
 user-mode ABI work, and glibc startup probes.
@@ -12,6 +12,38 @@ Downstream code should treat `include/ok/uapi/syscall.h` as the public 0.1.x
 UAPI. Kernel C++ headers under `include/ok/syscall`, `include/ok/posix`, and
 `include/ok/fs` remain implementation headers unless this document says
 otherwise.
+
+## Removable media limits
+
+An OS mount may expose FAT32, exFAT or read-only ISO 9660 (including
+Rock Ridge and Joliet). One uid, gid and mask apply per mount. Defaults give
+root-owned 0644 files and 0755 directories before read-only restrictions.
+FAT creation requires the resulting owner and mode. FAT supports rename,
+replacement, unlink, open unlinked files and truncation. It has no hard
+links, symlinks, per-file chmod or chown. ISO symlinks come from Rock Ridge.
+Shared file mappings are unavailable on these mounts.
+
+* Names must fit 255 bytes after UTF-8 encoding. FAT uses at most 255 UTF-16
+  units, rejects trailing dots and spaces and shares long names with 8.3
+  aliases. exFAT uses the medium's case mapping. ISO lookup preserves case.
+* FAT32 files have a 4294967295-byte limit. exFAT file lengths and ISO
+  multi-extent reads support 64-bit addressing through the kernel node
+  operations. The native-width descriptor and syscall paths still have their
+  existing offset limits on ILP32. A native-width metadata size saturates at
+  SIZE_MAX. Kernel callers use `size64()` for the exact length.
+* FAT mounts admit 128 node identities, 8192 cluster runs and 65536 slots
+  per directory. ISO admits 256 identities and 1024 extents per volume.
+  Unsupported layouts or capacity exhaustion can fail mount.
+* FAT timestamps cover 1980 through 2107. FAT32 stores access dates and
+  two-second modification times. exFAT stores two-second access times,
+  10 ms modification times and signed quarter-hour UTC offsets. Unknown
+  offsets use the configured mount offset, UTC by default. Creation time
+  does not populate POSIX change time.
+* Ordinary sync flushes FAT media. A retained unlinked allocation keeps
+  sync busy. Interrupted exFAT changes can leave a dirty, read-only volume,
+  lost names or allocated but unreachable space. Check it before writing
+  again. A multi-sector write or rename has no crash-atomic guarantee.
+  [Ordering and limits](fs/FAT_MOUNTED_PROFILE.md) describe the cut model.
 
 ## Trusted-buffer kernel/model calls
 
@@ -79,7 +111,11 @@ otherwise.
 - `exit`
 - `exit_group`
 - `umask`
-- `ok_debug`
+- `ok_debug` and `load_module` (kernel table only)
+
+The UAPI reserves numbers 1024 and 1025 for these two handlers. Native
+user calls return `-ENOSYS` (-38) even for effective UID 0. The dispatcher
+does not read a user path or call either handler.
 
 The native runtime adds real `fork`, `execve`, `wait4` and `pipe` over the
 canonical process table, with guarded user copies. Its supported subset is
@@ -99,6 +135,18 @@ check read/write bits, directory listing checks read permission, and create or
 remove operations require write and execute permission on the parent directory.
 Process, signal, futex, and rseq calls currently use single-process fallback
 semantics unless a richer subsystem exists behind them.
+
+## Linux personality
+
+| Area | Linux interface and limits |
+| --- | --- |
+| Mapping | [mmap and mmap2](modules/memory.md#linux-file-mappings) accept STACK, DENYWRITE, EXECUTABLE, NONBLOCK, FIXED_NOREPLACE and LOCKED. GROWSDOWN gives EINVAL. |
+| Locking | [mlock, mlock2, munlock, mlockall, munlockall](modules/memory.md#memory-locking) account against RLIMIT_MEMLOCK. |
+| Clocks | [clock_gettime, clock_getres and clock_nanosleep](modules/syscalls.md) include BOOTTIME, TAI and named CPU clocks. RAW and COARSE support queries only. |
+| Descriptors | [devfs](modules/tty.md) links /dev/stdin, /dev/stdout and /dev/stderr through /proc/self/fd. |
+| Scheduling | [Policy, parameters, priority ranges, attributes and RR interval](modules/syscalls.md) cover time sharing. FIFO and RR cannot be installed. |
+| Signals | [rt_sigqueueinfo and rt_tgsigqueueinfo](modules/syscalls.md) check the supplied code against the calling TID. A caught signal pending on continue interrupts ppoll. |
+| PTYs | [TCXONC and TIOCSPGRP](modules/tty.md) control flow and foreground selection. |
 
 ## Compatibility Goals
 
@@ -154,6 +202,12 @@ signalfd have no type bits, mode 0600 and one inode number for all. All belong
 to user 0, because the kernel does not keep who made them, and have no times:
 `statx` leaves these out of its mask.
 
+## Linux POSIX queues
+
+[Named message queues](modules/mqueue.md) share open descriptions and
+use the Linux mq_* syscalls. Their read-only limits appear under
+`/proc/sys/fs/mqueue`.
+
 ## Linux file and descriptor flags
 
 `close_range` uses inclusive unsigned endpoints and ignores holes. A reversed
@@ -182,6 +236,33 @@ set-ID or file capabilities on exec. Other options return `EINVAL`.
 A name has at most 15 bytes, a longer one is cut. The leader's name is the one
 procfs shows for the process and `execve` sets. A new thread and a forked child
 start with their creator's name.
+
+## Process and system monitoring
+
+The native and Linux ABIs read the same [procfs tree](modules/procfs.md).
+Use decimal PID and TID names, `self` for the caller and `task/TID` for
+individual live threads. Read until EOF even when stat reports zero size.
+Use the final closing parenthesis to find the state in `PID/stat`. Times
+are in ticks of 1/100 second, `statm` uses pages and memory lines marked
+`kB` use 1024 bytes. The seven `PID/io` counters distinguish syscall traffic
+from the storage work visible to this kernel.
+
+Process listings, status, stat, statm, comm and cmdline are public.
+Reading io, smaps_rollup, cwd, exe, root, fd or fdinfo requires access
+to the target. Descriptor entries use decimal numbers. Read links with
+readlink and parse fdinfo flags as octal Linux flags for the target ABI,
+including the descriptor's close-on-exec bit. Socket and pipe identifiers
+match fstat. No path, socket row or wait-channel field exposes a kernel
+pointer. A descriptor retained across image replacement, exit or descriptor
+reuse can fail. Discard the sample and reopen by name.
+
+For system totals use stat, meminfo, vmstat, loadavg and uptime. The
+interrupt, network and mount tables expose the available kernel records.
+The uname fields below `sys/kernel` are read-only. Applications must
+tolerate missing files and fields, including disk and partition tables,
+softirqs and proportional memory accounting. See the
+[coverage notes](modules/procfs.md#coverage-and-limits) for units,
+unsupported metrics and the scope of counters.
 
 ## Linux positioned vectors
 

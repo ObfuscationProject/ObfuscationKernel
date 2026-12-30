@@ -139,6 +139,8 @@ static_assert(valid_profile<arch::Architecture::aarch64>());
 static_assert(valid_profile<arch::Architecture::arm32>());
 static_assert(valid_profile<arch::Architecture::rv64>());
 static_assert(valid_profile<arch::Architecture::rv32>());
+static_assert(arch::ArchitectureOperations<arch::Architecture::rv64>{}.user_transition_model() == "mret");
+static_assert(arch::ArchitectureOperations<arch::Architecture::rv32>{}.user_transition_model() == "mret");
 static_assert(valid_profile<arch::Architecture::loongarch64>());
 static_assert(valid_profile<arch::Architecture::mips>());
 static_assert(valid_profile<arch::Architecture::mips64>());
@@ -413,6 +415,14 @@ void test_dispatch_policy_tables(std::index_sequence<Profiles...>)
           O::set_thread_area,
           O::arch_prctl,
           O::arm_set_tls,
+          O::timer_settime,
+          O::timer_gettime,
+          O::timer_create,
+          O::timer_delete,
+          O::timer_getoverrun,
+          O::setitimer,
+          O::getitimer,
+          O::alarm,
           // WP7b: the signal calls, under the signal gate.
           O::kill,
           O::tkill,
@@ -440,8 +450,6 @@ void test_dispatch_policy_tables(std::index_sequence<Profiles...>)
           O::pwritev,
           O::preadv2,
           O::pwritev2,
-          O::timer_settime,
-          O::setitimer,
           O::clock_settime,
           O::setsid,
           O::setpgid,

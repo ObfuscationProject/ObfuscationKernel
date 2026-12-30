@@ -1,8 +1,8 @@
 # Debug Shell
 
-`ok::KernelDebugShell` is a kernel-owned command shell for debug builds and
-windowed QEMU sessions. It does not provide a separate test executable or hosted
-`main`; it is attached during the normal `kernel_main` boot path.
+`ok::KernelDebugShell` is a rescue diagnostic. Xmake builds
+`src/rescue/shell.cpp` and the shell sources for debug or with
+`kernel_gui`. See `src/core/entry.cpp` for boot and test cleanup.
 
 The interactive line editor keeps the prompt outside the editable buffer:
 Backspace/Delete only erase user input, and Ctrl-U clears the current input
@@ -14,10 +14,10 @@ shells.
 In windowed GUI mode, mouse wheel input is routed to the active surface. Shell
 surfaces use the GUI-wide scroll convention: wheel up moves toward older
 scrollback, and wheel down returns toward the prompt.
-F12 creates a fresh GUI shell window. While the active session is the `kernel`
-user this is a kernel-thread `oksh`; from `root` or another normal user it is a
-normal user process with its own address-space ID. In GUI mode each visible
-shell window is registered as a separate `oksh` scheduler process.
+F12 opens a new `oksh` window. Each window has a scheduler record.
+A kernel session uses a kernel thread. Other sessions use a user
+process record with its own address-space ID. The shell code runs
+in the kernel.
 The command evaluator follows the Bourne shell subset needed for kernel debug
 work: comments beginning with `#`, command sequences separated by `;`, and
 basic `&&`/`||` conditionals. It also handles quotes, backslash escaping,
@@ -89,10 +89,8 @@ dispatched through GUI focus: keyboard events reach `oksh` only while a shell
 surface is focused. A shell with a foreground GUI child stays runnable for
 terminal-style I/O and status reporting, but new shell commands wait until the
 foreground child exits. Closing a shell window reaps its foreground GUI child
-first so `top` or `fm` cannot outlive the shell that launched it. Debug test builds
-close their shell/file-manager GUI surfaces after `OK_TEST_PASS`, try the
-debug-exit path, assert that no orphan `oksh` process remains, and leave the post-test
-desktop without a background `oksh` unless the user opens one. The GUI title
+first so `top` or `fm` cannot outlive the shell that launched it. The debug path closes diagnostic windows before emitting
+`OK_TEST_PASS`. The GUI title
 strip and terminal body are rendered with separate colors. Showing the GUI shell
 or running `clear` resets scrollback while immediately redrawing a fresh `ok> `
 prompt. The legacy display-driver text path is still used for boot logs,

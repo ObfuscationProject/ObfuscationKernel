@@ -49,7 +49,8 @@ i64 tcp_batch_message(
 )
 {
     using Message = lu::UnixMessageCodec<P>;
-    if ((!receive && (request.address || request.control_length)) || (request.flags & ~(receive ? 0x42u : 0x4040u)))
+    if ((!receive && (request.address || request.control_length))
+        || (request.flags & ~(lu::UdpConstants<P>::msg_oob | (receive ? 0x42u : 0x4040u))))
     {
         return -95;
     }
@@ -58,6 +59,10 @@ i64 tcp_batch_message(
     if (!snapshot || !snapshot.value().endpoint || snapshot.value().endpoint->kind != net::tcp::HandleKind::connection)
     {
         return receive ? -107 : -32;
+    }
+    if (request.flags & lu::UdpConstants<P>::msg_oob)
+    {
+        return receive ? -22 : -95;
     }
     const auto pump = [&]()
     {
@@ -179,18 +184,22 @@ i64 batch_messages(
     constexpr auto calls = lu::batch_numbers<P>;
     const auto& frame = thread.native_frame;
     const auto number = Bridge::snapshot(frame).integer[Codec::profile.number_register];
-    const bool receive = number != calls.send;
+    const bool single = !calls.matches(number);
+    const auto call = lu::tcp_call<P>(number);
+    const bool address = call == lu::TcpCall::sendto || call == lu::TcpCall::recvfrom;
+    const bool message = call == lu::TcpCall::sendmsg || call == lu::TcpCall::recvmsg;
+    const bool receive = single ? linux_bootstrap::route_receive(call) : number != calls.send;
     auto& space = process.resources().native_space;
     const auto copy = [&](u64 at, std::span<u8> bytes)
     { return uaccess::copy_from_user(space, bytes.data(), at, bytes.size()); };
-    const auto args = Bridge::decode_call_copying_stack(frame, receive ? 5 : 4, copy);
+    const auto args = Bridge::decode_call_copying_stack(frame, single ? (address ? 6 : 3) : receive ? 5 : 4, copy);
     if (!args)
     {
         return -14;
     }
     const auto& a = args.value().arguments;
     const auto fd = static_cast<i32>(a[0]);
-    const auto flags = static_cast<u32>(a[3]);
+    const auto flags = static_cast<u32>(!single || address ? a[3] : message ? a[2] : 0);
     auto& scheduler = kernel.scheduler();
     u64 installation{};
     const auto pin = scheduler.pin_descriptor(process.resources(), fd, true, {}, &installation);
@@ -199,11 +208,15 @@ i64 batch_messages(
         return -9;
     }
     const bool local = pin->unix_endpoint || pin->unix_write_pipe != sched::invalid_description;
-    if (!local && !pin->native_udp_handle && !pin->native_tcp_handle)
+    if (single && !pin->route.socket)
+    {
+        return -9;
+    }
+    if (!pin->route.socket && !local && !pin->native_udp_handle && !pin->native_tcp_handle)
     {
         return -88;
     }
-    const bool timed = receive && a[4];
+    const bool timed = !single && receive && a[4];
     const auto format = number == calls.time64 ? lu::TimeFormat::kernel_timespec : lu::TimeFormat::legacy_timespec;
     std::array<u8, 16> timeout{};
     auto record = std::span{timeout}.first(Codec::timespec_size(format));
@@ -235,6 +248,19 @@ i64 batch_messages(
     bool short_write = false;
     const auto one = [&](u64 header, u32 options) -> i64
     {
+        if (pin->route.socket)
+        {
+            if (single)
+            {
+                return linux_bootstrap::route_dump<P>(kernel, process, call, a);
+            }
+            return linux_bootstrap::route_dump<P>(
+                kernel,
+                process,
+                receive ? lu::TcpCall::recvmsg : lu::TcpCall::sendmsg,
+                {a[0], header, options}
+            );
+        }
         if (local)
         {
             return unix_message<P>(
@@ -286,6 +312,18 @@ i64 batch_messages(
         {
             return status.code() == StatusCode::message_size ? -90 : -5;
         }
+        // The batch forces DONTWAIT internally. Honor the caller's blocking
+        // mode once all queued datagrams and pending errors are exhausted.
+        if (receive && result == -static_cast<i64>(*lu::UdpConstants<P>::errno_number(lu::UdpErrno::e_again))
+            && !(flags & (Message::dontwait | linux_udp::ReceiveScratch::errqueue)) && !(pin->flags & posix::o_NONBLOCK)
+            && !(done && (flags & 0x10000u)))
+        {
+            const auto state = kernel.native_udp().readiness(pin->native_udp_handle);
+            if (state && state.value().read_shutdown)
+            {
+                return 0;
+            }
+        }
         // The immediate UDP adapter has already translated the profile's errno.
         if constexpr (P == lu::Profile::mips || P == lu::Profile::mips64)
         {
@@ -306,11 +344,11 @@ i64 batch_messages(
     };
 
     constexpr usize stride = Message::header_bytes + Message::word_bytes;
-    const u32 count = static_cast<u32>(a[2]);
+    const u32 count = single ? 1 : static_cast<u32>(a[2]);
     while (done < count && done < 1024)
     {
         const u64 offset = done * stride;
-        if (!Message::range(a[1], offset + stride))
+        if (!single && !Message::range(a[1], offset + stride))
         {
             return done ? static_cast<i64>(done) : -14;
         }
@@ -318,10 +356,17 @@ i64 batch_messages(
         // The batch owns the wait and timeout. Each receive is an immediate
         // attempt, including the first on a blocking description.
         const u32 options = receive ? (flags & ~0x10000u) | Message::dontwait : flags;
+        // A retry can arrive without the dispatcher's network hold. Keep
+        // route producers out from the empty check through the deadline arm.
+        std::optional<net::ServiceScope> route_receive;
+        if (receive && pin->route.socket)
+        {
+            route_receive.emplace();
+        }
         const i64 moved = one(header, options);
         if (moved < 0)
         {
-            if (moved == -32 && !(flags & Message::nosignal))
+            if (moved == -32 && !pin->native_udp_handle && !(flags & Message::nosignal))
             {
                 queue_pipe_sigpipe(kernel, process, thread.tid);
             }
@@ -343,7 +388,11 @@ i64 batch_messages(
             {
                 const net::ServiceScope gate;
                 u64 timeout_us{};
-                if (pin->native_tcp_handle)
+                if (pin->route.socket)
+                {
+                    timeout_us = receive ? pin->route.timeout_us : 0;
+                }
+                else if (pin->native_tcp_handle)
                 {
                     const auto stream = kernel.native_tcp().snapshot(pin->native_tcp_handle);
                     if (!stream)
@@ -381,7 +430,7 @@ i64 batch_messages(
                 return -11;
             }
             // Recheck under the service gate on the next tick. No pin crosses a park.
-            const auto key = 0x4d00000000000000ULL | thread.tid;
+            const auto key = pin->route.socket ? sched::route_wait_key(pin.id()) : 0x4d00000000000000ULL | thread.tid;
             auto ticket = scheduler.register_current_wait(sched::ThreadWaitReason::device_read, key);
             if (!ticket)
             {
@@ -412,6 +461,10 @@ i64 batch_messages(
             thread.batch_socket_deadline = socket_deadline;
             complete = false;
             return -11;
+        }
+        if (single)
+        {
+            return moved;
         }
         std::array<u8, 4> length{};
         Message::store(length, moved);

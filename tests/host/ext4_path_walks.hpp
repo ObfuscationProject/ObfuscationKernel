@@ -91,11 +91,51 @@ void cache_contract(Disk& disk, fs::Ext4FileSystem& volume, memory::MemoryManage
         bitmap ^= std::byte{1};
         CHECK(!volume.durable_report().staged_blocks && !vfs.lookup("/bad"));
     }
+    fs::path_metrics = {};
     CHECK(volume.durable_report().aborted_operations && root->create("bad", fs::NodeType::directory));
+    CHECK(fs::path_metrics.directory_searches == 1 && fs::path_metrics.directory_blocks == 1);
     fs::path_metrics = {};
     CHECK(root->remove("bad", true) && volume.sync());
-    // The durable erase locates the entry again after possible inline expansion.
-    CHECK(fs::path_metrics.directory_searches == 2);
+    // Check the child once for emptiness and search the parent once.
+    CHECK(fs::path_metrics.directory_searches == 1 && fs::path_metrics.directory_blocks == 2);
+
+    fs::path_metrics = {};
+    CHECK(root->create("small", fs::NodeType::regular));
+    CHECK(fs::path_metrics.directory_searches == 1 && fs::path_metrics.directory_blocks == 1);
+    auto* small = root->lookup("small");
+    CHECK(small && small->write(0, bytes("x")) && fs::path_metrics.delayed_files == 1);
+    disk.arm();
+    CHECK(volume.sync() && fs::path_metrics.allocation_runs == 1);
+    disk.disarm();
+    // The delayed block must reach home before the journal commit record.
+    bool data{}, commit{};
+    for (const auto& event : disk.trace)
+    {
+        if (event.kind != 'w' || event.bytes != 4096)
+        {
+            continue;
+        }
+        const auto* block = disk.bytes.data() + event.first * 512;
+        if (block[0] == std::byte{'x'} && block[1] == std::byte{})
+        {
+            data = true;
+        }
+        if (!std::memcmp(block, "\xc0\x3b\x39\x98\0\0\0\2", 8))
+        {
+            CHECK(data);
+            commit = true;
+        }
+    }
+    CHECK(commit);
+    CHECK(small->write(0, bytes("y")));
+    fs::path_metrics = {};
+    CHECK(small->write(0, bytes("z")) && !fs::path_metrics.undo_images);
+    CHECK(volume.sync() && !volume.durable_report().dirty_pages);
+    CHECK(fs::path_metrics.writeback_visits < 160 && fs::path_metrics.writeback_maps == 1);
+    CHECK(!fs::path_metrics.log_copies);
+    fs::path_metrics = {};
+    CHECK(root->remove("small", false) && volume.sync());
+    CHECK(fs::path_metrics.directory_searches == 1 && fs::path_metrics.directory_blocks == 1);
 
     CHECK(vfs.create("/sparse", fs::NodeType::regular));
     auto sparse = vfs.resolve({}, "/sparse");
@@ -192,18 +232,6 @@ void cache_contract(Disk& disk, fs::Ext4FileSystem& volume, memory::MemoryManage
 
 void path_walks(const Bytes& image, bool mounted)
 {
-    if (mounted)
-    {
-        testing::ext4_clock::set({{1700000111, 123456789}, {0, 1}, 1, time::RealtimeOrigin::administrator_software});
-        Disk disk(image);
-        auto volume = std::make_unique<fs::Ext4FileSystem>();
-        CHECK(volume->mount(disk, {true, fs::Ext4TimestampPolicy::maintained}));
-        fs::path_metrics = {};
-        auto metadata = volume->root()->query_metadata();
-        CHECK(metadata && metadata.value().attributes.access.source == fs::TimestampSource::maintained_ext4);
-        CHECK(fs::path_metrics.time_decodes == 1);
-        testing::ext4_clock::reset();
-    }
     alignas(4096) static std::array<std::byte, 64 * 1024 * 1024> ram;
     memory::MemoryManager manager;
     memory::PhysicalMemoryMap map;
@@ -211,6 +239,34 @@ void path_walks(const Bytes& image, bool mounted)
         map.add({reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable}, memory::MapSource::fdt)
     );
     CHECK(map.normalize(4096) && manager.initialize(map, 4096) && manager.initialize_objects());
+    if (mounted)
+    {
+        testing::ext4_clock::set({{1700000111, 123456789}, {0, 1}, 1, time::RealtimeOrigin::administrator_software});
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(disk, {true, fs::Ext4TimestampPolicy::maintained, &manager}));
+        fs::path_metrics = {};
+        auto metadata = volume->root()->query_metadata();
+        CHECK(metadata && metadata.value().attributes.access.source == fs::TimestampSource::maintained_ext4);
+        CHECK(fs::path_metrics.time_decodes == 1);
+        auto* root = volume->root();
+        CHECK(root->create("maintained", fs::NodeType::regular));
+        auto* file = root->lookup("maintained");
+        std::array<std::byte, 4096> buffer{};
+        CHECK(file && file->write(0, buffer) && volume->sync());
+        CHECK(file->read_positioned(0, buffer).value() == 4096);
+        const auto calls = testing::ext4_clock::calls();
+        testing::ext4_clock::set({{1700000112, 234567891}, {1, 1}, 1, time::RealtimeOrigin::administrator_software});
+        fs::path_metrics = {};
+        disk.arm();
+        CHECK(file->read_positioned(0, buffer).value() == 4096);
+        CHECK(disk.trace.empty() && fs::path_metrics.staged_inodes == 1 && fs::path_metrics.time_decodes == 1);
+        CHECK(fs::path_metrics.crc_bytes < 512 && testing::ext4_clock::calls() == calls + 1);
+        CHECK(file->query_metadata().value().attributes.access.seconds == 1700000112);
+        disk.disarm();
+        CHECK(volume->sync());
+        testing::ext4_clock::reset();
+    }
     Disk disk(image);
     auto volume = std::make_unique<fs::Ext4FileSystem>();
     auto tree = std::make_unique<fs::VirtualFileSystem>();
@@ -253,6 +309,47 @@ void path_walks(const Bytes& image, bool mounted)
     }
     auto dir = service.open("/run/wp10-42/d0", posix::o_DIRECTORY);
     CHECK(dir);
+    auto fd_cost = service.open("/cost", posix::o_CREAT | posix::o_RDWR, 0600);
+    std::array<std::byte, 4096> data{};
+    data.back() = std::byte{72};
+    CHECK(fd_cost && service.write(fd_cost.value(), data).value() == data.size());
+    CHECK(service.fsync(fd_cost.value()));
+    CHECK(service.pread(fd_cost.value(), data, 0).value() == data.size());
+    disk.arm();
+    fs::path_metrics = {};
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        data.back() = {};
+        CHECK(service.pread(fd_cost.value(), data, 0).value() == data.size() && data.back() == std::byte{72});
+    }
+    const auto work = fs::path_metrics;
+    CHECK(disk.trace.empty() && !work.ram_metadata && !work.crc_bytes && !work.page_probes);
+    if (mounted)
+    {
+        CHECK(work.operations == 32 && !work.metadata && !work.hits);
+        CHECK(work.page_lookups == 32 && !work.cache_bytes && work.range_reads == 32);
+    }
+    else
+    {
+        CHECK(work.read_locks == 32 && !work.page_lookups);
+    }
+    disk.disarm();
+    fs::path_metrics = {};
+    CHECK(service.stat("/cost").value().size == 4096);
+    CHECK(!mounted || fs::path_metrics.operations == 3);
+    std::printf(
+        "%s pread calls=32 gates=%u lookups=%u probes=%u RAM locks=%u stat gates=%u\n",
+        mounted ? "ext4" : "RAM",
+        work.operations,
+        work.page_lookups,
+        work.page_probes,
+        work.read_locks,
+        fs::path_metrics.operations
+    );
+    CHECK(service.pread(dir.value(), data, 0).status().code() == StatusCode::is_directory);
+    CHECK(service.pread(dir.value(), {}, 0).status().code() == StatusCode::is_directory);
+    CHECK(service.close(fd_cost.value()) && service.unlink("/cost"));
+    CHECK(!mounted || volume->sync());
     if (mounted)
     {
         for (auto path : {"/a", "/a/b", "/a/b/c", "/a/b/c/d", "/a/b/c/d/e", "/bin"})
@@ -351,6 +448,10 @@ void path_walks(const Bytes& image, bool mounted)
             CHECK(!m.detached_slots); // An empty ready set needs no walk of the node table.
             CHECK(m.clears == 1 && m.nodes == 1 && !m.buffers);
             const bool prefix = mounted && !relative;
+            // Three walks, four leaves. Only rename needs a separate spelling.
+            CHECK(m.ram_probes == (relative ? 4 : prefix ? 10 : 13));
+            CHECK(!m.leaf_copies && m.entry_copies == 1);
+            CHECK(!m.notify_keys && !m.notify_names && !m.notify_slots);
             std::printf(
                 "metadata=%u hits=%u evictions=%u crc=%u pages=%u\n",
                 m.metadata,
@@ -420,7 +521,7 @@ void path_walks(const Bytes& image, bool mounted)
         );
         if (round)
         {
-            CHECK(!deep && !start && m.hits == 46 && !m.crc_bytes);
+            CHECK(!deep && !start && m.hits == 43 && !m.crc_bytes);
         }
         std::printf("round=%d deep=%zu start=%zu\n", round, deep, start);
     }

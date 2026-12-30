@@ -8,7 +8,11 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from bios_image import assemble
 
 
 def main() -> int:
@@ -37,11 +41,12 @@ def main() -> int:
                          ("entry", "src/arch/x86_64/execution.S"), ("ops", "src/arch/x86_64/ops.cpp"),
                          ("smp", "src/arch/x86_64/smp.cpp"), ("trampoline", "src/arch/x86_64/smp.S"),
                          ("clock", "src/arch/clock.cpp"), ("acpi", "src/boot/acpi_madt.cpp"),
+                         ("pci", "src/arch/pci_config.cpp"),
                          ("user", "tests/native/x86_64_execution_user.S"),
                          ("test", "tests/native/x86_64_execution_test.cpp")):
         target = out / (name + ".o")
         command = [gxx, *flags] if source.endswith(".cpp") else [gcc]
-        if name in ("execution", "ops", "smp", "clock", "acpi", "irq", "test"):
+        if name in ("execution", "ops", "smp", "clock", "acpi", "irq", "pci", "test"):
             command += kernel
         source_path = project / source
         if name == "boot" and args.poison_bootstrap_tables:
@@ -65,11 +70,7 @@ def main() -> int:
     boot_object, boot_sector = out/"boot16.o", out/"boot16.bin"
     subprocess.run([gcc, "-c", str(project/"src/arch/x86_64/boot16.S"), "-o", str(boot_object)], check=True)
     subprocess.run([ld, "-Ttext=0x7c00", "--oformat=binary", str(boot_object), "-o", str(boot_sector)], check=True)
-    capacity = 1024 * 32 * 512  # boot16.S BIOS_CHUNKS * 32 sectors
-    data = payload.read_bytes()
-    if len(data) > capacity:
-        raise RuntimeError("native test payload exceeds BIOS capacity")
-    image.write_bytes(boot_sector.read_bytes() + data + bytes(capacity-len(data)))
+    image.write_bytes(assemble(boot_sector.read_bytes(), payload.read_bytes()))
     command = [str(args.qemu), "-m", "128M", "-drive", f"file={image},format=raw,if=ide", "-boot", "c",
                "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]

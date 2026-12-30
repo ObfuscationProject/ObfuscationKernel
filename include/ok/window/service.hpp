@@ -60,6 +60,10 @@ inline constexpr u32 process_window_capacity = OK_WINDOW_MAX_DESKTOP_WINDOWS / 2
 inline constexpr usize pressed_capacity = 32;
 // Two presses on a title bar within this time are a double click.
 inline constexpr u32 double_click_milliseconds = 400;
+// How long the input method may leave a key or a candidate click undecided. A
+// loaded machine takes over a second to draw the first candidates, and the
+// letters typed meanwhile must not end up in the text.
+inline constexpr u32 method_patience_milliseconds = 3000;
 // How long a locked desktop's last picture may stay before the screen goes black.
 inline constexpr u64 cover_nanoseconds = 1'000'000'000;
 static_assert((u64{last_buffer_number} << buffer_offset_shift) <= ~u32{0});

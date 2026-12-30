@@ -267,6 +267,7 @@ public:
                 }
                 entry = created.value();
                 entry->mac = *mac;
+                entry->router = flags.router;
                 to(*entry, NeighbourState::stale, now);
                 return true;
             }
@@ -274,6 +275,7 @@ public:
             {
                 return true;
             }
+            entry->router |= flags.router;
             if (entry->state == NeighbourState::incomplete || entry->mac != *mac)
             {
                 if (entry->state == NeighbourState::incomplete)
@@ -344,6 +346,15 @@ public:
 
     Status add_permanent(const Address& address, wire::Mac mac, u64 now)
     {
+        return install(address, mac, NeighbourState::permanent, now);
+    }
+
+    Status install(const Address& address, wire::Mac mac, NeighbourState state, u64 now, bool router = false)
+    {
+        if (state != NeighbourState::permanent && state != NeighbourState::reachable && state != NeighbourState::stale)
+        {
+            return Status::invalid_argument("unsupported neighbour state");
+        }
         if (wire::multicast(mac))
         {
             return Status::invalid_argument("neighbour link address is multicast");
@@ -359,9 +370,12 @@ public:
             entry = created.value();
         }
         entry->mac = mac;
-        entry->state = NeighbourState::permanent;
-        entry->deadline = 0;
-        entry->probes = 0;
+        entry->router = router;
+        to(*entry, state, now);
+        if (state == NeighbourState::permanent)
+        {
+            entry->deadline = 0;
+        }
         return Status::success();
     }
 
@@ -374,6 +388,18 @@ public:
         }
         drop(*entry);
         return Status::success();
+    }
+
+    // The link may now lead to other neighbours at the same addresses.
+    void forget()
+    {
+        for (auto& entry : entries_)
+        {
+            if (entry.used && entry.state != NeighbourState::permanent)
+            {
+                drop(entry);
+            }
+        }
     }
 
     // Moves timed states and reports the solicitations now due; a neighbour
@@ -464,9 +490,15 @@ public:
                 drop(entry);
             }
         }
+        discard_pending_if([](wire::Bytes) { return true; });
+    }
+
+    template <class Predicate>
+    void discard_pending_if(Predicate discard)
+    {
         for (auto& packet : pending_)
         {
-            if (packet.used)
+            if (packet.used && discard(wire::Bytes{packet.bytes}.first(packet.length)))
             {
                 packet.used = false;
                 --held_;

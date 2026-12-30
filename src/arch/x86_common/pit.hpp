@@ -140,7 +140,7 @@ private:
 
 inline Rate local_rate(u64 tsc, u64 cycles, u32 ticks, u64 uncertainty)
 {
-    if (!tsc || !cycles || cycles < tsc / 500 || cycles > tsc / 100 || ticks < 16 || ticks == ~u32{0}
+    if (!tsc || !cycles || cycles < tsc / 500 || cycles > tsc / 5 || ticks < 16 || ticks == ~u32{0}
         || tsc > ~u64{0} / ticks || uncertainty > cycles / 100)
     {
         return {};
@@ -151,5 +151,44 @@ inline Rate local_rate(u64 tsc, u64 cycles, u32 ticks, u64 uncertainty)
         return {};
     }
     return {hz, "lapic.16", false, 1 + 1'000'000 / ticks + uncertainty * 1'000'000 / cycles};
+}
+
+// A busy host takes the CPU between two reads, which spoils a 2 ms window but
+// not one of 32 ms. No attempt starts that could end more than 100 ms after
+// the first; without a rate the machine keeps only its boot CPU.
+inline Rate calibrate_local(u64 tsc, auto counter, auto start, auto elapsed)
+{
+    const u64 limit = tsc / 10, longest = tsc / 500 * 16;
+    const auto first = counter();
+    for (u64 window = tsc / 500, turns = 2'000'000;;)
+    {
+        const auto before = counter();
+        if (!window || before - first + window > limit)
+        {
+            return {};
+        }
+        start();
+        const auto begin = counter();
+        auto end = begin;
+        for (u64 n = 0; end - begin < window && n < turns; ++n)
+        {
+            end = counter();
+        }
+        const u32 ticks = elapsed();
+        const auto after = counter();
+        if (const auto rate = local_rate(tsc, end - begin, ticks, (begin - before) + (after - end)); rate.hz)
+        {
+            return rate;
+        }
+        if (end - begin < window)
+        {
+            return {}; // The counter stands still.
+        }
+        if (window < longest)
+        {
+            window *= 2;
+            turns *= 2;
+        }
+    }
 }
 } // namespace ok::arch::x86

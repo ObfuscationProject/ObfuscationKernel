@@ -81,6 +81,11 @@ replacement service cannot recover the old fd or assume cleanup finished.
 
 ## Ownership and synchronization
 
+Start at `dispatch` and `service_job_signals` in
+`src/user/runtime/entry.cpp`. The job table and signal budget are in
+`include/ok/sched/process_jobs.hpp`. Follow `src/sched/scheduler.cpp`
+for membership changes.
+
 The creator's threads share control. Duplication within its files table is
 allowed. Fork omits every alias. Exec closes every alias even after dup or
 F_SETFD cleared CLOEXEC. UNIX rights transfer rejects the entire message

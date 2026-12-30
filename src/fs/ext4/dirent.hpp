@@ -73,4 +73,33 @@ template <typename Visitor>
     return true;
 }
 
+// Whether a search of this block may conclude that a name is absent. Deleted
+// records may keep their old name. The type byte and odd characters in a name
+// hide nothing, and Linux accepts them too.
+inline bool valid_directory_records(const std::byte* block, usize end, u32 owner, u32 inodes, bool first)
+{
+    unsigned dots = first ? 0 : 2;
+    bool valid = true;
+    return walk_dirents(
+               block,
+               end,
+               [&](const Dirent& entry)
+               {
+                   if (dots < 2)
+                   {
+                       valid = dots == 0 ? entry.name == "." && entry.inode == owner
+                                         : entry.name == ".." && entry.inode && entry.inode <= inodes
+                                               && (owner == 2 ? entry.inode == owner : entry.inode != owner);
+                       ++dots;
+                   }
+                   else if (entry.inode)
+                   {
+                       valid = entry.inode <= inodes && !entry.name.empty() && entry.name != "." && entry.name != "..";
+                   }
+                   return valid;
+               }
+           )
+           && valid && dots == 2;
+}
+
 } // namespace ok::fs::ext4_detail

@@ -33,7 +33,9 @@ of cached ext4 flushes mapped data and returns EBUSY while a mapping
 still holds the filesystem.
 
 The kernel `DeviceFileSystem`, which ObfuscationOS mounts at `/dev`, provides
-`null`, `zero` and `full` and the terminal nodes `tty`, `console`, `ptmx` and
+`null`, `zero`, `full`, `random` and `urandom`. The links `fd`, `stdin`,
+`stdout` and `stderr` point to `/proc/self/fd` and entries 0, 1 and 2.
+They need procfs. The terminal nodes are `tty`, `console`, `ptmx` and
 the `pts` directory (listed once `attach_terminals(vfs)` links it to the VFS
 terminal namespace). `Node::terminal_node()` identifies terminal nodes, which
 an open converts into terminal descriptions; device nodes report their own
@@ -61,9 +63,13 @@ working directories and saved requests borrow one of 64 buffers of 4096
 bytes each until completion or cancellation. Exhaustion returns ENOMEM.
 Providers with only a by-value file read use eight shared slots for link and
 executable reads. A process retains a directory handle and reconstructs its
-name on demand.
+name on demand for getcwd. The diagnostic path recorded at chdir or
+fchdir serves [procfs](procfs.md) without a nested namespace walk.
 Mount paths use the same 4095-byte limit. The native mount snapshot record
-can hold 255 bytes and returns ENAMETOOLONG for a longer path. Unix socket
+can hold 255 bytes and returns ENAMETOOLONG for a longer path. The internal
+snapshot also identifies the filesystem type, read-only mode supplied at
+attachment and a covered RAM root. These fields do not change the native
+mount-info record. Unix socket
 addresses still have the separate `sun_path` bound. ELF interpreter paths
 use the pathname limit. The script interpreter line remains 256 bytes.
 
@@ -79,22 +85,26 @@ for the expansion length check, including repeated and trailing slashes.
 A successful open transfers the pending description reference to its
 reserved descriptor slot. If publication fails the opener still owns the
 reference. Deferred truncation keeps it in the request until completion
-or cancellation.
+or cancellation. A pending path truncate takes over the retained RAM
+node from the walk. Other providers keep the explicit path cleanup check.
 
-An exclusive create of an ordinary leaf uses the no-follow creation walk
+The pending description receives its diagnostic path directly. An ordinary
+nonexclusive create uses one walk for an existing node or a missing target.
+It follows a final link unless the caller selected `O_NOFOLLOW`. A conflicting
+creation can still restart the walk. An exclusive create of an ordinary leaf uses the no-follow creation walk
 after reserving the descriptor. Special components, trailing separators and
 deferred creation retain the preliminary lookup. Rename shares the retained
 parent for identical prefixes with ordinary leaves, matching roots, starting
 handles and search credentials. Both parent access checks still run. Mount
-protection skips regular nodes in the local RAM pool, including replacement
+protection skips non-directories in the local RAM pool, including replacement
 targets. Only directories can cover a mount or be an ancestor of one.
 
 `FileSystemMode` records the configured stack rather than performing a mount:
 
 - `ram_only`: the initial built-in VFS tree.
 - `ext4_read_only`: the existing read-only ext4 profile label.
-- `ext4_read_write`: the OS-selected non-journalled ext4 root.
-- `ext4_journaled`: reserved; journal replay is not implemented.
+- `ext4_read_write`: writable ext4.
+- `ext4_journaled`: journalled ext4. See the mount options below.
 
 Metadata carries Unix type/permission bits, uid/gid, link count, block size and
 allocated block count. The POSIX service checks effective uid/gid permissions;
@@ -106,7 +116,17 @@ first 512 (`built_in_ram_nodes`) are part of the VFS. Once the runtime has
 bound its [storage](#contents-of-ram-files), more come one page at a time, and
 these pages stay until the VFS goes away. A directory holds as many names as
 there are nodes. Its entry is a list record embedded in the node, and only a
-further hard link takes one of 64 pooled records.
+further hard link takes one of 64 pooled records. The primary entry can read
+the inode's original name directly. Renames and additional links store their
+own names. A VFS-wide table of 4096 buckets links entries by parent and name
+under the topology lock. Directories of up to eight entries use their list
+for lookup. Longer ones search the bucket and verify the parent and full name.
+
+RAM enumeration remembers one list position per directory. A short output
+buffer can resume by walking back within the last page. Any edit invalidates
+the position. Cookies still count entries, so interleaved readers and edits
+can cost an extra walk. Linux getdents64 asks RAM for only the name, type and
+inode. The ordinary listing interface still returns full metadata.
 
 Each new RAM symlink owns a storage page through its last name and
 reference. Before the page provider is bound, standalone targets own
@@ -150,9 +170,9 @@ The borrowed `VirtualFileSystem::lookup()` walks retained components that
 can use the index before exposing the final identity.
 
 A retained lookup in the local RAM pool returns the child type under the
-child lock on both paths. With the default locked lookup, ordinary stat
-and open check search permission inside the directory lookup and query
-full metadata once on the final file. The final parent also supplies the
+child lock on both paths. The default locked lookup checks search permission
+inside the directory lookup, including on ordinary mutation prefixes.
+Stat and open query full metadata once on the final file. The final parent also supplies the
 inotify rename count before looking up the name. The indexed path checks
 parent metadata separately before the optimistic lookup. It uses 2, 4
 and 7 full queries at depths 1, 3 and 6. POSIX stat holds one namespace
@@ -184,9 +204,15 @@ advance construction. This also applies to the hard-link source and the
 initial lookup and retry of an `O_CREAT` open, even when the file exists.
 Mutation intent is independent of symlink policy. Hard links retain the
 final symlink itself and open still honors `O_NOFOLLOW` and `O_EXCL`.
-Mutation walks try the parent lock before loading and searching a published
-table. This keeps it alive without entering RCU for each ancestor. They use
+Mutation walks can try the parent lock before loading and searching a published
+table for an ancestor. This keeps it alive without entering RCU for each ancestor. They use
 the same inode and reference checks and fall back to topology on contention.
+
+The final lookup for a local RAM edit records a list position or absence
+and the retained parent's revision. Commit can reuse it while the revision
+matches. An intervening edit forces a fresh search under the directory lock.
+Access checks and comparison with the retained victim still run. Creation
+initializes the inode, mode, ownership, times and first reference together.
 
 Every entry change clears the publication before editing the list, once its
 entry and access checks have passed. A repeated walk after a name conflict
@@ -289,7 +315,7 @@ and returns EEXIST if the checked destination exists.
 Unlink and rmdir pass the retained victim to `Node::remove_checked` outside
 the local RAM pool. Both ext4 providers and FAT compare it with the live
 entry under provider serialization before any write. A replacement restarts
-the walk as for rename. FAT creation and removal also take the name gate.
+the walk as for rename. FAT creation, removal and rename take the name gate.
 At commit, ext4 and FAT return ENOTEMPTY if a directory has children,
 even if it grew after inspection or spans multiple listing pages.
 Mount protection still returns EBUSY.
@@ -326,26 +352,50 @@ A fault at a vector or page boundary returns the transferred prefix, or
 EFAULT before progress. Only that prefix advances the shared offset.
 Positioned transfers preserve it unless the v2 caller selects the shared
 position.
+
+Scalar positioned I/O checks the requested address bounds once. For a
+chunk within one ext4 cache page the mapped-file and provider gates
+cover the cache lookup and the user copy. The architecture checks the
+live permissions of each user leaf. On x86_64 it checks both leaves of a
+split range before changing either. Other backends stage split ranges.
+If the fast copy refuses the range, the gates open before user access
+resolves a fault. The staged transfer counts accessible bytes up to the
+faulting page, including when a write must wait for a checkpoint. A
+fault on the first byte returns EFAULT. Append, inline data, writes
+across a gap, chunks spanning cache pages and reads with a live mapped
+file overlay use the ordinary provider path. Descriptor writes still
+update mapped views under the same gate.
+
 `fsync` and `fdatasync` reach the node's synchronization operation. RAM nodes
-have no persistent backing. Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
+have no persistent backing. The runtime uses its current description pin for
+the immediate RAM sync. A persistent sync still fails as unsupported.
+Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
 and waits for device FLUSH. Long file transfers use [scheduler
 continuations](scheduler.md#file-syscall-continuations).
 
-## Page cache skeleton
+## Page cache
 
 `fs::FilePageCache` (`ok/fs/page_cache.hpp`) holds the page-sized contents of
 one file and is owned by its VFS node. `Node::page_cache()` exposes it and
 returns null for providers without mapped-file support. Only writable
-durable ext4 with page memory supplied at mount currently opts in.
+durable ext4 with page memory supplied at mount currently opts into mapped
+access. Removable media use the same cache internally for clean reads.
 A frozen mount stops exposing its caches. The cache
 stays under provider control. It never performs backing-store I/O itself.
+Procfs sums per-CPU changes in the numbers of cached and dirty pages.
+Submission alone leaves the dirty count unchanged. Cleaning or discarding
+a dirty page removes it from that count. Truncation also records the bytes
+of discarded dirty pages on the issuing CPU.
 The [shared mapping contract](memory.md#ordinary-shared-files) uses a
 native frame for each mapped page and the provider's ordinary write path
 to transfer changes to its storage cache.
 
 Pages are frames of kind `page_cache` from the kernel allocator, charged to the
 cache's page account; the sorted page index grows through the kernel slab and
-is charged to the cache in bytes. Per-page state is the frame's descriptor:
+is charged to the cache in bytes. A dense hit checks the index at the
+page number directly. Sparse ranges retain the sorted search.
+Only an incomplete, unpinned clean fill can be discarded by
+`discard_fill`. Per-page state is the frame's descriptor:
 uptodate, dirty and submitted flags and a pin count for mappings and in-flight I/O.
 A submitted page stays dirty until the provider marks it clean. A new dirty
 mark cancels the submission even when the page was already dirty.
@@ -355,7 +405,10 @@ order for write-back, which then marks them clean. `evict_clean()` releases
 unpinned clean pages, `truncate()` drops pages past a new end and refuses while
 one of them is pinned, and `clear()` (node retirement) refuses while any page is
 pinned or dirty. The allocator can evict clean, unpinned pages under
-pressure. During an ext4 operation the allocator records a request for
+pressure. With [memory pressure](memory-pressure.md) enabled, hits get
+one second chance and the allocator requests a page count. CPU 0 can ask
+the existing checkpoint to run early. Only completion clears dirty state.
+During an ext4 operation the allocator records a request for
 the provider to evict eligible pages at handoff. Clean pages remain
 reclaimable between checkpoint steps. Standalone serialized users pin
 a page to keep it across an allocation. The hosted
@@ -363,32 +416,101 @@ suite is `scripts/test_page_cache.py`; the debug test point
 `memory/discovered-ram-frames-and-objects` also drives a cache over real guest
 RAM on every profile.
 
+## Removable media
+
+`probe_volume(BlockDevice&)` in `ok/fs/volume.hpp` reads at most 66 device
+blocks of 512 to 4096 bytes. It checks the boot sector and volume geometry
+for FAT32 and exFAT, the ext4 superblock and extents feature, then up to
+64 ISO descriptors starting at byte 32768. Probe neither writes nor follows
+allocation pointers. A match selects the parser. Only that parser can admit
+the volume.
+
+`mount_volume(device, providers, writable, options)` uses this probe when
+the caller has no type. It defaults to read-only and returns the provider
+root for VFS attachment. Supply the candidate providers in `VolumeProviders`
+and keep the provider and block device alive for every reference. Each
+provider mounts a whole device or an already bounded partition. The OS
+chooses the device and the attachment path. A writable ISO request fails.
+The ext4 branch uses the existing ext4 mount contract.
+
+FAT and ISO use `MediaOptions` for uid, gid and a permission mask, with
+defaults of 0, 0 and 0022. Files start at 0666 and directories at 0777.
+Read-only media and file attributes remove write bits. Rock Ridge PX
+permissions pass through the mask with write and special bits removed.
+The mount owner applies even to a Rock Ridge disc. Attributes report
+provider-local inode numbers, 512-byte block counts and available times.
+FAT uses the VFS name gate, retained identity checks and notification
+commit for create, remove and rename. Open files survive replacement.
+Case and short-name aliases follow the moved identity. Descriptor reads
+and writes use the ordinary VFS notification path.
+
+With a supplied memory manager or the registered storage page allocator,
+each volume charges up to 64 clean file pages. The provider gate covers
+fills, reads and invalidation. While it is held, the volume is marked busy
+under the reclaim lock, so another CPU cannot evict a page being copied. FAT writes through and clears a file's pages
+before modifying it or reusing its identity. Reads can bypass the cache on
+allocation failure. Neither provider advertises shared mappings. The
+`Node` operations `size64`, `read64`, `write64` and `truncate64` keep offsets
+and lengths wide on 32-bit profiles. Other providers reject unrepresentable
+requests before forwarding to native-width operations.
+
+### FAT32 and exFAT
+
+The [mounted FAT profile](../fs/FAT_MOUNTED_PROFILE.md) gives the admission
+checks and write ordering. Logical sectors range from 512 to 4096 bytes.
+The provider records adjacent clusters in runs and validates ownership
+before accepting mutations. UTF-8 components can occupy 255 bytes.
+FAT32 uses UTF-16 long names and CP437 aliases. exFAT hashes and compares
+UTF-16 code units with the volume's checksummed up-case table. Reads after
+ValidDataLength return zeros even for allocated clusters. Extension of
+a contiguous file can convert it to a FAT chain. A dirty exFAT mount
+provides a checked read-only view. Unreadable structures fail mount.
+
+### ISO 9660
+
+`IsoFileSystem` reads single-volume non-interleaved media with 512, 1024 or
+2048 byte logical blocks. The reader compares both byte orders of numeric
+fields, bounds all extents against the volume and device, and follows
+successive file sections in record order. Plain names retain their case
+and lose a numeric version suffix and empty extension. A primary tree
+with SUSP SP takes precedence over a Joliet tree. Joliet identifiers use
+big-endian Unicode. Rock Ridge NM, PX, TF, SL, CL, PL and RE provide names,
+modes, timestamps, symlinks and relocated directories. Unsupported special
+files and encoded file contents fail admission.
+
+The scan uses a queue of at most 256 identities, 1024 extents, 16 KiB of
+link targets and 65536 directory sectors. It rejects repeated directory
+locations, unmatched parents, unfinished multi-extent files and malformed
+records. A system-use chain has at most eight continuations of 4096 bytes
+each. Unsupported media cannot trigger recursive traversal.
+
+The format references are Microsoft's [exFAT specification](https://learn.microsoft.com/en-us/windows/win32/fileio/exfat-specification),
+[FAT specification](https://www.linloir.cn/assets/os-journal-vol-4/fat_specification.pdf)
+and [Joliet specification](https://pismotec.com/cfs/jolspec.html),
+[ECMA-119](https://ecma-international.org/publications-and-standards/standards/ecma-119/)
+and [IEEE P1282](https://bitsavers.org/projects/cdrom/Rock_Ridge_Interchange_Protocol.pdf).
+The [CP437 mapping](https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/CP437.TXT)
+defines the short-name repertoire.
+`scripts/test_media.py` builds sparse byte images and replays ordered device
+writes in a hosted model. Installed formatters add interoperability checks.
+This model cannot verify controller flush behavior or guest execution.
+A FAT, exFAT or ISO 9660 volume waits while another volume owns the slots of
+a [shared queue](drivers.md#shared-slots).
+
 ## Device-backed ext4
 
-`ok::fs::Ext4FileSystem` mounts clean supported ext4 volumes through
-`ok::driver::BlockDevice`. It supports extent-backed regular files and linear
-directories, create/read/write/truncate/unlink, rename/link, mkdir/rmdir, chmod/chown,
-directory enumeration and synchronization. Unlinked open inodes remain alive
-until the last open-file description closes.
+`ok::fs::Ext4FileSystem` mounts a `driver::BlockDevice`. Start in
+`src/fs/ext4_fs.cpp`. Both writable profiles support symbolic links,
+hard links, ordinary file I/O, directory changes and retained unlinked
+inodes. See [ext4 storage](ext4-storage.md) for the exact feature masks,
+geometry, mutation limits and recovery rules.
 
-The initial writer accepts 1/2/4 KiB blocks, 128/256-byte inodes and at most
-32 block groups. Extent reads support trees up to depth three; mutations require
-inline extents with at most four physical runs. Journals, metadata checksums,
-64-bit group descriptors, indexed directories and symlink traversal are unsupported. Mount rejects unsupported features before
-writes. See [Device-backed ext4](ext4-storage.md) for the complete format and
-capacity limits.
-
-Before mutation, the non-journalled writer marks the superblock unclean
-and flushes it. Sync marks it clean only when no unlinked open inode
-remains. Interrupted mutation requires offline `e2fsck` before a writable
-mount. The [durable writer](ext4-storage.md) checkpoints the journal on
-sync and retains the recovery marker while an open orphan still needs
-reclamation, including after rename over an open file.
-
-ObfuscationOS supplies real Virtio disk transports for i386, x86_64, arm32,
-aarch64, rv32, rv64, loongarch64, mips, mips64 and ppc. Device and reboot-persistence
-acceptance use actual QEMU guest I/O, with separate hosted filesystem tests;
-physical hardware and hardware SMP storage have not been validated.
+The legacy writer clears the clean bit before mutation. An interrupted
+write can require offline repair. The durable writer uses a journal,
+ordered data and checkpoints. It supports indexed directories, metadata
+checksums, 64-bit descriptors and orphan recovery within its limits.
+It keeps the recovery marker while an open orphan needs reclamation.
+Check persistence across reboot separately from hosted disk models.
 
 ## Earlier storage foundations
 
@@ -418,13 +540,58 @@ a missing directory. The exclusive namespace gate protects the free mount
 slot through creation and attachment. A failed attachment removes the new
 directory. Shutdown detaches the mount after draining process resources.
 
-## Contents of RAM files
+## Cached reads and stat
 
 For file reads `Node::read_chunk` takes a caller-owned kernel span. RAM and
-ext4 nodes fill it directly, including on cache hits. Other providers can
+ext4 and FAT nodes fill it directly, including on cache hits. Other providers can
 use the default adapter for a by-value `FileBuffer`. On an error the caller
 discards the chunk. A user copy can fault, so positional I/O stages a chunk
 before committing a write or publishing a read.
+
+`Node::read_positioned` normally checks metadata before reading. RAM,
+ext4 and FAT validate nonempty reads inside the same operation that
+copies the bytes. Empty requests still check metadata and reject
+directories. For stat, ext4 and FAT opt into reusing the last component's
+checked metadata during that walk. A mount crossing discards it. Symlink
+expansion, search permissions and retained-reference cleanup still apply.
+
+A scalar positioned transfer can stage up to 64 KiB for providers that
+opt in through `positioned_range()` and for native shared files. Two
+nonblocking staging buffers bound this memory. Contention, append and
+unsupported providers use ordinary 4 KiB chunks. On a failed copy spanning
+user pages, staging retries up to each page boundary. A parked write
+retains the short count even when more than 4 KiB succeeded. Resuming
+the checkpoint cannot consume a newly accessible suffix.
+
+FAT32 and exFAT keep one range of up to 64 KiB under the volume gate.
+The key includes the node and a 64-bit offset. A contained read skips
+the device and allocation chain. A read miss, write, truncate, rename
+or removal drops the key before changing the range or its identity.
+Only a successful transfer can publish it again.
+
+A contained overwrite within the valid prefix reuses complete logical
+sector images, including both edges of an unaligned range. The mounted
+chain supplies sector addresses even for contiguous exFAT files and
+page-cache hits. The provider keeps clean flag sectors and, with a clock,
+the directory bytes needed to publish a timestamp without device reads.
+Extending the valid prefix still zeroes the gap and publishes the stream.
+FAT translates adjacent logical sectors to device blocks, splits runs at
+the tagged queue's byte limit and drains all submissions under the gate.
+Without room for one sector it uses synchronous writes.
+The [ext4 read window](ext4-storage.md#sequential-reads) uses charged
+file pages shared by reads, executable loading and shared mapping fills.
+
+## Contents of RAM files
+
+RAM nodes inspect the backing handle and copy inline data under one
+node lock. A backed read releases that lock before entering storage.
+A non-append descriptor write holds the backing through its description.
+It samples the explicit timestamp generation before copying, then locks
+the inode once to update ctime and, if the generation still matches, mtime.
+Shared-memory reads and in-size writes up to 64 KiB resolve each frame
+once and validate the entire range in one page-pool hold. Exclusive
+frames without mappings, pins or aliases use bulk copies across contiguous
+runs. Shared views keep their atomic access rules.
 
 When the native runtime mounts /dev/shm, it also binds the storage of every
 RAM filesystem of the VFS. From then on each new regular file, in `/tmp` and
@@ -439,14 +606,23 @@ usual RAM paths. All opens share the same contents and size. Truncation,
 positioned I/O and append operate on the backing file. F_GET_SEALS returns
 F_SEAL_SEAL (1), as on Linux tmpfs. Further seals are refused.
 
+The store can hold a single named file inline. It uses a free list and
+an unused suffix in larger tables. A reservation, open file or pending
+retirement keeps its slot occupied. The last release returns the table pages.
 An empty file uses no payload frames or index after retirement completes.
 Growth adds [index pages](memory.md#linux-file-mappings) individually and
 preserves existing mapped frames and alias counts. A failed allocation
-leaves the old size and bytes intact. Growth allocates a zeroed frame per
-additional page and clears newly exposed bytes in the old partial page,
+leaves the old size and bytes intact. Growth fills each private new frame
+from the write and zeroes all remaining bytes before publication. It also
+clears the newly exposed gap in the old partial page,
 even if a mapping wrote past EOF. A positioned write beyond EOF leaves a
 zero-filled gap. A zero-length append leaves the description offset unchanged.
-The allocated count in stat uses 512-byte units. Statfs
+A hole punch on a memfd or a page-backed RAM file releases each whole
+page with no aliases or pins. Partial pages and pages still in use are
+zeroed in place. Reading a hole returns zeros without allocating a frame.
+A write, reservation or mapping restores zeroed backing as needed. The
+logical page count still bounds mappings. The allocated count in stat
+uses 512-byte units and excludes holes. Statfs
 reports one budget for all RAM filesystems, half the managed native frames in
 4096-byte blocks, with the RAM node limits. Unlink or rename over the last
 name preserves the data and its charge through the last open reference and
@@ -459,7 +635,9 @@ Shared-file reads check all frames in the published interval before
 copying. While a sizing owner builds the extension, readers may still
 use the old extent. An overwrite of published bytes runs under the
 shared-file lock or sets `writing` while outside it. Readers in `settled`
-wait for that flag to clear. Writers wait for `sizing`.
+wait for that flag to clear. Writers wait for `sizing`. A one-page overwrite
+of a named file can use a plain copy when the page has a single reference,
+no pins and the file has no aliases or mappings.
 
 A writable mapping can still race a file operation. Aligned, complete
 native words in the shared view use relaxed atomic accesses. Short edges

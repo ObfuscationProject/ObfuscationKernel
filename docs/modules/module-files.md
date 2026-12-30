@@ -1,16 +1,9 @@
 # Module files: character devices, user copies, anonymous files, sysfs
 
-Stage K2 of the GPU plan (`docs/plans/GPU.md`, branch `docs/graphics-plan`)
-gives native modules what the Linux DRM drivers of ObfuscationOS need to
-serve user processes: character devices with per-open state (row 12), copies
-from and to the calling process (row 13), anonymous file descriptors (row
-14), sysfs nodes for libdrm's device discovery (row 16) and driver-backed
-user mappings (row 15). The kernel interprets
-none of the DRM uAPI: it routes the calls of both personalities to the module
-and supplies the file machinery the ioctls create.
-
-This document is the design the implementation follows (written before it).
-Status per row is in the table; "Not yet" lists what is left.
+`include/ok/core/module_files.hpp` declares the file operations and
+helpers. See `src/core/module_files.cpp` for their implementation.
+The kernel routes both personalities to the module. The driver interprets
+device-specific ioctls. Row numbers match [module services](module-services.md).
 
 | GPU plan row | Status | Exports (`ok/core/module_files.hpp`) |
 | --- | --- | --- |
@@ -709,7 +702,7 @@ outside a call the platform reports nothing. It prints
 in blocking reads and in-place waits, with and without `SA_RESTART`, in both
 personalities, are the ObfuscationOS module files gate's.
 
-## Not yet
+## Limits
 
 - Row 15: device memory (a BAR aperture) as a fault answer; more than 4,096
   ordinary areas, or 8,192 cached driver-backed pages on the record-refill profiles;

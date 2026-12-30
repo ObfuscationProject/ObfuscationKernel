@@ -3,6 +3,8 @@
 from pathlib import Path
 import argparse,hashlib,json,os,shutil,subprocess,sys
 
+from hosted_objects import cached_cxx
+
 ARCHES=('i386','x86_64','aarch64','arm32','rv64','rv32','loongarch64','mips','mips64','ppc')
 # Suite, the rows it builds for and its exact success marker. The requeue
 # signal suite models the private x86_64 signal fixture only.
@@ -39,6 +41,7 @@ def main():
   for base in ('include','src','tests'):
    files.update(p for p in (root/base).rglob('*') if p.is_file() and p.suffix in ('.hpp','.h','.inc'))
   files.update(root/f'src/arch/{arch}/ops.cpp' for arch in ARCHES)
+  files.add(root / 'scripts/hosted_objects.py')
   for path in sorted(files):
    name=str(path.relative_to(root));digest=sha(path);target=source/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,target)
    if sha(target)!=digest or sha(path)!=digest:raise ValueError('snapshot changed: '+name)
@@ -46,12 +49,13 @@ def main():
   cxx=Path(shutil.which(args.cxx) or args.cxx).resolve();xmake=Path(shutil.which('xmake') or '').resolve()
   if not cxx.is_file() or not xmake.is_file():raise ValueError('xmake and compiler required')
   record['tool_sha256']={str(p):sha(p) for p in (cxx,xmake)}
-  flags=['-DOK_HOSTED_LOCK_MODEL','-DOK_LOCK_DEBUG','-pthread','-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-pthread','-Wl,--gc-sections']
+  cxx = cached_cxx(source, cxx, record)
+  flags=['-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-pthread','-ffunction-sections','-fdata-sections'];ld=['-pthread','-Wl,--gc-sections']
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
   lua=['set_project("hosted-futex-operations")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']
   rows=[(suite,arch,marker) for suite,profiles,marker in SUITES for arch in arches if arch in profiles]
   for suite,arch,_ in rows:
-   lua += ['target("'+suite+'-'+arch+'")','    set_kind("binary")','    set_toolchains("poll-host")','    add_includedirs("include")','    set_targetdir("bin")','    add_defines("OK_ARCH_TARGET_'+arch.upper()+'")','    add_cxxflags('+', '.join(json.dumps(s) for s in flags)+', {force=true})','    add_ldflags('+', '.join(json.dumps(s) for s in ld)+', {force=true})','    add_files('+', '.join(json.dumps(s) for s in [f'tests/host/{suite}.cpp',*sources,f'src/arch/{arch}/ops.cpp'])+')','target_end()']
+   lua += ['target("'+suite+'-'+arch+'")','    set_kind("binary")','    set_toolchains("poll-host")','    add_includedirs("include")','    set_targetdir("bin")','    add_defines("OK_ARCH_TARGET_'+arch.upper()+'", "OK_HOSTED_LOCK_MODEL", "OK_LOCK_DEBUG")','    add_cxxflags('+', '.join(json.dumps(s) for s in flags)+', {force=true})','    add_ldflags('+', '.join(json.dumps(s) for s in ld)+', {force=true})','    add_files('+', '.join(json.dumps(s) for s in [f'tests/host/{suite}.cpp',*sources,f'src/arch/{arch}/ops.cpp'])+')','target_end()']
   (source/'xmake.lua').write_text('\n'.join(lua)+'\n');record['generated_project_sha256']=sha(source/'xmake.lua');record['status']='running';save()
   run([xmake,'f','-P',source,'-c','-y','--ccache=n'],'configure')
   for suite,arch,expected in rows:

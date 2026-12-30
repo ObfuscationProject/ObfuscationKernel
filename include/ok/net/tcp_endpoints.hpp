@@ -9,6 +9,7 @@
 namespace ok::net
 {
 class NativeTcpEthernetExecutor;
+class SocketIo;
 } // namespace ok::net
 
 namespace ok::net::tcp
@@ -133,6 +134,7 @@ template <
     usize Inline = Connections>
 class EndpointTable final
 {
+    friend class net::SocketIo;
     static_assert(Connections > 0 && Connections <= 65535 && Listeners > 0 && Listeners <= 65535);
     static_assert(Backlog > 0 && Backlog <= Connections);
     static constexpr bool dynamic = Inline == 0;
@@ -256,7 +258,7 @@ public:
         return reserved_for_bind(local, 0, false);
     }
 
-    [[nodiscard]] Result<bool> reserved_for_bind(Endpoint local, u32 uid, bool reuse) const
+    [[nodiscard]] Result<bool> reserved_for_bind(Endpoint local, u32 uid, bool reuse, bool dual = false) const
     {
         if (auto s = command(); !s)
         {
@@ -266,14 +268,16 @@ public:
         // selected packets, unaccepted children and full TIME_WAIT.
         for (const auto& slot : connections_)
         {
-            if (slot.used && slot.core->local().overlaps(local) && !(reuse && slot.reuse_port && slot.uid == uid))
+            if (slot.used && slot.core->local().overlaps(local, false, dual)
+                && !(reuse && slot.reuse_port && slot.uid == uid))
             {
                 return true;
             }
         }
         for (const auto& slot : listeners_)
         {
-            if (slot.used && slot.local.overlaps(local) && !(reuse && slot.reuse_port && slot.uid == uid))
+            if (slot.used && slot.local.overlaps(local, slot.dual, dual)
+                && !(reuse && slot.reuse_port && slot.uid == uid))
             {
                 return true;
             }
@@ -281,14 +285,21 @@ public:
         return false;
     }
 
-    Result<Handle> listen(Endpoint local, usize backlog, u32 uid = 0, bool reuse = false, BufferSizes sizes = {})
+    Result<Handle> listen(
+        Endpoint local,
+        usize backlog,
+        u32 uid = 0,
+        bool reuse = false,
+        BufferSizes sizes = {},
+        bool dual = false,
+        u8 device = 0
+    )
     {
         if (auto s = command(); !s)
         {
             return s;
         }
-        if ((!valid(local) && !(local.port && local.address.v4() && local.address.unspecified())) || !backlog
-            || backlog > Backlog)
+        if ((!valid(local) && !(local.port && local.address.unspecified())) || !backlog || backlog > Backlog)
         {
             return Status::invalid_argument("invalid TCP listen endpoint/backlog");
         }
@@ -296,7 +307,8 @@ public:
         for (const auto& slot : listeners_)
         {
             owned += (slot.used || slot.accept_holds) && slot.uid == uid;
-            if (slot.used && slot.local.overlaps(local) && !(reuse && slot.reuse_port && slot.uid == uid))
+            if (slot.used && slot.local.overlaps(local, slot.dual, dual)
+                && !(reuse && slot.reuse_port && slot.uid == uid))
             {
                 return Status::already_exists("TCP listener endpoint is reserved");
             }
@@ -322,6 +334,8 @@ public:
             slot.backlog = backlog;
             slot.sizes = sizes;
             slot.reuse_port = reuse;
+            slot.dual = dual;
+            slot.device = device;
             slot.next_listener = 0;
             slot.uid = uid;
             slot.references = 1;
@@ -413,6 +427,15 @@ public:
         slot.reuse_port = reuse;
         now_ = now;
         return connection_handle(i);
+    }
+
+    void configure_output(Handle handle, bool cork, bool quick, u32 timeout, KeepAlive keep, bool flush)
+    {
+        if (auto* slot = connection(handle))
+        {
+            slot->core->configure_output(cork, quick, timeout, keep, flush);
+            schedule(handle.slot);
+        }
     }
 
     Status set_buffer(Handle handle, bool send, u32 size)
@@ -1181,7 +1204,7 @@ private:
         for (usize i = 0; i < Listeners; ++i)
         {
             if (listeners_[i].used && listeners_[i].references && !listeners_[i].terminal
-                && listeners_[i].local.overlaps(local))
+                && listeners_[i].accepts(local))
             {
                 // Prefer a specific address, then rotate new tuples within that group.
                 if (first == Listeners
@@ -1201,7 +1224,8 @@ private:
             const usize i = (listeners_[first].next_listener + offset) % Listeners;
             const auto& candidate = listeners_[i];
             if (candidate.used && candidate.references && !candidate.terminal
-                && candidate.local == listeners_[first].local && children(i) < candidate.backlog)
+                && candidate.local == listeners_[first].local && candidate.accepts(local)
+                && children(i) < candidate.backlog)
             {
                 owner = i;
                 break;
@@ -1366,17 +1390,25 @@ public:
                 return status;
             }
             const auto bytes = Bytes{packet.data(), sent.length};
-            auto ip = wire::ipv4(bytes);
-            if (!ip)
+            IpAddress from, to;
+            auto parse = [&]<class Family>(const auto& ip) -> Result<wire::Tcp>
             {
-                return ip.status();
-            }
-            auto segment = wire::tcp(ip.value());
+                if (!ip)
+                {
+                    return ip.status();
+                }
+                from = ip.value().source;
+                to = ip.value().destination;
+                return wire::tcp<Family>(ip.value());
+            };
+            auto segment = wire::ip_version(bytes) == 6
+                               ? parse.template operator()<wire::Ipv6Family>(wire::ipv6(bytes))
+                               : parse.template operator()<wire::Ipv4Family>(wire::ipv4(bytes));
             if (!segment)
             {
                 return segment.status();
             }
-            auto delivered = ingest_tcp(bytes, ip.value().source, ip.value().destination, segment.value(), now, iss);
+            auto delivered = ingest_tcp(bytes, from, to, segment.value(), now, iss);
             if (!delivered)
             {
                 return delivered.status();
@@ -1413,7 +1445,9 @@ public:
             {
                 continue;
             }
-            auto reply = wire::build_tcp(packet, ip.value().destination, ip.value().source, 0, 64, reset, {}, {});
+            auto reply = to.v6()
+                             ? wire::build_tcp<wire::Ipv6Family>(packet, to.ipv6(), from.ipv6(), 0, 64, reset, {}, {})
+                             : wire::build_tcp(packet, to.ipv4(), from.ipv4(), 0, 64, reset, {}, {});
             if (!reply)
             {
                 return reply.status();
@@ -1454,6 +1488,7 @@ private:
         {
             return Status::invalid_argument("TCP endpoint packet output aliases owner table");
         }
+        fold_local_transmits();
         if (transmit_serial_ == limits_.transmit_max)
         {
             static_cast<void>(retire());
@@ -1621,7 +1656,13 @@ private:
         usize backlog{}, accept_holds{}, next_listener{};
         BufferSizes sizes{};
         u32 references{}, uid{};
-        bool used{}, exhausted{}, terminal{}, reuse_port{};
+        bool used{}, exhausted{}, terminal{}, reuse_port{}, dual{};
+        u8 device{};
+
+        bool accepts(Endpoint destination) const
+        {
+            return (!device || device == (destination.address.loopback() ? 2 : 1)) && local.overlaps(destination, dual);
+        }
     };
 
     // Output credit can postpone Ethernet, never a local packet or timer.
@@ -1634,7 +1675,7 @@ private:
         bool operator==(const Work&) const = default;
     };
 
-    void schedule(usize i)
+    Work projected(usize i) const
     {
         const auto& slot = connections_[i];
         Work next;
@@ -1655,6 +1696,12 @@ private:
             }
             (core.peer_.address.loopback() ? next.local : next.ethernet) = core.output_deadline();
         }
+        return next;
+    }
+
+    void schedule(usize i)
+    {
+        auto next = projected(i);
         for (usize node = leaves + i; work_[node] != next;)
         {
             work_[node] = next;
@@ -1720,12 +1767,30 @@ private:
     // a wire image. Control and recovery use normal output.
     Result<bool> local_data(usize index, u64 now, std::span<std::byte> scratch)
     {
+        fold_local_transmits();
+        return local_data(
+            index,
+            now,
+            scratch,
+            transmit_serial_,
+            [&](usize i)
+            {
+                mark_changed(i);
+                schedule(i);
+                local_round_robin_ = static_cast<u16>((index + 1) % Connections);
+            }
+        );
+    }
+
+    template <class Publish>
+    Result<bool> local_data(usize index, u64 now, std::span<std::byte> scratch, u64& serial, Publish publish)
+    {
         if (index >= Connections)
         {
             return false;
         }
         auto& sender = connections_[index];
-        if (!sender.reverse || limits_.transmit_max - transmit_serial_ < 2)
+        if (!sender.reverse || limits_.transmit_max - serial < 2)
         {
             return false;
         }
@@ -1764,7 +1829,7 @@ private:
             fields.destination_port = to.local_.port;
             fields.acknowledgment = from.rcv_nxt_;
             fields.window = static_cast<u16>(from.window() >> from.receive_shift_);
-            ++transmit_serial_;
+            ++serial;
             plan.token = ++from.next_token_;
             from.plan_ = plan;
             if (auto status = from.commit_transmit(true, now, false, true); !status)
@@ -1818,11 +1883,8 @@ private:
         // Each end prepared, completed and accepted one segment.
         sender.sequence += 3;
         receiver.sequence += 3;
-        mark_changed(index);
-        mark_changed(sender.reverse - 1);
-        schedule(index);
-        schedule(sender.reverse - 1);
-        local_round_robin_ = static_cast<u16>((index + 1) % Connections);
+        publish(index);
+        publish(sender.reverse - 1);
         if (!status)
         {
             return status;
@@ -2350,6 +2412,10 @@ private:
         }
         else if (!slot.used)
         {
+            static_assert(
+                !dynamic || sizeof(Core) <= 1024,
+                "a connection record takes more than a third of a slab page"
+            );
             auto block = storage_.allocate(sizeof(Core), charge_);
             if (!block)
             {
@@ -2516,6 +2582,37 @@ private:
             }
         }
         return count;
+    }
+
+    // Direct segments consume serial space but expose no packet ticket.
+    // Fold their bounded counts before the next exclusive transmission.
+    void fold_local_transmits()
+    {
+        if (!local_pending_)
+        {
+            return;
+        }
+        for (auto& count : local_transmits_)
+        {
+            transmit_serial_ += std::exchange(count, 0);
+        }
+        local_pending_ = false;
+    }
+
+    bool direct_capacity(const ConnectionSlot& slot, bool send, usize count) const
+    {
+        if constexpr (dynamic)
+        {
+            const auto& core = *slot.core;
+            // Ring growth and its provider failure path require exclusive service.
+            if (send)
+            {
+                return core.tx_size_ + count < core.tx_.size() / 2;
+            }
+            const auto copied = count < core.rx_size_ ? count : core.rx_size_;
+            return slot.drained + copied < core.rx_.size() / 2;
+        }
+        return true;
     }
 
     void mark_changed(usize index)
@@ -2811,6 +2908,8 @@ private:
     std::array<Work, 2 * leaves> work_{};
     std::array<ListenerSlot, Listeners> listeners_{};
     // Socket calls and the poller share the same coalesced readiness edges.
+    std::array<u32, Connections> local_transmits_{};
+    bool local_pending_{};
     std::array<u32, (Connections + Listeners + 31) / 32> changes_{};
     std::optional<u64> timed_{};
     u64 now_{}, transmit_serial_{}, accept_serial_{}, accept_operation_serial_{};

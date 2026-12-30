@@ -407,7 +407,7 @@ Result<HeldResolveContext> PosixService::cwd_context(fs::ResolveContext context)
 }
 
 // The walk to the root happens once after a chdir, not at every open.
-bool PosixService::working_path(fs::PathHandle start, FixedString<96>& output)
+bool PosixService::working_path(fs::PathHandle start, PathString& output)
 {
     auto& owned = resources();
     const auto same = [&] { return owned.cwd_node == start.node && owned.cwd_mount_id == start.mount_id; };
@@ -415,8 +415,7 @@ bool PosixService::working_path(fs::PathHandle start, FixedString<96>& output)
         const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
         if (same() && !owned.cwd_path.empty())
         {
-            output = owned.cwd_path;
-            return true;
+            return output.assign(owned.cwd_path.view()).ok();
         }
     }
     const auto path = vfs_->directory_path(*start.node, start.mount_id);
@@ -427,7 +426,7 @@ bool PosixService::working_path(fs::PathHandle start, FixedString<96>& output)
     const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
     if (same())
     {
-        owned.cwd_path = output;
+        static_cast<void>(owned.cwd_path.assign(output.view()));
     }
     return true;
 }

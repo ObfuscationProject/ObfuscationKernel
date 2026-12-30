@@ -56,15 +56,24 @@ OPERATIONS += ['fadvise64', 'fadvise64_64', 'arm_fadvise64_64', 'fallocate']
 OPERATIONS += ['getpriority', 'setpriority']
 OPERATIONS += ['sethostname']
 OPERATIONS += ['inotify_init', 'inotify_init1', 'inotify_add_watch', 'inotify_rm_watch']
+OPERATIONS += ['sched_getscheduler', 'sched_setscheduler', 'sched_getparam', 'sched_setparam',
+               'sched_get_priority_min', 'sched_get_priority_max', 'sched_rr_get_interval',
+               'sched_rr_get_interval_time64', 'sched_getattr', 'sched_setattr']
+OPERATIONS += ['mlock', 'mlock2', 'munlock', 'mlockall', 'munlockall']
+OPERATIONS += ['shmget', 'shmat', 'shmdt', 'shmctl', 'semget', 'semop', 'semtimedop', 'semtimedop_time64', 'semctl',
+               'msgget', 'msgsnd', 'msgrcv', 'msgctl', 'ipc']
+OPERATIONS += ['mq_open', 'mq_unlink', 'mq_timedsend', 'mq_timedreceive', 'mq_timedsend_time64',
+               'mq_timedreceive_time64', 'mq_notify', 'mq_getsetattr']
 ERRORS += ['ESRCH']
 ERRORS += ['ENOTTY']
 CONSOLE_IOCTLS = ['TIOCSCTTY', 'TIOCGSID', 'TIOCGPGRP', 'TIOCSPGRP']
 ERRORS += ['ENXIO', 'ENOSPC']
+ERRORS += ['ENOMSG', 'EIDRM', 'E2BIG', 'EFBIG', 'ERANGE']
 # Order is the generated TtyIoctlOperation order.
 TTY_IOCTLS = {'TCGETS': 'get_attributes', 'TCSETS': 'set_now', 'TCSETSW': 'set_drain', 'TCSETSF': 'set_flush',
               'TCSBRK': 'drain_break', 'TCFLSH': 'flush', 'TIOCGWINSZ': 'get_window', 'TIOCSWINSZ': 'set_window',
               'TIOCNOTTY': 'detach', 'FIONREAD': 'input_pending', 'TIOCGPTN': 'get_pty_number',
-              'TIOCSPTLCK': 'set_pty_lock'}
+              'TIOCSPTLCK': 'set_pty_lock', 'TCXONC': 'flow'}
 # Generic termios names. Each named value becomes one map row; group values are
 # matched under their group mask, so profiles with wider groups keep the extra
 # encodings in the residue. CIBAUD rows are the CBAUD rows shifted by IBSHIFT.

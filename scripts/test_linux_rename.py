@@ -7,6 +7,8 @@ import shlex
 import subprocess
 import tempfile
 
+from hosted_objects import build
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -28,7 +30,7 @@ def main():
                    *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []),
                    '-DOK_ARCH_TARGET_X86_64', '-I', str(root / 'include'),
                    *(str(path) for path in sources), '-o', str(executable)]
-        subprocess.run(command, check=True)
+        build(command)
         subprocess.run([str(executable)], check=True)
     print('PASS ten Linux rename profiles: hosted actual adapter; no guest execution', flush=True)
 

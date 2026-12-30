@@ -110,6 +110,7 @@ struct StatCodec final
                     status.provider == posix::FileStatusProvider::volatile_shared_file
                             || status.provider == posix::FileStatusProvider::anonymous_pipe
                             || status.provider == posix::FileStatusProvider::anonymous_inode
+                            || status.provider == posix::FileStatusProvider::mqueue
                             || status.provider == posix::FileStatusProvider::anonymous_socket
                         ? 0x71f
                     : mounted ? 0x17ff
@@ -234,13 +235,24 @@ private:
         {
             return Status::overflow("Linux stat libc field representability");
         }
+        if (status.provider == posix::FileStatusProvider::mqueue)
+        {
+            constexpr u32 fields = static_cast<u32>(fs::Attribute::inode) | static_cast<u32>(fs::Attribute::blocks512);
+            if (status.type != fs::NodeType::regular || (status.mode & ~0777u) != 0100000u || status.size != 80
+                || status.blocks || status.link_count > 1 || a.valid != fields || !a.inode || a.device.major
+                || a.device.minor)
+            {
+                return Status::unsupported("invalid queue identity");
+            }
+            return {};
+        }
         if (status.provider == posix::FileStatusProvider::volatile_shared_file)
         {
             constexpr u32 fields = static_cast<u32>(fs::Attribute::inode) | static_cast<u32>(fs::Attribute::blocks512);
             if (status.type != fs::NodeType::regular || status.mode != fs::mode_for(fs::NodeType::regular, 0600u)
-                || status.link_count || status.block_size != 4096 || status.size % status.block_size
-                || status.blocks != status.size / 512 || a.valid != fields || !a.inode || a.device.major
-                || a.device.minor)
+                || status.link_count || status.block_size != 4096 || status.blocks % 8
+                || status.blocks / 8 > status.size / 4096 + (status.size % 4096 != 0) || a.valid != fields || !a.inode
+                || a.device.major || a.device.minor)
             {
                 return Status::unsupported("Linux volatile shared file metadata unavailable");
             }

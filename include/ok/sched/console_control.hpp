@@ -25,6 +25,7 @@ enum class ConsoleControlOperation : u8
     input_pending,  // FIONREAD
     get_pty_number, // TIOCGPTN (S5)
     set_pty_lock,   // TIOCSPTLCK (S5)
+    flow,           // TCXONC
     count,
 };
 

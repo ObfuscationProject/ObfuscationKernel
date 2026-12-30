@@ -1,10 +1,7 @@
 # Kernel services for native modules
 
-Native modules (`native-module-loader.md`) call these kernel exports at run
-time. They are stage K1 of the GPU plan (`docs/plans/GPU.md`, branch
-`docs/graphics-plan`). That plan's Linux kernel-API compatibility layer and
-the DRM modules it serves need kernel memory, page runs, kernel mappings,
-DMA and contexts that can sleep.
+[Native modules](native-module-loader.md) use the kernel exports below.
+Row numbers identify related services in [module files](module-files.md).
 
 | GPU plan row | Status here | Exports |
 | --- | --- | --- |
@@ -170,6 +167,9 @@ module that unloads with a live mapping is defunct, like one holding memory.
 The `kernel_mappings` lock (rank 69, class A) guards the bitmap and the 128
 records; entries are written outside it.
 
+Use [the PCI mapping calls](drivers.md#native-pci-attachment) for BARs.
+Generic ioremap refuses PCI apertures and BARs, even for a subpage alias.
+
 ## Row 6: DMA through an identity domain
 
 - Bus address = physical address.
@@ -208,7 +208,11 @@ changes `DmaTraits`, not the callers.
 Coherent buffers work as follows:
 
 - `native_module_dma_allocate_coherent(context, size, mask)` takes the
-  smallest page run that holds `size`. It zeroes the run, then writes it back
+  smallest page run that holds `size`. The next-fit scan filters candidate
+  starts against the mask with the direct-map offset removed. It wraps once
+  before failing, without charging rejected candidates. The PCI service can
+  own the run through `native_module_pci_allocate_coherent` and retire it
+  with the function. The allocator zeroes the run, then writes it back
   and invalidates it whole, so no dirty line can later overwrite what the
   uncached alias or the device writes. It returns the CPU alias, the bus
   address and the head.
@@ -411,6 +415,21 @@ not call exports that take the kernel lock (none of the services below do).
 
 ### Wait queues, timeouts and interruption
 
+Outside a task the caller samples a shared event sequence before checking
+the condition. Even a wake on an empty queue advances it. CPU 0 runs
+ready work, checks RCU and includes the next module timer in the wait.
+An earlier module timer signals progress. With the native runtime active,
+CPU 0 also opens its idle window before sampling the scheduler head and
+takes the earlier limit. A new earlier scheduler deadline cancels the
+window and kicks a remote owner. CPU 0 services due tickets and process
+timers before sleeping again. If the service locks are busy it retries
+without sleeping past a due head. Any caller driving a grace period keeps
+checking it because a quiescent report need not wake the CPU.
+Callers serve the controller and drain IRQs on return, then retry the
+predicate. Interruptible waits recheck signals and exits within
+1 ms because those need not wake the module queue. If halt admission is
+unavailable, the caller keeps serving local interrupts.
+
 A wait queue is a spin-locked list of waiters. A wait evaluates its
 condition after it enqueued itself, so a wake between the check and the
 block is never lost: the waker sets the task's `wake_pending` when the task
@@ -605,23 +624,14 @@ and every frame back after unload. It prints `OK_MODULE_TASKS
 scope=hardware ...`; `scripts/qemu_test.py` requires it on all ten
 profiles.
 
-### Row 13: user copies move to K2
+### Row 13. User copies
 
-(Done in K2: `module-files.md`. The calling process is the `ModuleCall` each
-module file operation receives.)
+A module file operation receives a `ModuleCall`. It identifies the
+calling process for `native_module_copy_from_user`,
+`native_module_copy_to_user` and the scalar helpers. See
+[module files](module-files.md) for faults and call lifetime.
 
-Module code runs only from the loader (`init`, `exit`, at boot or from
-`load_module`), from published device interfaces called by the kernel,
-from interrupt bottom halves and, with this stage, from its own tasks. None
-of these runs on behalf of a user process with a user pointer to copy: the
-first such caller is K2's character-device `ioctl`/`read`/`write`, which
-also decides how the calling address space is named (the kernel's copies
-take one, `ok/user/uaccess.hpp`) and how a fault becomes `-EFAULT` across
-the module boundary. Exporting copies now would need an address-space handle
-in the module ABI with no caller to test it in a guest, so row 13 moves to
-K2 with the calls that supply the process.
-
-## Not yet
+## Limits
 
 - **Row 3 on the direct profiles.** arm32 (MMU off), rv64 and rv32
   (M-mode), loongarch64 (DA mode), mips and mips64 (unmapped segments) and
@@ -631,8 +641,7 @@ K2 with the calls that supply the process.
   path for KSEG2/CKSEG2 on MIPS, MPRV or S-mode on RISC-V. Larger windows
   (ppc beyond TLB0, x86_64 and aarch64 beyond 64 MiB, 2 MiB entries for big
   BARs) are later work too.
-- **Rows 8 to 11, later.** Tasks run on CPU 0 only; a runner per CPU is
-  scalability work, not needed for correctness. PC one-shots include
+- **Rows 8 to 11.** Tasks run on CPU 0 only. PC one-shots include
   the next module and storage deadlines. Waits from interrupt bottom halves are not
   detected (they would drive like other non-task contexts on CPU 0; Linux
   forbids them). A kernel task's interruptible wait ends only on a stop

@@ -316,6 +316,85 @@ void remote_deadline()
     smp::cpu_record(0).ipi_pending.store(0);
 }
 
+// The secondary has parked. Only CPU 0's module wait can advance time.
+void module_wait_deadline()
+{
+    Fixture f;
+    const smp::ScopedHostedCpu cpu{0};
+    const auto pid = f.process();
+    const auto ticket = f.park(pid);
+    static unsigned kicks{};
+    smp::detail::ipi_sender = [](smp::CpuId id, u64) noexcept
+    {
+        CHECK(!id);
+        ++kicks;
+    };
+    u64 now = 10;
+    bool review = false;
+    unsigned services = 0;
+    const auto drive = [&](u64 limit, auto halt)
+    {
+        return user::native::wait_with_deadlines(
+            f.scheduler,
+            limit,
+            [&] { return Result<u64>{now}; },
+            [&] { return review; },
+            [&]
+            {
+                CHECK(!idle_window.valid());
+                ++services;
+                f.expire(now);
+            },
+            halt
+        );
+    };
+    CHECK(drive(
+        never,
+        [&](u64 target)
+        {
+            CHECK(target == never && idle_window.valid());
+            const smp::ScopedHostedCpu remote{1};
+            CHECK(f.scheduler.arm_wait_deadline(ticket, 80));
+            CHECK(idle_window.cancelled() && kicks == 1);
+            return true;
+        }
+    ));
+    CHECK(drive(30, [](u64 target) { return target == 30; }));
+    CHECK(drive(
+        never,
+        [&](u64 target)
+        {
+            CHECK(target == 80 && idle_window.valid());
+            const smp::ScopedHostedCpu remote{1};
+            CHECK(f.scheduler.arm_wait_deadline(ticket, 50));
+            CHECK(idle_window.cancelled() && kicks == 2);
+            return true;
+        }
+    ));
+    CHECK(drive(
+        never,
+        [&](u64 target)
+        {
+            CHECK(target == 50 && !services);
+            now = target;
+            return true;
+        }
+    ));
+    const auto no_halt = [](u64) { return false; };
+    CHECK(drive(never, no_halt) && services == 1);
+    CHECK(f.thread(pid).wait_registration.completion() == WaitCompletion::timeout);
+    CHECK(f.thread(pid).state == ProcessState::runnable && f.thread(pid).queued_cpu != no_cpu);
+    f.scheduler.set_process_deadline(1, 60);
+    CHECK(drive(never, [](u64 target) { return target == 60; }));
+    now = 60;
+    CHECK(drive(never, no_halt) && services == 2 && f.scheduler.earliest_deadline() == never);
+    review = true;
+    CHECK(drive(never, no_halt) && services == 3);
+    smp::detail::ipi_sender = nullptr;
+    smp::cpu_record(0).ipi_pending.store(0);
+    expect_clean_checks();
+}
+
 void housekeeping_crosses_deadline()
 {
     Fixture f;
@@ -606,6 +685,7 @@ int main()
     heap_against_model();
     heap_capacity();
     remote_deadline();
+    module_wait_deadline();
     housekeeping_crosses_deadline();
     scheduler_wait_deadlines();
     scheduler_actions();

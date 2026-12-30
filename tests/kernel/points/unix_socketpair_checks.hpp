@@ -61,9 +61,22 @@ inline Status check_unix_socketpair_ownership(sched::SchedulerState& scheduler)
         return status;
     }
     cleanup.pinned = left_id;
+    const auto key = sched::lock_file_key(left_id, *left);
+    sched::RecordLock lock{key, sched::RecordLock::ofd_pid, left, 0, 1, 1};
+    if (!scheduler.record_lock(lock, false, false))
+    {
+        return Status::fault("socketpair OFD lock failed");
+    }
     if (auto status = scheduler.close_descriptor(resources, pair.value()[0]); !status)
     {
         return status;
+    }
+    sched::RecordLock probe{key, 0, &resources, 0, 1, 1};
+    auto conflict = probe;
+    if (!scheduler.record_lock(conflict, true, false) || conflict.owner != left
+        || conflict.pid != sched::RecordLock::ofd_pid)
+    {
+        return Status::fault("socketpair pin lost its OFD lock");
     }
     auto held = scheduler.pipe_readiness(inbound);
     if (!held || !held.value().writers)
@@ -75,6 +88,10 @@ inline Status check_unix_socketpair_ownership(sched::SchedulerState& scheduler)
         return status;
     }
     cleanup.pinned = sched::invalid_description;
+    if (!scheduler.record_lock(probe, true, false) || probe.owner)
+    {
+        return Status::fault("socketpair final release leaked its OFD lock");
+    }
     auto ready = scheduler.pipe_readiness(inbound);
     if (!ready || ready.value().writers || ready.value().buffered != 2)
     {

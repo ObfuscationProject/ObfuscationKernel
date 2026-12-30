@@ -164,6 +164,21 @@ template <usize Limit, typename String>
             count /= 2;
         }
         usize used = 0;
+        // Only scan bytes already copied. The zero-byte test is endian independent.
+        constexpr uptr ones = ~uptr{0} / 255;
+        while (count - used >= sizeof(uptr))
+        {
+            uptr word;
+            __builtin_memcpy(&word, chunk.data() + used, sizeof(word));
+            if ((word - ones) & ~word & (ones * 128))
+            {
+                break;
+            }
+            used += sizeof(word);
+#ifdef OK_SERVICE_POINT
+            OK_SERVICE_POINT(path_words);
+#endif
+        }
         while (used < count && chunk[used])
         {
             ++used;
@@ -210,6 +225,26 @@ template <usize Limit, typename String>
 [[nodiscard]] constexpr bool user_bounds(u64 address, u64 size)
 {
     return !size || (address >= hw::user_begin && address < hw::user_end && size <= hw::user_end - address);
+}
+
+// The caller has checked bounds and holds a provider gate. Refuse before
+// touching any bytes if the backend could fault partway through the copy.
+[[nodiscard]] inline bool try_page_copy(
+    const hw::AddressSpace& space,
+    uptr address,
+    std::span<std::byte> bytes,
+    bool from_user
+)
+{
+    if (bytes.size() > hw::page_size
+        || (!hw::checks_split_copy && bytes.size() > hw::page_size - address % hw::page_size)
+        || !smp::check_class_wait("user page copy under a spin lock"))
+    {
+        return false;
+    }
+    return (from_user ? hw::copy_from_user(space, bytes.data(), address, bytes.size())
+                      : hw::copy_to_user(space, address, bytes.data(), bytes.size()))
+        .ok();
 }
 
 // Whether the range is accessible now, after resolving withheld pages for a

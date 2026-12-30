@@ -446,6 +446,7 @@ GENERIC_TTY_IOCTL = """
 #define TCSETSW 0x5403
 #define TCSETSF 0x5404
 #define TCSBRK 0x5409
+#define TCXONC 0x540A
 #define TCFLSH 0x540B
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
@@ -461,6 +462,7 @@ PPC_TTY_IOCTL = """
 #define TCSETSW _IOW('t', 21, char[44])
 #define TCSETSF _IOW('t', 22, char[44])
 #define TCSBRK _IO('t', 29)
+#define TCXONC _IO('t', 30)
 #define TCFLSH _IO('t', 31)
 #define TIOCGWINSZ _IOR('t', 104, char[8])
 #define TIOCSWINSZ _IOW('t', 103, char[8])
@@ -511,11 +513,11 @@ class LinuxTerminalGeneratorTests(unittest.TestCase):
             mips, ppc = arch in ('mips', 'mips64'), arch == 'ppc'
             with self.subTest(architecture=arch):
                 expected = ((0x540d, 0x540e, 0x540f, 0x5410, 0x5405, 0x5407, 0x40087468, 0x80087467, 0x5471,
-                             0x467f, 0x40045430, 0x80045431) if mips else
+                             0x467f, 0x40045430, 0x80045431, 0x5406) if mips else
                             (0x402c7413, 0x802c7414, 0x802c7415, 0x802c7416, 0x2000741d, 0x2000741f, 0x40087468,
-                             0x80087467, 0x5422, 0x4004667f, 0x40045430, 0x80045431) if ppc else
+                             0x80087467, 0x5422, 0x4004667f, 0x40045430, 0x80045431, 0x2000741e) if ppc else
                             (0x5401, 0x5402, 0x5403, 0x5404, 0x5409, 0x540b, 0x5413, 0x5414, 0x5422, 0x541b,
-                             0x80045430, 0x40045431))
+                             0x80045430, 0x40045431, 0x540a))
                 self.assertEqual(tuple(row['tty_ioctl_numbers'].values()), expected)
                 self.assertEqual(list(row['tty_ioctl_numbers']), list(TTY_IOCTLS))
                 self.assertEqual(row['linux_tty_ioctl_crosschecks'], list(TTY_IOCTLS))

@@ -109,7 +109,7 @@ extern "C" void ok_i386_execution_enter(UserFrame*, u32*);
 extern "C" void ok_i386_syscall_entry();
 extern "C" void ok_i386_trap_239();
 extern "C" void ok_i386_trap_255();
-extern "C" const uptr ok_i386_execution_vectors[48];
+extern "C" const uptr ok_i386_execution_vectors[96];
 extern "C" void ok_platform_console_write_char(char);
 
 void outb(u16 port, u8 value)
@@ -194,6 +194,18 @@ void complete_irq(uptr vector, interrupt::TimerWake wake = interrupt::TimerWake:
     {
         lapic::end_of_interrupt();
         pc_timer().fired(wake);
+        return;
+    }
+    if (vector >= 64 && vector < 96)
+    {
+        if (interrupt::platform_irqs_started())
+        {
+            ok_interrupt_top_half(static_cast<interrupt::IrqLine>(vector - 32));
+        }
+        else
+        {
+            lapic::end_of_interrupt();
+        }
         return;
     }
     if (vector < 32 || vector >= 48)
@@ -454,9 +466,9 @@ Status initialize()
     {
         install_gate(i, reinterpret_cast<uptr>(ok_i386_trap_255));
     }
-    for (usize i = 0; i < 48; ++i)
+    for (usize i = 0; i < 96; ++i)
     {
-        install_gate(i, ok_i386_execution_vectors[i]);
+        install_gate(i, ok_i386_execution_vectors[i], i == 3 || i == 4 ? 0xee : 0x8e);
     }
     install_gate(lapic::timer_vector, reinterpret_cast<uptr>(ok_i386_trap_239));
     install_gate(128, reinterpret_cast<uptr>(ok_i386_syscall_entry), 0xee);
@@ -495,16 +507,9 @@ Result<AddressSpace> create_space(MappingView mappings)
     {
         return Status::not_initialized("native execution backend is not initialized");
     }
-    if (!mappings.valid() || mappings.empty())
+    if (!admit_mappings<false>(mappings, admissible))
     {
-        return Status::invalid_argument("invalid native mapping directory");
-    }
-    for (const auto& mapping : mappings)
-    {
-        if (!admissible(mapping))
-        {
-            return Status::invalid_argument("invalid native user-page mapping or writable executable page");
-        }
+        return Status::invalid_argument("invalid native user mapping directory or permissions");
     }
     auto entry = spaces.acquire();
     if (!entry)
@@ -530,29 +535,24 @@ Result<AddressSpace> create_space(MappingView mappings)
     value.pdpt->entries[0] = kernel_pdpt[0];
     value.pdpt->entries[pci_window.base >> 30] = kernel_pdpt[pci_window.base >> 30];
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present;
-    for (const auto& mapping : mappings)
+    auto open = [&](usize index) -> Result<u64*>
     {
-        if (!mapping.flags && !mapping.deferred)
-        {
-            continue; // PROT_NONE owns backing without a PTE.
-        }
-        auto& directory_entry = value.directory->entries[(mapping.virtual_address >> 21) & 511];
+        auto& directory_entry = value.directory->entries[index];
         if ((directory_entry & present) == 0)
         {
             auto table = allocate_table();
             if (!table)
             {
-                return fail(table.status());
+                return table.status();
             }
             directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
-            value.tables.add((mapping.virtual_address >> 21) & 511);
+            value.tables.add(index);
         }
-        if (!mapping.flags)
-        {
-            continue; // A reservation needs its table before first touch.
-        }
-        reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
-            leaf_entry(mapping);
+        return &reinterpret_cast<Table*>(directory_entry & address_mask)->entries[0];
+    };
+    if (auto status = build_leaves<false>(mappings, open, leaf_entry); !status)
+    {
+        return fail(status);
     }
     entry.value()->root = reinterpret_cast<uptr>(value.pdpt);
     return spaces.handle(*entry.value());
@@ -573,6 +573,34 @@ Status protect(const AddressSpace& space, MappingView mappings)
     }
     return Status::success();
 }
+
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)
+Reference sample_reference(const AddressSpace& space, uptr address)
+{
+    auto* value = storage(space);
+    if (!value)
+    {
+        return Reference::recent;
+    }
+    const auto directory = value->directory->entries[(address >> 21) & 511];
+    if (!(directory & present))
+    {
+        return Reference::recent;
+    }
+    auto* leaf = &reinterpret_cast<Table*>(directory & address_mask)->entries[(address >> 12) & 511];
+    if (!leaf || !(*leaf & 1))
+    {
+        return Reference::recent;
+    }
+    if (!(*leaf & u64{32}))
+    {
+        return Reference::cold;
+    }
+    *leaf &= ~u64{32};
+
+    return Reference::recent;
+}
+#endif
 
 Status remap(const AddressSpace& space, const PageMapping& mapping)
 {
@@ -628,12 +656,21 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         {
             value.directory->entries[index] = reinterpret_cast<uptr>(table) | present | writable | user;
             value.tables.add(index);
+            cursor.installed();
         }
 
-        u64& leaf(uptr address)
+        LeafCursor<u64, 512> cursor{};
+
+        u64* leaf(uptr address)
         {
-            const auto directory_entry = value.directory->entries[(address >> 21) & 511];
-            return reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(address >> 12) & 511];
+            return cursor.get(
+                address,
+                [&](uptr base) -> u64*
+                {
+                    const auto entry = value.directory->entries[(base >> 21) & 511];
+                    return (entry & present) ? reinterpret_cast<Table*>(entry & address_mask)->entries : nullptr;
+                }
+            );
         }
 
         Status prepare(const PageMapping& page, bool described)
@@ -647,23 +684,24 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
                 return {}; // PROT_NONE owns backing without a PTE.
             }
             const usize index = (page.virtual_address >> 21) & 511;
-            if ((value.directory->entries[index] & present) == 0)
+            auto* entry = leaf(page.virtual_address);
+            if (!entry)
             {
                 return staged.stage(index, allocate_table);
             }
-            return !described && (leaf(page.virtual_address) & present)
+            return !described && (*entry & present)
                        ? Status::already_exists("user page has a translation no record describes")
                        : Status{};
         }
 
         void write(const PageMapping& page)
         {
-            leaf(page.virtual_address) = leaf_entry(page);
+            *leaf(page.virtual_address) = leaf_entry(page);
         }
 
         void clear(uptr address)
         {
-            leaf(address) = 0;
+            *leaf(address) = 0;
         }
 
         void settle()
@@ -988,7 +1026,7 @@ extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
         saved->vector == 128                                                                    ? TrapKind::syscall
         : saved->vector == 32 || saved->vector == lapic::timer_vector                           ? TrapKind::timer
         : saved->vector == 14                                                                   ? TrapKind::page_fault
-        : (saved->vector > 32 && saved->vector < 48) || saved->vector == lapic::spurious_vector ? TrapKind::interrupt
+        : (saved->vector > 32 && saved->vector < 96) || saved->vector == lapic::spurious_vector ? TrapKind::interrupt
                                                                                                 : TrapKind::exception,
         static_cast<u32>(saved->vector),
         saved->error,
@@ -1004,7 +1042,7 @@ extern "C" void ok_i386_execution_kernel_trap(const SavedTrap* saved)
     {
         return;
     }
-    if ((saved->vector >= 32 && saved->vector < 48) || saved->vector == lapic::timer_vector)
+    if ((saved->vector >= 32 && saved->vector < 96) || saved->vector == lapic::timer_vector)
     {
         ok_interrupt_wake();
         complete_irq(saved->vector);

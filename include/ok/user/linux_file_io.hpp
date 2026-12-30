@@ -10,6 +10,7 @@
 #include "ok/user/uaccess.hpp"
 
 #include <array>
+#include <atomic>
 #include <concepts>
 #include <optional>
 
@@ -78,7 +79,7 @@ private:
 struct Progress
 {
     usize done{}, index{}, start{};
-    bool append{}, append_known{};
+    bool append{}, append_known{}, short_input{};
 };
 
 struct Unbounded
@@ -189,7 +190,7 @@ i64 staged_rw(
         }
         if (!writing && !offset)
         {
-            entry->offset += count;
+            entry->set_position(entry->offset + count);
         }
         total += count;
         if (count < wanted)
@@ -372,8 +373,140 @@ Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::a
     return request;
 }
 
-// pread(2) and pwrite(2) of a file at `offset`, staged as read and write are
-// but without the description's position. No byte is placed past `limit`.
+// Large transfers cannot use the entry stack. Contention falls back to
+// ordinary chunks without waiting while a provider or user copy runs.
+class PositionedBuffer final : private NonCopyable
+{
+    struct Storage
+    {
+        std::atomic_flag busy;
+        alignas(16) std::array<std::byte, fs::positioned_bytes> data;
+    };
+
+    inline static constinit Storage slots_[2]{};
+    Storage* slot_{};
+
+public:
+    explicit PositionedBuffer(bool wide)
+    {
+        if (wide)
+        {
+            for (auto& slot : slots_)
+            {
+                if (!slot.busy.test_and_set(std::memory_order_acquire))
+                {
+                    slot_ = &slot;
+                    break;
+                }
+            }
+        }
+    }
+
+    ~PositionedBuffer()
+    {
+        if (slot_)
+        {
+            slot_->busy.clear(std::memory_order_release);
+        }
+    }
+
+    std::span<std::byte> select(std::span<std::byte> local)
+    {
+        return slot_ ? std::span<std::byte>{slot_->data} : local;
+    }
+};
+
+#ifdef OK_HOST_PATH_METRICS
+inline thread_local usize positioned_calls{}, positioned_fallbacks{};
+#endif
+
+// A fault resolver can call back into a provider. Stage only after the
+// no-fault attempt has released its gates. Count whole accessible leaves.
+template <posix::PositionedWritePolicy Policy, Access A>
+[[gnu::noinline]] Result<usize> staged_positioned(
+    A& access,
+    const sched::OpenFileDescription& entry,
+    bool writing,
+    uptr user,
+    usize wanted,
+    usize at,
+    u64 limit,
+    Progress& progress,
+    std::span<std::byte> wide,
+    bool ranges
+)
+{
+    alignas(16) std::array<std::byte, sched::pipe_capacity> local;
+    auto buffer = wide.empty() ? std::span<std::byte>{local} : wide;
+    const auto accessible = [&](usize size, auto attempt)
+    {
+        if (!size || attempt(0, size))
+        {
+            return size;
+        }
+        if (size <= hw::page_size - user % hw::page_size)
+        {
+            return usize{};
+        }
+#ifdef OK_HOST_PATH_METRICS
+        ++positioned_fallbacks;
+#endif
+        usize done = 0;
+        while (done < size)
+        {
+            const usize left = hw::page_size - (user + done) % hw::page_size;
+            const usize part = size - done < left ? size - done : left;
+            if (!attempt(done, part))
+            {
+                break;
+            }
+            done += part;
+        }
+        return done;
+    };
+    const auto copy = [&](usize size)
+    {
+        return accessible(
+            size,
+            [&](usize done, usize part)
+            {
+                return writing ? uaccess::copy_from_user(access.space(), buffer.data() + done, user + done, part)
+                               : uaccess::copy_to_user(access.space(), user + done, buffer.data() + done, part);
+            }
+        );
+    };
+    if (writing)
+    {
+        const usize count = copy(wanted);
+        if (!count && wanted)
+        {
+            return Status::fault("invalid positioned input");
+        }
+        progress.short_input = count < wanted;
+        return access.posix().template pwrite_held<Policy>(entry, {buffer.data(), count}, at, limit, progress.append);
+    }
+    // Generic providers may consume input before the copy.
+    if (!ranges && wanted)
+    {
+        wanted = accessible(
+            wanted,
+            [&](usize done, usize part) { return uaccess::user_range(access.space(), user + done, part, true); }
+        );
+        if (!wanted)
+        {
+            return Status::fault("invalid positioned output");
+        }
+    }
+    auto moved = access.posix().pread(entry, {buffer.data(), wanted}, at);
+    if (!moved || !moved.value())
+    {
+        return moved;
+    }
+    const usize count = moved.value() <= wanted ? copy(moved.value()) : 0;
+    return count ? Result<usize>{count} : Result<usize>{Status::fault("invalid positioned output")};
+}
+
+// No byte is placed past the profile's signed offset limit.
 template <posix::PositionedWritePolicy Policy, Access A, class Slice = Unbounded>
 i64 positioned_rw(
     A& access,
@@ -404,35 +537,70 @@ i64 positioned_rw(
     {
         return total ? static_cast<i64>(total) : failure(writer.status());
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
+    const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
+    const bool valid = uaccess::user_bounds(address, requested);
+    const bool ranges = entry->native_shared_file || (entry->node && entry->node->positioned_range());
+    const bool wide = valid && ranges && requested - total > sched::pipe_capacity && !slice.progress.append;
+    PositionedBuffer lease(wide);
+    auto buffer = lease.select({});
+    usize capacity = buffer.empty() ? sched::pipe_capacity : buffer.size();
     do
     {
-        const usize wanted = requested - total < buffer.size() ? requested - total : buffer.size();
+        usize wanted = requested - total < capacity ? requested - total : capacity;
         const u64 at = offset + total;
         const uptr user = address + total;
-        const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
-        // Bound the admitted endpoint even when hosted models have wider usize.
         if (at > limit || wanted > limit - at)
         {
-            return stopped(-75);
+            if (at > limit || wanted <= sched::pipe_capacity || sched::pipe_capacity > limit - at)
+            {
+                return stopped(-75);
+            }
+            wanted = sched::pipe_capacity;
         }
-        if (!uaccess::user_bounds(address, requested)
-            || (writing && !uaccess::copy_from_user(space, buffer.data(), user, wanted)))
+        if (!valid && !uaccess::user_bounds(user, wanted))
         {
             return stopped(-14);
         }
-        const std::span<std::byte> chunk{buffer.data(), wanted};
-        const auto moved =
-            writing
-                ? access.posix()
-                      .template pwrite_held<Policy>(*entry, chunk, static_cast<usize>(at), limit, slice.progress.append)
-                : access.posix().pread(*entry, chunk, static_cast<usize>(at));
+#ifdef OK_HOST_PATH_METRICS
+        ++positioned_calls;
+#endif
+        const auto moved = [&]() -> Result<usize>
+        {
+            if constexpr (requires { slice.try_page(*entry, space, writing, user, wanted, usize{}); })
+            {
+                if (!slice.progress.append)
+                {
+                    if (auto direct = slice.try_page(*entry, space, writing, user, wanted, static_cast<usize>(at)))
+                    {
+                        return *direct;
+                    }
+                }
+            }
+            return staged_positioned<Policy>(
+                access,
+                *entry,
+                writing,
+                user,
+                wanted,
+                static_cast<usize>(at),
+                limit,
+                slice.progress,
+                buffer,
+                ranges
+            );
+        }();
         if (!moved)
         {
+            if (wanted > sched::pipe_capacity
+                && (moved.status().code() == StatusCode::no_memory || moved.status().code() == StatusCode::no_space))
+            {
+                capacity = sched::pipe_capacity;
+                continue;
+            }
             return stopped(failure(moved.status()));
         }
         const auto count = moved.value();
-        if (count > wanted || (!writing && !uaccess::copy_to_user(space, user, buffer.data(), count)))
+        if (count > wanted)
         {
             return stopped(-14);
         }
@@ -508,7 +676,9 @@ struct FileCopy
     u64 source_offset{}, target_offset{};
     uptr source_address{}, target_address{}; // Where the caller's offsets go back.
     u8 width{};
-    bool big_endian{}, range{}, source_placed{}, target_placed{}, started{}, stream{};
+    bool big_endian{}, range{}, source_placed{}, target_placed{}, started{}, stream{}, nonblocking{};
+    bool target_full{}; // The last refusal came from the target, not from the source pipe.
+    sched::SchedulerState* pipe_reader{};
 };
 
 [[nodiscard]] inline i64 copy_endpoint_error(const sched::OpenFileDescription* entry, bool range)
@@ -560,7 +730,10 @@ i64 copy_files(
                 offset = entry.offset;
             }
         };
-        base(source, false, copy.source_placed, copy.source_offset);
+        if (!copy.pipe_reader)
+        {
+            base(source, false, copy.source_placed, copy.source_offset);
+        }
         if (!copy.stream)
         {
             base(target, true, copy.target_placed, copy.target_offset);
@@ -584,6 +757,7 @@ i64 copy_files(
         }
         copy.started = true;
     }
+    copy.target_full = false;
     alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
     while (total < size)
     {
@@ -593,7 +767,9 @@ i64 copy_files(
         {
             return stopped(-75);
         }
-        const auto got = read(std::span<std::byte>{buffer.data(), wanted}, static_cast<usize>(from));
+        auto chunk = std::span<std::byte>{buffer.data(), wanted};
+        const auto got = copy.pipe_reader ? copy.pipe_reader->read_pipe(source.pipe, chunk, true, true)
+                                          : read(chunk, static_cast<usize>(from));
         if (!got || !got.value())
         {
             return got ? static_cast<i64>(total) : stopped(failure(got.status()));
@@ -602,8 +778,13 @@ i64 copy_files(
         if (copy.stream)
         {
             const auto moved = posix.copy_to_stream(target, bytes);
+            if (copy.pipe_reader)
+            {
+                copy.pipe_reader->finish_splice(source.pipe, moved ? moved.value() : 0);
+            }
             if (!moved)
             {
+                copy.target_full = moved.status().code() == StatusCode::would_block;
                 return stopped(failure(moved.status()));
             }
             total += moved.value();
@@ -613,18 +794,25 @@ i64 copy_files(
             }
             continue;
         }
-        const sched::DescriptionPositionGuard position(
-            copy.target_placed ? nullptr : posix.file_position_lock(&target, true)
-        );
-        const posix::FileWriteGuard writer(&target);
-        if (!writer.status())
+        auto write = [&]() -> Result<usize>
         {
-            return stopped(failure(writer.status()));
+            const sched::DescriptionPositionGuard position(
+                copy.target_placed ? nullptr : posix.file_position_lock(&target, true)
+            );
+            const posix::FileWriteGuard writer(&target);
+            if (!writer.status())
+            {
+                return writer.status();
+            }
+            constexpr auto policy = posix::PositionedWritePolicy::linux_append;
+            return copy.target_placed ? posix.pwrite_held<policy>(target, bytes, static_cast<usize>(to), limit, false)
+                                      : posix.write_held(target, bytes, false);
+        };
+        const auto moved = write();
+        if (copy.pipe_reader)
+        {
+            copy.pipe_reader->finish_splice(source.pipe, moved ? moved.value() : 0);
         }
-        constexpr auto policy = posix::PositionedWritePolicy::linux_append;
-        const auto moved = copy.target_placed
-                               ? posix.pwrite_held<policy>(target, bytes, static_cast<usize>(to), limit, false)
-                               : posix.write_held(target, bytes, false);
         if (!moved)
         {
             return stopped(failure(moved.status()));
@@ -645,10 +833,10 @@ inline void settle_source(
     usize done
 )
 {
-    if (done && !copy.source_placed)
+    if (done && !copy.source_placed && !copy.pipe_reader)
     {
         const sched::DescriptionPositionGuard position(lock);
-        source.offset = copy.source_offset + done;
+        source.set_position(copy.source_offset + done);
     }
 }
 
@@ -681,29 +869,52 @@ i64 linux_copy_file(
     const std::array<u64, 6>& a,
     bool range,
     bool wide,
-    Transfer transfer
+    Transfer transfer,
+    sched::SchedulerState* splice = nullptr
 )
 {
     using Codec = lu::Codec<Profile>;
-    const auto source = posix.pin(static_cast<i32>(static_cast<u32>(a[range ? 0 : 1])));
-    const auto target = posix.pin(static_cast<i32>(static_cast<u32>(a[range ? 2 : 0])));
+    const bool paired = range || splice;
+    const auto source = posix.pin(static_cast<i32>(static_cast<u32>(a[paired ? 0 : 1])));
+    const auto target = posix.pin(static_cast<i32>(static_cast<u32>(a[paired ? 2 : 0])));
     if (!source || !source->used || !target || !target->used || !source->readable || !target->writable)
     {
         return -9;
+    }
+    const auto pipe = [](const auto& pin)
+    {
+        return pin->pipe != sched::invalid_description && pin->unix_write_pipe == sched::invalid_description
+               && !pin->unix_endpoint;
+    };
+    const bool reading = splice && pipe(source);
+    if (splice)
+    {
+        if (!a[4])
+        {
+            return 0;
+        }
+        if ((a[5] & ~u32{15}) || reading == pipe(target))
+        {
+            return -22;
+        }
+        if (a[reading ? 1 : 3])
+        {
+            return -29;
+        }
     }
     if (range && static_cast<u32>(a[5]))
     {
         return -22;
     }
     constexpr u64 limit = Codec::word_mask >> 1;
-    const u64 count = a[range ? 4 : 3] & Codec::word_mask;
+    const u64 count = a[paired ? 4 : 3] & Codec::word_mask;
     const bool stream =
         !target->unix_datagram && (target->pipe != sched::invalid_description || target->native_tcp_handle);
     if (count > limit)
     {
         return -22;
     }
-    if (const auto error = copy_endpoint_error(source.get(), range))
+    if (const auto error = reading ? 0 : copy_endpoint_error(source.get(), range))
     {
         return error;
     }
@@ -725,12 +936,14 @@ i64 linux_copy_file(
         return range ? -9 : -22;
     }
     FileCopy copy{
-        .source_address = static_cast<uptr>(a[range ? 1 : 2] & Codec::word_mask),
-        .target_address = static_cast<uptr>(range ? a[3] & Codec::word_mask : 0),
-        .width = static_cast<u8>(range || wide ? 8 : Codec::profile.word_bytes),
+        .source_address = static_cast<uptr>(a[paired ? 1 : 2] & Codec::word_mask),
+        .target_address = static_cast<uptr>(paired ? a[3] & Codec::word_mask : 0),
+        .width = static_cast<u8>(paired || wide ? 8 : Codec::profile.word_bytes),
         .big_endian = Codec::profile.big_endian,
         .range = range,
-        .stream = stream
+        .stream = stream,
+        .nonblocking = splice && (a[5] & 2),
+        .pipe_reader = reading ? splice : nullptr
     };
     const auto load = [&](uptr address, bool& placed, u64& offset) -> i64
     {
@@ -772,7 +985,8 @@ i64 linux_copy_file(
     const hw::AddressSpace& space,
     const std::array<u64, 6>& a,
     bool range,
-    bool wide
+    bool wide,
+    sched::SchedulerState* splice = nullptr
 )
 {
     return linux_copy_file<Profile>(
@@ -793,7 +1007,8 @@ i64 linux_copy_file(
                 moved > 0 ? static_cast<usize>(moved) : 0
             );
             return store_offsets(space, copy, moved);
-        }
+        },
+        splice
     );
 }
 
@@ -875,9 +1090,7 @@ i64 file_sync(A& access, i32 fd)
     return status ? 0 : failure(status);
 }
 
-// clock_gettime and clock_getres in all their time32/time64 variants: clock
-// identities 0 (realtime) and 1 (monotonic); a NULL getres record validates
-// the identity only.
+// The time32 and time64 paths share the same two hardware clock providers.
 template <lu::Profile Profile>
 i64 linux_clock_record(
     const hw::AddressSpace& space,
@@ -889,7 +1102,10 @@ i64 linux_clock_record(
 {
     using Codec = lu::Codec<Profile>;
     const auto& a = call.arguments;
-    const auto identity = static_cast<u32>(a[0]);
+    // No suspend accounting, frequency slewing or configured TAI offset.
+    // Coarse reads may use full precision.
+    const auto clock = static_cast<u32>(a[0]);
+    const auto identity = clock == 5 || clock == 11 ? 0u : clock == 4 || clock == 6 || clock == 7 ? 1u : clock;
     if (identity > 1)
     {
         return -22;

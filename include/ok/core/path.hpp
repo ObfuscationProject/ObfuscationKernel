@@ -162,9 +162,14 @@ public:
             return status;
         }
         auto* out = data();
-        for (char byte : value)
+        if (value.size() == 1)
         {
-            out[storage_.length++] = byte;
+            out[storage_.length++] = value.front();
+        }
+        else if (!value.empty())
+        {
+            __builtin_memmove(out + storage_.length, value.data(), value.size());
+            storage_.length += value.size();
         }
         out[size()] = 0;
         return {};

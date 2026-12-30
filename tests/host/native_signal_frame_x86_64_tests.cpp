@@ -1,4 +1,7 @@
+static unsigned register_copies;
+#define OK_SIGNAL_REGISTER_COPY() ++register_copies
 #include "ok/arch/x86_64/signal.hpp"
+#undef OK_SIGNAL_REGISTER_COPY
 
 #include <cstddef>
 #include <cstdio>
@@ -129,6 +132,37 @@ int main()
     frame.fs_base += 0x1000;
     CHECK(decode());
     CHECK(restored.frame.pc == begin + 0x5000 && restored.frame.registers[14] == 0x778899);
+    // The pinned path validates the same edited wire image, then commits
+    // directly. Neither a failed FP read nor late entry denial can publish.
+    auto live = frame;
+    sched::SignalMask live_mask{};
+    Codec::Stack live_stack{17, 33, 0};
+    const auto in_place = [&](bool accept)
+    {
+        return Codec::decode_checked(
+            location.address + 8,
+            live,
+            begin,
+            end,
+            0xffbf,
+            read,
+            {live, live_mask, live_stack},
+            Codec::DisabledStack{},
+            [&](u64 pc, u64 sp) { return accept && pc == restored.frame.pc && sp == restored.frame.sp; }
+        );
+    };
+    CHECK(register_copies == 2);
+    register_copies = 0;
+    CHECK(!in_place(false));
+    fp_fault = true;
+    CHECK(!in_place(true));
+    fp_fault = false;
+    CHECK(live.pc == frame.pc && live.registers == frame.registers && live.fp_state == frame.fp_state);
+    CHECK(live_stack.pointer == 17 && !live_mask.words[0]);
+    CHECK(in_place(true) && !register_copies);
+    CHECK(live.registers == restored.frame.registers && live.fp_state == restored.frame.fp_state);
+    CHECK(live.pc == restored.frame.pc && live.sp == restored.frame.sp && live.flags == restored.frame.flags);
+    CHECK(live.fs_base == frame.fs_base && live.gs_base == frame.gs_base && live_mask.words == restored.mask.words);
     CHECK(restored.frame.flags == (Codec::restored_flags_mask | 0x202));
     CHECK((restored.frame.flags & 0x3000) == 0 && restored.frame.fs_base == frame.fs_base);
     CHECK(!restored.mask.contains(9) && !restored.mask.contains(19) && restored.mask.contains(64));

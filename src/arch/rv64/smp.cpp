@@ -51,8 +51,6 @@ using riscv::Clint;
 
 constexpr u32 fdt_magic = 0xd00dfeed;
 constexpr usize fdt_header_bytes = 40;
-// The idle wake, like the boot hart's: 10 ms of the 10 MHz virt timebase.
-constexpr u64 local_tick_interval = 100000;
 
 u32 be32(const std::byte* bytes)
 {
@@ -98,7 +96,7 @@ Status prepare_boot_cpu(const boot::CpuTopologyMap& map)
 {
     if (map.method != boot::CpuStartMethod::riscv_msip)
     {
-        return Status::unsupported("harts are released through CLINT MSIP only");
+        return Status::unsupported("start-method-not-msip");
     }
     Clint::clear_software();
     return Status::success();
@@ -143,32 +141,27 @@ void send_ipi(ok::smp::CpuId, u64 hardware_id) noexcept
 // ends the wait and runs its top half.
 void wait_local() noexcept
 {
-    using riscv::mie_meie, riscv::mie_msie, riscv::mie_mtie;
-    const bool devices = ok::interrupt::platform_irqs_started();
-    Clint::set_compare(Clint::time() + local_tick_interval);
+    using riscv::mie_meie, riscv::mie_msie;
+    // Startup can enable a PLIC source after this hart is already asleep.
+    Clint::set_compare(~u64{0});
     uptr pending;
     asm volatile("csrw mie, %1\nwfi\ncsrr %0, mip\ncsrw mie, zero"
                  : "=r"(pending)
-                 : "r"(mie_mtie | mie_msie | (devices ? mie_meie : 0))
+                 : "r"(mie_msie | mie_meie)
                  : "memory");
     ok::smp::local_interrupt_wake();
     ok::smp::rcu_resume();
-    Clint::set_compare(~u64{0});
     if (pending & mie_msie)
     {
         Clint::clear_software();
         static_cast<void>(ok::smp::receive_ipi());
     }
-    if (devices && (pending & mie_meie))
+    if ((pending & mie_meie) && ok::interrupt::platform_irqs_started())
     {
         if (const u32 source = riscv::Plic::claim(); source != 0)
         {
             ok_interrupt_top_half(static_cast<ok::interrupt::IrqLine>(source));
         }
-    }
-    if (pending & mie_mtie)
-    {
-        ok::smp::local_tick();
     }
 }
 

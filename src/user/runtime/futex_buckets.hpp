@@ -47,7 +47,7 @@ public:
     static constexpr u32 none = futex_no_bucket;
     static constexpr usize count = Count;
 
-    struct Bucket
+    struct alignas(64) Bucket
     {
         Lock lock{};
         Wait* head{};

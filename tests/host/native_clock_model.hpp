@@ -40,8 +40,16 @@ void (*before_input)(uptr){};
 u64 copy_clock_step{};
 usize outputs{};
 usize partial_output{};
+// What the start of the clock and of the execution backend answers.
+Status clock_start{}, backend_start{Status::unsupported()};
+// The copy-out, counted from 1, that meets a page aged after its range check.
+usize withdraw_output{};
 uptr last_input{};
 usize last_input_size{};
+#ifdef OK_FILE_IRQ_MODEL
+const void* input_destination{};
+const void* output_source{};
+#endif
 void (*input_hook)(uptr, usize){};
 u64 now = 3000000042;
 bool clock_fail{};
@@ -53,7 +61,7 @@ Status shutdown_backend_failure{};
 StatusCode clock_failure = StatusCode::io_error;
 usize clock_reads{};
 u64 after_sample_ns{};
-#ifdef OK_NATIVE_POWER_MODEL
+#if defined(OK_NATIVE_POWER_MODEL) || defined(OK_TIMER_SIGNAL_MODEL) || defined(OK_ROUTE_WAIT_MODEL)
 void (*clock_hook)(){};
 #endif
 bool realtime_fail = true;
@@ -132,13 +140,13 @@ Result<time::EpochTime> realtime()
 
 Status initialize_clock()
 {
-    return Status::success();
+    return mock::clock_start;
 }
 
 Result<u64> monotonic_nanoseconds()
 {
     ++mock::clock_reads;
-#ifdef OK_NATIVE_POWER_MODEL
+#if defined(OK_NATIVE_POWER_MODEL) || defined(OK_TIMER_SIGNAL_MODEL) || defined(OK_ROUTE_WAIT_MODEL)
     if (auto hook = std::exchange(mock::clock_hook, nullptr))
     {
         hook();
@@ -187,7 +195,7 @@ bool supported() noexcept
 
 Status initialize()
 {
-    return Status::unsupported();
+    return mock::backend_start;
 }
 
 Result<AddressSpace> create_space(MappingView)
@@ -349,6 +357,9 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
         mock::before_input(address);
     }
 #endif
+#ifdef OK_FILE_IRQ_MODEL
+    mock::input_destination = out;
+#endif
     ++mock::copies;
     mock::now += mock::copy_clock_step;
     mock::last_input = address;
@@ -371,7 +382,14 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
 
 Status copy_to_user(const AddressSpace& s, uptr address, const void* in, usize size)
 {
+#ifdef OK_FILE_IRQ_MODEL
+    mock::output_source = in;
+#endif
     ++mock::outputs;
+    if (mock::withdraw_output && !--mock::withdraw_output)
+    {
+        return Status::fault();
+    }
     auto* bytes = user_bytes(s, address, size, true);
     if (size && !bytes)
     {

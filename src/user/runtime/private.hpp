@@ -2,9 +2,11 @@
 // Private to the native runtime units (src/user/runtime.cpp and src/user/runtime/).
 // The runtime is one serialized boot-CPU owner; every declaration here has
 // exactly one definition in one unit, and all state is constant-initialized.
+#include "../../arch/entry_fp.hpp"
 #include "../native_lifecycle.hpp"
 #include "../signals/private_signal_scheduler_relocation.hpp"
 #include "futex_buckets.hpp"
+#include "ok/abi/linux_udp_options.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/core/native_shutdown.hpp"
 #include "ok/display/seat.hpp"
@@ -14,6 +16,7 @@
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "ok/smp/process_work.hpp"
 #include "ok/uapi/job_control.h"
 #include "ok/uapi/signal.h"
 #include "ok/user/job_control_signals.hpp"
@@ -210,7 +213,9 @@ void count_entry(std::atomic<uptr> EntryCpu::* counter);
 struct ProcessCost
 {
     void (*after_snapshot)(sched::ProcessResources&){};
-    usize owner_batches{}, checked_frames{}, release_batches{};
+    usize initialized_records{}, saved_records{};
+    usize owner_batches{}, checked_frames{}, release_batches{}, zero_batches{}, image_batches{}, image_hits{},
+        fault_holds{}, lookups{}, map_rebuilds{};
     usize fork_batches{}, owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{},
         protected_pages{};
 };
@@ -578,22 +583,55 @@ bool run_step(Kernel& kernel, bool direct);
 void end_user_timer();
 bool return_window_open(smp::CpuId cpu, u64 now);
 void record_return_time(smp::CpuId cpu, u64 now);
-bool repeat_immediate(
-    Kernel& kernel,
-    const sched::CpuSlot& slot,
-    hw::UserFrame& frame,
-    const hw::Trap& trap,
-    const hw::KernelEntryStackView& view,
-    memory::KernelEntryStackHandle lease,
-    u64 pid,
-    u64 tid,
-    u64& last_trap,
-    smp::CpuId cpu
-);
+
+struct RepeatContext
+{
+    Kernel& kernel;
+    const sched::CpuSlot& slot;
+    const hw::AddressSpace& entered;
+    hw::UserFrame& frame;
+    const hw::KernelEntryStackView& view;
+    memory::KernelEntryStackHandle lease;
+    u64 pid, tid;
+    smp::CpuId cpu;
+    bool checked_io{};
+    bool checked_owner{};
+#ifdef OK_GPR_ENTRY
+    hw::EntryFp* fp{};
+#endif
+
+    void spill()
+    {
+#ifdef OK_GPR_ENTRY
+        fp->spill();
+#endif
+    }
+
+    // The last sibling may have replaced the image before leaving.
+    bool owns_image() const
+    {
+        const auto& live = slot.process->resources().native_space;
+        return !slot.thread->wait_registration.active() && !slot.thread->syscall_deferred && live.root == entered.root
+               && live.slot == entered.slot && live.generation == entered.generation;
+    }
+
+    std::optional<i64> repeat_socket(lu::TcpCall operation, u16 description);
+#if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
+    std::optional<bool> repeat_signal_frame(lu::Operation op);
+    std::optional<i64> repeat_mapping(lu::Operation op);
+    bool repeat_private_fault(const hw::Trap& trap);
+#endif
+    bool repeat_other(const hw::Trap& trap, u64& last_trap, lu::Operation op);
+    bool repeat_immediate(const hw::Trap& trap, u64& last_trap);
+};
+
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
 extern std::atomic<bool> secondary_admission;
+// A post forbids even the first user entry of an already selected thread.
+// Clear only before picking. A later pick synchronizes through the task lock.
+inline constinit std::array<std::atomic<bool>, smp::max_cpus> signal_return{};
 // The backend entry for the shared capture: leaves the kernel lock while this
 // CPU runs user code (src/user/runtime/smp.cpp).
 Result<hw::Trap> enter_unlocked(
@@ -625,6 +663,9 @@ sched::SchedulerState::ClaimOutcome freeze_vfork(
     bool wait
 );
 void wait_cache_reclaim();
+#ifdef OK_MEMORY_PRESSURE
+void service_pressure(Kernel& kernel, u64 now);
+#endif
 // A kill or fatal decision that never waits: pending_exit, probes, queue
 // entries for parked threads and kicks for running ones (spec 4.8).
 void request_group_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest request);
@@ -788,6 +829,7 @@ using PrivateSignalWaitState = SignalWaitState<lu::configured_native_profile()>;
 void emit(std::string_view text);
 void emit_number(u64 value);
 void private_signal_wait_trace_retire(const PrivateSignalWaitState::Record& r, std::string_view cause);
+Status retire_signal_stack(sched::ThreadControlBlock& thread);
 void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, memory::KernelEntryStackHandle lease);
 #endif
 Status cancel_native_vfs_thread(const sched::ThreadControlBlock& thread);
@@ -845,7 +887,7 @@ struct PollWait
     sched::ProcessId pid{};
     sched::ThreadId tid{};
     sched::WaitTicket ticket{};
-    u32 console_epoch{};
+    u32 console_epoch{}, continue_generation{};
     uptr output{};
     usize count{};
     sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 8> fds{};
@@ -889,7 +931,7 @@ struct PollWait
 
     void registration(usize i, const sched::EpollEntry& entry)
     {
-        fds[i] = {entry.fd, static_cast<i16>(entry.events & 0x3c7u), 0};
+        fds[i] = {entry.fd, static_cast<i16>(entry.events & 0x23c7u), 0};
         descriptions[i] = entry.description;
         reports[i] = {entry.data, entry.edge, 0, entry.events};
     }
@@ -1171,7 +1213,16 @@ extern FutexIndexTable futex_waits;
 // The 64 futex hash buckets (spec 4.5): FineLock<futex_bucket> each.
 using FutexBucketTable = FutexBuckets<FutexWait, smp::FineLock<smp::LockRank::futex_bucket>>;
 extern FutexBucketTable futex_buckets;
+
+[[nodiscard]] inline u32 futex_address_bucket(FutexKeyDomain domain, sched::ProcessId pid, uptr address)
+{
+    // Fold all the compared bits, including high addresses on LP64.
+    const u64 key = (static_cast<u64>(pid) * 0x9e3779b9U) ^ static_cast<u64>(address);
+    return FutexBucketTable::index_of(static_cast<u32>(key ^ (key >> 32)) + static_cast<u32>(domain));
+}
+
 [[nodiscard]] u32 futex_bucket_of(const FutexWait::Key& key);
+[[nodiscard]] usize wake_futex_key(Kernel& kernel, const FutexWait::Key& key, u32 value);
 
 // One per thread slot. A ready wake retries the saved request, never the guest registers.
 struct LockWait
@@ -1184,6 +1235,22 @@ struct LockWait
 };
 
 extern ThreadTable<LockWait> lock_waits;
+i64 sysv_detach(sched::ProcessResources&, uptr);
+void sysv_mapped(sched::ProcessResources&, ipc::sysv::Attachment&, uptr);
+bool sysv_completed(sched::WaitTicket);
+void sysv_cancel(u64 pid, u64 tid = 0);
+void sysv_release(sched::ProcessControlBlock&, bool);
+void sysv_unmap(sched::ProcessResources&, uptr, usize);
+bool sysv_fork(sched::ProcessResources&, sched::ProcessResources&, u64);
+void sysv_shutdown();
+i64 queue_call(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    lu::Operation op,
+    bool& complete
+);
+void cancel_queue_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 usize file_request_count();
 void interrupt_file_wait(Kernel& kernel, sched::ThreadControlBlock& thread, sched::WaitTicket ticket);
@@ -1263,6 +1330,7 @@ struct IoOwner
 
 struct PipeWriteWait : IoOwner
 {
+    bool linux_pipe{};
     usize slot{};
     sched::ProcessId pid{};
     sched::ThreadId tid{};
@@ -1478,10 +1546,6 @@ bool same_space(const hw::AddressSpace& a, const hw::AddressSpace& b);
 // Counts translation_writer_asserts when a translation writer on a published
 // space runs without its owner's mm.
 void check_translation_writer(const sched::ProcessResources& resources, const char* site);
-// A user page fault of the process that owns `resources`, under its mm: a
-// write to a withheld page, or a fault on a translation replaced meanwhile.
-// True when the thread may resume.
-bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap, u32 translations);
 // Kept free below the main stack, as Linux does (stack_guard_gap).
 inline constexpr usize stack_gap = 256 * hw::page_size;
 [[nodiscard]] uptr stack_floor(const sched::ProcessResources& resources);
@@ -1510,6 +1574,13 @@ enum class ModuleFaultResult : u8
     bus_error,    // The module refused the page (SIGBUS).
     segmentation, // The access is not permitted (SIGSEGV).
 };
+// Ordinary faults resolve under one mm hold. File callbacks run outside it.
+bool resolve_user_fault(
+    sched::ProcessResources& resources,
+    const hw::Trap& trap,
+    u32 translations,
+    ModuleFaultResult* file = nullptr
+);
 // A user fault in a module file mapping: asks the module for the frame with
 // no lock held and installs it under mm, asking again after a zap or unmap
 // that raced it. `translations` is the mm translation sequence the entry saw.
@@ -1562,7 +1633,8 @@ Result<uptr> native_mmap_module(
     u8 flags,
     bool read_only = false,
     u32 uid = 0,
-    bool service_picture = false
+    bool service_picture = false,
+    bool exclusive = false
 );
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
@@ -1598,7 +1670,7 @@ Status retry_quarantined_retirement();
 void release(hw::AddressSpace& space, Pages& pages);
 // Teardown of an exiting process's memory: release() plus its seat0 retirement.
 void release_vfork(sched::ProcessControlBlock& process);
-void release_process_memory(sched::ProcessControlBlock& process);
+void release_process_memory(sched::ProcessControlBlock& process, bool frozen_exit = false);
 Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false, std::span<std::byte>* unpublished = nullptr);
 
 // Linux image diagnostics collected during the frame validation pass.
@@ -1636,7 +1708,9 @@ Result<uptr> native_mmap(
     usize file_size = 0,
     SharedFileHandle shared_file = {},
     bool writable = true,
-    std::span<const std::byte> archive = {}
+    std::span<const std::byte> archive = {},
+    bool privileged = false,
+    ipc::sysv::Attachment* attachment = nullptr
 );
 
 Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size);
@@ -1650,20 +1724,29 @@ Result<uptr> native_mremap(
     uptr address,
     usize old_length,
     usize new_length,
-    bool may_move
+    bool may_move,
+    bool privileged = false
 );
 
-Result<uptr> native_brk(sched::ProcessResources& resources, uptr address);
+Result<uptr> native_brk(sched::ProcessResources& resources, uptr address, bool privileged = false);
 
 Status store(Pages& pages, uptr address, const void* data, usize count);
-Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result);
+
+inline Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result)
+{
+    return uaccess::copy_string(space, address, result);
+}
 
 inline Status pathname_from_user(const hw::AddressSpace& space, uptr address, PathString& path)
 {
     return uaccess::copy_pathname(space, address, path);
 }
 
-i64 error(Status status);
+inline i64 error(Status status)
+{
+    return -syscall::ErrnoMapper::errno_for(status);
+}
+
 Status encode_result(const sched::ProcessControlBlock& process, hw::UserFrame& frame, i64 result);
 Status set_result(const sched::ProcessControlBlock& process, hw::UserFrame& frame, i64 result);
 [[maybe_unused]] void emit_pipe_vectors(const PipeVectors& vectors);
@@ -1672,7 +1755,8 @@ Status pipe_scatter(
     const hw::AddressSpace& space,
     uptr address,
     std::span<const std::byte> bytes,
-    const PipeVectors& vectors
+    const PipeVectors& vectors,
+    usize skip = 0
 );
 memory::ObjectHandle pipe_read_object(sched::ProcessId pid, sched::ThreadId tid);
 void cancel_pipe_read(
@@ -1829,6 +1913,7 @@ inline u16 reported_events(u16 events, u16 requested, u16 read_normal, u16 write
 {
     // POLLNVAL alone must not end a scan before a later batch.
     u16 result = events & (OK_POLLERR | OK_POLLHUP | (epoll ? 0 : OK_POLLNVAL));
+    result |= events & requested & static_cast<u16>(posix::ReadyEvents::read_hangup);
     if (events & OK_POLLIN)
     {
         result |= requested & (OK_POLLIN | read_normal);
@@ -1887,8 +1972,8 @@ i64 signalfd_take(
 );
 bool signalfd_pending(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid, sched::SignalMask mask);
 bool display_mmap(
-    Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& target,
     const std::array<uptr, 6>& arguments,
     i64& result
 );
@@ -1930,6 +2015,7 @@ i64 module_file_vector_io(
 bool module_file_mmap(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& target,
     const std::array<uptr, 6>& arguments,
     i64& result
 );
@@ -2111,7 +2197,7 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal = 0);
 // calls. Its holder may copy to and from user memory (class B) but never
 // takes the kernel lock; a group quiesce releases it while it waits (rule
 // W0). A hold is re-entrant on its CPU.
-extern constinit smp::ServingGate<smp::LockRank::signal> signal_gate;
+using smp::signal_gate;
 
 class SignalHold final
 {
@@ -2201,6 +2287,7 @@ struct OwedKernelSignals
 
 extern ProcessTable<OwedKernelSignals> jobctl_owed;
 extern sched::TaskBits<sched::max_processes> settle_slots;
+extern sched::TaskBits<sched::max_processes> owed_slots;
 void bind_timer_fields(sched::SchedulerState::ProcessRows& rows);
 void construct_timer_fields(uptr address);
 extern ProcessTable<PrivateSignalActions> private_signal_actions;
@@ -2215,7 +2302,13 @@ void private_signal_retire(sched::ProcessId pid);
 PrivateSignalQueue* private_signal_queue(const sched::ThreadControlBlock& thread);
 void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, memory::KernelEntryStackHandle lease);
 sched::SignalAltstack* private_signal_altstack(const sched::ThreadControlBlock& thread);
-Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::ThreadId caller, sched::ProcessId child);
+Status private_signal_fork(
+    Kernel& kernel,
+    sched::ProcessId parent,
+    sched::ThreadId caller,
+    sched::ProcessId child,
+    bool clear_handlers = false
+);
 void private_signal_exec_pending(sched::ProcessControlBlock&, PrivateSignalQueue*, sched::SignalAltstack);
 void private_signal_exec_commit(Kernel&, sched::ProcessControlBlock&);
 
@@ -2237,7 +2330,9 @@ bool private_signal_deliver(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    bool defer_exit = false
+    bool defer_exit = false,
+    const sched::PendingSignalInfo* fault = nullptr,
+    hw::UserFrame* backend = nullptr
 );
 bool private_sleep_signal_ready(
     Kernel& kernel,
@@ -2248,7 +2343,8 @@ bool private_sleep_signal_ready(
 bool private_sleep_signal_complete(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    sched::ThreadControlBlock& thread
+    sched::ThreadControlBlock& thread,
+    std::optional<u64> reviewed = {}
 );
 
 bool private_pipe_wait_admitted(
@@ -2377,7 +2473,8 @@ bool private_timer_call(
 );
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
-bool private_timer_review_pending();
+void private_timer_selected(Kernel& kernel, sched::ProcessControlBlock& process, u64 now);
+bool private_timer_review_pending(bool entering_user = true);
 bool private_timer_armed(usize slot);
 void private_timer_accounted(usize slot, sched::ProcessId pid);
 u64 private_timer_cpu_deadline(Kernel& kernel);
@@ -2457,6 +2554,14 @@ struct PrivateTimerCounters
 };
 
 PrivateTimerCounters private_timer_counters();
+Status private_child_exit_prepare(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& parent,
+    sched::ChildExitStatus cause,
+    PrivateChildExit::Completion& completion,
+    PrivateChildExit::Adoption& adoption,
+    bool notify
+);
 Status private_child_exit_commit(Kernel& kernel, PrivateChildExit::Completion& completion);
 
 bool private_child_reap(Kernel& kernel);
@@ -2506,10 +2611,8 @@ bool private_signal_admit_blocked(
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target
 );
-// The step's lock-free signal hint (WP6): whether the running `thread` or its
-// process may have a signal queued. Signal state changes under the kernel
-// lock until WP7b; a stale "no" only delays a signal queued meanwhile to the
-// thread's next kernel entry (at most a tick), a stale "yes" takes the lock.
+// Queue hint for lock admission. Concurrent generation also probes the
+// registered ticket and vetoes an active owner's return.
 bool private_signal_maybe_pending(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
@@ -2652,8 +2755,8 @@ bool private_fork_stop(
     sched::ThreadControlBlock& thread,
     bool& complete
 );
-// tkill/tgkill admission of a blocked target: job-control signals and stopped
-// targets reach the generation core without interrupting the wait.
+void notify_parent_death(Kernel& kernel, const sched::ProcessControlBlock& parent, sched::ThreadId tid = 0);
+// Generation can queue a signal without completing the receiving wait.
 bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,
@@ -2688,6 +2791,8 @@ struct KernelGroupSignal
 
 KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId group, u32 signal);
 bool private_jobctl_service(Kernel& kernel);
+bool private_jobctl_owed(usize slot);
+void private_jobctl_retry(Kernel& kernel, sched::ProcessControlBlock& process);
 void private_jobctl_retire(sched::ProcessId pid);
 void private_jobctl_discard_owed(sched::ProcessId pid, u32 signal);
 // Linux is_ignored(): SIG_IGN or blocked by `thread`; native processes have
@@ -2821,6 +2926,12 @@ i64 dispatch_batch(
     sched::ThreadControlBlock& thread,
     bool& complete
 );
+std::optional<Status> direct_socket(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& published
+);
 Status dispatch_linux_udp(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -2830,6 +2941,7 @@ Status dispatch_linux_udp(
 
 class TcpImmediateRuntime final
 {
+    using IpOptions = lu::UdpIpOptions<lu::configured_native_profile()>;
     using Timeout = TcpTimeout<lu::configured_native_profile()>;
     using Access = TcpImmediateAccess<lu::configured_native_profile()>;
     using Call = lu::TcpCall;
@@ -2934,6 +3046,17 @@ public:
                 }
                 if (captured.value().original != TcpDescriptionKind::retained_tcp)
                 {
+                    if (access.linux_personality() && original.udp_socket())
+                    {
+                        const auto flags = static_cast<u32>(captured.value().arguments[3]);
+                        const bool invalid = access.operation() == Call::accept4
+                                             && (flags & ~(Constants::sock_cloexec | Constants::sock_nonblock));
+                        return publish(
+                            kernel,
+                            access,
+                            {0, *Constants::errno_number(invalid ? lu::UdpErrno::e_inval : lu::UdpErrno::e_opnotsupp)}
+                        );
+                    }
                     const bool bad_fd = captured.value().original == TcpDescriptionKind::bad_fd;
                     const auto number =
                         access.linux_personality()
@@ -2972,6 +3095,36 @@ public:
                 }
                 if (selected.value() != TcpDescriptionKind::retained_tcp)
                 {
+                    if (access.linux_personality() && original.udp_socket()
+                        && (access.operation() == Call::shutdown || access.operation() == Call::listen))
+                    {
+                        auto request = decode(saved_frame, access);
+                        if (!request)
+                        {
+                            return publish(kernel, access, {0, mapped_error(access, request.status())});
+                        }
+                        if (access.operation() == Call::listen)
+                        {
+                            return publish(kernel, access, {0, *Constants::errno_number(lu::UdpErrno::e_opnotsupp)});
+                        }
+                        const auto connected = kernel.native_udp().shutdown(
+                            original.udp_socket(),
+                            static_cast<u32>(request.value().arguments[1])
+                        );
+                        if (!connected)
+                        {
+                            return publish(kernel, access, {0, mapped_error(access, connected.status())});
+                        }
+                        if (auto status = notify_udp_receives(kernel); !status)
+                        {
+                            return status;
+                        }
+                        return publish(
+                            kernel,
+                            access,
+                            {0, connected.value() ? 0u : Constants::not_connected_errno_number()}
+                        );
+                    }
                     if (selected.value() == TcpDescriptionKind::not_socket
                         && (access.operation() == Call::getsockopt || access.operation() == Call::setsockopt))
                     {
@@ -3303,7 +3456,7 @@ private:
     {
         if (peer.loopback())
         {
-            return net::IpAddress{127, 0, 0, 1};
+            return peer.v6() ? peer : net::IpAddress{127, 0, 0, 1};
         }
         if (peer.v4())
         {
@@ -3612,8 +3765,7 @@ private:
     // does SOL_IP (do_ip_getsockopt) and SOL_IPV6 on an IPv6 socket; there an
     // unknown option is ENOPROTOOPT. Any other level is EOPNOTSUPP on IPv4
     // (do_ip_getsockopt) and ENOPROTOOPT on IPv6 (ipv6_getsockopt).
-    // SO_BROADCAST and SO_BINDTODEVICE are named for UDP sockets of the Linux
-    // personality only (the native UAPI has no names for them).
+    // SO_BROADCAST and SO_BINDTODEVICE are Linux options.
     enum class SocketOption : u8
     {
         none,
@@ -3621,7 +3773,9 @@ private:
         error,
         reuse_address,
         reuse_port,
+        oob_inline,
         packet_info,
+        v6_only,
         keep_alive,
         send_buffer,
         receive_buffer,
@@ -3629,6 +3783,13 @@ private:
         protocol,
         domain,
         no_delay,
+        cork,
+        keep_idle,
+        keep_interval,
+        keep_count,
+        quick_ack,
+        user_timeout,
+        tcp_info,
         broadcast,
         bind_device
     };
@@ -3677,9 +3838,13 @@ private:
                     return {OptionLevel::known, name};
                 }
             }
-            if (request.linux && protocol == OK_IPPROTO_UDP)
+            if (request.linux)
             {
-                if (option == lu::tcp_so_broadcast[profile])
+                if (protocol == OK_IPPROTO_TCP && option == lu::UdpConstants<Selected>::so_oobinline)
+                {
+                    return {OptionLevel::known, SocketOption::oob_inline};
+                }
+                if (protocol == OK_IPPROTO_UDP && option == lu::tcp_so_broadcast[profile])
                 {
                     return {OptionLevel::known, SocketOption::broadcast};
                 }
@@ -3690,6 +3855,10 @@ private:
             }
             return {OptionLevel::known, SocketOption::none};
         }
+        if (request.linux && level == sol_ipv6 && family == net::Family::ipv6 && option == 26)
+        {
+            return {OptionLevel::known, SocketOption::v6_only};
+        }
         if (request.linux && level == sol_ip && protocol == OK_IPPROTO_UDP && option == 8
             && family == net::Family::ipv4)
         {
@@ -3697,6 +3866,26 @@ private:
         }
         if (level == protocol)
         {
+            if (request.linux && protocol == OK_IPPROTO_TCP)
+            {
+                switch (option)
+                {
+                    case 3:
+                        return {OptionLevel::known, SocketOption::cork};
+                    case 4:
+                        return {OptionLevel::known, SocketOption::keep_idle};
+                    case 5:
+                        return {OptionLevel::known, SocketOption::keep_interval};
+                    case 6:
+                        return {OptionLevel::known, SocketOption::keep_count};
+                    case 11:
+                        return {OptionLevel::known, SocketOption::tcp_info};
+                    case 12:
+                        return {OptionLevel::known, SocketOption::quick_ack};
+                    case 18:
+                        return {OptionLevel::known, SocketOption::user_timeout};
+                }
+            }
             return {
                 OptionLevel::known,
                 protocol == OK_IPPROTO_TCP && option == (request.linux ? lu::tcp_nodelay : OK_TCP_NODELAY)
@@ -3772,14 +3961,25 @@ private:
         u32& semantic_error
     )
     {
+        std::array<std::byte, 16> bytes{};
+        Timeout::encode(std::span{bytes}.first(size), micros);
+        return option_bytes(access, request, std::span{bytes}.first(size), semantic_error);
+    }
+
+    static Result<usize> option_bytes(
+        Access& access,
+        const Request& request,
+        std::span<const std::byte> bytes,
+        u32& semantic_error
+    )
+    {
         const auto& a = request.arguments;
+        const usize size = bytes.size();
         auto length = socket_option_length(access, request, semantic_error);
         if (!length)
         {
             return length.status();
         }
-        std::array<std::byte, 16> bytes{};
-        Timeout::encode(std::span{bytes}.first(size), micros);
         const auto copied = static_cast<usize>(length.value()) < size ? static_cast<usize>(length.value()) : size;
         if (copied)
         {
@@ -3849,6 +4049,35 @@ private:
             {
                 return get_timeout(access, request, size, stored.value().receive_timeout_us, semantic);
             }
+            if (request.linux && IpOptions::known(a[1], a[2], family.value(), false))
+            {
+                auto length = socket_option_length(access, request, semantic);
+                if (!length)
+                {
+                    return length.status();
+                }
+                usize size = std::min<usize>(length.value(), 4);
+                std::array<u8, 4> bytes{};
+                semantic =
+                    IpOptions::get(kernel.native_udp(), udp, stored.value(), a[1] == sol_ipv6, a[2], bytes, size);
+                if (semantic)
+                {
+                    return Status::fault();
+                }
+                if (size)
+                {
+                    if (auto status = access.write(a[3], std::as_bytes(std::span{bytes}.first(size))); !status)
+                    {
+                        return status;
+                    }
+                }
+                IpOptions::L::store(bytes, 0, 4, size);
+                if (auto status = access.write(a[4], std::as_bytes(std::span{bytes})); !status)
+                {
+                    return status;
+                }
+                return usize{0};
+            }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             if (name.level == OptionLevel::known && name.option == SocketOption::bind_device)
             {
@@ -3857,7 +4086,14 @@ private:
                 {
                     return length.status();
                 }
-                return copy_bound_device(access, request, length.value(), stored.value().bound_device, semantic);
+                return copy_bound_device(
+                    access,
+                    request,
+                    length.value(),
+                    stored.value().bound_device,
+                    stored.value().loop_device,
+                    semantic
+                );
             }
             return get_option(
                 access,
@@ -3870,6 +4106,8 @@ private:
                     using Udp = std::remove_cvref_t<decltype(kernel.native_udp())>;
                     switch (option)
                     {
+                        case SocketOption::v6_only:
+                            return u32{stored.value().v6_only};
                         case SocketOption::packet_info:
                             return u32{stored.value().packet_info};
                         case SocketOption::reuse_port:
@@ -3916,11 +4154,60 @@ private:
         return semantic ? Result<lu::Return>{lu::Return{0, semantic}} : translated(access, result);
     }
 
+    template <class Options>
+    static Status read_device(Access& access, const Request& request, Options& stored, bool privileged, u32& semantic)
+    {
+        const auto length = static_cast<i32>(static_cast<u32>(request.arguments[4]));
+        if (length < 0)
+        {
+            return Status::invalid_argument("negative interface name length");
+        }
+        constexpr auto device = net::EthernetInterface::name;
+        std::array<std::byte, 16> bytes{};
+        const usize count = length > 15 ? 15 : static_cast<usize>(length);
+        if (count)
+        {
+            if (auto status = access.read(request.arguments[3], std::span{bytes}.first(count)); !status)
+            {
+                return status;
+            }
+        }
+        bool bind = bytes[0] != std::byte{};
+        stored.loop_device = bytes[0] == std::byte{'l'} && bytes[1] == std::byte{'o'} && bytes[2] == std::byte{};
+        if (bind)
+        {
+            usize size = 0;
+            while (size < count && bytes[size] != std::byte{})
+            {
+                ++size;
+            }
+            bool same = size == device.size();
+            for (usize i = 0; same && i < size; ++i)
+            {
+                same = static_cast<char>(bytes[i]) == device[i];
+            }
+            // ENODEV and EPERM are 19 and 1 on every profile, MIPS included.
+            if (!same && !stored.loop_device)
+            {
+                semantic = 19;
+                return Status::fault();
+            }
+        }
+        if (stored.bound_device && !privileged)
+        {
+            semantic = 1;
+            return Status::fault();
+        }
+        stored.bound_device = bind;
+        return {};
+    }
+
     static Result<usize> copy_bound_device(
         Access& access,
         const Request& request,
         i32 length,
         bool bound,
+        bool loop,
         u32& semantic
     )
     {
@@ -3938,11 +4225,17 @@ private:
                 semantic = error(request, lu::UdpErrno::e_inval, 22);
                 return Status::fault();
             }
-            if (auto status = access.write(request.arguments[3], bytes); !status)
+            if (loop)
+            {
+                bytes[0] = std::byte{'l'};
+                bytes[1] = std::byte{'o'};
+                bytes[2] = {};
+            }
+            size = loop ? 3 : bytes.size();
+            if (auto status = access.write(request.arguments[3], std::span{bytes}.first(size)); !status)
             {
                 return status;
             }
-            size = bytes.size();
         }
         std::array<u8, 4> raw{};
         if (request.linux)
@@ -4022,9 +4315,25 @@ private:
                 }
                 return usize{0};
             }
+            if (request.linux && IpOptions::known(level, option, family.value(), true))
+            {
+                const auto count = IpOptions::input_size(level == sol_ipv6, option, length);
+                if (count > static_cast<usize>(length))
+                {
+                    return Status::invalid_argument("short IP option");
+                }
+                std::array<u8, 264> bytes{};
+                auto input = std::span{bytes}.first(count);
+                if (auto status = access.read(request.arguments[3], std::as_writable_bytes(input)); !status)
+                {
+                    return status;
+                }
+                semantic = IpOptions::set(kernel.native_udp(), udp, options.value(), level == sol_ipv6, option, input);
+                return usize{0};
+            }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             const bool socket_level = level == (request.linux ? lu::tcp_sol_socket[profile] : OK_SOL_SOCKET);
-            if (!socket_level && name.option != SocketOption::packet_info
+            if (!socket_level && name.option != SocketOption::packet_info && name.option != SocketOption::v6_only
                 && level != (request.linux ? lu::tcp_sol_udp : OK_IPPROTO_UDP))
             {
                 semantic = enoprotoopt(request);
@@ -4033,42 +4342,10 @@ private:
             auto stored = options.value();
             if (socket_level && name.option == SocketOption::bind_device)
             {
-                constexpr auto device = net::EthernetInterface::name;
-                std::array<std::byte, 16> bytes{};
-                const usize count = length > 15 ? 15 : static_cast<usize>(length);
-                if (count)
+                if (auto status = read_device(access, request, stored, privileged, semantic); !status)
                 {
-                    if (auto status = access.read(request.arguments[3], std::span{bytes}.first(count)); !status)
-                    {
-                        return status;
-                    }
+                    return status;
                 }
-                bool bind = bytes[0] != std::byte{};
-                if (bind)
-                {
-                    usize size = 0;
-                    while (size < count && bytes[size] != std::byte{})
-                    {
-                        ++size;
-                    }
-                    bool same = size == device.size();
-                    for (usize i = 0; same && i < size; ++i)
-                    {
-                        same = static_cast<char>(bytes[i]) == device[i];
-                    }
-                    // ENODEV and EPERM are 19 and 1 on every profile, MIPS included.
-                    if (!same)
-                    {
-                        semantic = 19;
-                        return Status::fault();
-                    }
-                }
-                if (stored.bound_device && !privileged)
-                {
-                    semantic = 1;
-                    return Status::fault();
-                }
-                stored.bound_device = bind;
                 if (auto status = kernel.native_udp().set_options(udp, stored); !status)
                 {
                     return status;
@@ -4104,13 +4381,16 @@ private:
             {
                 value = std::bit_cast<i32>(raw);
             }
-            if (!socket_level && name.option != SocketOption::packet_info)
+            if (!socket_level && name.option != SocketOption::packet_info && name.option != SocketOption::v6_only)
             {
                 semantic = enoprotoopt(request);
                 return Status::fault();
             }
             switch (name.option)
             {
+                case SocketOption::v6_only:
+                    stored.v6_only = value != 0;
+                    break;
                 case SocketOption::packet_info:
                     stored.packet_info = value != 0;
                     break;
@@ -4146,14 +4426,14 @@ private:
         return semantic ? Result<lu::Return>{lu::Return{0, semantic}} : translated(access, result);
     }
 
-    // An IPv6 stream is v6-only: an AF_INET record is EAFNOSUPPORT and a
-    // mapped address is `mapped` (EINVAL for bind, ENETUNREACH for connect).
+    // V6-only rejects a mapped address with a call-specific errno.
     static Result<net::tcp::Endpoint> address(
         Access& access,
         const Request& request,
         net::Family family,
         u32 mapped,
-        u32& semantic
+        u32& semantic,
+        bool v6_only
     )
     {
         const i32 length = static_cast<i32>(static_cast<u32>(request.arguments[2]));
@@ -4185,7 +4465,7 @@ private:
             {
                 semantic = error(request, lu::UdpErrno::e_afnosupport, 97);
             }
-            else if (net::wire::ipv4_mapped(endpoint.value().address))
+            else if (v6_only && net::wire::ipv4_mapped(endpoint.value().address))
             {
                 semantic = mapped;
             }
@@ -4193,7 +4473,7 @@ private:
             {
                 return Status::fault();
             }
-            return net::tcp::Endpoint{endpoint.value().address, endpoint.value().port};
+            return net::tcp::Endpoint{net::IpAddress{endpoint.value().address}.unmapped(), endpoint.value().port};
         }
         if (length < 16 || length > 128 || (!request.linux && length != 16))
         {
@@ -4346,6 +4626,14 @@ private:
             return lu::Return{
                 0,
                 io.send ? tcp_error(request, lu::tcp_errno_epipe, 32) : tcp_error(request, lu::tcp_errno_enotconn, 107)
+            };
+        }
+        if (io.urgent)
+        {
+            // Never turn an urgent send into ordinary stream bytes.
+            return lu::Return{
+                0,
+                io.send ? error(request, lu::UdpErrno::e_opnotsupp, 95) : error(request, lu::UdpErrno::e_inval, 22)
             };
         }
         const auto endpoint = *stream.value();
@@ -4700,8 +4988,8 @@ private:
             {
                 return translated(access, status);
             }
-            if (request.linux && domain == 10
-                && (!kernel.network_interface().configured() || !kernel.network_interface().config().ipv6))
+            if (request.linux && domain == 10 && kernel.network_interface().configured()
+                && !kernel.network_interface().config().ipv6)
             {
                 return lu::Return{0, error(request, lu::UdpErrno::e_afnosupport, 97)};
             }
@@ -4774,14 +5062,19 @@ private:
             {
                 const auto stream = service.snapshot(handle);
                 const auto family = stream ? stream.value().family : net::Family::ipv4;
-                auto local =
-                    address(access, request, family, error(request, lu::UdpErrno::e_inval, 22), semantic_error);
+                auto local = address(
+                    access,
+                    request,
+                    family,
+                    error(request, lu::UdpErrno::e_inval, 22),
+                    semantic_error,
+                    !stream || stream.value().options.v6_only
+                );
                 if (!local)
                 {
                     return local.status();
                 }
-                if (!kernel.native_udp().local_address(local.value().address)
-                    && !(local.value().address.v4() && local.value().address.unspecified()))
+                if (!kernel.native_udp().local_address(local.value().address) && !local.value().address.unspecified())
                 {
                     semantic_error = error(request, lu::UdpErrno::e_addrnotavail, 99);
                     return Status::fault();
@@ -4808,9 +5101,9 @@ private:
                     return current.status();
                 }
                 const PendingBind pending{service, handle};
-                if (!current.value().local.port && current.value().family == net::Family::ipv4)
+                if (!current.value().local.port)
                 {
-                    auto bound = autobind(service, handle, {});
+                    auto bound = autobind(service, handle, current.value().local.address);
                     if (!bound)
                     {
                         return bound.status();
@@ -4879,13 +5172,20 @@ private:
                     request,
                     state.value().family,
                     error(request, lu::UdpErrno::e_netunreach, 101),
-                    semantic_error
+                    semantic_error,
+                    state.value().options.v6_only
                 );
                 if (!peer)
                 {
                     return peer.status();
                 }
-                if (!kernel.native_udp().reachable(peer.value().address))
+                if (request.linux)
+                {
+                    peer.value().address = peer.value().address.destination();
+                }
+                if (!kernel.native_udp().reachable(peer.value().address) || peer.value().address.multicast()
+                    || (state.value().options.bound_device
+                        && state.value().options.loop_device != peer.value().address.loopback()))
                 {
                     semantic_error = error(request, lu::UdpErrno::e_netunreach, 101);
                     return Status::fault();
@@ -5002,6 +5302,7 @@ private:
                     semantic_error = tcp_error(request, lu::tcp_errno_enotconn, 107);
                     return Status::fault();
                 }
+                name.address = name.address.named(stream.value().family);
                 auto record = socket_name(request, name);
                 if (!record)
                 {
@@ -5019,6 +5320,51 @@ private:
                     return stream.status();
                 }
                 const auto& current = stream.value();
+                if (option_name(request, OK_IPPROTO_TCP, current.family).option == SocketOption::tcp_info)
+                {
+                    // Return the common prefix ending at tcpi_total_retrans.
+                    std::array<u8, 104> bytes{};
+                    bytes[0] = 7;
+                    if (current.endpoint && current.endpoint->kind == net::tcp::HandleKind::listener)
+                    {
+                        bytes[0] = 10;
+                    }
+                    else if (current.endpoint)
+                    {
+                        const auto protocol = service.endpoints().state(*current.endpoint);
+                        if (!protocol)
+                        {
+                            return protocol.status();
+                        }
+                        const auto& s = protocol.value().transport;
+                        constexpr u8 states[] = {7, 10, 2, 3, 1, 4, 5, 8, 11, 9, 6};
+                        bytes[0] = states[static_cast<usize>(s.state)];
+                        bytes[2] = s.retransmissions;
+                        bytes[3] = s.probes;
+                        auto store = [&](usize index, u32 value)
+                        {
+                            lu::UnixPathCodec<lu::configured_native_profile()>::store(
+                                std::span{bytes}.subspan(index, 4),
+                                value
+                            );
+                        };
+                        store(8, s.rto_ms * 1000);
+                        store(16, s.send_mss);
+                        store(20, s.local_mss);
+                        if (s.send_mss)
+                        {
+                            store(24, (s.in_flight + s.send_mss - 1) / s.send_mss);
+                            store(76, s.slow_start_threshold / s.send_mss);
+                            store(80, s.congestion_window / s.send_mss);
+                        }
+                        store(68, s.rtt_us);
+                        store(72, s.variance_us);
+                        store(84, s.local_mss);
+                        store(96, s.receive_window);
+                        store(100, s.total_retransmissions);
+                    }
+                    return option_bytes(access, request, std::as_bytes(std::span{bytes}), semantic_error);
+                }
                 if (const auto size = request.linux ? Timeout::size(a[1], a[2]) : 0)
                 {
                     return get_timeout(
@@ -5026,6 +5372,22 @@ private:
                         request,
                         size,
                         Timeout::receive(a[2]) ? current.options.receive_timeout_us : current.options.send_timeout_us,
+                        semantic_error
+                    );
+                }
+                if (option_name(request, OK_IPPROTO_TCP, current.family).option == SocketOption::bind_device)
+                {
+                    auto length = socket_option_length(access, request, semantic_error);
+                    if (!length)
+                    {
+                        return length.status();
+                    }
+                    return copy_bound_device(
+                        access,
+                        request,
+                        length.value(),
+                        current.options.bound_device,
+                        current.options.loop_device,
                         semantic_error
                     );
                 }
@@ -5056,8 +5418,24 @@ private:
                                 return u32{current.options.reuse_address};
                             case SocketOption::keep_alive:
                                 return u32{current.options.keep_alive};
+                            case SocketOption::oob_inline:
+                                return u32{current.options.oob_inline};
                             case SocketOption::no_delay:
                                 return u32{current.options.no_delay};
+                            case SocketOption::cork:
+                                return u32{current.options.cork};
+                            case SocketOption::keep_idle:
+                                return u32{current.options.keep.idle};
+                            case SocketOption::keep_interval:
+                                return u32{current.options.keep.interval};
+                            case SocketOption::keep_count:
+                                return u32{current.options.keep.count};
+                            case SocketOption::quick_ack:
+                                return u32{current.options.quick_ack};
+                            case SocketOption::user_timeout:
+                                return current.options.user_timeout_ms;
+                            case SocketOption::tcp_info:
+                                break;
                             case SocketOption::send_buffer:
                                 return service.buffer_size(handle, true);
                             case SocketOption::receive_buffer:
@@ -5070,6 +5448,8 @@ private:
                                 return OK_IPPROTO_TCP;
                             case SocketOption::domain:
                                 return current.family == net::Family::ipv6 ? OK_AF_INET6 : OK_AF_INET;
+                            case SocketOption::v6_only:
+                                return u32{current.options.v6_only};
                             case SocketOption::none:
                             case SocketOption::packet_info:
                             case SocketOption::broadcast:
@@ -5107,7 +5487,28 @@ private:
                     return usize{0};
                 }
                 const auto name = option_name(request, OK_IPPROTO_TCP, stream.value().family);
-                if (name.level == OptionLevel::foreign || level == sol_ip || level == sol_ipv6)
+                if (name.option == SocketOption::bind_device)
+                {
+                    auto options = stream.value().options;
+                    if (auto status = read_device(
+                            access,
+                            request,
+                            options,
+                            !kernel.scheduler().find(pid)->credentials().euid,
+                            semantic_error
+                        );
+                        !status)
+                    {
+                        return status;
+                    }
+                    if (auto status = service.set_options(handle, options); !status)
+                    {
+                        return status;
+                    }
+                    return usize{0};
+                }
+                if (name.level == OptionLevel::foreign || level == sol_ip
+                    || (level == sol_ipv6 && name.option != SocketOption::v6_only))
                 {
                     semantic_error = enoprotoopt(request);
                     return Status::fault();
@@ -5144,6 +5545,9 @@ private:
                 auto options = stream.value().options;
                 switch (name.option)
                 {
+                    case SocketOption::v6_only:
+                        options.v6_only = value != 0;
+                        break;
                     case SocketOption::reuse_port:
                         options.reuse_port = value != 0;
                         break;
@@ -5153,8 +5557,46 @@ private:
                     case SocketOption::keep_alive:
                         options.keep_alive = value != 0;
                         break;
+                    case SocketOption::oob_inline:
+                        options.oob_inline = value != 0;
+                        break;
                     case SocketOption::no_delay:
                         options.no_delay = value != 0;
+                        break;
+                    case SocketOption::cork:
+                        options.cork = value != 0;
+                        break;
+                    case SocketOption::keep_idle:
+                    case SocketOption::keep_interval:
+                    case SocketOption::keep_count:
+                        if (value <= 0 || value > (name.option == SocketOption::keep_count ? 127 : 32767))
+                        {
+                            semantic_error = 22;
+                            return Status::fault();
+                        }
+                        if (name.option == SocketOption::keep_idle)
+                        {
+                            options.keep.idle = value;
+                        }
+                        else if (name.option == SocketOption::keep_interval)
+                        {
+                            options.keep.interval = value;
+                        }
+                        else
+                        {
+                            options.keep.count = value;
+                        }
+                        break;
+                    case SocketOption::quick_ack:
+                        options.quick_ack = value != 0;
+                        break;
+                    case SocketOption::user_timeout:
+                        if (value < 0)
+                        {
+                            semantic_error = 22;
+                            return Status::fault();
+                        }
+                        options.user_timeout_ms = static_cast<u32>(value);
                         break;
                     case SocketOption::send_buffer:
                     case SocketOption::receive_buffer:
@@ -5261,6 +5703,19 @@ private:
         }
         thread->syscall_pending = false;
         const i64 result = value.error ? -static_cast<i64>(value.error) : static_cast<i64>(value.value);
+        switch (access.operation())
+        {
+            case lu::TcpCall::read:
+            case lu::TcpCall::readv:
+                thread->io.complete(false, result);
+                break;
+            case lu::TcpCall::write:
+            case lu::TcpCall::writev:
+                thread->io.complete(true, result);
+                break;
+            default:
+                break;
+        }
         return access.linux_personality() ? set_linux_udp_result(*process, thread->native_frame, result)
                                           : set_result(*process, thread->native_frame, result);
     }

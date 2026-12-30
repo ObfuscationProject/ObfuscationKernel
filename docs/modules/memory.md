@@ -55,12 +55,45 @@ mapping references or protect against a malicious kernel caller fabricating a
 complete valid handle. Callers must retire all translations, references and I/O
 pins before releasing a physical frame.
 
-The frame lock protects one count of outstanding user promises. A new
-promise needs both native user quota and an unpromised free frame. Commit
-exchanges one promise for one frame under that lock. Rollback reverses the
-exchange. Both single-frame and contiguous allocations leave promises
-intact, in addition to any reserve requested by the caller. The physical
-free count includes promised frames until commit.
+File cache growth, dirty transitions and eviction update per-CPU totals
+for procfs. Only pressure-enabled builds also update the frame allocator's
+shared counters, including on mapped writes.
+
+Each user promise needs user quota and physical backing. The frame lock
+counts all backing, including unused local credit. On SMP a cancellation
+can leave up to eight backed pages per CPU and allocator for reuse
+(128 pages, 512 KiB at 4 KiB pages and 16 CPUs). The transfer allocates no
+frame. The pool includes this bound in quota admission.
+A local reserve consumes spare credit and a local cancel restores it.
+A hit writes only the local row.
+
+Before a quota refusal, cross-CPU shortage or exact charge query, the
+pool consolidates all its windows in pool, frame, credit order. A physical
+allocation that would fail first sweeps every CPU, offline ones included,
+returning spare backing and retaining active promises as recalled credit.
+A deposit takes the frame lock, so a concurrent cancellation cannot reopen
+a swept window until the decision is complete. Commit exchanges one
+promise for one frame. Undo restores one promise. Neither a user request
+nor a contiguous allocation loses capacity to slack. The physical free
+count includes promised frames until commit. The pressure controller
+collects credits before sampling physical headroom so an idle credit
+cannot trigger reclaim.
+
+On SMP, for pools of at least 128 frames each CPU caches up to eight
+recently freed 32-bit indexes. Under the frame lock, single allocations
+check reserves and promises first, discard occupied hints, then fall back
+to the bitmap. Reuse issues a fresh generation. Contiguous allocations and
+other CPUs can take the same free pages immediately. A successful
+reinitialization clears all hints. Offlining needs no drain.
+
+Anonymous faults commit up to sixteen adjacent reservations under one
+`page_pool` then `frame` acquisition. The returned prefix includes only
+successful exchanges. Tight physical or quota headroom limits the batch
+to the faulting page. Both locks drop before zeroing or publishing the
+slice. A failed update restores one promise per unpublished frame.
+Unmapping releases a prefix under the pool lock, dropping the frame lock
+at least every 64 records. File pages still stop the prefix for separate
+retirement, and pins still defer the last release.
 
 On physical pressure the allocator drops the frame lock, reclaims clean
 unpinned pages from idle file caches and retries once if it freed pages.
@@ -112,10 +145,14 @@ It follows the allocation contract below:
 - Reclamation: a slab page whose last object is released returns to the frame
   allocator unless it is its class's only partially used page; large objects
   return their frames on release. Failure returns `no_memory` and counts in
-  `accounting().failures`; there is no OOM killer.
+  `accounting().failures`. Slab failure never selects a victim.
 
-The node-owned [page cache skeleton](filesystem.md#page-cache-skeleton) draws its
+The node-owned [page cache](filesystem.md#page-cache) draws its
 pages from the same allocator (kind `page_cache`) and its index from this slab.
+Durable ext4 checks page charges and free frames before a cache miss
+allocates. Its [write-back tickets](ext4-storage.md#what-can-be-pending)
+drain dirty data outside the allocator. Reclaim in the allocator itself
+still releases only eligible clean pages.
 
 Native modules allocate through `ModuleMemory` (`ok/memory/module_memory.hpp`,
 [module services](module-services.md)):
@@ -140,6 +177,11 @@ sized by the PROM environment (MIPS). Firmware reservations, the loader tables,
 the linked image, the boot stack and page tables, page zero and the platform
 device windows are reserved explicitly; RAM outside the profile's managed window
 is recorded as excluded. See [discovered boot memory map](../qualification/BOOT_MEMORY_MAP.md).
+
+The discovery workspaces and the first decoded firmware copy live on
+the boot CPU's 1 MiB stack until discovery returns. Only the qualified
+copy, normalized map and report state persist. The [footprint tables](../qualification/MEMORY_FOOTPRINT.md)
+separate fixed image storage from later page charges.
 
 A freestanding `Kernel::boot` without a product-grade map fails with
 `not_found`. The synthetic 64 MiB map starting at 1 MiB exists only in hosted
@@ -186,9 +228,8 @@ profiles align the destination and use naturally aligned words, assembling
 a misaligned source from bytes without reading outside the interval.
 These operations use integer registers and are unsuitable for device MMIO.
 
-Every allocator has its own lock at its global rank (`ok/smp/lock.hpp`), so
-the memory layer is safe for callers that do not hold the big kernel lock
-(smp-scaling WP3; today every caller still holds it):
+The [ranked locks](locking.md) protect allocation even on paths that
+run without the big kernel lock. See `include/ok/smp/lock.hpp`.
 
 | Rank | Lock | Covers |
 |---|---|---|
@@ -201,16 +242,20 @@ the memory layer is safe for callers that do not hold the big kernel lock
 | 72 | `slab` | the slab allocator |
 | 73 | `reclaim` | cache registration, provider exclusion and clean eviction |
 | 74 | `frame` | the frame allocator |
+| 75 | `promise` | one CPU's active, spare and recalled promises |
 
 Each process's address space has a class B gate, `ProcessResources::mm` (rank
 `mm`): VM records, the program break, the memory limits and the publication of
 `native_space` (a seqcount) change under it. Writers hold the gate during
 `remap`, `protect`, `update_space` and `destroy_space`. Anonymous mmap reserves
-user quota, physical backing and directory records. A hardware fault
-commits a frame under mm, then tries up to seven contiguous neighbours
-with the same access. Kernel copies populate only pages in the requested
-transfer, including for linked images. Each
-translation is published only after zeroing. A failed table update restores
+user quota, physical backing and directory records. Large inaccessible
+Linux mappings can start with just an area, as described below. A hardware fault
+commits the faulting page and up to 15 consecutive reservations with the
+same mode. If either unpromised physical memory or unused user quota is
+smaller than that window, it commits just the faulting page. One pool hold
+and one nested frame hold convert the exact prefix. Zeroing runs outside
+both locks, before publication. Kernel copies stay within the requested
+transfer, including for linked images. A failed table update restores
 both records and charges. Eager file fills run outside mm, followed by
 a placement and quota recheck under mm.
 
@@ -224,9 +269,12 @@ while reclaim is deferred, it drops its VM locks and staged ownership,
 allows up to 10 ms for a handoff and tries once more against the current
 mappings. The wait also has an iteration bound. Nested heap edits that
 already hold mm cannot wait here. If a copy still cannot be funded, the
-old mapping and the other process's data remain intact. A user fault
-follows the faulting process's SIGSEGV path. A kernel copy reports a fault or the
-prefix transferred. The [hosted pressure checks](../qualification/astra-memfix.md)
+old mapping and the other process's data remain intact. By default an
+unfunded user fault follows the faulting process's SIGSEGV path.
+With [memory pressure](memory-pressure.md) enabled, an unfunded COW or
+compressed fault at zero headroom requests reclaim and retries. Fork
+retains each packed record separately, without buying another promise.
+A kernel copy reports a fault or the prefix transferred. The [hosted pressure checks](../qualification/astra-memfix.md)
 describe the limits of the 64 MiB model.
 
 Read-only segments of immutable linked archive files and their read-only
@@ -239,11 +287,18 @@ the space. Whole BSS pages can stay cold. A fault can install up to 16
 contiguous pages of one area with one table update. The window can extend
 backward by up to eight cache hits. On a miss, the first four pages from the
 fault forward may need a copy. All other neighbours require hits. Each copy
-zeroes padding and each hit acquires a generation-checked reference under
-the cache lock. A failed update returns each reference or restores its
+zeroes padding. For single lookups, SMP checks eight direct-mapped weak
+page handles per CPU before consulting a 512-slot [RCU index](rcu.md).
+UP copies the entry under the cache lock. In both cases the pool checks
+the exact generation and acquires a reference after lookup. A warm window
+copies weak handles in one read section and retains the matching prefix
+in one pool visit. A failed update returns each reference or restores its
 reservation before a single-page retry on memory pressure. The cache owns
 no extra frames and a private write always copies away from it. Mutable
 files, including durable ext4 files, retain eager file-byte snapshots.
+Private snapshots clear the partial page past EOF. Full pages are filled
+before publication and need no preliminary clear. A failed read discards
+the unpublished snapshot.
 
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
@@ -262,8 +317,9 @@ retries, with a final attempt holding mm.
 On i386, x86_64, aarch64, arm32, rv32 and rv64, each space tracks the
 directory slots that own leaf pages. Deferred mappings acquire any missing
 leaf tables at admission and leave their entries absent until touch.
-The index includes leaves added by
-mapping updates and device faults. Unmapping the last page keeps its leaf
+A range edit reuses its last leaf table until it crosses a directory
+boundary. A staged installation drops a cached miss. The index includes
+leaves added by mapping updates and device faults. Unmapping the last page keeps its leaf
 installed. Retirement visits these slots after translation users have left.
 ARM32 tracks a group of four coarse tables per backing page. On x86_64 each
 new zeroed PDPT receives just the present supervisor slots from boot and
@@ -271,7 +327,7 @@ the new user directory.
 
 Exec and exit validate exact frame tokens in runs of up to 64 before
 destroying the space. After the table drains, ordinary references retire
-in bounded runs under the pool lock. File aliases follow their provider's
+in bounded runs under the pool and frame locks. File aliases follow their provider's
 release protocol. A failed discharge records the consumed prefix and the
 owners still pending for retry. Failed table retirement still pins the
 borrowed directory. Unmap uses the same release path for its validated
@@ -313,11 +369,61 @@ qualify user mappings or DMA. The shared freestanding checks are also reached by
 are allocator bookkeeping checks even when run in QEMU; they do not establish
 real RAM discovery, hardware mappings or process isolation.
 
+## Memory locking
+
+Linux mlock, mlock2 and munlock round out to page boundaries. Under
+the address-space gate, each locked mapping page counts once against
+RLIMIT_MEMLOCK, including aliases at different addresses. Unmap and
+replacement release the old charge. Root bypasses the limit on explicit
+requests. A zero soft limit gives EPERM, a short limit or missing page
+gives ENOMEM. Module fault mappings cannot guarantee residency.
+
+mlockall accepts CURRENT, FUTURE or both. CURRENT covers the native
+mapping records and sparse arenas, preserving PROT_NONE. FUTURE applies
+to new mappings and heap growth. A locked tail grows resident on
+mremap and stack growth checks the charge before expansion. munlockall
+clears both current locks and the default for new mappings. Fork and
+successful exec clear memory locks. A vfork borrower shares the lender's
+address space.
+
+Ordinary locking populates before marking pages. ONFAULT with mlock2 or
+mlockall charges and marks untouched demand pages immediately but leaves
+their first access to supply the frame. Present and restored pages stay
+resident. A failed population can leave resident pages without changing
+the previous lock set.
+
 ## Linux file mappings
 
-The mmap and mmap2 adapters accept MAP_NORESERVE and discard the hint.
-The kernel has no swap reservation to waive. All other flag checks and
-resource limits still apply.
+For Linux System V shared memory see [shared segments](sysv-ipc.md#shared-memory-budget).
+They use shared file pages. The IPC identifier, attachment masks and
+detach rules belong to the IPC service.
+
+
+The Linux mmap and mmap2 adapters recognize MAP_STACK, MAP_NORESERVE,
+MAP_DENYWRITE, MAP_EXECUTABLE and MAP_NONBLOCK as hints. NONBLOCK
+suppresses POPULATE. MAP_LOCKED stages resident pages even with NONBLOCK
+and charges RLIMIT_MEMLOCK under mm. A zero allowance gives EPERM and
+a short allowance gives EAGAIN for unprivileged callers. Fault-only
+module mappings cannot be locked. MAP_GROWSDOWN returns EINVAL because
+the growth fault path and guard gap belong to the initial stack alone.
+Anonymous mappings ignore the fd
+and aligned offset. MAP_FIXED_NOREPLACE checks the exact address under mm
+on each placement pass. A collision with a page record, reserved area or
+module mapping returns EEXIST. Write-only Linux requests use read/write
+translations. The ban on writable executable pages still applies.
+
+A fresh Linux private anonymous PROT_NONE mapping larger than 48 pages
+can occupy a `page_unbacked` area without page records, promises or leaf
+translations. Placement, stack growth, brk, RLIMIT_AS and procfs include
+this space. Fork copies the area. A fixed mapping replaces its slice and
+munmap can cut holes. Reservation and removal of unbacked slices edit the
+area list in place after checking capacity. Mprotect that grants access builds the new records
+and reserves backing before publication. A failed page-table update
+refunds the promises. Changing an already backed page to PROT_NONE keeps
+its contents. This does not expand the architecture's user window.
+
+See [memory advice](../abi/linux-seek.md#allocation-and-access-hints)
+and the [program comparison](../qualification/LINUX_PROGRAMS.md).
 
 The regular files of all RAM filesystems and memfds share the native file store. File growth
 allocates whole user frames on demand at resize or write time. These
@@ -358,9 +464,9 @@ mm gate, drops the aliases and checks pins again before committing.
 Shared futex waiters pin their exact frames, so a shrink across a waiter
 returns EBUSY. A successful shrink zeroes the tail of the last partial
 file page. A whole page beyond EOF, including
-one mapped there initially, stays inaccessible. A user fault there takes
-the kernel's file-fault SIGBUS termination path (signal 10 on Linux MIPS,
-7 on the other Linux profiles). After regrowth a fault installs the new
+one mapped there initially, stays inaccessible. A Linux user fault there
+delivers SIGBUS (signal 10 on Linux MIPS, 7 on the other Linux profiles)
+to the faulting thread. After regrowth a fault installs the new
 page or a fresh private snapshot. A kernel copy or futex lookup can restore
 the page without a preceding user access.
 A thread or signal handler whose code lies in such a page is entered once
@@ -416,7 +522,11 @@ frame uses the native user quota, with one address-space charge per alias.
 The fixed runtime tables hold 64 files, 1024 distinct pages and 4096
 aliases in total. Each process can hold at most 1024 aliases across
 ordinary shared files, including staged mappings and pages beyond EOF.
-Fork charges the child separately. Retirement and rollback return the
+Fork charges the child separately. Under the existing alias lock, a hash
+of the owning process selects a chain of exact owner pointers. A new alias
+uses a recycled slot or the next unused one. Back links allow direct
+unlinking. A detached link keeps its successor until slot reuse so an
+in-progress write-back walk can advance. Retirement and rollback return the
 alias slots. Unwritten pages retain their file slots even after close.
 With 64 such linked files, mapping a new shared file returns ENOMEM
 until a slot is reclaimed. All pages, including inaccessible ones, are allocated
@@ -438,7 +548,7 @@ also reach that pass, and the new dirty entry is preserved.
 Holes inside the file read as zero. A write fault does not reserve disk
 space. A later write-back may allocate all blocks covered by the page
 up to EOF. The last partial page is zero-filled and never extends the file.
-A whole page beyond EOF takes the same SIGBUS termination path as named
+A whole page beyond EOF takes the same SIGBUS path as named
 shared memory. Shrink revokes whole pages under each owner's mm with one
 directory clone and one translation update per affected owner. It checks
 pins before calling the provider. A refusal leaves the old size

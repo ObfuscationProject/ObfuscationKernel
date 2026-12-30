@@ -31,6 +31,9 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
    and seeded random cuts between barriers. Check every survivor with e2fsck.
    Policies (OK_EXT4_MODE): batched with page-cache write-back (the default),
    batched write-through, and a commit at the end of each mutation.
+   Each write of the primary superblock is also torn between its sectors in
+   both orders. The repair is cut at its own operations, and a superblock
+   that no torn write explains must be refused without a write.
 5. Refusals: bigalloc and a bad superblock checksum are
    rejected without a single write.
 6. Persistent sync (OK_SYS_SYNC_PERSISTENT): with a batch open, the call on a
@@ -232,6 +235,18 @@ def crash(app, tmp, block_size, features, size, mode, tag=''):
         fsck_clean(work / 'close.img', 'last close behind another orphan')
         fsck_clean(work / 'reclaim.img', 'mount-time orphan release')
     print(f'{out[-1]} [{block_size}-byte blocks{" " + tag if tag else ""}; {out[0]}; {out[1]}]', flush=True)
+
+
+def torn_super(app, tmp, block_size, profile, mode):
+    label = f'{profile}-{block_size}-{mode}'
+    image = tmp / f'torn-super-{label}.img'
+    mkfs(image, block_size, PROFILES[profile], '8M')
+    work = tmp / f'torn-super-{label}'
+    work.mkdir()
+    out = run([app, image, 'torn-super', work], mode=mode).stdout.strip()
+    for survivor in sorted(work.glob('torn-*.img')):
+        fsck_clean(survivor, f'torn superblock {label}')
+    print(f'{out} [{label}]', flush=True)
 
 
 def enospc(app, tmp, block_size, mode):
@@ -699,7 +714,7 @@ def main():
                '--cxx', args.cxx]).stdout.strip(), flush=True)
     app = tmp / 'ext4-durable-test'
     flags = ['-std=c++23', '-O1' if args.sanitize else '-O2', '-g', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
-             '-DOK_ARCH_TARGET_X86_64', '-DOK_HOSTED_LOCK_MODEL', '-I' + str(ROOT / 'include')]
+             '-DOK_ARCH_TARGET_X86_64', '-DOK_HOSTED_LOCK_MODEL', '-DOK_HOST_PATH_METRICS', '-I' + str(ROOT / 'include')]
     if args.sanitize:
         flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
     else:
@@ -708,8 +723,18 @@ def main():
     for report in tmp.glob('*ext4_extent_tree*.su'):
         check_inline_frame(report)
     print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
+    for block_size in ('1024', '4096'):
+        image = tmp / f'ranges-{block_size}.img'
+        mkfs(image, block_size, PROFILES['csum-htree'], '16M')
+        print(run([app, image, 'ranges'], mode='batched').stdout.strip(), flush=True)
+        fsck_clean(image, 'file ranges after commit replay')
+    work = tmp / 'storage-work.img'
+    mkfs(work, '4096', PROFILES['csum-htree'], '32M', 16384)
+    print(run([app, work, 'directory-work'], mode='batched').stdout.strip(), flush=True)
+    fsck_clean(work, '10k directory')
     image = tmp / 'reservations.img'
     mkfs(image, '1024', PROFILES['csum-htree'], '8M')
+    print(run([app, image, 'queued'], mode='batched').stdout.strip(), flush=True)
     run([app, image, 'reuse'], mode='batched')
     run([app, image, 'prefix'], mode='batched')
     run([app, image, 'late'], mode='batched')
@@ -739,6 +764,9 @@ def main():
             round_trip(app, tmp, block_size, profile, features)
     automatic = tmp / 'automatic.img'
     mkfs(automatic, '4096', PROFILES['csum-htree'], '8M')
+    print(run([app, automatic, 'install-work'], mode='batched').stdout.strip(), flush=True)
+    print(run([app, automatic, 'metadata-work'], mode='batched').stdout.strip(), flush=True)
+    print(run([app, automatic, 'queued'], mode='batched').stdout.strip(), flush=True)
     print(run([app, automatic, 'automatic'], mode='batched').stdout.strip(), flush=True)
     # D11: more than 32 groups (1 KiB blocks, 300 MiB: 39 groups, a
     # multi-block descriptor table), with 32- and 64-byte descriptors.
@@ -759,6 +787,8 @@ def main():
     if not args.quick:
         for mode in ('batched', 'per-op'):
             crash(app, tmp, '4096', PROFILES['linux-like'], '8M', mode)
+    for block_size, profile in (('1024', 'csum-htree'), ('4096', 'modern')):
+        torn_super(app, tmp, block_size, profile, 'batched')
     for mode in ('batched', 'nocache', 'per-op'):
         enospc(app, tmp, '1024', mode)
     for mode in ('batched', 'per-op'):

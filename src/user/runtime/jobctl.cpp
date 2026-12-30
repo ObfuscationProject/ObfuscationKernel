@@ -219,7 +219,8 @@ void jobctl_notify_parent(
     }
     // The parent's SIGCHLD probes its waits after the child's task lock was
     // released (spec 4.7 step 4); the child channel was woken by the overlay.
-    if (notification == PrivateChildExit::Notification::queued)
+    if (notification == PrivateChildExit::Notification::queued
+        || notification == PrivateChildExit::Notification::coalesced)
     {
         if (auto* recipient = kernel.scheduler().find(child.parent_pid()))
         {
@@ -330,6 +331,19 @@ JobSignalOutcome jobctl_enqueue(
     const sched::PendingSignalInfo& info
 )
 {
+    if (thread && info.queued_value())
+    {
+        auto* queue = private_signal_queue(*thread);
+        if (!queue)
+        {
+            return JobSignalOutcome::unavailable;
+        }
+        using Result = PrivateSignalQueue::Enqueue;
+        const auto result = queue->enqueue_value(info);
+        return result == Result::full                                    ? JobSignalOutcome::full
+               : result == Result::queued || result == Result::coalesced ? JobSignalOutcome::accepted
+                                                                         : JobSignalOutcome::invalid;
+    }
     const bool timer = info.code == sched::PendingSignalInfo::timer_code(JobActions::max_signal);
     if (thread)
     {
@@ -370,10 +384,11 @@ JobSignalOutcome jobctl_enqueue(
                    ? JobSignalOutcome::accepted
                    : JobSignalOutcome::retry;
     }
-    if (info.code == -1)
+    const bool message = info.code == sched::PendingSignalInfo::message_code(JobActions::max_signal);
+    if (info.queued_value() || message)
     {
         using Result = PrivateProcessQueue::Queue::Enqueue;
-        const auto result = state.shared.enqueue_value(info);
+        const auto result = message ? state.shared.enqueue_message(info) : state.shared.enqueue_value(info);
         if (result == Result::full)
         {
             return JobSignalOutcome::full;
@@ -907,9 +922,10 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
             return JobSignalOutcome::accepted;
         }
         const bool acted = !request.replay && (signal == numbering.cont || job::stop_family(numbering, signal));
-        if (!acted && !request.broadcast && !(init && default_action))
+        // User signals stay pending until the uninterruptible operation completes.
+        if (request.kernel && !acted && !request.broadcast && !(init && default_action))
         {
-            return request.kernel ? JobSignalOutcome::retry : JobSignalOutcome::refused;
+            return JobSignalOutcome::retry;
         }
     }
     return jobctl_enqueue(kernel, *state, recipient, request.directed ? named : nullptr, request.info);
@@ -1032,18 +1048,44 @@ void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, c
 }
 
 bool private_jobctl_admit_blocked(
-    Kernel& kernel,
+    Kernel&,
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target,
-    i32 signal,
-    const sched::SchedulerState::WaitSnapshot& wait
+    i32,
+    const sched::SchedulerState::WaitSnapshot&
 )
 {
-    const SignalHold signal_hold; // Signal state (WP7b).
-    const auto& numbering = jobctl_numbering(recipient);
-    const auto value = static_cast<u32>(signal);
-    return recipient.job_control().stopped || value == numbering.kill || value == numbering.cont
-           || job::stop_family(numbering, value) || private_wait_interruptible(kernel, recipient, target, wait);
+    return target.owner == recipient.pid() && target.native_active;
+}
+
+void notify_parent_death(Kernel& kernel, const sched::ProcessControlBlock& parent, sched::ThreadId tid)
+{
+    const SignalHold signals;
+    const TaskTableLookup table{kernel.scheduler().task_table_lock()};
+    for (const auto pid : parent.children())
+    {
+        auto* child = kernel.scheduler().find(pid);
+        if (!child || child->departed() || !child->parent_thread() || (tid && child->parent_thread() != tid))
+        {
+            continue;
+        }
+        child->set_parent(parent.pid());
+        if (child->resources().personality != Personality::linux)
+        {
+            continue;
+        }
+        for (auto& thread : child->thread_records())
+        {
+            if (const auto signal = thread.parent_death_signal)
+            {
+                static_cast<void>(private_generate_signal(
+                    kernel,
+                    *child,
+                    {{signal, 0, static_cast<u32>(parent.pid()), parent.credentials().uid}}
+                ));
+            }
+        }
+    }
 }
 
 KernelSignalSend send_kernel_process_signal(
@@ -1074,7 +1116,7 @@ KernelSignalSend send_kernel_process_signal(
         case JobSignalOutcome::retry:
             if (const auto* state = private_signal_find(pid); state && jobctl_owe(*state, translated))
             {
-                smp::return_work[0].post();
+                private_signal_probe(kernel, *recipient);
                 return KernelSignalSend::owed;
             }
             return KernelSignalSend::departed;
@@ -1120,6 +1162,39 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
         }
     }
     return result;
+}
+
+bool private_jobctl_owed(usize slot)
+{
+    const decltype(owed_slots)::Range range{&owed_slots, slot, slot + 1};
+    return range.begin() != range.end();
+}
+
+// An uninterruptible wait may have completed on a different CPU since
+// generation. Do not wait for the housekeeping cursor to reach this slot.
+void private_jobctl_retry(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    const SignalHold signals;
+    const auto slot = process.process_slot();
+    auto& entry = jobctl_owed[slot];
+    const auto* state = private_signal_find(process.pid());
+    if (entry.pid == process.pid() && state && entry.epoch == state->epoch)
+    {
+        for (auto bit : sched::SlotIndices{entry.bits})
+        {
+            const auto signal = static_cast<u32>(bit);
+            if (private_generate_signal(kernel, process, {{signal, 128, 0, 0}, 0, false, true, true})
+                != JobSignalOutcome::retry)
+            {
+                entry.bits &= ~(1u << signal);
+            }
+        }
+    }
+    if (!entry.bits)
+    {
+        owed_slots.set(slot, false);
+        entry = {};
+    }
 }
 
 bool private_jobctl_service(Kernel& kernel)
@@ -1182,7 +1257,8 @@ bool private_jobctl_service(Kernel& kernel)
         }
     }
     slot = first = 0;
-    // A completing wait already causes another step; owed work alone does not.
+    // Owed work alone causes no step. The CPU that resumes a completed wait
+    // posts CPU 0.
     return false;
 }
 
@@ -1745,14 +1821,16 @@ struct ModuleCallAccess
         return true;
     }
 
-    static bool ready_now(Kernel&, const sched::ProcessControlBlock&, const Selection&)
+    static bool ready_now(Kernel&, const sched::ProcessControlBlock&, const Selection& selection)
     {
-        return false;
+        // A completed IPC vector or receive has already consumed its input.
+        return ipc::sysv::wait_key(selection.binding.key) && sysv_completed(selection.binding.ticket);
     }
 
     static bool restartable(const Selection& selection)
     {
-        return !selection.timed_socket;
+        return !selection.timed_socket && !ipc::sysv::wait_key(selection.binding.key)
+               && selection.binding.key != sched::mqueue_timed_key;
     }
 
     static i64 interrupted_result(const Selection&)
@@ -1771,6 +1849,11 @@ struct ModuleCallAccess
         syscall_origins.retire_binding(&thread, selection.binding);
         interrupt_file_wait(kernel, thread, selection.binding.ticket);
         cancel_lock_waits(kernel, thread.owner, thread.tid);
+        if (ipc::sysv::wait_key(selection.binding.key))
+        {
+            sysv_cancel(thread.owner, thread.tid);
+        }
+        cancel_queue_waits(kernel, thread.owner, thread.tid);
     }
 };
 

@@ -78,9 +78,6 @@ Status retire_native_thread(
     {
         return status;
     }
-#ifdef OK_PRIVATE_POLL_MASK
-    const auto signal_lease = thread.entry_stack;
-#endif
     if (auto status = syscall_origins.retire_checked(thread); !status)
     {
         return status;
@@ -107,13 +104,10 @@ Status retire_native_thread(
     private_ppc_revoke(thread);
 #endif
 #ifdef OK_PRIVATE_POLL_MASK
-    if (auto status = validate_entry_stack(entry_stacks, thread); !status)
-    {
-        return status;
-    }
-    private_signal_thread_retire(thread.owner, thread.tid, signal_lease);
-#endif
+    return retire_signal_stack(thread);
+#else
     return retire_entry_stack(entry_stacks, thread);
+#endif
 }
 
 Status prepare_native_thread(sched::ThreadControlBlock& thread)
@@ -125,15 +119,7 @@ Status prepare_native_thread(sched::ThreadControlBlock& thread)
     auto status = prepare_entry_stack(entry_stacks, thread);
     if (status)
     {
-        status = syscall_origins.prepare(thread);
-        if (status)
-        {
-            status = vfs_continuations.prepare(thread);
-            if (!status)
-            {
-                syscall_origins.retire(thread);
-            }
-        }
+        status = syscall_origins.prepare_image(thread, vfs_continuations);
         if (!status)
         {
             if (auto retired = retire_entry_stack(entry_stacks, thread); !retired)
@@ -192,6 +178,11 @@ Status validate_group_stacks(const sched::ProcessControlBlock& process)
         {
             return status;
         }
+        // Checked before the memory goes: a borrow may still copy into it.
+        if (syscall_origins.borrowed(thread))
+        {
+            return Status::busy("syscall origin retirement has a live Linux UDP borrow");
+        }
     }
     return Status::success();
 }
@@ -217,16 +208,6 @@ Status retire_group_stacks(sched::ProcessControlBlock& process)
     return Status::success();
 }
 } // namespace
-
-Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result)
-{
-    return uaccess::copy_string(space, address, result);
-}
-
-i64 error(Status status)
-{
-    return -syscall::ErrnoMapper::errno_for(status);
-}
 
 Status encode_result(const sched::ProcessControlBlock& process, hw::UserFrame& frame, i64 result)
 {
@@ -288,22 +269,7 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
     PrivateChildExit::Completion completion{};
     PrivateChildExit::Adoption adoption{};
     const auto cause = signal ? sched::ChildExitStatus::signaled(signal) : sched::ChildExitStatus::normal(code);
-    if (auto status = PrivateChildExit::prepare(
-            kernel.scheduler(),
-            pid,
-            cause,
-            private_signal_find,
-            [](const sched::ThreadControlBlock& thread) { return signal_waits.real_blocked(thread); },
-            completion
-        );
-        !status)
-    {
-        runtime_failure = status;
-        started = false;
-        return;
-    }
-    if (auto status = PrivateChildExit::prepare_adoption(kernel.scheduler(), pid, private_signal_find, adoption);
-        !status)
+    if (auto status = private_child_exit_prepare(kernel, *initial, cause, completion, adoption, true); !status)
     {
         runtime_failure = status;
         started = false;
@@ -335,23 +301,41 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
         {
             return Status::fault("native completion lost process");
         }
-        if (auto status = retire_group_stacks(*process); !status)
+        if (auto status = validate_group_stacks(*process); !status)
         {
             return status;
         }
+        clear_group_tids(kernel, *process);
+        if (!runtime_failure)
+        {
+            return runtime_failure;
+        }
+        const bool local = smp::concurrent_locks && kernel.scheduler().current_pid() == pid
+                           && !process->resources().vfork_memory && !process->resources().vfork_claimer;
+        if (local)
+        {
+            kernel.scheduler().drain_exiting_files(*process);
+        }
+        release_process_memory(*process, local);
         if (!runtime_failure)
         {
             return runtime_failure;
         }
 #ifdef OK_PRIVATE_POLL_MASK
+        // The parent may have exited or changed SIGCHLD during retirement.
+        if (local)
+        {
+            if (auto status = private_child_exit_prepare(kernel, *process, cause, completion, adoption, false); !status)
+                return status;
+        }
+#endif
+        if (auto status = retire_group_stacks(*process); !status)
+            return status;
+        if (!runtime_failure)
+            return runtime_failure;
+#ifdef OK_PRIVATE_POLL_MASK
         private_signal_retire(pid);
 #endif
-        clear_group_tids(kernel, *process);
-        if (!runtime_failure)
-            return runtime_failure;
-        release_process_memory(*process);
-        if (!runtime_failure)
-            return runtime_failure;
         report_exit();
         for (auto& thread : process->thread_records())
         {

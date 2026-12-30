@@ -147,12 +147,11 @@ struct X86SignalFrame
     {
         fp[5] = std::byte{};
         put(fp, 28, mxcsr_mask, 4);
+#pragma GCC unroll 8
         for (usize i = 0; i < 8; ++i)
         {
-            for (usize j = 10; j < 16; ++j)
-            {
-                fp[32 + 16 * i + j] = std::byte{};
-            }
+            put(fp, 32 + 16 * i + 10, 0, 4);
+            put(fp, 32 + 16 * i + 14, 0, 2);
         }
         // FXSAVE leaves these bytes untouched. Never export stale storage.
         for (usize i = 416; i < fp.size(); ++i)
@@ -171,18 +170,32 @@ struct X86SignalFrame
         u32 mxcsr_mask
     )
     {
-        // The delivery bridge validates before any user copy. Keep the existing
-        // value-returning API and return an empty image for invalid direct input.
+        Image image;
+        return encode_into(image, frame, mask, stack, info, placement, restorer, mxcsr_mask) ? image : Image{};
+    }
+
+    // Build directly in a fresh, zeroed image. Padding goes to user space.
+    static bool encode_into(
+        Image& image,
+        const Frame& frame,
+        SignalMask mask,
+        Stack stack,
+        Info info,
+        Placement placement,
+        u64 restorer,
+        u32 mxcsr_mask
+    )
+    {
         if (!valid_info(info))
         {
-            return {};
+            return false;
         }
-        Image image;
         put(image.prefix, 0, restorer, 8);
         put(image.prefix, 8, 6, 8); // UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS; no XSAVE.
         put(image.prefix, 24, stack.pointer, 8);
         put(image.prefix, 32, stack.flags, 4);
         put(image.prefix, 40, stack.size, 8);
+#pragma GCC unroll 15
         for (usize i = 0; i < register_slots.size(); ++i)
         {
             put(image.prefix, context_offset + i * 8, frame.registers[register_slots[i]], 8);
@@ -197,11 +210,11 @@ struct X86SignalFrame
         put(image.prefix, mask_offset, mask.words[0], 8);
         if (!InfoCodec::encode_into(info, image.prefix, info_offset))
         {
-            return {};
+            return false;
         }
         image.fp = std::bit_cast<decltype(image.fp)>(frame.fp_state);
         scrub_fp(image.fp, mxcsr_mask ? mxcsr_mask : 0xffbf);
-        return image;
+        return true;
     }
 
     // Caller supplies checked copies and a trusted CPU MXCSR mask. Decode into
@@ -232,11 +245,46 @@ struct X86SignalFrame
         const StackPolicy& policy = {}
     )
     {
+        return decode_checked(
+            syscall_sp,
+            current,
+            begin,
+            end,
+            mxcsr_mask,
+            read,
+            {out.frame, out.mask, out.stack},
+            policy,
+            [](u64, u64) { return true; }
+        );
+    }
+
+    struct RestoreTarget
+    {
+        Frame& frame;
+        SignalMask& mask;
+        Stack& stack;
+    };
+
+    // A pinned return can target the current registers. Keep both wire
+    // images private until the last fallible PC and stack checks succeed.
+    template <typename Read, typename StackPolicy, typename Admit>
+    static bool decode_checked(
+        u64 syscall_sp,
+        const Frame& current,
+        u64 begin,
+        u64 end,
+        u32 mxcsr_mask,
+        Read&& read,
+        RestoreTarget out,
+        const StackPolicy& policy,
+        Admit admit
+    )
+    {
         if (syscall_sp < 8 || !range(syscall_sp - 8, prefix_bytes, begin, end))
         {
             return false;
         }
-        std::array<std::byte, restore_bytes> bytes{};
+        std::array<std::byte, restore_bytes> bytes;
         if (!read(syscall_sp - 8, std::span<std::byte>{bytes}))
         {
             return false;
@@ -286,14 +334,25 @@ struct X86SignalFrame
         {
             fp = reset_fp();
         }
+        if (!admit(pc, sp))
+        {
+            return false;
+        }
         // No fallible work remains. Preserve the non-mcontext slots and TLS.
-        out.frame.registers = current.registers;
+        if (&out.frame != &current)
+        {
+#ifdef OK_SIGNAL_REGISTER_COPY
+            OK_SIGNAL_REGISTER_COPY();
+#endif
+            out.frame.registers = current.registers;
+            out.frame.fs_base = current.fs_base;
+            out.frame.gs_base = current.gs_base;
+        }
+#pragma GCC unroll 15
         for (usize i = 0; i < register_slots.size(); ++i)
         {
             out.frame.registers[register_slots[i]] = get(bytes, context_offset + i * 8, 8);
         }
-        out.frame.fs_base = current.fs_base;
-        out.frame.gs_base = current.gs_base;
         out.frame.pc = pc;
         out.frame.sp = sp;
         out.frame.flags =
@@ -360,19 +419,20 @@ struct X86SignalFramePolicy
             info.overrun,
             info.value
         };
-        if (!Frame::valid_info(sender))
+        Frame::Image image;
+        if (!Frame::encode_into(
+                image,
+                frame,
+                blocked,
+                {altstack.base, altstack.size, altstack.flags},
+                sender,
+                placement,
+                action.restorer,
+                mxcsr_mask
+            ))
         {
             return false;
         }
-        const auto image = Frame::encode(
-            frame,
-            blocked,
-            {altstack.base, altstack.size, altstack.flags},
-            sender,
-            placement,
-            action.restorer,
-            mxcsr_mask
-        );
         if (!write(placement.fp_address, std::span<const std::byte>{image.fp})
             || !write(placement.address, std::span<const std::byte>{image.prefix}))
         {

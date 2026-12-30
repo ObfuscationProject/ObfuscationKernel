@@ -1228,8 +1228,25 @@ void owed(Kernel& kernel)
     handle(kernel, pid, 1);
     handle(kernel, pid, 20);
     handle(kernel, pid, 2);
-    // Several owed signals all drain in one pass.
+    // The owner can win the race with the housekeeping cursor. A repeated
+    // post while it was uninterruptible must not create a second occurrence.
     auto ticket = park(kernel, pid);
+    auto& process = *kernel.scheduler().find(pid);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        const smp::ScopedHostedCpu remote{1};
+        expect(native::send_kernel_process_signal(kernel, pid, OK_SIGHUP) == native::KernelSignalSend::owed);
+    }
+    expect(native::private_jobctl_owed(process.process_slot()) && !shared(pid).pending_mask().contains(1));
+    native::private_jobctl_retry(kernel, process);
+    expect(native::private_jobctl_owed(process.process_slot()) && !process.leader().probe);
+    unpark(kernel, pid, ticket);
+    native::private_jobctl_retry(kernel, process);
+    expect(!native::private_jobctl_owed(process.process_slot()) && shared(pid).pending_mask().contains(1));
+    drain(pid);
+    expect(!native::private_jobctl_service(kernel) && !shared(pid).pending_mask().contains(1));
+    // Several owed signals all drain in one pass.
+    ticket = park(kernel, pid);
     expect(native::send_kernel_process_signal(kernel, pid, OK_SIGHUP) == native::KernelSignalSend::owed);
     expect(native::send_kernel_process_signal(kernel, pid, OK_SIGINT) == native::KernelSignalSend::owed);
     unpark(kernel, pid, ticket);
@@ -1289,7 +1306,6 @@ void owed(Kernel& kernel)
     unpark(kernel, pid, ticket);
     expect(!native::private_jobctl_service(kernel) && !shared(pid).pending_mask().contains(1));
     // The exec hook: a same-personality exec keeps it (Linux shared pending)...
-    auto& process = *kernel.scheduler().find(pid);
     ticket = park(kernel, pid);
     expect(native::send_kernel_process_signal(kernel, pid, OK_SIGHUP) == native::KernelSignalSend::owed);
     native::private_jobctl_exec(kernel, process, sched::UserPersonality::linux);
@@ -1310,10 +1326,11 @@ void owed(Kernel& kernel)
     process.resources().personality = sched::UserPersonality::linux;
     handle(kernel, pid, 2, 0);
     expect(!native::private_jobctl_service(kernel) && !shared(pid).pending_mask().contains(1));
-    // A user kill of the same signal is refused instead (EOPNOTSUPP).
+    // A user signal stays pending without disturbing the wait.
     ticket = park(kernel, pid);
     const auto sender = create(kernel);
-    expect(linux_kill(kernel, sender, pid, 1) == -95);
+    expect(linux_kill(kernel, sender, pid, 1) == 0 && shared(pid).pending_mask().contains(1));
+    drain(pid);
     release(kernel, sender);
     // Group form: counts per member.
     const auto group = native::send_kernel_group_signal(kernel, pid, OK_SIGHUP);
@@ -1328,7 +1345,7 @@ void owed(Kernel& kernel)
 
 // A caught CONT or stop has acted at generation (discards, continue), so a
 // user sender gets 0 and the signal is queued, even when no thread can take
-// it now; other caught signals still refuse.
+// it now. Other caught signals wait for normal completion.
 void acted_not_refused(Kernel& kernel)
 {
     const auto pid = create(kernel), sender = create(kernel);
@@ -1347,7 +1364,9 @@ void acted_not_refused(Kernel& kernel)
         && native::private_signal_queue(*kernel.scheduler().find_thread(pid, pid))->pending_mask().contains(18)
     );
     expect(linux_kill(kernel, sender, negative(pid), 18) == 0 && shared(pid).pending_mask().contains(18));
-    expect(linux_kill(kernel, sender, pid, 1) == -95);
+    expect(linux_kill(kernel, sender, pid, 1) == 0 && shared(pid).pending_mask().contains(1));
+    expect(linux_call(kernel, sender, lu::Operation::tgkill, {pid, pid, 1}) == 0);
+    expect(native::private_signal_queue(*kernel.scheduler().find_thread(pid, pid))->pending_mask().contains(1));
     unpark(kernel, pid, ticket);
     release(kernel, sender);
     release(kernel, pid);

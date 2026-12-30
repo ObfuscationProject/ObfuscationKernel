@@ -91,6 +91,13 @@ usize SchedulerState::unix_read_count(u16 pipe, usize requested, u16& record) co
         return length < requested ? length : requested;
     }
     usize count = requested < buffer.size ? requested : buffer.size;
+    if (!buffer.rights_count)
+    {
+        return count;
+    }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(rights_scans, 1);
+#endif
     usize first = pipe_capacity;
     for (usize index = 0; index < buffer.rights.size(); ++index)
     {
@@ -201,6 +208,13 @@ UnixRightsRecord SchedulerState::consume_unix_bytes_locked(u16 pipe, usize count
     trim_pipe_pages(buffer);
     // A preview pins the stream and depends only on its prefix.
     ++buffer.revision;
+    if (!buffer.rights_count)
+    {
+        return detached;
+    }
+#ifdef OK_NET_POINT
+    OK_NET_POINT(rights_scans, 1);
+#endif
     for (auto& remaining : buffer.rights)
     {
         if (remaining.used)
@@ -452,7 +466,6 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
     const OpenFileDescription* expected
 )
 {
-    static_cast<void>(nonblocking);
     const auto capacity = descriptor_capacity;
     const auto destination = preview;
     i32 missing = -1;
@@ -490,6 +503,13 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         {
             return Status::would_block("UNIX stream has no buffered data");
         }
+        // On Linux only a receive that may wait learns that a datagram socket
+        // was shut for reading; the others keep finding it empty.
+        if (buffer.datagram && !buffer.rights_count && resources.personality == UserPersonality::linux
+            && (nonblocking || (open->flags & 0x0800u)))
+        {
+            return Status::would_block("UNIX datagram socket is empty");
+        }
         if (buffer.revision == ~u64{0} || next_unix_receive_token_ == ~u64{0} || active_unix_receives_ == ~usize{0}
             || resources.unix_receive_operations == ~usize{0} || open->references == ~usize{0})
         {
@@ -511,7 +531,15 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         // A right the receive would hold whose description cannot take another
         // reference fails the receive before anything changes.
         u16 pending = invalid_description;
-        static_cast<void>(unix_read_count(pipe, preview.size(), pending));
+        // Linux stream MSG_PEEK can return the next queued rights even when
+        // the data buffer only covers the preceding ordinary bytes. Never
+        // look past a credential boundary or consume the record on a peek.
+        auto extent = preview.size();
+        if (peek && extent && !buffer.datagram && resources.personality == UserPersonality::linux)
+        {
+            extent = pass && buffer.ranges ? buffer.writers_by_range[0].end : buffer.size;
+        }
+        const auto bytes = unix_read_count(pipe, extent, pending);
         if (pending != invalid_description)
         {
             const auto& record = buffer.rights[pending];
@@ -558,12 +586,14 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         auto& operation = *prepared;
         ++active_unix_receives_;
         ++resources.unix_receive_operations;
-        if (!buffer.datagram && pass && buffer.size)
+        if (!buffer.datagram && pass)
         {
+            // As on Linux, the end of the stream carries credentials too, those of nobody.
             operation.credentials_ =
                 buffer.ranges ? buffer.writers_by_range[0].identity : UnixPeerCredentials{0, 65534, 65534};
         }
-        operation.bytes_ = unix_read_count(pipe, preview.size(), operation.record_);
+        operation.record_ = pending;
+        operation.bytes_ = bytes < preview.size() ? bytes : preview.size();
         operation.message_size_ = operation.bytes_;
         if (buffer.datagram && operation.record_ != invalid_description)
         {

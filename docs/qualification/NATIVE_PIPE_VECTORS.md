@@ -7,7 +7,7 @@ The distribution continues to consume exported architecture/mode-specific SDKs.
 Production caught signals remain disabled.
 
 The dispatcher accepts at most 16 native `(base, length)` pairs and rejects a
-summed length above INTPTR_MAX before checking payload mappings. It copies the
+summed length above INTPTR_MAX before checking any payload address. It copies the
 array once per syscall admission. Each object owns that complete copy, original
 array pointer, numeric fd, retained open description, pipe identity, request and
 exact wait ticket. A blocked retry never resolves the numeric fd or rereads the

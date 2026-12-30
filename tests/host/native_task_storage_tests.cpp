@@ -6,10 +6,12 @@
 #include "native_clock_model.hpp"
 
 #if defined(OK_ARCH_TARGET_X86_64)
+constexpr usize backlog = 2 * sched::SchedulerState::expiry_budget + 1;
+
 static void audit_backlog(Kernel& kernel, const std::array<sched::ProcessId, sched::max_processes>& owners)
 {
     auto& scheduler = kernel.scheduler();
-    constexpr usize waiters = 513;
+    constexpr usize waiters = backlog;
     mock::memory[128] = std::byte{2};
     mock::memory[160] = std::byte{1};
     for (usize i = 0; i < waiters; ++i)
@@ -151,7 +153,13 @@ static void blocking_receives(Kernel& kernel, usize count)
 
 int main()
 {
-    constexpr usize count = 16384;
+    constexpr usize parents = 301, small_pool = 16384;
+#if defined(OK_ARCH_TARGET_X86_64)
+    // The deadline audit needs two full expiry batches plus a live waiter.
+    constexpr usize count = small_pool + 8192;
+#else
+    constexpr usize count = small_pool;
+#endif
     alignas(4096) static std::array<std::byte, count * 4096> ram;
     static memory::FrameMetadataStorage<count> metadata;
     static Kernel kernel;
@@ -204,6 +212,10 @@ int main()
         const native::SignalHold signals;
         CHECK(native::private_signal_process(kernel, pcb->pid()));
         owners[admitted++] = pcb->pid();
+        if (admitted == parents + 1)
+        {
+            CHECK(count - frames.free_frames() <= small_pool);
+        }
     }
     CHECK(admitted > 64 && admitted < owners.size() && frames.free_frames() >= 32);
     CHECK(scheduler.process_count() == admitted);
@@ -212,7 +224,6 @@ int main()
     CHECK(indexed() == admitted);
     auto* last = scheduler.find(owners[admitted - 1]);
     // A chain supplies a distinct live child to each waiter within 64 MiB.
-    constexpr usize parents = 301;
     CHECK(admitted > parents + 1);
     const auto pending_children = [] { return native::scan_table(native::child_waits, false).size(); };
     CHECK(!pending_children());
@@ -264,7 +275,7 @@ int main()
     CHECK(native::settle_slots.indices() == native::settle_slots.indices().end());
     last->leader().native_active = false;
 #if defined(OK_ARCH_TARGET_X86_64)
-    CHECK(admitted >= 513);
+    CHECK(admitted >= backlog);
     audit_backlog(kernel, owners);
 #endif
     auto release = [&](sched::ProcessId pid)

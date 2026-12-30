@@ -22,7 +22,18 @@ def check_entry(root):
     ordered("x86_64/smp.cpp", "Status start(", "send_icr(hardware_id, delivery_init_assert)",
             "send_icr(hardware_id, delivery_init_deassert)", "delay_ns(10'000'000)",
             "execution::x86::prepare_cpu(", "send_icr(hardware_id, delivery_startup")
-    ordered("x86_64/execution.S", "ok_x86_syscall_entry:", "swapgs", "%gs:CPU_USER_RSP")
+    regs = "r15 r14 r13 r12 r11 r10 r9 r8 rbp rdi rsi rdx rcx rbx".split()
+    ordered("x86_64/execution.S", "ok_x86_execution_enter:",
+            *(f"mov {8*i}(%rax), %{reg}" for i, reg in enumerate(regs)), "mov 112(%rax), %rax",
+            "ok_x86_syscall_entry:", "swapgs", "%gs:CPU_USER_RSP", "mov %gs:CPU_STACK_TOP, %rsp",
+            "push %rax", "mov %gs:CPU_ACTIVE_FRAME, %rax",
+            *(f"mov %{reg}, {8*i}(%rax)" for i, reg in enumerate(regs)),
+            "mov (%rsp), %rdx", "mov %rdx, 112(%rax)", "mov %rcx, FRAME_PC", "mov %r11, FRAME_FLAGS",
+            "mov %gs:CPU_USER_RSP, %rdx", "mov %rdx, FRAME_SP", "movl $1, (%rdx)", "fxsave64 FRAME_FP",
+            "fxrstor64 %gs:CPU_KERNEL_FP", "wrmsr", "mov %rsp, %rdi", "call ok_x86_execution_syscall",
+            "jmp .Lresume_kernel")
+    ordered("x86_64/execution.cpp", "void ok_x86_execution_syscall(", "rcu_resume()",
+            "last_trap = {TrapKind::syscall, 256, 0, 0, capture}")
     ordered("x86_64/execution.S", "ok_x86_trap_common:", "swapgs", "ok_x86_trap_user:",
             "%gs:CPU_ACTIVE_FRAME", "call ok_x86_execution_trap")
     ordered("x86_64/execution.cpp", "void ok_x86_execution_trap(", "rcu_resume()",
@@ -35,7 +46,7 @@ def check_entry(root):
             "idle_window.valid()", "idle_until_interrupt(target)", "idle_window.end()")
     ordered("../user/runtime/smp.cpp", "enter_unlocked(", "account_user_mode(Entry::begin)", "begin_user(",
             "rcu_enter(smp::RcuMode::user)", "fp.enter(", "hw::enter_owned(", "defined(OK_ARCH_SMP_START)",
-            "if (entered && !trap)", "rcu_resume()", "end_user()",
+            "if (entered && !trap)", "rcu_resume()", "end_user(cpu)",
             "repeat_immediate(", "account_user_mode(trap ? Entry::trapped : Entry::refused, last_trap)")
     ordered("aarch64/execution.S", "ok_arm_user_trap:", "mrs x1, tpidr_el1",
             "ldr x1, [x1, #CPU_ACTIVE_FRAME]", "bl ok_arm_execution_trap")

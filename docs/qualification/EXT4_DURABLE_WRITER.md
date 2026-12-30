@@ -29,11 +29,11 @@ private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | D7 | Symbolic links (fast and one-block) on the durable profile; uninitialised block/inode groups, `itable_unused`, `flex_bg`, `resize_inode`, `dir_nlink`, `extra_isize`, `huge_file`, `ext_attr` (no EA blocks) | landed |
 | D8 | Power-cut replay matrix: hosted with four survival policies and e2fsck; debug-kernel test point on ten profiles | landed |
 | D9 | Write-back of file data through per-node `fs::FilePageCache` pages (`Ext4MountOptions::page_memory`; the kernel offers its allocator through `fs::storage_page_memory()`) | landed |
-| D10 | Batched transactions: a running transaction collects operations and commits on sync/fsync, after `batch_operations` (32) mutating operations, `batch_seconds` (5) of age (D12), on journal, dirty-page or free-block pressure; a failed operation is undone inside the batch | landed |
+| D10 | Batched transactions: a running transaction collects operations and commits on sync/fsync, after `batch_operations` (256 by default) mutating operations, `batch_seconds` (5) of age (D12), on journal, dirty-page or free-block pressure; a failed operation is undone inside the batch | landed |
 | D10b | Clean seal: `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes), refused while a `retain_root()` reference (owned mount) is held; the OS shutdown seal freezes its borrowed durable root in place, since the borrowed `/dev` beneath it rules out an owned-mount inventory. Proven in guests on ten profiles by `service-ctl halt` (OS `test_durable_ext4.py`) | landed |
 | D11 | Format breadth: 64-byte descriptors (`64bit`), up to 1024 groups, `uninit_bg` crc16 descriptors, EA blocks (preserved, released by refcount), `orphan_file`, `largedir`, `inline_data` (read; converted to extents on change) | landed |
 | D12 | The main loop starts an age check through `commit_due(now_ns)` at most once a second and polls a pending checkpoint on each pass. A failure during normal housekeeping is reported once (`OK_STORAGE_HOUSEKEEPING failed=`) and drops the hook. | landed |
-| D13 | Access times are not batch operations: the time a read or listing stages stays in the running transaction (`batch_finish`) without counting toward `batch_operations` or starting the batch's age; it goes home with the next commit another operation, sync, the seal or journal pressure makes. Reading alone never flushes the device: a full page cache gives up its clean pages first and commits only when it is mostly dirty | landed |
+| D13 | Access updates leave the mutation count and batch age alone. They go home at commit, explicit sync, clean seal or journal pressure. The optional relative-time policy also expires pending access updates after one day. | landed |
 
 OS side (`fix/mkfs-e2fsprogs`): e2fsprogs 1.47.2 host build, the journalled
 `rootfs-ext4` default with `rootfs-ext4-legacy` kept, boot routing of
@@ -145,17 +145,20 @@ from disk when it enters the cache. A failed fill evicts the file's clean
 pages, including the incomplete frame. After an I/O failure, reads return
 EIO even with the default timestamp policy and a responsive device.
 
-A write allocates its blocks in the batch and copies its bytes into the
-page, marking it dirty. Newly allocated blocks go home before the log.
-The checkpoint retains the last group's home bitmap across waits. A fresh
-4 KiB page stays dirty after its ordered write succeeds. After the commit
-barrier and home metadata writes, the overwrite pass retires that page
-without another write. A new dirty mark cancels submission. Smaller blocks retain both
-passes because a page can mix fresh and previously committed blocks.
+A write allocates or reserves its blocks in the batch and dirties the
+file pages. The writer can [defer placement](../modules/ext4-storage.md#durable-allocation-and-ordered-data)
+for a group of empty files on a 4 KiB volume. It places every promised
+extent before ordered data goes home. The checkpoint retains the last
+group's home bitmap across waits. A completed ordered write sets a bit
+for each submitted block and leaves the page dirty. After the commit
+barrier and home metadata writes, the overwrite pass skips those blocks
+and writes any remaining blocks on the same page. A new dirty mark
+clears the mask.
 [Split checkpoints](../modules/ext4-storage.md#split-checkpoints-on-a-durable-mount)
 can suspend a captured write during either pass. With nothing staged, sync
-and fsync write pages home directly. Page account exhaustion reclaims clean
-metadata first, then file pages. A truncation commits dirty pages before
+and fsync write pages home directly. Housekeeping starts write-back
+before the page budget fills. A writer can help reclaim clean pages and
+drain dirty data before retrying a cache allocation. A truncation commits dirty pages before
 it drops pages. Without `page_memory` data is written through; an overwrite of
 a committed block then commits the batch first, for the same guarantee.
 
@@ -216,10 +219,11 @@ Linked regular files retain their prefix through the last
 partial block. Unlinked inodes lose all mappings and their inode allocation.
 An orphan-file slot is cleared and resealed in its victim's final transaction.
 
-Assumption: like Linux ext4, the in-place update of the 1 KiB primary
-superblock (setting/clearing `needs_recovery`) is treated as atomic. Every other
-write after the last FLUSH may be lost or reordered, and the newest one may be
-torn at sector granularity (the hosted matrix models exactly these cases).
+Assumption: a 512-byte sector is written whole. Every write after the last
+FLUSH may be lost or reordered, and the newest one may be torn at sector
+granularity (the hosted matrix models exactly these cases). That includes the
+1 KiB primary superblock, whose [repair](../modules/ext4-storage.md#torn-primary-superblock)
+runs at a writable mount.
 
 ## Evidence lanes
 
@@ -280,7 +284,7 @@ Kept separate; none of them is physical power loss on hardware.
     one more commit when stat drains the first parked step. Shrink 9,000 scattered
     blocks in at most four commits on the normal ring and repeat on a
     116-block ring with smaller steps.
-  - Two steady batches of 32 aligned 4 KiB appends in one initialized group
+  - With the test limit set to 32 operations, two steady batches of 32 aligned 4 KiB appends in one initialized group
     with inline extents each issue 9 reads, 43 writes and 3 flushes. The
     recorder checks each data address and injects an ordered write failure
     in a separate transaction to check quarantine. After sync, the first

@@ -21,11 +21,11 @@ changes no signal numbers or supported action flags. When this slice landed,
 unsupported process-group, stop/continue and unqualified blocked-state sends
 returned EOPNOTSUPP. Since WT2.2, kill, tkill, tgkill and group sends accept
 every signal number, including stop and continue signals (group-signal profile
-v3, `native_group_signal_stop_continue = 1`). EOPNOTSUPP remains only for
-`kill(-1)` and for a caught non-stop signal sent by a user to a Linux process
-whose unblocked threads are all in waits that cannot be interrupted; see §9.8
-of the [terminal contract](../modules/tty.md) and `TTY_JOB_CONTROL.md`. Hardware
-fault handling remains fatal SIGSEGV without catchable fault-specific siginfo.
+v3, `native_group_signal_stop_continue = 1`). EOPNOTSUPP remains for
+`kill(-1)`. A caught user signal stays queued across an uninterruptible
+wait, as described in [terminal contract §9.8](../modules/tty.md).
+[Linux user faults](LINUX_PROGRAMS.md#linux-613-interface-checks)
+use a synchronous signal record with an architecture-specific code and address.
 CPU-time fields are still zero. No general SMP, dynamic extension-state or POSIX
 conformance claim is added by making the bounded implementation available.
 

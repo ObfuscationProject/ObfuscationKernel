@@ -4,6 +4,7 @@
 // ofd_table); epoll_wait runs the common readiness wait (wait.cpp) over an
 // instance's registrations.
 #include "../../fs/inotify.hpp"
+#include "../../ipc/mqueue.hpp"
 #include "ok/user/linux_desktop.hpp"
 #include "ok/user/linux_record_lock.hpp"
 #include "private.hpp"
@@ -73,6 +74,9 @@ bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::Des
     events = 0;
     switch (handle.kind)
     {
+        case sched::DesktopKind::mqueue:
+            events = sched::mqueue::readiness(handle);
+            break;
         case sched::DesktopKind::inotify:
             events = fs::notify::available(handle) ? OK_POLLIN : 0;
             break;
@@ -240,6 +244,81 @@ i64 desktop_transfer(
 } // namespace
 
 // read and write of a desktop descriptor (both personalities).
+i64 queue_status(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const DesktopTarget& target,
+    std::span<const PipeVector> vectors,
+    bool writing
+)
+{
+    auto& file = *target.pin.get();
+    if (writing)
+    {
+        return file.writable ? -22 : -9;
+    }
+    if (!file.readable)
+    {
+        return -9;
+    }
+    const sched::DescriptionPositionGuard position(kernel.scheduler().position_lock(&file));
+    FixedString<80> line;
+    auto field = [&](std::string_view label, u64 value, usize width)
+    {
+        static_cast<void>(line.append(label));
+        char digits[20];
+        usize size{};
+        do
+        {
+            digits[size++] = static_cast<char>('0' + value % 10);
+            value /= 10;
+        } while (value);
+        for (usize i = size; i; --i)
+        {
+            static_cast<void>(line.append(digits[i - 1]));
+        }
+        for (usize i = size; i < width; ++i)
+        {
+            static_cast<void>(line.append(' '));
+        }
+    };
+    {
+        const sched::mqueue::Lock::Guard hold(sched::mqueue::lock);
+        auto* q = sched::mqueue::find(file.desktop);
+        if (!q)
+        {
+            return -9;
+        }
+        field("QSIZE:", q->bytes, 10);
+        field(" NOTIFY:", q->registration.notify, 5);
+        field(" SIGNO:", q->registration.signal, 5);
+        field(" NOTIFY_PID:", q->registration.subscriber, 6);
+    }
+    static_cast<void>(line.append('\n'));
+    usize done{};
+    for (const auto& v : vectors)
+    {
+        if (file.offset >= line.size())
+        {
+            break;
+        }
+        const auto length = std::min(line.size() - file.offset, v.length);
+        if (length
+            && !uaccess::copy_to_user(
+                process.resources().native_space,
+                v.base,
+                line.view().data() + file.offset,
+                length
+            ))
+        {
+            return done ? static_cast<i64>(done) : -14;
+        }
+        done += length;
+        file.set_position(file.offset + length);
+    }
+    return done;
+}
+
 i64 inotify_read(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -312,10 +391,22 @@ bool desktop_io(
     {
         return false;
     }
+    if (target.description->desktop.kind == sched::DesktopKind::mqueue)
+    {
+        const PipeVector vector{a[1], a[2]};
+        result = queue_status(kernel, process, target, {&vector, 1}, writing);
+        return true;
+    }
     if (target.description->desktop.kind == sched::DesktopKind::inotify)
     {
         const PipeVector vector{a[1], a[2]};
         result = writing ? -9 : inotify_read(kernel, process, target, {&vector, 1}, a[2], complete);
+        return true;
+    }
+    // Check the caller's count before bounding the scratch transfer.
+    if (writing && target.description->desktop.kind == sched::DesktopKind::eventfd && a[2] != sizeof(u64))
+    {
+        result = -22;
         return true;
     }
     auto& space = process.resources().native_space;
@@ -353,6 +444,10 @@ i64 desktop_vector_io(
     if (!target.description || !target.description->desktop)
     {
         return -9;
+    }
+    if (target.description->desktop.kind == sched::DesktopKind::mqueue)
+    {
+        return queue_status(kernel, process, target, vectors, writing);
     }
     if (target.description->desktop.kind == sched::DesktopKind::inotify)
     {
@@ -413,6 +508,8 @@ void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid)
 {
     cancel_file_requests(kernel, pid);
     cancel_lock_waits(kernel, pid);
+    sysv_cancel(pid);
+    cancel_queue_waits(kernel, pid);
     cancel_pipe_waits(kernel, pid);
     cancel_pty_waits(kernel, pid);
 }
@@ -576,7 +673,7 @@ i64 desktop_epoll_wait(
     {
         return -22;
     }
-    if (!layout.capacity || layout.capacity > 0x7fffffffu / 16)
+    if (!layout.capacity || !layout.record_bytes || layout.capacity > 0x7fffffffu / layout.record_bytes)
     {
         return -22;
     }
@@ -675,7 +772,8 @@ i64 inotify_watch(Kernel& kernel, i32 fd, uptr address, u32 mask, bool remove)
             &kernel.vfs(),
             held.value().handle().mount_id,
             mask,
-            sequence
+            sequence,
+            info.value().attributes.inode != 0
         );
         if (added.status().code() == StatusCode::busy)
         {
@@ -938,7 +1036,14 @@ i64 desktop_mremap(Kernel& kernel, sched::ProcessId pid, uptr address, usize old
     {
         return -3;
     }
-    auto moved = native_mremap(process->resources(), address, old_size, new_size, may_move);
+    auto moved = native_mremap(
+        process->resources(),
+        address,
+        old_size,
+        new_size,
+        may_move,
+        process->credential_word(sched::ProcessControlBlock::CredentialWord::euid) == 0
+    );
     if (!moved)
     {
         if (moved.status().code() == StatusCode::fault)

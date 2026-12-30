@@ -18,6 +18,7 @@ struct ControlNode
 {
     ControlNodeKind kind{};
     u16 index{};
+    bool network{};
     constexpr bool operator==(const ControlNode&) const = default;
 };
 } // namespace ok::fs

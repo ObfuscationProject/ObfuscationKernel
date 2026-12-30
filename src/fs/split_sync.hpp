@@ -20,6 +20,7 @@ struct SyncTicket
     u64 started{};
     bool waiting{};
     bool draining{};
+    bool barrier{};  // An explicit sync may share the quiescing checkpoint.
     bool mutation{}; // Owns the write or truncate in this generation.
     bool retry{};    // Joined before admission. The original operation still has to run.
     // Checkpoints of others met since the call last moved data. Callers that
@@ -61,7 +62,7 @@ public:
         , ticket_(ticket)
         , previous_(std::exchange(current_[smp::current_cpu()], this))
     {
-        ticket_.mutation = false;
+        ticket_.barrier = ticket_.mutation = false;
         ticket_.length = ticket_.committed = 0;
     }
 

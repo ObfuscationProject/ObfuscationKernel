@@ -176,6 +176,10 @@ Result<usize> FrameAllocator::metadata_bytes(std::span<const MemoryRegion> regio
 Status FrameAllocator::initialize(std::span<const MemoryRegion> regions, usize page_size, std::span<std::byte> metadata)
 {
     const Guard guard(lock_);
+    if (promised_)
+    {
+        admits_locked(free_frames());
+    }
     if (used_count_.load(std::memory_order_relaxed) != 0 || promised_)
     {
         return Status::busy("physical frames are still owned");
@@ -228,6 +232,10 @@ Status FrameAllocator::initialize(std::span<const MemoryRegion> regions, usize p
     page_size_ = page_size;
     frame_count_ = frames;
     next_free_hint_ = next_run_ = 0;
+    for (auto& cache : local_)
+    {
+        cache.count = 0;
+    }
     // Preserve the generation sequence across reinitialization so old handles stay stale.
     return Status::success();
 }
@@ -252,26 +260,8 @@ void FrameAllocator::mark(usize index, bool value)
 
 uptr FrameAllocator::address_for(usize index) const
 {
-    usize low = 0;
-    usize high = ranges_.size();
-    while (low < high)
-    {
-        const usize middle = low + (high - low) / 2;
-        const auto& range = ranges_[middle];
-        if (index < range.first_index)
-        {
-            high = middle;
-        }
-        else if (index - range.first_index >= range.count)
-        {
-            low = middle + 1;
-        }
-        else
-        {
-            return range.base + (index - range.first_index) * page_size_;
-        }
-    }
-    return 0;
+    const auto* range = range_for(index);
+    return range ? range->base + (index - range->first_index) * page_size_ : 0;
 }
 
 Result<usize> FrameAllocator::index_of(uptr address) const
@@ -308,8 +298,7 @@ Result<usize> FrameAllocator::index_of(uptr address) const
 
 bool FrameAllocator::exact(const PhysicalFrame& frame) const
 {
-    return frame.owner == this && frame.index < frame_count_ && frame.generation != 0
-           && descriptors_[frame.index].generation == frame.generation && address_for(frame.index) == frame.address;
+    return current_generation(frame) && address_for(frame.index) == frame.address;
 }
 
 PageDescriptor* FrameAllocator::descriptor(const PhysicalFrame& frame)
@@ -411,22 +400,35 @@ void FrameAllocator::set_cache_busy(bool& busy, bool value)
     {
         if (cache->busy == &busy && cache->requested)
         {
-            cache->evict(*cache);
+            auto freed = cache->evict(*cache);
+            if (pressure_enabled && freed < cache->goal)
+            {
+                cache->second_chance = false;
+                cache->goal -= freed;
+                freed += cache->evict(*cache);
+            }
+            counters.stolen.fetch_add(static_cast<u32>(freed), std::memory_order_relaxed);
             finish_request(*cache);
         }
     }
 }
 
-bool FrameAllocator::reclaim_clean()
+bool FrameAllocator::reclaim_clean(usize goal)
 {
     const ReclaimLock::Guard guard(reclaim_lock_);
     usize released = 0;
     usize deferred = 0;
     for (auto* cache = caches_; cache; cache = cache->next)
     {
+        cache->goal = pressure_enabled ? goal : ~usize{0};
+        cache->second_chance = pressure_enabled;
         if (!cache->busy || !*cache->busy)
         {
-            released += cache->evict(*cache);
+            if (!pressure_enabled || released < goal)
+            {
+                cache->goal -= released;
+                released += cache->evict(*cache);
+            }
             cache->requested = false;
         }
         else
@@ -435,6 +437,20 @@ bool FrameAllocator::reclaim_clean()
             ++deferred;
         }
     }
+    if (pressure_enabled && released < goal)
+    {
+        for (auto* cache = caches_; cache && released < goal; cache = cache->next)
+        {
+            if (cache->requested)
+            {
+                continue;
+            }
+            cache->second_chance = false;
+            cache->goal = goal - released;
+            released += cache->evict(*cache);
+        }
+    }
+    counters.stolen.fetch_add(static_cast<u32>(released), std::memory_order_relaxed);
     deferred_.store(deferred, std::memory_order_release);
     if (deferred)
     {
@@ -443,19 +459,116 @@ bool FrameAllocator::reclaim_clean()
     return released != 0;
 }
 
+// A local exchange changes neither the physical charge nor the quota.
+bool FrameAllocator::exchange_credit(const user::native::NativePagePool* owner, usize count, bool reserve)
+{
+    const auto cpu = smp::current_cpu();
+    if (!count || count > credit_limit || cpu >= credits_.size())
+    {
+        return false;
+    }
+    auto& slot = credits_[cpu];
+    if (!slot.populated.load(std::memory_order_relaxed))
+    {
+        return false;
+    }
+    const CreditLock::Guard guard(slot.lock);
+    auto& from = reserve ? slot.spare : slot.active;
+    auto& to = reserve ? slot.active : slot.spare;
+    if (slot.owner != owner || from < count)
+    {
+        return false;
+    }
+    from -= count;
+    to += count;
+    return true;
+}
+
+bool FrameAllocator::cache_cancelled(const user::native::NativePagePool* owner, usize count)
+{
+    const auto cpu = smp::current_cpu();
+    if (cpu >= credits_.size() || !count || count > credit_limit)
+    {
+        return false;
+    }
+    // Serialize new deposits with a pressure sweep.
+    const Guard guard(lock_);
+    auto& slot = credits_[cpu];
+    const CreditLock::Guard held(slot.lock);
+    if ((slot.owner && slot.owner != owner) || slot.spare + slot.active + slot.recalled + count > credit_limit)
+    {
+        return false;
+    }
+    slot.owner = owner;
+    slot.spare += count;
+    slot.populated.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+// Under the owning pool lock, consolidate before migration or a quota decision.
+usize FrameAllocator::collect_credits(const user::native::NativePagePool* owner)
+{
+    const Guard guard(lock_);
+    usize active = 0;
+    for (auto& slot : credits_)
+    {
+        const CreditLock::Guard held(slot.lock);
+        if (slot.owner == owner)
+        {
+            active += slot.active + slot.recalled;
+            promised_ -= slot.spare;
+            slot.active = slot.recalled = slot.spare = 0;
+            slot.owner = nullptr;
+            slot.populated.store(false, std::memory_order_relaxed);
+        }
+    }
+    return active;
+}
+
+bool FrameAllocator::admits_locked(usize count, usize reserve)
+{
+    const auto fits = [&]
+    {
+        const auto free = free_frames() - promised_;
+        return count <= free && reserve <= free - count;
+    };
+    if (const bool enough = fits(); enough || !promised_)
+    {
+        return enough;
+    }
+    // Close each window before moving on. A concurrent local cancel
+    // cannot strand new slack behind the sweep, even on a parked CPU.
+    for (auto& slot : credits_)
+    {
+        const CreditLock::Guard held(slot.lock);
+        promised_ -= slot.spare;
+        slot.recalled += slot.active;
+        slot.spare = slot.active = 0;
+        if (!slot.recalled)
+        {
+            slot.owner = nullptr;
+            slot.populated.store(false, std::memory_order_relaxed);
+        }
+    }
+    return fits();
+}
+
 Status FrameAllocator::promise(usize count)
 {
+    usize deficit{};
     const auto attempt = [&]
     {
         const Guard guard(lock_);
-        if (count > free_frames() - promised_)
+        if (!admits_locked(count))
         {
+            deficit = count - (free_frames() - promised_);
             return false;
         }
         promised_ += count;
         return true;
     };
-    return attempt() || (reclaim_clean() && attempt()) ? Status{} : Status::no_memory("no backing for user pages");
+    return attempt() || (reclaim_clean(deficit) && attempt()) ? Status{}
+                                                              : Status::no_memory("no backing for user pages");
 }
 
 Status FrameAllocator::cancel(usize count)
@@ -469,9 +582,9 @@ Status FrameAllocator::cancel(usize count)
     return {};
 }
 
-Result<PhysicalFrame> FrameAllocator::commit()
+Result<PhysicalFrame> FrameAllocator::commit_locked()
 {
-    const Guard guard(lock_);
+    smp::check_held(lock_, "FrameAllocator::commit_locked");
     if (!promised_)
     {
         return Status::fault("missing physical frame promise");
@@ -507,13 +620,25 @@ Result<PhysicalFrame> FrameAllocator::allocate_locked(usize reserve)
     {
         return Status::not_initialized("physical frame allocator is not initialized");
     }
-    if (free_frames() - promised_ <= reserve)
+    if (!admits_locked(1, reserve))
     {
         return Status::no_memory("physical frame allocator exhausted");
     }
     if (next_generation_ == 0)
     {
         return Status::overflow("physical frame ownership sequence exhausted");
+    }
+    if (const auto cpu = smp::current_cpu(); cpu < local_.size())
+    {
+        auto& cache = local_[cpu];
+        while (cache.count)
+        {
+            const auto index = cache.indices[--cache.count];
+            if (!used(index))
+            {
+                return take(index);
+            }
+        }
     }
     const usize words = bitmap_.size();
     for (usize scanned = 0; scanned <= words; ++scanned)
@@ -549,7 +674,8 @@ Result<PhysicalFrame> FrameAllocator::allocate(ChargeAccount& account, usize res
                 static_cast<void>(account.uncharge(1));
             }
             return frame;
-        }
+        },
+        reserve
     );
 }
 
@@ -557,17 +683,24 @@ Result<PhysicalFrame> FrameAllocator::allocate_contiguous(
     usize count,
     ChargeAccount& account,
     usize alignment,
-    usize reserve
+    usize reserve,
+    uptr maximum_start
 )
 {
-    return with_reclaim(count, &account, [&] { return contiguous_locked(count, account, alignment, reserve); });
+    return with_reclaim(
+        count,
+        &account,
+        [&] { return contiguous_locked(count, account, alignment, reserve, maximum_start); },
+        reserve
+    );
 }
 
 Result<PhysicalFrame> FrameAllocator::contiguous_locked(
     usize count,
     ChargeAccount& account,
     usize alignment,
-    usize reserve
+    usize reserve,
+    uptr maximum_start
 )
 {
     if (frame_count_ == 0)
@@ -582,12 +715,11 @@ Result<PhysicalFrame> FrameAllocator::contiguous_locked(
     {
         return Status::invalid_argument("contiguous frame alignment is not a power of two");
     }
-    const auto available = free_frames() - promised_;
-    if (count > available || available - count < reserve)
+    if (!admits_locked(count, reserve))
     {
         return Status::no_memory("physical frame allocator exhausted");
     }
-    if (count > ~u64{0} - next_generation_)
+    if (!next_generation_ || count > ~u64{0} - next_generation_)
     {
         return Status::overflow("physical frame ownership sequence exhausted");
     }
@@ -605,6 +737,10 @@ Result<PhysicalFrame> FrameAllocator::contiguous_locked(
             while (first <= end - count && (!pass || first < next_run_))
             {
                 const auto address = range.base + (first - range.first_index) * page_size_;
+                if (address > maximum_start)
+                {
+                    break;
+                }
                 if (alignment && address % alignment)
                 {
                     first += (alignment - address % alignment) / page_size_;
@@ -624,12 +760,20 @@ Result<PhysicalFrame> FrameAllocator::contiguous_locked(
                 {
                     return status;
                 }
+                // The whole run is free in this range. Issue distinct
+                // generations but publish the usage count only once.
+                const PhysicalFrame head{address, first, this, next_generation_};
                 for (usize i = 0; i < count; ++i)
                 {
-                    static_cast<void>(take(first + i));
+                    mark(first + i, true);
+                    descriptors_[first + i] = PageDescriptor{.generation = next_generation_++};
                 }
+                add_used(count, true);
+#ifdef OK_HOSTED_LOCK_MODEL
+                ++run_charges;
+#endif
                 next_run_ = first + count == frame_count_ ? 0 : first + count;
-                return handle_at_locked(first);
+                return head;
             }
         }
     }
@@ -639,13 +783,33 @@ Result<PhysicalFrame> FrameAllocator::contiguous_locked(
 Status FrameAllocator::release_contiguous(PhysicalFrame first, usize count, ChargeAccount& account)
 {
     const Guard guard(lock_);
-    if (count == 0 || !exact(first) || count > frame_count_ - first.index)
+    return release_contiguous_locked(first, count, account);
+}
+
+Status FrameAllocator::release_contiguous_locked(PhysicalFrame first, usize count, ChargeAccount& account)
+{
+    if (count == 0 || !current_generation(first) || count > frame_count_ - first.index)
     {
         return Status::invalid_argument("contiguous frame run handle is invalid or stale");
     }
-    for (usize i = 1; i < count; ++i)
+    // A run never crosses a physical gap. Check each used bit and each
+    // range boundary without searching the range table for every page.
+    const FrameRange* range = nullptr;
+    for (usize i = 0; i < count; ++i)
     {
-        if (!used(first.index + i) || address_for(first.index + i) != first.address + i * page_size_)
+        const auto index = first.index + i;
+        if (!range || index - range->first_index >= range->count)
+        {
+#ifdef OK_HOSTED_LOCK_MODEL
+            ++run_ranges;
+#endif
+            range = range_for(index);
+            if (!range || range->base + (index - range->first_index) * page_size_ != first.address + i * page_size_)
+            {
+                return Status::invalid_argument("contiguous frame run crosses a physical gap");
+            }
+        }
+        if (!used(index))
         {
             return Status::invalid_argument("contiguous frame run is not wholly owned");
         }
@@ -679,6 +843,14 @@ Status FrameAllocator::release_locked(PhysicalFrame frame)
     if (!exact(frame) || !used(frame.index))
     {
         return Status::invalid_argument("physical frame ownership handle is invalid or stale");
+    }
+    if (const auto cpu = smp::current_cpu(); cpu < local_.size() && frame_count_ >= 128 && frame.index <= ~u32{0})
+    {
+        auto& cache = local_[cpu];
+        if (cache.count < cache.indices.size())
+        {
+            cache.indices[cache.count++] = static_cast<u32>(frame.index);
+        }
     }
     mark(frame.index, false);
     descriptors_[frame.index] = {};

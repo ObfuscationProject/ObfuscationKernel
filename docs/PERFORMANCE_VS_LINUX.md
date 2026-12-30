@@ -12,7 +12,7 @@ snapshot. The caller's one-vCPU x86_64 icount run at `968292c4` measured
 entry, canary, FP and translation descriptions in §1 for the current tree.
 It separates hosted operation counts and projected costs from measurements.
 
-## Measured on 2026-12-29
+## Follow-up measurements on 2026-12-29
 
 Kernel `f977283b` (module ABI 107), x86_64 release, one CPU, QEMU icount,
 rounded median virtual nanoseconds per operation, beside Linux 6.12 in the
@@ -54,7 +54,9 @@ Use the table here in place of the original VM estimates in sections 4–5.
 `968292c4`, x86_64 release, one CPU, QEMU icount, rounded median virtual
 nanoseconds per operation (roughly guest instructions). The projections
 assume a warm process, COW fork and unchanged syscall entry. They are
-predictions for the next paired run. No post-change guest timings are available.
+historical projections. The [fault and lifetime follow-up](qualification/astra-faultcost.md)
+gives the subsequent work counts and the caller's newer fork/exec comparison.
+The changes in that follow-up still need a paired guest run.
 
 | Operation | Before | Expected after |
 |---|---:|---:|
@@ -71,22 +73,22 @@ predictions for the next paired run. No post-change guest timings are available.
 62k in the map/unmap and protect pairs. Untouched mappings avoid the
 roughly 58k increase from one to sixteen eager pages. The remaining work
 includes area edits and moving an ordered suffix when the record count
-changes. Writing all sixteen pages still pays for sixteen zeroes, plus two
-first-touch traps, so this case can regress. Compare it separately after
-entry changes. The wider lifecycle ranges assume a scrubbed kernel stack
+changes. The projection assumed two first-touch traps for sixteen pages. With
+headroom a sequential touch can now cover all sixteen in one trap.
+Compare it separately after entry changes. The wider lifecycle ranges assume a scrubbed kernel stack
 is reused, a small fraction of the thread stack is touched, and ordinary
 fork still builds an independent set of tables. Sixteen individual child
 writes still incur COW traps. Exec depends heavily on how many code pages
 are touched and whether a live immutable archive mapping can supply them.
 
 **Hosted model counts.** `native_vm_tests` checks a 16-page cold pair
-with zero pool allocations in existing capacity, an eight-page first
-touch and one update per 16-page protection change. In
+with zero pool allocations in existing capacity, one 16-page first
+touch with headroom, a single page under pressure and one update per
+16-page protection change. In
 `native_exec_eviction_tests` the 18-record parent needs two private
 retain batches and one parent protect. The old 36 individual frame
 ownership checks disappear. Borrowed vfork constructs no child directory
-or root. The small exec fixture zeros 8 KiB of initial stack instead of
-64 KiB. Two executions and a private file mapping share one cold text
+or root. The small exec fixture zeros 4 KiB of initial stack. Two executions and a private file mapping share one cold text
 fill while the next code page stays absent. On a warm kernel stack,
 release still scrubs the complete run. Reserve skips the old 72 KiB clear
 and rewrites both guards. Hosted tests exercise counts and failure paths.
@@ -112,7 +114,7 @@ and actual costs.
 
 **Read convention.** **R** means read in this checkout or the specified OS checkout, including direct arithmetic on layout and loop bounds. **M** means measured, with the environment stated. **E** means estimated, inferred, proposed or unknown. **E Linux** is the documented Linux 6.12 design plus general knowledge, without a Linux source audit. Links identify the public references. Man pages describe interfaces across versions. No Linux code was imported. A label applies to the paragraph, list or table it introduces unless a cell supplies another. Source locations refer to this integration snapshot. Paths start at the repository root, `U/` expands to `src/user/runtime/`, `A/` to `src/arch/`, `I/` to `include/ok/` and `OS/` to the read-only sibling `../os-batch/`. Costs count logical bytes or visits, not cache misses or cycles. P is mapped pages, K changed pages, V areas, T threads in one process, Rq runnable threads on one CPU, C online CPUs, F open files, N registered interests or sockets as specified.
 
-## Measured on 2026-12-29
+## Baseline measurements on 2026-12-29
 
 Release x86_64 kernel of commit 968292c4 against Debian's 6.12.117, one CPU, QEMU
 with `-icount`, medians in virtual nanoseconds per operation. While the CPU is busy

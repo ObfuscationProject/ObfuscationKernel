@@ -108,7 +108,9 @@ private:
 // Common serialized boot-CPU registration retains descriptions and freezes
 // request bytes. Runtime completion encodes the actual process personality.
 i64 begin_poll(Kernel& kernel, sched::ProcessId pid, const PollRequest& request, bool& complete);
-void finish_poll_timeout(
+// False: the remaining time did not reach the caller. `resident`: the user's FP
+// state is still live, so a withheld page is left to the caller of this.
+bool finish_poll_timeout(
     const arch::execution::AddressSpace& space,
     const PollTimeoutOutput& output,
     u64 now,

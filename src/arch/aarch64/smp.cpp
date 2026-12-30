@@ -151,7 +151,7 @@ Status prepare_boot_cpu(const boot::CpuTopologyMap& map)
 {
     if (map.method != boot::CpuStartMethod::psci_hvc && map.method != boot::CpuStartMethod::psci_smc)
     {
-        return Status::unsupported("secondary CPUs start only through PSCI");
+        return Status::unsupported("start-method-not-psci");
     }
     for (ok::smp::CpuId cpu = 0; cpu < ok::smp::max_cpus; ++cpu)
     {
@@ -162,7 +162,7 @@ Status prepare_boot_cpu(const boot::CpuTopologyMap& map)
     GicV2::set_cpu_interface(0, own_interface());
     if (GicV2::cpu_interface_number(0) == no_interface)
     {
-        return Status::unsupported("the GIC names no CPU interface for the boot CPU");
+        return Status::unsupported("gic-interface-missing");
     }
     conduit = map.method;
     cpu_on = map.psci_cpu_on;
@@ -233,13 +233,8 @@ void send_ipi(ok::smp::CpuId cpu, u64) noexcept
 
 void wait_local() noexcept
 {
-    // Like the boot CPU's idle wait: WFI wakes on a pending IRQ with IRQs
-    // masked, and the wait claims it from this CPU's interface. A one-shot
-    // 100 Hz local timer bounds it. A device line routed here runs its top
-    // half once the interrupt service owns the GIC.
-    u64 frequency;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    asm volatile("msr cntp_tval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(frequency / 100), "r"(u64{1}) : "memory");
+    // CPU 0 owns deadlines. Routed lines and SGIs wake WFI even with IRQs masked.
+    asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
     asm volatile("dsb sy; wfi" : : : "memory");
     ok::smp::local_interrupt_wake();
     ok::smp::rcu_resume();
@@ -249,7 +244,6 @@ void wait_local() noexcept
     {
         return;
     }
-    asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
     if (id < 16)
     {
         asm volatile("dmb ish" : : : "memory");

@@ -60,7 +60,7 @@ bool counter_ready(const EventfdObject& counter, u32 events)
 bool pipe_ready(const PipeReadiness& pipe, const OpenFileDescription& open, u32 events)
 {
     return (open.readable && (!pipe.writers || (pipe.buffered && (events & epoll_read))))
-           || (open.writable && (!pipe.readers || (pipe.available && (events & epoll_write))));
+           || (open.writable && (!pipe.readers || (pipe.available >= pipe_capacity && (events & epoll_write))));
 }
 
 // A rearmed registration keeps its place in the current rotation. Only
@@ -186,6 +186,14 @@ void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescript
         }
         ready = timer->expirations && (node.entry.events & epoll_read);
     }
+    else if (open.desktop.kind == DesktopKind::mqueue)
+    {
+        link_epoll_channel(id, 0, desktop_wait, mqueue_wait_key(open.desktop, false));
+        link_epoll_channel(id, 1, desktop_wait, mqueue_wait_key(open.desktop, true));
+        const auto events = mqueue::readiness(open.desktop);
+        ready =
+            ((events & 1) && (node.entry.events & epoll_read)) || ((events & 4) && (node.entry.events & epoll_write));
+    }
     else if (open.desktop.kind == DesktopKind::inotify)
     {
         link_epoll_channel(id, 0, desktop_wait, inotify_wait_key(open.desktop));
@@ -208,6 +216,10 @@ void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescript
     {
         link_epoll_channel(id, 0, R::pty_read, pty_wait_key(open.pty_endpoint));
         link_epoll_channel(id, 1, R::pty_write, pty_wait_key(open.pty_endpoint));
+    }
+    else if (open.route.socket)
+    {
+        link_epoll_channel(id, 0, R::device_read, route_wait_key(id));
     }
     else if (open.native_udp_handle)
     {
@@ -388,6 +400,11 @@ void SchedulerState::announce_channel(ThreadWaitReason reason, u64 key, WakeSour
             for (auto* node = descriptions_.watches(id); node; node = node->reverse)
             {
                 if (node->entry.disabled || node->scan || (output && !(node->entry.events & epoll_write)))
+                {
+                    continue;
+                }
+                if (open->desktop.kind == DesktopKind::mqueue
+                    && !(node->entry.events & ((key & 0x8000) ? epoll_write : epoll_read)))
                 {
                     continue;
                 }
@@ -727,7 +744,9 @@ std::optional<PollSource> SchedulerState::poll_source(u16 id, EpollTicket ticket
         .input_console = open->input_console,
         .console = open->console,
         .node = open->node != nullptr,
-        .unix_endpoint = static_cast<bool>(open->unix_endpoint)
+        .unix_endpoint = static_cast<bool>(open->unix_endpoint),
+        .route_socket = open->route.socket,
+        .route_ready = open->route.ready()
     };
 }
 
@@ -946,6 +965,7 @@ void SchedulerState::expire_timer(u16 id, TimerfdObject& timer, u64 now, bool se
 
 void SchedulerState::timerfd_clock_changed()
 {
+    wake_waiters(desktop_wait, mqueue_timed_key);
     for (usize i = 0; i < max_timerfd_objects; ++i)
     {
         DesktopHandle handle;
@@ -1152,10 +1172,7 @@ Status SchedulerState::eventfd_write(u16 description, u64 value, bool park)
             }
             return Status::would_block("eventfd counter would overflow");
         }
-        if (!value)
-        {
-            return {};
-        }
+        // A successful write of zero also notifies edge-triggered readers.
         owed.owe(static_cast<u8>(desktop_wait), key);
         counter->counter += value;
         counter->publish();

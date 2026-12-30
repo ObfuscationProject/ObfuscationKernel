@@ -423,7 +423,7 @@ int main(int argc, char** argv)
         !readiness.capture(id, frame, live_space, view, observation, tracker.capability()),
         "old sequence cannot recapture"
     );
-    for (auto vector : {2u, 3u, 6u, 8u, 10u, 13u, 14u, 16u, 17u, 18u})
+    for (auto vector : {2u, 3u, 5u, 6u, 8u, 10u, 13u, 14u, 16u, 17u, 18u})
     {
         frame = seed();
         const auto kind = vector == 8                                                    ? n::TrapKind::syscall
@@ -442,6 +442,10 @@ int main(int argc, char** argv)
         if (vector == 2 || vector == 13)
         {
             expect(d.trap == 0x300 && d.dar == 0x60001234 && d.dsisr == 0xdeadbeef, "data BookE syndrome");
+        }
+        if (vector == 5)
+        {
+            expect(d.trap == 0x600 && d.dar == 0x60001234 && d.dsisr == 0xdeadbeef, "alignment address and syndrome");
         }
         if (vector == 6)
         {
@@ -468,9 +472,10 @@ int main(int argc, char** argv)
         {
             n::Trap trap{static_cast<n::TrapKind>(kind), vector, 0xaabbccdd, 0xeeff0011, view.top() - p::entry_extent};
             const auto normalized = p::diagnose(frame, trap);
-            const bool recognized = (vector == 8 && kind == 0) || (vector == 10 && kind == 1)
-                                    || ((vector == 2 || vector == 3 || vector == 13 || vector == 14) && kind == 2)
-                                    || ((vector == 6 || vector == 16 || vector == 17 || vector == 18) && kind == 3);
+            const bool recognized =
+                (vector == 8 && kind == 0) || (vector == 10 && kind == 1)
+                || ((vector == 2 || vector == 3 || vector == 13 || vector == 14) && kind == 2)
+                || ((vector == 5 || vector == 6 || vector == 16 || vector == 17 || vector == 18) && kind == 3);
             expect((normalized.event != p::Event::none) == recognized, "exhaustive vector/kind consistency");
         }
     }

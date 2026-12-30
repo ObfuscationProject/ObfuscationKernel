@@ -127,6 +127,8 @@ template <abi::linux_user::Profile Selected>
             return linux_udp_receive_errno<Selected>(E::e_overflow);
         case StatusCode::bad_descriptor:
             return linux_udp_receive_errno<Selected>(E::e_badf);
+        case StatusCode::broken_pipe:
+            return -static_cast<i64>(abi::linux_user::tcp_errno_epipe[static_cast<usize>(Selected)]);
         case StatusCode::connection_refused:
             return -static_cast<i64>(abi::linux_user::tcp_errno_econnrefused[static_cast<usize>(Selected)]);
         default:
@@ -419,7 +421,7 @@ private:
             );
         }
         // Preserve the immediate receive path's payload, OFD, flags order.
-        if (request.flags & ~C::receive_flags_mask())
+        if (request.flags & ~(C::receive_flags_mask() | (request.message ? linux_udp::ReceiveScratch::errqueue : 0)))
         {
             return immediate(linux_udp_receive_errno<Selected>(abi::linux_user::UdpErrno::e_opnotsupp));
         }
@@ -457,13 +459,19 @@ private:
             return immediate(linux_udp_receive_errno<Selected>(abi::linux_user::UdpErrno::e_io));
         }
         if ((selected.value().flags & posix::o_NONBLOCK)
-            || (request.flags & *C::message(abi::linux_user::UdpMessage::dontwait)))
+            || (request.flags
+                & (*C::message(abi::linux_user::UdpMessage::dontwait) | linux_udp::ReceiveScratch::errqueue)))
         {
             return immediate(linux_udp_receive_errno<Selected>(abi::linux_user::UdpErrno::e_again));
         }
         if (!exact_original(original, access.capture_.owner_, original.description_, selected.value().endpoint))
         {
             return Status::denied("Linux UDP receive admission original reference changed");
+        }
+        const auto ready = kernel.native_udp().readiness(selected.value().endpoint);
+        if (ready && ready.value().read_shutdown)
+        {
+            return immediate(0);
         }
         Preparation prepared;
         prepared.admission.emplace(Admission(

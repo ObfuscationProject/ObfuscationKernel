@@ -10,7 +10,8 @@ enum class RouteOrigin : u8
 {
     connected,
     configured,
-    router_advertisement
+    router_advertisement,
+    manual_prefix
 };
 
 template <class Address>
@@ -24,6 +25,14 @@ struct Route
     RouteOrigin origin{RouteOrigin::configured};
     // Monotonic milliseconds; ~0 never expires.
     u64 expires{~u64{0}};
+    u8 protocol{3};
+    bool retain_on_down{};
+};
+
+struct RouteChange
+{
+    bool create{}, replace{}, exclusive{};
+    u8 protocol{3};
 };
 
 template <class Address>
@@ -63,6 +72,7 @@ class RouteTable final
 
 public:
     static constexpr u8 width = static_cast<u8>(sizeof(Address) * 8);
+    static constexpr usize capacity = Capacity;
     RouteTable() = default;
     RouteTable(const RouteTable&) = delete;
     RouteTable& operator=(const RouteTable&) = delete;
@@ -84,9 +94,41 @@ public:
         }
     }
 
-    // Adds a route or, for the same prefix, gateway and interface, refreshes
-    // its metric, origin and lifetime (router advertisements re-announce).
-    Status add(Route<Address> route)
+    // A netlink replacement selects a configured route by prefix and priority.
+    Status install(Route<Address> route, RouteChange change)
+    {
+        if (route.length > width || route.prefix != mask_prefix(route.prefix, route.length)
+            || (route.gateway && (wire::multicast(*route.gateway) || wire::unspecified(*route.gateway))))
+        {
+            return Status::invalid_argument("invalid configured route");
+        }
+        route.retain_on_down = true;
+        route.protocol = change.protocol;
+        for (auto& slot : slots_)
+        {
+            const auto& r = slot.route;
+            if (!slot.used || r.origin != RouteOrigin::configured || r.prefix != route.prefix
+                || r.length != route.length || r.metric != route.metric)
+            {
+                continue;
+            }
+            if (change.exclusive || !change.replace)
+            {
+                return Status::already_exists("route exists");
+            }
+            slot.route = route;
+            return Status::success();
+        }
+        if (!change.create)
+        {
+            return Status::not_found("no route to replace");
+        }
+        return add(route, false);
+    }
+
+    // Adds a route or, for the same prefix, gateway, interface and origin, refreshes
+    // its metric and lifetime (router advertisements re-announce).
+    Status add(Route<Address> route, bool refresh = true)
     {
         if (route.length > width)
         {
@@ -97,7 +139,8 @@ public:
             return Status::invalid_argument("route gateway is not a unicast address");
         }
         route.prefix = mask_prefix(route.prefix, route.length);
-        if (auto* slot = exact(route.prefix, route.length, route.gateway, route.interface))
+        if (auto* slot =
+                refresh ? exact(route.prefix, route.length, route.gateway, route.interface, route.origin) : nullptr)
         {
             slot->route = route;
             return Status::success();
@@ -116,9 +159,15 @@ public:
         return Status::no_memory("route table is full");
     }
 
-    Status remove(const Address& prefix, u8 length, std::optional<Address> gateway, u16 interface)
+    Status remove(
+        const Address& prefix,
+        u8 length,
+        std::optional<Address> gateway,
+        u16 interface,
+        std::optional<RouteOrigin> origin = {}
+    )
     {
-        auto* slot = exact(mask_prefix(prefix, length), length, gateway, interface);
+        auto* slot = exact(mask_prefix(prefix, length), length, gateway, interface, origin);
         if (!slot)
         {
             return Status::not_found("route is unknown");
@@ -142,6 +191,17 @@ public:
         }
         count_ -= removed;
         return removed;
+    }
+
+    void expire_by(RouteOrigin origin, u64 until)
+    {
+        for (auto& slot : slots_)
+        {
+            if (slot.used && slot.route.origin == origin && slot.route.expires > until)
+            {
+                slot.route.expires = until;
+            }
+        }
     }
 
     usize expire(u64 now)
@@ -203,12 +263,18 @@ private:
         Route<Address> route{};
     };
 
-    Slot* exact(const Address& prefix, u8 length, const std::optional<Address>& gateway, u16 interface)
+    Slot* exact(
+        const Address& prefix,
+        u8 length,
+        const std::optional<Address>& gateway,
+        u16 interface,
+        std::optional<RouteOrigin> origin
+    )
     {
         for (auto& slot : slots_)
         {
             if (slot.used && slot.route.length == length && slot.route.prefix == prefix && slot.route.gateway == gateway
-                && slot.route.interface == interface)
+                && slot.route.interface == interface && (!origin || slot.route.origin == *origin))
             {
                 return &slot;
             }

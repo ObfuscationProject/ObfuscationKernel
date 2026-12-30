@@ -4,6 +4,7 @@
 // process and waits, with the kernel lock released, until each left its CPU
 // through its own put_prev (spec 4.8).
 #include "../../arch/entry_fp.hpp"
+#include "../../interrupt/housekeeping.hpp"
 #include "dispatch_policy.hpp"
 #if defined(OK_KERNEL_FREESTANDING) && (defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64))
 #include "../../arch/x86_common/timer.hpp"
@@ -148,16 +149,18 @@ static void prepare_user_timer(Kernel& kernel, smp::CpuId cpu)
 {
     using arch::x86::Shot;
     auto& scheduler = kernel.scheduler();
-    auto& timer = arch::x86::pc_timer();
+    auto& timer = arch::x86::timers[cpu];
     timer.managed = true;
-    if (timer.retained.live && smp::return_work[cpu].try_user())
+    if (timer.retained.live && smp::return_work[cpu].try_user(cpu))
     {
         return;
     }
     Shot shot{};
     bool service = !scheduler.run_queue(cpu).empty() || interrupt::platform_irq_pending();
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
-    service |= private_timer_review_pending();
+    // Only a deferred review requires a service pass. An armed CPU
+    // timer limits its own shot, leaving unrelated threads tickless.
+    service |= private_timer_review_pending(false);
     shot.earlier(private_timer_cpu_deadline(kernel));
 #endif
     if (!cpu)
@@ -165,11 +168,11 @@ static void prepare_user_timer(Kernel& kernel, smp::CpuId cpu)
         shot.earlier(scheduler.earliest_deadline());
         shot.earlier(sched::kernel_timer_deadline());
         shot.earlier(kernel.network_deadline());
-        service |= sched::kernel_tasks_pending() || interrupt::events_posted() || pc_poll_due()
+        service |= sched::kernel_tasks_pending() || interrupt::events_posted() || device_poll_due()
                    || smp::hotplug::pending() || audio::drain_pending();
     }
     // Last, after any serving waits. A prior post vetoes an unbounded run.
-    if (!smp::return_work[cpu].try_user() || service)
+    if (!smp::return_work[cpu].try_user(cpu) || service)
     {
         shot.limit = Shot::slice;
     }
@@ -218,10 +221,13 @@ Result<hw::Trap> enter_unlocked(
     }
     const auto cpu = smp::current_cpu();
     auto& scheduler = runtime_kernel->scheduler();
-    const auto& slot = scheduler.cpu_slot(cpu);
+    RepeatContext context{*runtime_kernel, scheduler.cpu_slot(cpu), space, frame, view, lease, pid, tid, cpu};
 #ifdef OK_GPR_ENTRY
     hw::EntryFp fp(frame);
+    context.fp = &fp;
 #endif
+    // This CPU may not reach the step destructor for an unbounded interval.
+    flush_emit();
     // A run of immediate traps is one measured backend interval.
     u64 last_trap{};
     const auto begin = scheduler.account_user_mode(Entry::begin);
@@ -247,7 +253,27 @@ Result<hw::Trap> enter_unlocked(
 #ifdef OK_RETURN_POINT
         OK_RETURN_POINT(space);
 #endif
-        smp::begin_user(space.root);
+        smp::begin_user(space.root, cpu);
+        // The completed frame is authoritative, including an immediate
+        // repeat. Never redispatch its syscall when a post wins admission.
+        if (sched::terminal_outbox_pending.load(std::memory_order_acquire)
+            || signal_return[cpu].load(std::memory_order_seq_cst))
+        {
+            smp::end_user(cpu);
+#if defined(OK_PC_USER_TIMER)
+            smp::return_work[cpu].leave_user(cpu);
+#endif
+#ifdef OK_GPR_ENTRY
+            fp.spill();
+#endif
+            record_return_time(cpu, scheduler.account_user_mode(Entry::refused, last_trap));
+            if (held)
+            {
+                interrupt::lock_kernel_serving_interrupts();
+                smp::bkl_mark_work();
+            }
+            return Status::would_block("signal before user entry");
+        }
         // SMP trap handlers resume before servicing interrupts. Refusals
         // and the other backends still need the wrapper to close the window.
 #ifdef OK_RETURN_POINT
@@ -258,7 +284,7 @@ Result<hw::Trap> enter_unlocked(
         OK_RETURN_POINT(enter);
 #endif
 #ifdef OK_GPR_ENTRY
-        auto trap = entered ? fp.enter(space, view) : Result<hw::Trap>{Status::denied("nested user entry")};
+        auto trap = entered ? fp.enter(space, view) : fp.refused();
 #else
         auto trap =
             entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
@@ -271,16 +297,21 @@ Result<hw::Trap> enter_unlocked(
         {
             smp::rcu_resume();
         }
-        smp::end_user();
+        smp::end_user(cpu);
 #if defined(OK_PC_USER_TIMER)
         // Before the repeat looks at the word: a post has to stay visible.
-        smp::return_work[cpu].leave_user();
+        smp::return_work[cpu].leave_user(cpu);
 #endif
-        if (!held && trap
-            && repeat_immediate(*runtime_kernel, slot, frame, trap.value(), view, lease, pid, tid, last_trap, cpu))
+        if (!held && trap && context.repeat_immediate(trap.value(), last_trap))
         {
             continue;
         }
+#if defined(OK_GPR_ENTRY) && defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_TARGET_X86_64)
+        if (trap && trap.value().kernel_stack_pointer && !view.contains(trap.value().kernel_stack_pointer))
+        {
+            trap = fp.invalid_capture();
+        }
+#endif
         record_return_time(cpu, scheduler.account_user_mode(trap ? Entry::trapped : Entry::refused, last_trap));
         if (held)
         {
@@ -339,7 +370,21 @@ static void wait_for_progress(u64 timeout_ns, auto pending)
 
 void wait_cache_reclaim()
 {
+    if (!page_pool.reclaim_pending())
+    {
+        return;
+    }
+    const auto begin = arch::monotonic_nanoseconds();
+    if (begin)
+    {
+        memory::memory_stalls.transition(begin.value(), true);
+    }
     wait_for_progress(10'000'000, [] { return page_pool.reclaim_pending(); });
+    if (begin)
+    {
+        const auto end = arch::monotonic_nanoseconds();
+        memory::memory_stalls.transition(end ? end.value() : begin.value(), false);
+    }
 }
 
 sched::SchedulerState::ClaimOutcome freeze_vfork(
@@ -425,8 +470,8 @@ Status wait_other_steps(Kernel& kernel)
 {
     // Since WP6 a step runs without the kernel lock, so the lock no longer
     // keeps other CPUs out of their steps. Once shutdown is pending no step
-    // starts (step() returns at its top); one that runs ends in bounded time
-    // (user mode traps at its next tick, sooner on the kick) and may need the
+    // starts (step() returns at its top). Post before the kick so a CPU
+    // serving the IPI before entry cannot run indefinitely. It may need the
     // lock meanwhile, so it is released for the wait (rule W0).
     // Closing before the scan pairs with step()'s store of its active flag
     // before its check (both sequentially consistent): a step either sees
@@ -467,23 +512,46 @@ Status wait_other_steps(Kernel& kernel)
     Status result{};
     u32 kicked = 0;
     usize rounds = 1000000;
-    while (busy())
+    for (;;)
     {
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START)
+        const auto observed = interrupt::step_exit.observe();
+#endif
+        if (!busy())
+        {
+            break;
+        }
         smp::rcu_checkpoint();
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
         {
             if (cpu != self && runtime_step_active[cpu].load(std::memory_order_acquire))
             {
+                smp::return_work[cpu].post_queue();
                 kicked |= 1u << cpu;
             }
         }
         kick(kicked);
         kicked = 0;
-        const smp::SpinningScope spinning;
-        for (usize spin = 0; spin < 64; ++spin)
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START)
+        if (start && start.value() < ~u64{0} - sched::quiesce_report_ns
+            && interrupt::wait_for_event(
+                interrupt::step_exit,
+                observed,
+                start.value() + sched::quiesce_report_ns,
+                interrupt::software_event
+            ))
         {
-            host.serve();
-            arch::ArchOperations{}.spin_pause();
+            static_cast<void>(interrupt::drain_platform_irqs());
+        }
+        else
+#endif
+        {
+            const smp::SpinningScope spinning;
+            for (usize spin = 0; spin < 64; ++spin)
+            {
+                host.serve();
+                arch::ArchOperations{}.spin_pause();
+            }
         }
         const auto now = arch::monotonic_nanoseconds();
         if (busy() && (!--rounds || !start || !now || now.value() - start.value() >= sched::quiesce_report_ns))

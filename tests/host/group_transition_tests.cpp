@@ -8,17 +8,21 @@
 // kernel lock, and the housekeeping turn's exclusion. Host threads stand in for
 // CPUs; no AP starts, no IPI is sent and no guest runs (scope=model).
 #include "../../src/user/runtime/step_lock.hpp"
+#include "../../src/user/runtime/timer_owner.hpp"
 #include "../../src/user/signals/child_exit_lifecycle.hpp"
 #include "../../src/user/signals/process_pending.hpp"
 #include "ok/abi/linux_native.hpp"
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/kernel_lock.hpp"
+#include "ok/smp/process_work.hpp"
 #include "ok/smp/rcu.hpp"
+#include "ok/time/interval_timer.hpp"
 #include "race_coverage.hpp"
 #include "rcu_trap.hpp"
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -1273,6 +1277,214 @@ void sigcont_with_probe()
 // one either was enumerated (it has pending_exit) or its publish saw the
 // parent's pending exit and was undone. Rounds continue past the usual
 // budget until both outcomes occurred (race_coverage.hpp).
+void timer_owners()
+{
+    std::barrier phase{2};
+    std::array<time::IntervalTimer, 2> timers{};
+    std::array<std::thread, 2> workers;
+    for (usize slot = 0; slot < 2; ++slot)
+    {
+        workers[slot] = std::thread(
+            [&, slot]
+            {
+                const smp::ScopedHostedCpu cpu{static_cast<smp::CpuId>(slot + 1)};
+                for (usize round = 0; round < 64; ++round)
+                {
+                    {
+                        const user::native::TimerOwner owner(slot);
+                        timers[slot].set(round, {5, 0}, false);
+                        phase.arrive_and_wait();
+                        CHECK(!smp::signal_gate.owned_by_current_cpu() && !smp::kernel_lock.owned_by_current_cpu());
+                        CHECK(timers[slot].get(round).value == 5);
+                    }
+                    phase.arrive_and_wait();
+                    {
+                        const user::native::TimerOwner migrated(slot ^ 1);
+                        CHECK(timers[slot ^ 1].expire(round + 5));
+                        CHECK(!timers[slot ^ 1].expire(round + 5));
+                    }
+                    phase.arrive_and_wait();
+                }
+            }
+        );
+    }
+    for (auto& thread : workers)
+    {
+        thread.join();
+    }
+    CHECK(smp::signal_gate.try_enter());
+    smp::signal_gate.leave();
+    expect_clean_checks();
+}
+
+void private_copy_versus_close()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto owner = f.process();
+    s.find(owner)->set_credentials(user::root_credentials());
+    const auto fd = s.create_job(owner, true);
+    CHECK(fd);
+    auto& files = s.find(owner)->resources();
+    auto control = s.pin_descriptor(files, fd.value(), true);
+    const auto parent = s.fork_process(owner, false).value();
+    CHECK(s.publish_fork(owner, parent, &control));
+    s.find(parent)->leader().native_active = true;
+    CHECK(s.set_runnable(parent));
+    CHECK(s.activate(parent, 0));
+    CHECK(s.find(parent)->resources().memory.add_area({0x100000, 4096, 3}));
+    static std::barrier rendezvous{2};
+    smp::hosted_process_work = [](smp::ProcessPhase phase)
+    {
+        CHECK(phase == smp::ProcessPhase::copy);
+        CHECK(!smp::kernel_lock.owned_by_current_cpu() && !smp::signal_gate.owned_by_current_cpu());
+        rendezvous.arrive_and_wait();
+        rendezvous.arrive_and_wait();
+    };
+    std::thread closer(
+        [&]
+        {
+            const smp::ScopedHostedCpu peer{1};
+            rendezvous.arrive_and_wait();
+            {
+                const smp::BklGuard lock;
+                CHECK(smp::signal_gate.enter());
+                CHECK(s.process_count() == 2 && !s.pin(parent + 1));
+                CHECK(s.close_descriptor(files, fd.value()));
+                CHECK(s.job_status(*control.get()).sealed);
+                smp::signal_gate.leave();
+            }
+            rendezvous.arrive_and_wait();
+        }
+    );
+    {
+        const smp::BklGuard lock;
+        CHECK(smp::signal_gate.enter());
+        auto child = s.fork_process(parent);
+        CHECK(!child && child.status().code() == StatusCode::denied);
+        CHECK(smp::kernel_lock.owned_by_current_cpu() && smp::signal_gate.owned_by_current_cpu());
+        smp::signal_gate.leave();
+    }
+    closer.join();
+    smp::hosted_process_work = nullptr;
+    CHECK(s.process_count() == 2 && s.find(parent)->children().empty());
+    s.put_prev(0);
+    expect_clean_checks();
+}
+
+// Parent and late killer both arrive during the frozen owner's drain.
+void exit_reparents_while_draining()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    f.context.mode = arch::PrivilegeMode::user;
+    const auto init = s.create_init_process(f.context).value();
+    f.thread(init).native_active = true;
+    CHECK(s.set_runnable(init));
+    const auto parent = f.process();
+    const auto child = s.fork_process(parent).value();
+    f.thread(child).native_active = true;
+    CHECK(s.set_runnable(child));
+    CHECK(s.activate(child, 0));
+    static std::barrier phase{2};
+    smp::hosted_process_work = [](smp::ProcessPhase work)
+    {
+        CHECK(work == smp::ProcessPhase::destroy);
+        CHECK(!smp::kernel_lock.owned_by_current_cpu() && !smp::signal_gate.owned_by_current_cpu());
+        phase.arrive_and_wait();
+        phase.arrive_and_wait();
+    };
+    std::thread peer(
+        [&]
+        {
+            const smp::ScopedHostedCpu other{1};
+            phase.arrive_and_wait();
+            {
+                const smp::BklGuard lock;
+                CHECK(smp::signal_gate.enter());
+                auto view = s.pin(child);
+                CHECK(view && view->parent_pid() == parent && s.frozen(child));
+                CHECK(!s.request_group_exit(child, {0, 9}));
+                CHECK(
+                    s.claim_transition(child, SchedulerState::kernel_claimer(1), GroupTransition::exit).outcome
+                    == Outcome::exit_held
+                );
+                CHECK(s.exit_process(parent, 7));
+                CHECK(view->parent_pid() == init);
+                CHECK(s.wait_process(init, child).status().code() == StatusCode::would_block);
+                smp::signal_gate.leave();
+            }
+            phase.arrive_and_wait();
+        }
+    );
+    {
+        const smp::BklGuard lock;
+        CHECK(smp::signal_gate.enter());
+        CHECK(s.claim_transition(child, child, GroupTransition::exit, {42, 0}).outcome == Outcome::claimed);
+        CHECK(s.group_quiesced(child, child));
+        s.drain_exiting_files(*s.find(child));
+        CHECK(s.find(child)->parent_pid() == init && s.find(parent)->children().empty());
+        CHECK(s.exit_process(child, 42));
+        CHECK(!s.wait_process(parent, child));
+        CHECK(s.wait_process(init, child).value() == 42);
+        CHECK(s.find(init)->children().empty());
+        smp::signal_gate.leave();
+    }
+    peer.join();
+    smp::hosted_process_work = nullptr;
+    expect_clean_checks();
+}
+
+void exit_wait_reader()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto parent = f.process();
+    const auto child = s.fork_process(parent).value();
+    std::barrier phase{2};
+    std::thread reader(
+        [&]
+        {
+            const smp::ScopedHostedCpu peer{1};
+            auto view = s.pin(child);
+            CHECK(view && view->pid() == child);
+            phase.arrive_and_wait();
+            {
+                const smp::BklGuard lock;
+                CHECK(s.exit_process(child, 42));
+            }
+            phase.arrive_and_wait();
+            phase.arrive_and_wait();
+            CHECK(view->pid() == child && view->exit_code() == 42 && view.slot()->state() == ProcessLifecycle::reaped);
+            view.release();
+        }
+    );
+    ProcessSlot* slot{};
+    {
+        ReapBatch reaps;
+        {
+            const smp::BklGuard lock;
+            phase.arrive_and_wait();
+            CHECK(s.wait_process(parent, child).status().code() == StatusCode::would_block);
+        }
+        phase.arrive_and_wait();
+        {
+            const smp::BklGuard lock;
+            slot = s.pin(child).slot();
+            CHECK(s.wait_process(parent, child).value() == 42);
+            CHECK(!s.wait_process(parent, child) && !s.pin(child) && s.find(parent)->children().empty());
+        }
+        phase.arrive_and_wait();
+        reader.join();
+        CHECK(slot->state() == ProcessLifecycle::reaped && slot->pins == 1);
+    }
+    CHECK(slot->state() == ProcessLifecycle::free);
+    expect_clean_checks();
+}
+
 void fork_versus_group_kill()
 {
     test::CoverageRounds rounds{2000, 20000};
@@ -1486,7 +1698,7 @@ int main(int argc, char** argv)
         reader_discipline();
     }
 #endif
-    constexpr std::array<std::pair<std::string_view, void (*)()>, 11> models{{
+    constexpr std::array<std::pair<std::string_view, void (*)()>, 15> models{{
         {"native_adoption_versus_pick", native_adoption_versus_pick},
         {"exit_versus_remote_dispatch", exit_versus_remote_dispatch},
         {"lineage_versus_retirement", lineage_versus_retirement},
@@ -1496,6 +1708,10 @@ int main(int argc, char** argv)
         {"exit_beats_exec", exit_beats_exec},
         {"kill_all_parked", kill_all_parked},
         {"sigcont_with_probe", sigcont_with_probe},
+        {"timer_owners", timer_owners},
+        {"private_copy_versus_close", private_copy_versus_close},
+        {"exit_reparents_while_draining", exit_reparents_while_draining},
+        {"exit_wait_reader", exit_wait_reader},
         {"fork_versus_group_kill", fork_versus_group_kill},
         {"stop_continue_versus_wake", stop_continue_versus_wake},
     }};

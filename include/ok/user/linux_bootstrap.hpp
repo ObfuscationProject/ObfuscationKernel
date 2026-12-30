@@ -17,6 +17,7 @@
 #include "ok/abi/linux_sleep.hpp"
 #include "ok/abi/linux_socketpair.hpp"
 #include "ok/abi/linux_stat_call.hpp"
+#include "ok/abi/linux_sysv.hpp"
 #include "ok/abi/linux_timer.hpp"
 #include "ok/abi/linux_udp_call.hpp"
 #include "ok/abi/linux_usage.hpp"
@@ -38,10 +39,12 @@
 #include "ok/user/linux_record_lock.hpp"
 #include "ok/user/linux_robust.hpp"
 #include "ok/user/linux_route_dump.hpp"
+#include "ok/user/linux_scheduling.hpp"
 #include "ok/user/native_child_wait.hpp"
 #include "ok/user/native_futex.hpp"
 #include "ok/user/native_owned_stat_request.hpp"
 #include "ok/user/native_select.hpp"
+#include "ok/user/native_shared_files.hpp"
 #include "ok/user/native_signal_info.hpp"
 #include "ok/user/native_signal_mask.hpp"
 #include "ok/user/native_sleep.hpp"
@@ -58,7 +61,17 @@ namespace ok::user::native
 {
 inline namespace runtime_detail
 {
+std::optional<i64> sysv_resume(Kernel&, sched::ProcessControlBlock&, abi::linux_user::SysvWire);
+i64 sysv_call(
+    Kernel&,
+    sched::ProcessControlBlock&,
+    abi::linux_user::SysvWire,
+    abi::linux_user::Operation,
+    std::array<u64, 6>,
+    bool&
+);
 void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadId tid);
+void cpu_limit_changed(Kernel& kernel, sched::ProcessControlBlock& process);
 Status native_msync(sched::ProcessResources& resources, uptr address, usize length, uptr flags);
 } // namespace runtime_detail
 } // namespace ok::user::native
@@ -69,6 +82,127 @@ namespace lu = abi::linux_user;
 namespace hw = arch::execution;
 
 using uaccess::copy_pathname;
+
+// Zero is invalid. The internal flags always use the native numbering.
+template <lu::Profile Profile>
+[[nodiscard]] constexpr uptr mmap_flags(u64 flags)
+{
+    constexpr bool mips = Profile == lu::Profile::mips || Profile == lu::Profile::mips64;
+    constexpr bool ppc = Profile == lu::Profile::ppc;
+    constexpr u64 anonymous = mips ? 0x800 : 0x20;
+    constexpr u64 fixed = 0x10, noreserve = mips ? 0x400 : ppc ? 0x40 : 0x4000;
+    constexpr u64 populate = mips ? 0x10000 : 0x8000, nonblock = mips ? 0x20000 : 0x10000;
+    constexpr u64 locked = mips ? 0x8000 : ppc ? 0x80 : 0x2000;
+    constexpr u64 stack = mips ? 0x40000 : 0x20000;
+    constexpr u64 legacy = mips ? 0x6000 : 0x1800; // DENYWRITE and EXECUTABLE
+    constexpr u64 noreplace = native::linux_map_fixed_noreplace;
+    const auto type = flags & 3;
+    // Only the initial stack has a growth owner and a guard gap.
+    if ((type != 1 && type != 2)
+        || (flags & ~(3 | anonymous | fixed | noreserve | populate | nonblock | locked | stack | legacy | noreplace)))
+    {
+        return 0;
+    }
+    return (type == 1 ? OK_MAP_SHARED : OK_MAP_PRIVATE) | (flags & anonymous ? OK_MAP_ANONYMOUS : 0)
+           | (flags & fixed ? OK_MAP_FIXED : 0) | (flags & noreplace) | (flags & locked ? native::linux_map_locked : 0)
+           | ((flags & (populate | nonblock)) == populate ? OK_MAP_POPULATE : 0);
+}
+
+inline bool cpu_clock(u32 clock)
+{
+    return clock == 2 || clock == 3 || (clock >> 31);
+}
+
+struct CpuClock
+{
+    sched::ProcessId pid{};
+    sched::ThreadId tid{};
+    bool user_only{};
+
+    std::optional<u64> sample(sched::SchedulerState& scheduler) const
+    {
+        return pid ? scheduler.cpu_clock_ns(pid, tid, user_only) : std::nullopt;
+    }
+};
+
+// Resolve "self" at creation. Later reads or dequeues can run on a different thread.
+inline CpuClock cpu_target(sched::ProcessId pid, sched::ThreadId caller, u32 clock)
+{
+    const bool named = clock >> 31;
+    const u32 which = named ? clock & 3 : 2;
+    if (!cpu_clock(clock) || which == 3)
+    {
+        return {};
+    }
+    const bool thread = named ? clock & 4 : clock == 3;
+    const auto id = named ? ~clock >> 3 : 0;
+    if (thread)
+    {
+        return caller ? CpuClock{pid, id ? id : caller, which == 1} : CpuClock{};
+    }
+    return {id ? id : pid, 0, which == 1};
+}
+
+inline std::optional<u64> cpu_time(
+    sched::SchedulerState& scheduler,
+    sched::ProcessId pid,
+    u32 clock,
+    bool sleep = false
+)
+{
+    const bool thread = (clock >> 31) ? clock & 4 : clock == 3;
+    const auto* current = thread ? scheduler.current_thread() : nullptr;
+    const auto target = cpu_target(pid, current ? current->tid : 0, clock);
+    if (sleep && current && target.tid == current->tid)
+    {
+        return {};
+    }
+    return target.sample(scheduler);
+}
+
+// A CPU clock may stand still, and an absolute TAI deadline follows wall
+// clock adjustments. Monotonic expiry only requests another sample.
+inline u64 clock_review(u64 now, u64 remaining)
+{
+    const u64 delay = remaining < 1000000 ? 1000000 : remaining > 10000000 ? 10000000 : remaining;
+    return now < lu::ktime_maximum - delay ? now + delay : lu::ktime_maximum;
+}
+
+inline std::optional<u64> sleep_sample(sched::SchedulerState& scheduler, sched::ProcessId pid, u32 clock)
+{
+    if (clock != 11)
+    {
+        return cpu_time(scheduler, pid, clock, true);
+    }
+    const auto wall = time::public_clock(0);
+    if (!wall)
+    {
+        return {};
+    }
+    return wall.value().seconds < 0
+               ? 0
+               : lu::linux_sleep_deadline(0, {wall.value().seconds, wall.value().nanoseconds}, true);
+}
+
+// Only the captured frame identifies the clock. Never reread the request.
+inline u32 review_clock(const hw::UserFrame& frame)
+{
+    const auto call = lu::ConfiguredNativeBridge::decode_call(frame, 2);
+    if (call)
+    {
+        const auto op = lu::ClassifiedCall<lu::configured_native_profile()>{call.value().number}.operation();
+        if (op == lu::Operation::clock_nanosleep || op == lu::Operation::clock_nanosleep_time32
+            || op == lu::Operation::clock_nanosleep_time64)
+        {
+            const u32 clock = static_cast<u32>(call.value().arguments[0]);
+            if (cpu_clock(clock) || (clock == 11 && (call.value().arguments[1] & 1)))
+            {
+                return clock;
+            }
+        }
+    }
+    return 1;
+}
 
 inline i64 linux_priority(
     Kernel& kernel,
@@ -126,9 +260,10 @@ inline i64 linux_priority(
             {
                 failure = -13;
             }
-            else
+            else if (thread.nice != value)
             {
                 thread.nice = static_cast<i8>(value);
+                scheduler.post_group_work(*pin.get());
             }
         }
     }
@@ -173,7 +308,7 @@ i64 linux_uname(Kernel& kernel, const hw::AddressSpace& space, uptr output)
 }
 
 // Linux struct sysinfo with this profile's word: memory from the discovered
-// frames, no swap or high memory, load averages zero.
+// frames, no swap or high memory, 16 fractional bits for load averages.
 template <lu::Profile Profile>
 i64 linux_sysinfo(Kernel& kernel, const hw::AddressSpace& space, uptr output)
 {
@@ -202,6 +337,13 @@ i64 linux_sysinfo(Kernel& kernel, const hw::AddressSpace& space, uptr output)
         }
     }
     put(0, static_cast<u64>(info.uptime), word);
+    auto& scheduler = kernel.scheduler();
+    scheduler.sample_load(scheduler.accounting_now());
+    const auto load = scheduler.load_average();
+    for (usize i = 0; i < load.size(); ++i)
+    {
+        put((i + 1) * word, (u64{load[i]} << 16) / 100, word);
+    }
     put(4 * word, total, word);
     put(5 * word, free, word);
     put(10 * word, info.process_count, 2);
@@ -209,10 +351,7 @@ i64 linux_sysinfo(Kernel& kernel, const hw::AddressSpace& space, uptr output)
     return uaccess::copy_to_user(space, output, bytes.data(), bytes.size()) ? 0 : -14;
 }
 
-// prlimit64, getrlimit, ugetrlimit and setrlimit of the caller. The process
-// has limits of its own for memory, the stack and open files. Nothing enforces
-// the others: they read as unlimited (no core file is ever written, no
-// priority may be raised) and a request may only keep the soft value.
+// The target may be named by any live thread in the group.
 template <lu::Profile Profile>
 i64 linux_resource_limit(
     Kernel& kernel,
@@ -240,33 +379,43 @@ i64 linux_resource_limit(
         }
         requested = Limits::decode(record);
     }
-    if (wide && caller && static_cast<u64>(caller) != process.pid()
-        && (caller < 0 || !kernel.scheduler().find_thread(process.pid(), static_cast<sched::ThreadId>(caller))))
+    auto* target = &process;
+    if (wide && caller && static_cast<u64>(caller) != process.pid())
     {
-        return -3; // Only the caller's own limits, by the number of any of its threads.
+        auto* thread = kernel.scheduler().find_thread_by_tid(static_cast<sched::ThreadId>(caller));
+        target = thread ? kernel.scheduler().find(thread->owner) : nullptr;
+        if (!target)
+        {
+            return -3;
+        }
+        const auto& acred = process.credentials();
+        const auto& bcred = target->credentials();
+        if (target != &process && acred.euid
+            && (acred.uid != bcred.uid || acred.uid != bcred.euid || acred.uid != bcred.suid || acred.gid != bcred.gid
+                || acred.gid != bcred.egid || acred.gid != bcred.sgid))
+        {
+            return -1;
+        }
     }
     if (!resource)
     {
         return -22;
     }
-    auto* own = process.resources().limits.find(*resource);
-    const bool none = *resource == 4 || *resource == 13 || *resource == 14; // CORE, NICE, RTPRIO
-    const auto saved = own ? *own : none ? sched::ResourceLimit{0, 0} : sched::ResourceLimit{};
+    auto& limit = target->resources().limits.linux_limit(*resource);
+    const auto saved = limit;
     if (input)
     {
-        if (own)
+        if (auto changed = sched::change_limit(target->resources(), limit, requested, process.credentials().euid == 0);
+            changed)
         {
-            if (const auto changed =
-                    sched::change_limit(process.resources(), *own, requested, process.credentials().euid == 0);
-                changed)
-            {
-                return changed;
-            }
+            return changed;
         }
-        else if (requested.current > requested.maximum || requested.current != saved.current)
+#if defined(OK_NATIVE_SIGNAL_RUNTIME)
+        if (*resource == 0)
         {
-            return -22;
+            native::cpu_limit_changed(kernel, *target);
         }
+#endif
     }
     if (output || !(wide || input))
     {
@@ -746,20 +895,32 @@ i64 dispatch(
     using Messages = lu::UnixMessageCodec<Profile>;
     using Memfd = lu::MemfdCodec<Profile>;
     const auto network = classified.socket();
-    if (network == lu::TcpCall::socket || network == lu::TcpCall::sendto || network == lu::TcpCall::recvfrom)
+    const bool route_data = route_data_call(network);
+    const bool route_options = network == RouteCall::setsockopt || network == RouteCall::getsockopt;
+    if (network == RouteCall::socket || route_data || route_options || network == RouteCall::bind
+        || network == RouteCall::connect || network == RouteCall::getsockname || network == RouteCall::getpeername)
     {
-        const bool opening = network == lu::TcpCall::socket;
-        const auto call = Bridge::decode_call(frame, opening ? 3 : 4);
+        auto call = Bridge::decode_call(frame, 3);
         if (!call)
         {
             return -14;
         }
-        const auto& args = call.value().arguments;
-        if (opening ? args[0] == 16
-                    : kernel.scheduler().socket_provider(process->resources(), static_cast<i32>(args[0]))
-                          == sched::SchedulerState::SocketProvider::route)
+        const auto first = call.value().arguments[0];
+        if (network == RouteCall::socket
+                ? first == 16
+                : kernel.scheduler().socket_provider(process->resources(), static_cast<i32>(first))
+                      == sched::SchedulerState::SocketProvider::route)
         {
-            return route_dump<Profile>(kernel, *process, opening, network == lu::TcpCall::sendto, args);
+            if (route_options || network == RouteCall::sendto || network == RouteCall::recvfrom)
+            {
+                call = Bridge::decode_call_copying_stack(
+                    frame,
+                    route_options ? 5 : 6,
+                    [&](uptr address, std::span<u8> bytes)
+                    { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); }
+                );
+            }
+            return call ? route_dump<Profile>(kernel, *process, network, call.value().arguments) : -14;
         }
     }
     constexpr u32 close_range_number = Profile == lu::Profile::mips     ? 4436
@@ -811,6 +972,60 @@ i64 dispatch(
     const bool direct_message = number == Messages::numbers.sendmsg || number == Messages::numbers.recvmsg;
     const bool legacy_socketcall = Sockets::numbers.legacy_socketcall && number == Sockets::numbers.legacy_socketcall;
     const auto is = [&](Operation operation) __attribute__((always_inline)) { return classified.is(operation); };
+    if (const auto op = classified.operation(); op >= Operation::shmget && op <= Operation::ipc)
+    {
+        constexpr auto wire = lu::SysvWire::target<Profile>();
+        if (auto resumed = native::sysv_resume(kernel, *process, wire))
+        {
+            return *resumed;
+        }
+        auto decoded = Bridge::decode_call_copying_stack(
+            frame,
+            wire.arguments(op),
+            [&](uptr address, std::span<u8> destination)
+            { return uaccess::copy_from_user(space, destination.data(), address, destination.size()); }
+        );
+        if (!decoded)
+        {
+            return -14;
+        }
+        return native::sysv_call(kernel, *process, wire, op, decoded.value().arguments, complete);
+    }
+    if (classified.operation() >= Operation::sched_getscheduler && classified.operation() <= Operation::sched_setattr)
+    {
+        return scheduling<Profile>(kernel, *process, space, classified.operation(), frame);
+    }
+    if (classified.operation() >= Operation::mlock && classified.operation() <= Operation::munlockall)
+    {
+        const auto arguments = Bridge::decode_call(frame, 3);
+        if (!arguments)
+        {
+            return -14;
+        }
+        const auto& a = arguments.value().arguments;
+        const bool privileged = process->credential_word(sched::ProcessControlBlock::CredentialWord::euid) == 0;
+        Status status{};
+        if (is(Operation::mlockall) || is(Operation::munlockall))
+        {
+            constexpr u32 unit = Profile == lu::Profile::ppc ? 0x2000 : 1;
+            const u32 flags = is(Operation::mlockall) ? static_cast<u32>(a[0]) : 0;
+            if (is(Operation::mlockall) && (!(flags & (3 * unit)) || (flags & ~(7 * unit))))
+            {
+                return -22;
+            }
+            status = native::native_mlockall(process->resources(), flags / unit, privileged);
+        }
+        else
+        {
+            const u32 flags = is(Operation::mlock2) ? static_cast<u32>(a[2]) : 0;
+            if (flags & ~1u)
+            {
+                return -22;
+            }
+            status = native::native_mlock(process->resources(), a[0], a[1], !is(Operation::munlock), privileged, flags);
+        }
+        return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
+    }
     if (is(Operation::poll) || is(Operation::ppoll) || is(Operation::ppoll_time64))
     {
         auto decoded = Bridge::decode_call_copying_stack(
@@ -1005,17 +1220,19 @@ i64 dispatch(
         const bool timer_call = named(D::timerfd_create) || named(D::timerfd_settime) || named(D::timerfd_gettime)
                                 || named(D::timerfd_settime64) || named(D::timerfd_gettime64);
         const bool signal_call = named(D::signalfd) || named(D::signalfd4);
-        if (named(D::epoll_create) || named(D::epoll_create1) || named(D::epoll_ctl) || named(D::epoll_wait)
-            || named(D::epoll_pwait) || named(D::eventfd) || named(D::eventfd2) || named(D::flock) || named(D::mremap)
-            || timer_call || signal_call)
+        const bool pwait2 = number == lu::LinuxNumbers<Profile>::epoll_pwait2;
+        const bool pwait = pwait2 || named(D::epoll_pwait);
+        if (named(D::epoll_create) || named(D::epoll_create1) || named(D::epoll_ctl) || named(D::epoll_wait) || pwait
+            || named(D::eventfd) || named(D::eventfd2) || named(D::flock) || named(D::mremap) || timer_call
+            || signal_call)
         {
             const auto* thread = kernel.scheduler().current_thread();
             if (!thread || thread->owner != pid || thread->state != sched::ProcessState::running)
             {
                 return -22;
             }
-            const usize arguments = named(D::epoll_pwait) ? 6
-                                    : named(D::mremap)    ? 5
+            const usize arguments = pwait              ? 6
+                                    : named(D::mremap) ? 5
                                     : (named(D::epoll_ctl) || named(D::epoll_wait) || named(D::timerfd_settime)
                                        || named(D::timerfd_settime64) || named(D::signalfd4))
                                         ? 4
@@ -1092,10 +1309,10 @@ i64 dispatch(
                     data
                 );
             }
-            if (named(D::epoll_wait) || named(D::epoll_pwait))
+            if (named(D::epoll_wait) || pwait)
             {
                 const auto capacity = int_argument(2);
-                if (capacity <= 0)
+                if (capacity <= 0 || static_cast<u32>(capacity) > 0x7fffffffU / D::event_bytes)
                 {
                     return -22;
                 }
@@ -1103,8 +1320,24 @@ i64 dispatch(
                 request.output = static_cast<uptr>(d[1] & Codec::word_mask);
                 request.big_endian = Codec::profile.big_endian;
                 const auto milliseconds = int_argument(3);
-                request.immediate = milliseconds == 0;
-                request.timed = milliseconds > 0;
+                lu::Timespec delay{milliseconds / 1000, (milliseconds % 1000) * 1000000};
+                const bool finite = pwait2 ? (d[3] & Codec::word_mask) != 0 : milliseconds >= 0;
+                if (pwait2 && finite)
+                {
+                    std::array<u8, 16> bytes{};
+                    if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(d[3]), bytes.size()))
+                    {
+                        return -14;
+                    }
+                    auto interval = Codec::decode_timespec(bytes, lu::TimeFormat::kernel_timespec);
+                    if (!interval || interval.value().seconds < 0)
+                    {
+                        return -22;
+                    }
+                    delay = interval.value();
+                }
+                request.immediate = finite && !delay.seconds && !delay.nanoseconds;
+                request.timed = finite && !request.immediate;
                 if (request.timed)
                 {
                     using Poll = lu::PollCodec<Profile>;
@@ -1113,8 +1346,7 @@ i64 dispatch(
                     {
                         return -syscall::ErrnoMapper::errno_for(now.status());
                     }
-                    const auto end =
-                        Poll::end_time(now.value(), {milliseconds / 1000, (milliseconds % 1000) * 1000000});
+                    const auto end = Poll::end_time(now.value(), delay);
                     const auto deadline = lu::linux_sleep_deadline(0, {end.seconds, end.nanoseconds}, true);
                     request.timeout = {
                         static_cast<i64>(deadline / 1000000000),
@@ -1123,7 +1355,7 @@ i64 dispatch(
                     request.absolute = true;
                 }
                 native::PollSignalMaskScope mask_scope{kernel, pid, complete};
-                if (named(D::epoll_pwait) && (d[4] & Codec::word_mask))
+                if (pwait && (d[4] & Codec::word_mask))
                 {
                     using Mask = native::SignalMaskCodec<Profile>;
                     if ((d[5] & Codec::word_mask) != Mask::bytes)
@@ -1502,7 +1734,7 @@ i64 dispatch(
     {
         count = 4;
     }
-    else if (is(Operation::copy_file_range))
+    else if (is(Operation::copy_file_range) || number == lu::LinuxNumbers<Profile>::splice)
     {
         count = 6;
     }
@@ -1591,7 +1823,7 @@ i64 dispatch(
     {
         count = 5;
     }
-    else if (is(Operation::clone))
+    else if (is(Operation::clone) || number == lu::LinuxNumbers<Profile>::clone3)
     {
         count = 2;
     }
@@ -1829,6 +2061,13 @@ i64 dispatch(
         // request and argument word the same way; the module interprets them.
         const auto descriptor = static_cast<i32>(static_cast<u32>(a[0]));
         auto pin = kernel.posix().pin(descriptor);
+        using Pipe = lu::PipeCodec<Profile>;
+        const auto request_number = static_cast<u32>(a[1]);
+        if (request_number == Pipe::fioclex || request_number == Pipe::fionclex)
+        {
+            const auto result = kernel.posix().fcntl(descriptor, posix::f_SETFD, request_number == Pipe::fioclex);
+            return result ? 0 : -syscall::ErrnoMapper::errno_for(result.status());
+        }
         if (pin && (pin->module_file || (pin->node && pin->node->display_node().kind != fs::DisplayNodeKind::none)))
         {
             const posix::PosixService::FileBinding binding(kernel.posix(), descriptor, &pin);
@@ -1843,8 +2082,16 @@ i64 dispatch(
             };
             return native(call, complete);
         }
-        using Pipe = lu::PipeCodec<Profile>;
-        const auto request_number = static_cast<u32>(a[1]);
+        if (request_number == lu::UdpConstants<Profile>::siocatmark && (!pin || pin->native_tcp_handle))
+        {
+            if (!pin)
+            {
+                return -9;
+            }
+            // The transport rejects URG segments, so there is no receive mark.
+            const std::array<u8, 4> mark{};
+            return uaccess::copy_to_user(space, static_cast<uptr>(a[2] & Codec::word_mask), mark.data(), 4) ? 0 : -14;
+        }
         if (request_number == Pipe::fionbio || request_number == Pipe::fionread)
         {
             if (!pin)
@@ -1873,7 +2120,47 @@ i64 dispatch(
                 );
                 return uaccess::copy_to_user(space, address, bytes.data(), 4) ? 0 : -14;
             }
-            if (open->pipe != sched::invalid_description && open->unix_write_pipe == sched::invalid_description)
+            if (open->native_tcp_handle || open->native_udp_handle)
+            {
+                const net::ServiceScope gate;
+                usize count = 0;
+                if (open->native_tcp_handle)
+                {
+                    const auto stream = kernel.native_tcp().snapshot(open->native_tcp_handle);
+                    if (!stream)
+                    {
+                        return -9;
+                    }
+                    if (const auto endpoint = stream.value().endpoint)
+                    {
+                        if (endpoint->kind == net::tcp::HandleKind::listener)
+                        {
+                            return -22;
+                        }
+                        const auto state = kernel.native_tcp().readiness(open->native_tcp_handle);
+                        if (!state)
+                        {
+                            return -9;
+                        }
+                        count = state.value().readable_bytes;
+                    }
+                }
+                else
+                {
+                    const auto head = kernel.native_udp().peek(open->native_udp_handle);
+                    if (head)
+                    {
+                        count = head.value().payload.size();
+                    }
+                    else if (head.status().code() != StatusCode::would_block)
+                    {
+                        return -syscall::ErrnoMapper::errno_for(head.status());
+                    }
+                }
+                lu::UnixPathCodec<Profile>::store(bytes, count);
+                return uaccess::copy_to_user(space, address, bytes.data(), 4) ? 0 : -14;
+            }
+            if (open->pipe != sched::invalid_description)
             {
                 const auto info = kernel.scheduler().pipe_readiness(open->pipe);
                 if (!info)
@@ -1900,7 +2187,26 @@ i64 dispatch(
                 && (description->native_udp_handle || description->native_tcp_handle || description->unix_endpoint
                     || description->unix_write_pipe != sched::invalid_description || description->route.socket))
             {
-                return native::linux_interface_ioctl<Profile>(
+                bool ipv6 = false;
+                if (description->native_udp_handle)
+                {
+                    const auto family = kernel.native_udp().family(description->native_udp_handle);
+                    if (!family)
+                    {
+                        return -9;
+                    }
+                    ipv6 = family.value() == net::Family::ipv6;
+                }
+                else if (description->native_tcp_handle)
+                {
+                    const auto stream = kernel.native_tcp().snapshot(description->native_tcp_handle);
+                    if (!stream)
+                    {
+                        return -9;
+                    }
+                    ipv6 = stream.value().family == net::Family::ipv6;
+                }
+                const auto result = native::linux_interface_ioctl<Profile>(
                     kernel.network_interface(),
                     process->credentials().euid == 0,
                     *request,
@@ -1908,8 +2214,14 @@ i64 dispatch(
                     [&](u64 address, std::span<u8> bytes)
                     { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
                     [&](u64 address, std::span<const u8> bytes)
-                    { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+                    { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
+                    ipv6
                 );
+                if (!result)
+                {
+                    RouteNotifications<Profile>::publish(kernel);
+                }
+                return result;
             }
         }
         std::optional<TerminalOperation> selected;
@@ -2136,7 +2448,8 @@ i64 dispatch(
         }
         if (credential_call)
         {
-            const auto uid = process->credentials().uid;
+            const auto ids = process->credentials();
+            const auto uid = ids.uid;
             const auto changed = linux_credentials::dispatch<Profile>(
                 *process,
                 *credential_call,
@@ -2144,6 +2457,13 @@ i64 dispatch(
                 [&](u64 address, std::span<const u8> bytes)
                 { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
             );
+            if (!changed && (ids.euid != process->credentials().euid || ids.egid != process->credentials().egid))
+            {
+                for (auto& thread : process->thread_records())
+                {
+                    thread.parent_death_signal = 0;
+                }
+            }
             if (!changed && uid != process->credentials().uid)
             {
                 process->resources().nproc_exceeded = kernel.scheduler().exceeds_nproc(*process, false);
@@ -2385,7 +2705,7 @@ i64 dispatch(
                 {
                     return Status::fault("Linux directory output range");
                 }
-                std::array<u8, Directory::capacity> bytes{};
+                std::array<u8, Directory::capacity> bytes;
                 auto encoded = Directory::encode(entry, cookie, bytes);
                 if (!encoded)
                 {
@@ -2397,12 +2717,15 @@ i64 dispatch(
                 }
                 written += size;
                 return size;
-            }
+            },
+            true
         );
         return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status());
     }
-    if (is(Operation::sendfile) || is(Operation::sendfile64) || is(Operation::copy_file_range))
+    if (is(Operation::sendfile) || is(Operation::sendfile64) || is(Operation::copy_file_range)
+        || number == lu::LinuxNumbers<Profile>::splice)
     {
+        sched::SchedulerState* splice = number == lu::LinuxNumbers<Profile>::splice ? &kernel.scheduler() : nullptr;
         const bool range = is(Operation::copy_file_range), wide = is(Operation::sendfile64);
         if constexpr (!std::is_void_v<FileCalls>)
         {
@@ -2413,10 +2736,11 @@ i64 dispatch(
                 range,
                 wide,
                 [&](const auto& source, const auto& target, const auto& copy, usize size, u64 limit)
-                { return FileCalls::copy(kernel, *process, source, target, copy, size, limit, complete); }
+                { return FileCalls::copy(kernel, *process, source, target, copy, size, limit, complete); },
+                splice
             );
         }
-        return linux_file_io::linux_copy_file<Profile>(kernel.posix(), space, a, range, wide);
+        return linux_file_io::linux_copy_file<Profile>(kernel.posix(), space, a, range, wide, splice);
     }
     if (is(Operation::preadv) || is(Operation::pwritev) || is(Operation::preadv2) || is(Operation::pwritev2))
     {
@@ -2752,9 +3076,12 @@ i64 dispatch(
         const bool clock_sleep = !(is(Operation::nanosleep) || is(Operation::nanosleep_time32));
         const i32 clock = clock_sleep ? static_cast<i32>(static_cast<u32>(a[0])) : 1;
         const bool absolute = clock_sleep && (static_cast<u32>(a[1]) & 1U);
-        // Relative realtime sleep measures elapsed time. Absolute realtime
-        // timers require a separate wall-clock adjustment and wake contract.
-        if (clock != 1 && (clock != 0 || absolute))
+        if (clock == 4 || clock == 5 || clock == 6)
+        {
+            return -95;
+        }
+        const bool review = cpu_clock(clock) || (clock == 11 && absolute);
+        if (!review && clock != 1 && clock != 7 && clock != 11 && (clock != 0 || absolute))
         {
             return -22;
         }
@@ -2777,9 +3104,19 @@ i64 dispatch(
         {
             return -syscall::ErrnoMapper::errno_for(now.status());
         }
-        const auto deadline = lu::linux_sleep_deadline(now.value(), request.value(), absolute);
+        const auto sample = review ? sleep_sample(kernel.scheduler(), pid, clock) : std::optional<u64>{now.value()};
+        if (!sample)
+        {
+            return clock == 11 ? -5 : -22;
+        }
+        const auto deadline = lu::linux_sleep_deadline(*sample, request.value(), absolute);
+        std::optional<u64> probe;
+        if (review && deadline > *sample)
+        {
+            probe = clock_review(now.value(), deadline - *sample);
+        }
         const posix::ClockTime target{static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
-        auto status = native::begin_sleep(kernel, pid, now.value(), target, true, complete);
+        auto status = native::begin_sleep(kernel, pid, *sample, target, true, complete, probe);
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
     if (is(Operation::pipe) || is(Operation::pipe2))
@@ -2828,7 +3165,7 @@ i64 dispatch(
         {
             return -22;
         }
-        const auto pinned = kernel.scheduler().pin_descriptor(process->resources(), fd, true);
+        auto pinned = kernel.scheduler().pin_descriptor(process->resources(), fd, true);
         const auto* description = pinned.get();
         if (!description)
         {
@@ -2865,6 +3202,7 @@ i64 dispatch(
                 kernel.scheduler(),
                 kernel.posix(),
                 *process,
+                pinned,
                 fd,
                 command,
                 complete,
@@ -2925,13 +3263,32 @@ i64 dispatch(
                     command == 1031 ? std::optional<u32>{argument} : std::nullopt
                 ));
             case Memfd::f_add_seals:
-            {
-                auto seals = Memfd::decode_seals(argument);
-                return seals ? result_value(kernel.posix().fcntl(fd, posix::f_ADD_SEALS, seals.value()))
-                             : -syscall::ErrnoMapper::errno_for(seals.status());
-            }
             case Memfd::f_get_seals:
-                return result_value(kernel.posix().fcntl(fd, posix::f_GET_SEALS, 0));
+            {
+                const auto handle = description->native_shared_file ? description->native_shared_file
+                                                                    : kernel.vfs().shm_file(description->node);
+                auto* files = kernel.scheduler().shared_memory_files();
+                if (!handle || !files)
+                {
+                    return -22;
+                }
+                if (command == Memfd::f_get_seals)
+                {
+                    auto info = files->info(handle);
+                    return info ? static_cast<i64>(info.value().seals)
+                                : -syscall::ErrnoMapper::errno_for(info.status());
+                }
+                if (!description->writable)
+                {
+                    return -1;
+                }
+                if (!Memfd::decode_seals(argument & ~Memfd::f_seal_future_write))
+                {
+                    return -22;
+                }
+                const auto status = files->add_linux_seals(handle, argument);
+                return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
+            }
             default:
                 return -22; // No pointer/locking command is interpreted as a scalar.
         }
@@ -3195,8 +3552,17 @@ i64 dispatch(
     {
         return shared(syscall::Number::fork);
     }
-    if (is(Operation::clone))
+    if (is(Operation::clone) || number == lu::LinuxNumbers<Profile>::clone3)
     {
+        const bool versioned = number == lu::LinuxNumbers<Profile>::clone3;
+        bool clear_handlers = false;
+        if (versioned)
+        {
+            if (const auto error = decode_clone3<Profile>(space, decoded.value(), clear_handlers))
+            {
+                return error;
+            }
+        }
         // Native O32 entry rejects a stack whose 32-bit SP+32 is negative.
         // Its individual stack-word faults become zero, unlike generic copies.
         if constexpr (Profile == lu::Profile::mips)
@@ -3208,29 +3574,60 @@ i64 dispatch(
         }
         constexpr u64 child_exit_signal = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 18 : 17;
         const u32 flags = static_cast<u32>(a[0]);
-        if (((flags & clone_flags::thread) && !(flags & clone_flags::sighand))
-            || ((flags & clone_flags::sighand) && !(flags & clone_flags::vm)))
+        constexpr u32 pidfd = 0x1000, new_mount = 0x20000, new_user = 0x10000000, new_pid = 0x20000000;
+        if (((flags & clone_flags::thread) && (!(flags & clone_flags::sighand) || (flags & (new_user | new_pid))))
+            || ((flags & clone_flags::sighand) && !(flags & clone_flags::vm))
+            || ((flags & clone_flags::fs) && (flags & (new_mount | new_user)))
+            || ((flags & pidfd)
+                && ((flags & clone_flags::detached) || (!versioned && (flags & clone_flags::parent_settid)))))
         {
             return -22;
         }
-        if (flags == child_exit_signal)
-        {
-            if (a[1] != 0)
-            {
-                return -22;
-            }
-            return shared(syscall::Number::fork);
-        }
         constexpr u32 vfork = 0x4000;
-        if (flags == (vfork | child_exit_signal) || flags == (clone_flags::vm | vfork | child_exit_signal))
+        const u32 base =
+            flags & ~(clone_flags::child_settid | clone_flags::child_cleartid | clone_flags::parent_settid | pidfd);
+        if (base == child_exit_signal || base == (vfork | child_exit_signal)
+            || base == (clone_flags::vm | vfork | child_exit_signal))
         {
-            return linux_vfork<Profile>(
+            auto args = decoded.value();
+            if (!versioned && base != flags)
+            {
+                auto full = Bridge::decode_call_copying_stack(
+                    frame,
+                    5,
+                    [&](uptr address, std::span<u8> bytes)
+                    { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); }
+                );
+                if (!full)
+                {
+                    return -14;
+                }
+                args = full.value();
+            }
+            constexpr usize child_slot = Profile == lu::Profile::x86_64 || Profile == lu::Profile::loongarch64 ? 3 : 4;
+            fork_attributes[smp::current_cpu()] = {
+                static_cast<uptr>(args.arguments[child_slot]),
+                !!(flags & clone_flags::child_settid),
+                !!(flags & clone_flags::child_cleartid),
+                clear_handlers,
+                static_cast<uptr>(args.arguments[versioned ? 5 : 2]),
+                !!(flags & pidfd)
+            };
+            const auto child = linux_vfork<Profile>(
                 kernel,
                 pid,
                 static_cast<uptr>(a[1]),
                 [&] { return shared(syscall::Number::fork); },
                 (flags & clone_flags::vm) != 0
             );
+            static_cast<void>(take_fork_attributes());
+            if (child > 0 && (flags & clone_flags::parent_settid))
+            {
+                std::array<u8, 4> bytes{};
+                lu::UnixPathCodec<Profile>::store(bytes, child);
+                static_cast<void>(uaccess::copy_to_user(space, args.arguments[2], bytes.data(), bytes.size()));
+            }
+            return child;
         }
         if ((flags & clone_flags::shared_group) != clone_flags::shared_group || (flags & ~clone_flags::supported))
         {
@@ -3238,6 +3635,10 @@ i64 dispatch(
         }
         auto arguments = [&]() -> Result<lu::Call>
         {
+            if (versioned)
+            {
+                return decoded.value();
+            }
             if constexpr (Profile != lu::Profile::mips)
             {
                 return Bridge::decode_call(frame, 5);
@@ -3426,7 +3827,13 @@ i64 dispatch(
         const u32 flags = create ? Open::create | Open::truncate | 1U : static_cast<u32>(a[relative ? 2 : 1]);
         const u16 mode = static_cast<u16>(a[relative ? 3 : create ? 1 : 2]);
         const i32 dirfd = relative ? static_cast<i32>(static_cast<u32>(a[0])) : posix::at_FDCWD;
-        auto request = Open::decode(flags);
+        constexpr u32 unnamed = 020000000;
+        const bool tmpfile = (flags & unnamed) && !(flags & Open::path);
+        if (tmpfile && (!(flags & Open::directory) || !(flags & 3) || (flags & Open::create)))
+        {
+            return -22;
+        }
+        auto request = Open::decode(flags & ~unnamed);
         if (!request)
         {
             return -22;
@@ -3435,6 +3842,16 @@ i64 dispatch(
         if (auto status = copy_pathname(space, static_cast<uptr>(a[relative ? 1 : 0]), path); !status.ok())
         {
             return -syscall::ErrnoMapper::errno_for(status);
+        }
+        if (tmpfile)
+        {
+            // No provider creates an unnamed inode. Let callers retry with a name.
+            const auto dir = kernel.posix().statat(dirfd, path.view());
+            if (!dir)
+            {
+                return -syscall::ErrnoMapper::errno_for(dir.status());
+            }
+            return dir.value().type == fs::NodeType::directory ? -95 : -20;
         }
         // O_NOCTTY is decoded into the native flag: the common service skips
         // the automatic controlling-terminal acquisition of a /dev/pts open.
@@ -3481,7 +3898,18 @@ i64 dispatch(
     }
     if (is(Operation::getrandom))
     {
-        return shared(syscall::Number::getrandom);
+        constexpr u32 nonblock = 1, random = 2, insecure = 4;
+        const u32 flags = static_cast<u32>(a[2]);
+        if ((flags & ~(nonblock | random | insecure)) || ((flags & random) && (flags & insecure)))
+        {
+            return -22;
+        }
+        // Both Linux pools use the same trusted source. Never synthesize entropy.
+        hw::Syscall call{
+            static_cast<uptr>(syscall::Number::getrandom),
+            {static_cast<uptr>(a[0]), static_cast<uptr>(a[1]), flags & nonblock}
+        };
+        return native(call, complete);
     }
     if (is(Operation::close))
     {
@@ -3579,7 +4007,20 @@ i64 dispatch(
     }
     if (is(Operation::mprotect))
     {
-        return shared(syscall::Number::mprotect);
+        if (a[0] % hw::page_size || (a[2] & ~u64{7}))
+        {
+            return -22;
+        }
+        if (!a[1])
+        {
+            return 0;
+        }
+        const auto protection = a[2] == posix::prot_WRITE ? posix::prot_READ | posix::prot_WRITE : a[2];
+        hw::Syscall call{
+            static_cast<uptr>(syscall::Number::mprotect),
+            {static_cast<uptr>(a[0]), static_cast<uptr>(a[1]), static_cast<uptr>(protection)}
+        };
+        return native(call, complete);
     }
     if (is(Operation::munmap))
     {
@@ -3594,21 +4035,13 @@ i64 dispatch(
     }
     if (is(Operation::mmap) || is(Operation::mmap2))
     {
-        constexpr u64 anonymous = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x800 : 0x20;
-        constexpr u64 fixed = 0x10;
-        constexpr u64 noreserve = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x400
-                                  : Profile == lu::Profile::ppc                                  ? 0x40
-                                                                                                 : 0x4000;
-        constexpr u64 populate = Profile == lu::Profile::mips || Profile == lu::Profile::mips64 ? 0x10000 : 0x8000;
-        const bool anonymous_mapping = (a[3] & anonymous) != 0;
-        const u64 mapping_type = a[3] & 3;
-        if ((mapping_type != 1 && mapping_type != 2)
-            || (a[3] & ~(fixed | noreserve | populate)) != (mapping_type | (anonymous_mapping ? anonymous : 0))
-            || (anonymous_mapping && a[5] != 0))
+        const auto flags = mmap_flags<Profile>(a[3]);
+        if (!flags || (!is(Operation::mmap2) && a[5] % hw::page_size))
         {
             return -22;
         }
-        u64 byte_offset = a[5];
+        const bool anonymous_mapping = flags & OK_MAP_ANONYMOUS;
+        u64 byte_offset = anonymous_mapping ? 0 : a[5];
         if (is(Operation::mmap2))
         {
             if (byte_offset > (~uptr{0} >> 12))
@@ -3626,11 +4059,10 @@ i64 dispatch(
         {
             call.arguments[i] = static_cast<uptr>(a[i]);
         }
-        call.arguments[3] = (mapping_type == 1 ? OK_MAP_SHARED : OK_MAP_PRIVATE)
-                            | (anonymous_mapping ? OK_MAP_ANONYMOUS : 0) | ((a[3] & fixed) ? OK_MAP_FIXED : 0);
-        if (a[3] & populate)
+        call.arguments[3] = flags;
+        if (anonymous_mapping)
         {
-            call.arguments[3] |= OK_MAP_POPULATE;
+            call.arguments[4] = ~uptr{0};
         }
         call.arguments[5] = static_cast<uptr>(byte_offset);
         return native(call, complete);
@@ -3669,28 +4101,21 @@ i64 dispatch(
         || (is(Operation::clock_getres) || is(Operation::clock_getres_time32)) || is(Operation::clock_getres_time64))
     {
         const u32 clock = static_cast<u32>(a[0]);
-        if (clock == 2 || clock == 3)
+        if (cpu_clock(clock))
         {
+            const auto sample = cpu_time(kernel.scheduler(), pid, clock);
+            if (!sample)
+            {
+                return -22;
+            }
             const bool resolution =
                 is(Operation::clock_getres) || is(Operation::clock_getres_time32) || is(Operation::clock_getres_time64);
             if (resolution && !a[1])
             {
                 return 0;
             }
-            u64 ns{};
-            if (resolution)
-            {
-                ns = arch::clock_resolution_ns();
-            }
-            else if (clock == 2)
-            {
-                ns = kernel.scheduler().process_cpu_ns(*process);
-            }
-            else
-            {
-                const auto usage = kernel.scheduler().cpu_usage(*process, 1);
-                ns = usage.user + usage.system;
-            }
+            // PROF and VIRT report a tick, SCHED reports nanoseconds.
+            const u64 ns = resolution ? ((clock >> 31) && (clock & 3) < 2 ? 10000000 : 1) : *sample;
             const auto format = is(Operation::clock_gettime64) || is(Operation::clock_getres_time64)
                                     ? lu::TimeFormat::kernel_timespec
                                     : lu::TimeFormat::legacy_timespec;
@@ -3724,6 +4149,22 @@ i64 dispatch(
         if (!process || !thread || thread->owner != pid)
         {
             return -22;
+        }
+        if (option == 1 || option == 2)
+        {
+            if (option == 1)
+            {
+                const auto signal = static_cast<u32>(a[1]);
+                if (signal > job::linux_numbering<Profile>.max)
+                {
+                    return -22;
+                }
+                thread->parent_death_signal = static_cast<u8>(signal);
+                return 0;
+            }
+            std::array<u8, 4> bytes{};
+            lu::UnixPathCodec<Profile>::store(bytes, thread->parent_death_signal);
+            return uaccess::copy_to_user(space, a[1], bytes.data(), bytes.size()) ? 0 : -14;
         }
         if (option == 38 || option == 39)
         {
@@ -3907,7 +4348,15 @@ Status complete(hw::UserFrame& frame, i64 result)
             error = 46;
         }
     }
-    if (error == 3)
+    if (error == 42)
+    {
+        error = *Codec::errno_number(lu::Error::e_nomsg);
+    }
+    else if (error == 43)
+    {
+        error = *Codec::errno_number(lu::Error::e_idrm);
+    }
+    else if (error == 3)
     {
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_srch);
     }

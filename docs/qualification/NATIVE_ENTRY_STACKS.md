@@ -32,12 +32,16 @@ Native fork keeps the child in a hidden embryo slot through entry-stack,
 address-space, return-frame and signal setup. A failed fork retires its
 lease before discarding that slot. Init prepares before `set_runnable`.
 
-The hosted lifecycle model counts two full canary checks during native
-thread preparation and one during retirement, down from three and two.
+The origin and VFS records share a full inactive lease validation when
+prepared together under the kernel lock. Both retain their pending-work
+and sequence checks. Independent preparation still validates the lease.
+The hosted lifecycle model counts one full canary check during native
+thread preparation and one during retirement. Initializing both guards
+derives the 32 words of one 256-byte period and repeats them in place.
 Its 36-page stack fixture leaves two guard pages inaccessible and protects
-the rest without temporary frame allocations. Unmapping it after two
-pages have been touched uses one owner validation batch and one release
-batch. These counts cover thread setup and retirement in the model, with
+the rest without temporary frame allocations. Its one-byte kernel
+access backs one page. Unmapping it uses one owner validation batch
+and one release batch. These counts cover thread setup and retirement in the model, with
 no guest timing or pthread join measurement.
 
 Each boot-CPU entry validates its lease and canaries, activates one view and

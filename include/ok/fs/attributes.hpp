@@ -25,7 +25,8 @@ enum class TimestampSource : u8
     readonly_ext4,
     maintained_ext4,
     kernel_fixed,
-    maintained_ram
+    maintained_ram,
+    media
 };
 
 struct EpochTimestamp

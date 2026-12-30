@@ -294,6 +294,25 @@ public:
         return status_;
     }
 
+    // A shared admission excludes enlistment and cancellation. Leave
+    // queued records, including foreign tickets, for the service pass.
+    bool notify_local(const SocketAdmission&, tcp::Handle endpoint)
+    {
+        if (!status_)
+        {
+            return false;
+        }
+        for (const auto& entry : queue(endpoint).entries)
+        {
+            if (entry.ticket.generation)
+            {
+                return false;
+            }
+        }
+        scheduler_.wake_waiters(sched::ThreadWaitReason::tcp_stream, poll_channel_key(endpoint));
+        return true;
+    }
+
     // Socket calls can deliver local segments while the link poller sleeps.
     // Publish their readiness edges before the caller can park.
     Status notify_changed(sched::WakeSource source = sched::WakeSource::thread)

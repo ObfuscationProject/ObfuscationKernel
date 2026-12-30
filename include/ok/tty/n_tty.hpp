@@ -535,6 +535,11 @@ public:
         return read_head_ - read_tail_;
     }
 
+    constexpr void resume_output()
+    {
+        output_stopped_ = false;
+    }
+
     [[nodiscard]] constexpr bool output_stopped() const
     {
         return output_stopped_;

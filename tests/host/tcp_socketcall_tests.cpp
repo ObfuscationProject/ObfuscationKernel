@@ -94,6 +94,13 @@ void exercise(bool expected)
     CHECK(user::native::import_tcp_transfer<P>(copy, receive));
     CHECK(receive.total == 9 && receive.peek && receive.wait_all && !receive.send);
     CHECK(receive.vectors[0].base == 0x12345678 && receive.vectors[1].base == 0x4010);
+    constexpr bool mips = P == lu::Profile::mips || P == lu::Profile::mips64;
+    CHECK(lu::UdpConstants<P>::siocatmark == (mips ? 0x40047307u : 0x8905u));
+    CHECK(lu::UdpConstants<P>::so_oobinline == (mips ? 256u : 10u));
+    user::native::TcpTransfer urgent{{Call::recvmsg, true, {3, 8, 1}}};
+    CHECK(user::native::import_tcp_transfer<P>(copy, urgent) && urgent.urgent && !urgent.send);
+    user::native::TcpTransfer send_urgent{{Call::sendto, true, {3, 64, 1, 1}}};
+    CHECK(user::native::import_tcp_transfer<P>(copy, send_urgent) && send_urgent.urgent && send_urgent.send);
     user::native::TcpTransfer outbound{{Call::sendmsg, true, {3, 8, 0x4040}}};
     CHECK(user::native::import_tcp_transfer<P>(copy, outbound));
     CHECK(outbound.send && outbound.no_signal && outbound.dont_wait && outbound.total == 9);

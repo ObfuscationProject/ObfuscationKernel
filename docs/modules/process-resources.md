@@ -17,7 +17,10 @@ Fork copies the ordered memory areas with the scheduler snapshot. The native
 copy takes the parent's `mm` gate and refreshes that snapshot if the translation
 sequence changed, for example during sibling stack growth. The areas describe
 intended permissions even while copy-on-write withholds write access.
-Private reservations pass to the child with their own quota charge. A
+Private zero and image reservations pass to the child with their own
+quota charge. With [memory pressure](memory-pressure.md) enabled, fork
+retains packed records until private restore and clears child memory
+locks. The OOM adjustment and privileged floor survive fork and exec. A
 shared anonymous reservation acquires its common backing before normal
 fork. Each batch of up to 64 resident private frames uses one pool hold
 and one allocator hold to validate exact tokens and take references.
@@ -33,7 +36,9 @@ the kernel and signal locks and serves interrupts for up to 50 ms, with
 an iteration bound for a stopped clock. After retaking the locks the
 caller checks again for a decided stop or a queued default stop. A stop
 thaws the group and discards the unpublished child, leaving the call
-incomplete. The retry preserves the requested child stack.
+incomplete. The retry retains the child stack, clone attributes and the
+reserved pidfd. The successful attempt installs the child's TID addresses
+and publishes the pidfd to the parent.
 
 A successful loan leaves untouched shared mappings cold. A timeout
 thaws the group. If a shortage forced the retry, it returns EAGAIN.
@@ -58,6 +63,12 @@ If the loan ends or the generation changes between holds, the child
 remains visible in that snapshot with both page counts zero.
 
 The scheduler allocates one process block before publishing the PID.
+The block holds the recorded executable and working directory for procfs,
+each bounded by the pathname limit. A thread owns its I/O counters.
+Retiring or reusing its slot folds those counters into the process under
+the task lock. Wait also folds a reaped child's totals into the parent.
+See [procfs accounting](procfs.md#io-and-descriptors) for the scope of
+device bytes.
 The kernel binds native signal actions, owed signals, timers, file requests
 and record lock waits to this run. The last pin returns it after reap.
 During nonleader exec the caller's pending signals move to the retained
@@ -89,6 +100,12 @@ Descriptor slots hold a stable pointer and ID in the scheduler's open-file-descr
 Two bootstrap pages cover slots 0 through 7, including stdio. Each additional native object frame holds
 four descriptions, their position locks and their [inotify](inotify.md)
 parent and basename records and the reverse epoll links. The last slot to retire returns the frame.
+An open description records the inode and an inline path for diagnostics.
+A path longer than 95 bytes can use one additional object frame until the
+last reference goes away. Failure to obtain it leaves the open usable.
+The network procfs files enter the network service before the description
+position lock. A reader of fdinfo observes the shared offset with a single
+word load so it can inspect its own descriptor without a nested lock.
 An open holds the files lock and `ofd_table` together while reserving the
 descriptor number, issuing its installation token and claiming the description
 with its initial pin. It prepares the basename in its private slot.
@@ -189,7 +206,7 @@ A blocking child wait saves its request and rechecks eligibility on wake.
 
 ## Native child events
 
-On all ten profiles, native `OK_SYS_CHILD_EVENTS` (1036, UAPI 0.23.0,
+On all ten profiles, native `OK_SYS_CHILD_EVENTS` (1036, introduced in UAPI 0.23.0,
 `ok/uapi/syscall.h`) takes six zero words and returns a nonnegative fd.
 Nonzero arguments give EINVAL. Linux callers have no such operation (ENOSYS).
 Creation uses one ordinary descriptor slot and one open description, with
@@ -283,7 +300,7 @@ second check at execve or execveat. If still above it, exec returns
 or successfully creating a child clears the mark. Lowering the limit alone
 does not mark a process. See [execve(2)](https://man7.org/linux/man-pages/man2/execve.2.html).
 
-The global table has 4096 open file descriptions. Each nonzero effective
+The global table has 4096 open file descriptions, including 64 system slots. Each nonzero effective
 UID can hold at most 2048. A claim at that ceiling returns `EMFILE`.
 The charge follows the creator until the last reference or reservation
 goes away. Duplicates, forked slots and transferred references share the
@@ -328,18 +345,37 @@ Linux-personality processes have `prlimit64`, `getrlimit`, `ugetrlimit` and
 `setrlimit` on every profile that has the call, over the same limits and rules
 (`include/ok/abi/linux_rlimit.hpp`: MIPS numbers 5 to 9 differently; the 32-bit
 profiles keep a limit in 32 bits, name unlimited `0xffffffff`, or `0x7fffffff`
-on MIPS, and their old `getrlimit` saturates at `0x7fffffff`). Resources nothing enforces read as unlimited, or as 0 for
-`RLIMIT_CORE`, `RLIMIT_NICE` and `RLIMIT_RTPRIO`; a request may keep the soft
-value and gets `EINVAL` for another one, so no program is told of a bound that
-does not exist. The pid of `prlimit64` is 0, the caller's, or
-one of its threads'; another process's is `ESRCH`.
+on MIPS, and their old `getrlimit` saturates at `0x7fffffff`). The other Linux resource pairs retain their
+values across fork and exec. They default to unlimited except for a
+zero core soft limit, zero NICE and RTPRIO pairs and 819,200 bytes
+for each MSGQUEUE limit. Linux also enforces
+[MEMLOCK](memory.md#memory-locking) and
+[MSGQUEUE](mqueue.md#bounds-and-lifetime). Linux prlimit64 accepts zero or a
+live TID. A foreign group requires matching real, effective and saved IDs
+against the caller's real IDs, or effective UID 0. Denial gives EPERM and
+an unknown target gives ESRCH.
+
+Linux RLIMIT_CPU uses whole seconds of aggregate process residency. Fork
+copies the limits and starts a new budget. Exec keeps the consumed time.
+The soft threshold generates SIGXCPU (SI_KERNEL), then advances internally
+to the next whole CPU second. The configured soft value remains visible
+to getrlimit. A reached hard threshold takes precedence and requests
+group exit by SIGKILL even with blocked signals or a full queue. Values
+beyond the nanosecond counter's range act as unlimited. Changing the limit
+posts work to running owners and requests a review if it is already due.
+
+Linux PR_SET_PDEATHSIG and PR_GET_PDEATHSIG use the calling thread's
+setting. The child remembers which parent thread created it. Exit of that
+thread queues the selected signal to the child before adoption. Fork starts
+with the setting cleared. An ordinary exec keeps the caller's setting and
+an effective UID or GID change clears it. Exec retires robust lists and
+clears the old clear-child-TID registration before installing new TLS.
 
 ## CPU accounting
 
 Linux getrusage selects the process, the calling thread or reaped children.
 The process keeps the time of threads that have exited. Successful reap adds
-the child's own time and its reaped descendants once. Wait4 and the RV32
-waitid path can copy that usage to a target rusage. A WNOHANG call without a
+the child's own time and its reaped descendants once. Linux wait4 and waitid can copy that usage to a target rusage. A WNOHANG call without a
 report leaves the usage buffer alone. The record contains two timevals in
 target longs. Non-CPU fields are zero. Times reports user and system ticks
 for self and children at 100 Hz and returns monotonic elapsed ticks.
@@ -347,9 +383,11 @@ for self and children at 100 Hz and returns monotonic elapsed ticks.
 CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID read total CPU time
 in the caller's timespec layout. The [scheduler](scheduler.md) measures
 CPU residency and tracks user entry separately. Total process CPU time
-includes live residency. For getrusage and times, each thread contributes
-only through the start of any pending entry. Under the task lock, a
-returned trap commits the backend interval as user time. A refused entry
+includes live residency. VIRT clock samples include an open backend
+interval provisionally. For getrusage, times and procfs, a reader under
+the task lock commits an open user interval once it reaches 100 ms and
+moves its start forward. Shorter unclassified tails wait for a later read
+or a trap. A returned trap commits the remaining user time. A refused entry
 charges the thread only through the last successful immediate trap, if any.
 The rest counts as system time. The interval includes entry and immediate
 return work. Ordinary dispatch and task-lock waits stay outside it. Parked time is excluded.

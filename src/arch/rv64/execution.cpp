@@ -329,17 +329,9 @@ Result<AddressSpace> create_space(MappingView mappings)
     {
         return Status::not_initialized("native execution is not initialized");
     }
-    if (!mappings.valid() || mappings.empty())
+    if (!admit_mappings(mappings, admissible))
     {
-        return Status::invalid_argument("invalid user mapping directory");
-    }
-    for (const auto& page : mappings)
-    {
-        ok::smp::rcu_checkpoint();
-        if (!admissible(page))
-        {
-            return Status::invalid_argument("invalid Sv39 user mapping");
-        }
+        return Status::invalid_argument("invalid native user mapping directory or permissions");
     }
     auto entry = []() -> Result<decltype(spaces)::Entry*>
     {
@@ -373,30 +365,24 @@ Result<AddressSpace> create_space(MappingView mappings)
         *table = allocated.value();
     }
     space.root->entries[1] = table_entry(*space.middle);
-    for (const auto& page : mappings)
+    auto open = [&](usize index) -> Result<u64*>
     {
-        ok::smp::rcu_checkpoint();
-        if (!page.flags && !page.deferred)
-        {
-            continue; // PROT_NONE has no user translation.
-        }
-        auto& directory_entry = space.middle->entries[(page.virtual_address >> 21) & 511u];
+        auto& directory_entry = space.middle->entries[index];
         if (directory_entry == 0)
         {
             auto table = allocate_table();
             if (!table)
             {
-                return fail(table.status());
+                return table.status();
             }
             directory_entry = table_entry(*table.value());
-            space.leaves.add((page.virtual_address >> 21) & 511);
+            space.leaves.add(index);
         }
-        if (!page.flags)
-        {
-            continue; // A reservation needs its table before first touch.
-        }
-        auto* leaf = reinterpret_cast<Table*>((directory_entry >> 10) << 12);
-        leaf->entries[(page.virtual_address >> 12) & 511u] = leaf_entry(page);
+        return &reinterpret_cast<Table*>((directory_entry >> 10) << 12)->entries[0];
+    };
+    if (auto status = build_leaves(mappings, open, leaf_entry); !status)
+    {
+        return fail(status);
     }
     space.mappings = mappings;
     asm volatile("fence rw,rw\nfence.i" ::: "memory");
@@ -435,6 +421,9 @@ static void settle_leaves(const AddressSpace& space, Space& stored)
 // entry reached only after this returns.
 static Status rewrite(const AddressSpace& space, Space& stored, MappingView mappings)
 {
+    LeafCursor<u64, 512> cursor;
+    auto leaf_at = [&](uptr address)
+    { return cursor.get(address, [&](uptr base) { return leaf_word(stored, base); }); };
     Status result{};
     usize changed = 0, moved = 0, done = 0;
     bool drain_writers = false;
@@ -451,7 +440,7 @@ static Status rewrite(const AddressSpace& space, Space& stored, MappingView mapp
             result = Status::invalid_argument("invalid Sv39 user remap");
             break;
         }
-        auto* entry = leaf_word(stored, mapping.virtual_address);
+        auto* entry = leaf_at(mapping.virtual_address);
         const auto old = entry ? std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) : 0;
         if ((old & pte_valid) == 0)
         {
@@ -487,15 +476,42 @@ static Status rewrite(const AddressSpace& space, Space& stored, MappingView mapp
         {
             continue;
         }
-        auto* entry = leaf_word(stored, mapping.virtual_address);
+        auto* entry = leaf_at(mapping.virtual_address);
         if (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) == 0)
         {
-            std::atomic_ref<u64>{*entry}.store(leaf_entry(mapping), std::memory_order_release);
+            publish_leaf(std::atomic_ref<u64>{*entry}, leaf_entry(mapping));
         }
     }
     publish_leaves(stored);
     return result;
 }
+
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)
+Reference sample_reference(const AddressSpace& space, uptr address)
+{
+    auto* value = lookup(space);
+    if (!value)
+    {
+        return Reference::recent;
+    }
+    auto* leaf = leaf_word(*value, address);
+    if (!leaf)
+    {
+        return Reference::recent;
+    }
+    const auto old = std::atomic_ref<u64>{*leaf}.fetch_and(~pte_accessed, std::memory_order_acq_rel);
+    if (!(old & 1))
+    {
+        return Reference::recent;
+    }
+    if (!(old & pte_accessed))
+    {
+        return Reference::cold;
+    }
+    settle_leaves(space, *value);
+    return Reference::recent;
+}
+#endif
 
 Status remap(const AddressSpace& space, const PageMapping& mapping)
 {
@@ -545,10 +561,17 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         const AddressSpace& space;
         Space& value;
         StagedTables<Table> staged{};
+        LeafCursor<u64, 512> cursor{};
+
+        u64* word(uptr address)
+        {
+            return cursor.get(address, [&](uptr base) { return leaf_word(value, base); });
+        }
 
         void install(usize index, Table* table)
         {
             install_table(value, index, table);
+            cursor.installed();
         }
 
         Status prepare(const PageMapping& page, bool described)
@@ -561,7 +584,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }
-            auto* entry = leaf_word(value, page.virtual_address);
+            auto* entry = word(page.virtual_address);
             if (!entry)
             {
                 return staged.stage((page.virtual_address >> 21) & 511, allocate_table);
@@ -573,15 +596,12 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
 
         void write(const PageMapping& page)
         {
-            std::atomic_ref<u64>{*leaf_word(value, page.virtual_address)}.store(
-                leaf_entry(page),
-                std::memory_order_release
-            );
+            publish_leaf(std::atomic_ref<u64>{*word(page.virtual_address)}, leaf_entry(page));
         }
 
         void clear(uptr address)
         {
-            std::atomic_ref<u64>{*leaf_word(value, address)}.store(0, std::memory_order_release);
+            std::atomic_ref<u64>{*word(address)}.store(0, std::memory_order_release);
         }
 
         void settle()
@@ -638,7 +658,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
-    std::atomic_ref<u64>{*entry}.store(leaf_entry(page), std::memory_order_release);
+    publish_leaf(std::atomic_ref<u64>{*entry}, leaf_entry(page));
     // A hart may have cached the invalid entry: the generation moves, so a
     // tagged hart fences the ASID at its next entry (untagged ones always do).
     publish_leaves(*stored);
@@ -685,7 +705,6 @@ Status destroy_space(AddressSpace& space)
     {
         const SpacesGuard guard(spaces_lock);
         static_cast<void>(spaces.retire(*stored));
-        stored->tlb.changed();
     }
     static_cast<void>(smp::quiesce_root(space.root));
     const auto released = release_tables(*stored);

@@ -14,6 +14,8 @@ import subprocess
 import sys
 import traceback
 
+from hosted_closure import include_closure
+
 ROOT = Path(__file__).resolve().parents[1]
 HEADERS = (
     'include/ok/arch/arch.hpp',
@@ -82,10 +84,12 @@ FILES = (
     'src/arch/ops_private.hpp',
     'src/arch/x86_64/ops.cpp',
     'src/fs/vfs.cpp',
+    'src/memory/memory.cpp',
     'src/smp/smp.cpp',
     'tests/host/ext4_inode_lifetime_tests.cpp',
     'tests/host/ext4_inode_lifetime_compile.cpp',
     'scripts/test_ext4_inode_lifetime.py',
+    'scripts/hosted_closure.py',
 )
 PROFILES = (
     ('i386', 'i386-elf', 1, 1, 3, ('-mno-sse', '-mno-sse2')),
@@ -138,7 +142,7 @@ def main() -> None:
          sha(args.source_hashes) == args.source_hashes_sha256,
          'reviewed source pin manifest changed')
     pins = json.loads(args.source_hashes.read_text())
-    names = set(HEADERS) | set(FILES)
+    names = set(include_closure(ROOT, (*HEADERS, *FILES)))
     need(pins.get('schema') == 1 and
          pins.get('status') == 'reviewed-orphan-lifetime-model-inputs' and
          set(pins.get('source_sha256', {})) == names and
@@ -187,7 +191,7 @@ def main() -> None:
 
     try:
         snapshot = output / 'source' / 'ObfuscationKernel'
-        for name in (*HEADERS, *FILES):
+        for name in sorted(names):
             target = snapshot / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, target)
@@ -198,7 +202,7 @@ def main() -> None:
 
         tests = snapshot / 'tests/host/ext4_inode_lifetime_tests.cpp'
         host_sources = [snapshot / name for name in
-                        ('src/fs/vfs.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp',
+                        ('src/fs/vfs.cpp', 'src/memory/memory.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp',
                          'src/arch/x86_64/ops.cpp')]
         host_flags = ['-std=c++23', '-O1', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
                       '-fno-exceptions', '-ffunction-sections', '-fdata-sections',

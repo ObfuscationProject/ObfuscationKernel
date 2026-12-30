@@ -25,8 +25,11 @@ enum class LockRank : u8
 {
     big_kernel = 10,
     signal = 12,        // The runtime's signal state (WP7b): one gate, above the kernel lock.
+    timer_owner = 13,   // Disjoint from socket operations.
     net_service = 13,   // The UDP/TCP services, their waits and the link poller (gate, WP7a).
+    socket = 14,        // No namespace lookup from a transfer.
     vfs_namespace = 14, // Mount table and mount crossing (shared gate).
+    net_publish = 15,   // Work tree and datagram pool.
     ram_names = 15,     // RAM and ext4 name commits and the last attempt after contention.
     storage_poll = 15,  // Never nested with ram_names.
     ofd_position = 16,  // One open description's offset and flags across one I/O.
@@ -45,6 +48,8 @@ enum class LockRank : u8
     net_stack = 38,
     ram_topology = 39,
     page_cache = 40,
+    sysv = 40, // IPC tables, outside task and shared-file locks.
+    mqueue = 41,
     inotify = 41, // Never nested with the window service.
     window = 41,  // The window service (ok/window/service.hpp).
     futex_bucket = 42,
@@ -58,8 +63,10 @@ enum class LockRank : u8
     wait_hash = 50,
     module_workqueue = 51, // A native module work queue's items and workers.
     task = 52,
+    timer_index = 53, // Review and wall-clock membership.
     module_wait = 53, // A module wait queue, completion or mutex (a word lock).
     deadline = 54,
+    timer_queue = 55,  // One process deadline tree, inside deadline only on expiry.
     module_tasks = 55, // Kernel task states and the task run queue.
     run_queue = 56,
     module_timers = 57, // Native module one-shot timers.
@@ -76,6 +83,7 @@ enum class LockRank : u8
     slab = 72,
     reclaim = 73, // Idle file caches. Reclaim can only return frames.
     frame = 74,
+    promise = 75,    // Physical credit held for one CPU.
     irq_router = 80, // The lowest rank a top half takes.
     realtime_clock = 82,
     monotonic_clock = 84,
@@ -84,8 +92,51 @@ enum class LockRank : u8
     console = 90,
     runtime_status = 92, // Leaf: the runtime's failure record.
     driver_abi = 94,     // Leaf: driver ABI wait queue and slab internals.
+    pci_message = 95,    // Serializes source masking with MSI affinity changes.
     pci_config = 96,     // Leaf: the machine's one PCI configuration address and data pair.
 };
+
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+struct HostedLockWait
+{
+    explicit HostedLockWait(LockRank rank) noexcept;
+    ~HostedLockWait();
+    LockRank rank;
+    u64 start;
+    static inline thread_local std::array<usize, 100> acquisitions{}, contentions{};
+    static inline thread_local usize writes{};
+};
+#endif
+
+// Hosted count of writes to selected shared synchronization words.
+inline void count_shared_writes([[maybe_unused]] usize count = 1) noexcept
+{
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+    HostedLockWait::writes += count;
+#endif
+}
+
+inline void count_shared_lock([[maybe_unused]] LockRank rank) noexcept
+{
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+    switch (rank)
+    {
+        case LockRank::big_kernel:
+        case LockRank::net_publish:
+        case LockRank::timer_index:
+        case LockRank::ofd_table:
+        case LockRank::ram_topology:
+        case LockRank::task_table:
+        case LockRank::deadline:
+        case LockRank::page_pool:
+        case LockRank::frame:
+            count_shared_writes(2); // Flag and owner.
+            break;
+        default:
+            break;
+    }
+#endif
+}
 
 enum class LockClass : u8
 {
@@ -110,6 +161,15 @@ inline constexpr LockRank bottom_half_floor = LockRank::device;
 constexpr bool concurrent_locks = true;
 #else
 constexpr bool concurrent_locks = false;
+#endif
+
+// SDK code accesses exported objects such as fs::name_gate without
+// OK_ARCH_SMP_START. Its layout and ticket operations must match the kernel.
+#if (defined(OK_KERNEL_FREESTANDING) || defined(OK_NATIVE_MODULE_BUILD))                                               \
+    && (defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_RV64))
+constexpr bool shared_smp_state = true;
+#else
+constexpr bool shared_smp_state = concurrent_locks;
 #endif
 
 enum class LockViolationKind : u8
@@ -278,7 +338,7 @@ namespace detail
 // Counters written only by their own CPU: a load and a store, never a
 // read-modify-write atomic (32-bit profiles have no 64-bit one, i386 no
 // compare-exchange).
-inline void owner_add(std::atomic<uptr>& counter, uptr amount = 1) noexcept
+[[gnu::always_inline]] inline void owner_add(std::atomic<uptr>& counter, uptr amount = 1) noexcept
 {
     counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
 }
@@ -626,6 +686,10 @@ inline void lock_debug_acquired(const void* lock, LockRank rank, CpuId cpu) noex
     {
         record.max_depth = record.depth;
     }
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+    ++HostedLockWait::acquisitions[static_cast<usize>(rank)];
+    count_shared_lock(rank);
+#endif
     if (const auto stat = lock_stat(rank); stat != LockStat::none)
     {
         owner_add(lock_stat_cpus[cpu].acquired[static_cast<usize>(stat)]);
@@ -642,6 +706,7 @@ inline void lock_debug_acquired(const void* lock, LockRank rank, CpuId cpu) noex
 
 inline void lock_debug_released(const void* lock, LockRank rank, CpuId cpu) noexcept
 {
+    count_shared_lock(rank);
     if (cpu >= max_cpus)
     {
         return;
@@ -922,6 +987,9 @@ private:
         bool waited = false;
         if (locked_.test_and_set(std::memory_order_acquire))
         {
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+            const HostedLockWait timer(recorded);
+#endif
             waited = true;
             count_lock_contended(recorded, cpu);
             const SpinningScope spinning;

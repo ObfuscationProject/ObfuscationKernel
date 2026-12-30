@@ -121,14 +121,52 @@ ok_x86_syscall_entry:
     swapgs
     mov %rsp, %gs:CPU_USER_RSP
     mov %gs:CPU_STACK_TOP, %rsp
-    pushq $0x1b
-    pushq %gs:CPU_USER_RSP
-    push %r11
-    pushq $0x23
-    push %rcx
-    pushq $0
-    pushq $256
-    jmp ok_x86_trap_user
+    // SYSCALL fixes the vector and selectors. Save once in the backend frame.
+    cld
+    push %rax
+    mov %gs:CPU_ACTIVE_FRAME, %rax
+    mov %r15, 0(%rax)
+    mov %r14, 8(%rax)
+    mov %r13, 16(%rax)
+    mov %r12, 24(%rax)
+    mov %r11, 32(%rax)
+    mov %r10, 40(%rax)
+    mov %r9, 48(%rax)
+    mov %r8, 56(%rax)
+    mov %rbp, 64(%rax)
+    mov %rdi, 72(%rax)
+    mov %rsi, 80(%rax)
+    mov %rdx, 88(%rax)
+    mov %rcx, 96(%rax)
+    mov %rbx, 104(%rax)
+    mov (%rsp), %rdx
+    mov %rdx, 112(%rax)
+    mov %rcx, FRAME_PC(%rax)
+    mov %r11, FRAME_FLAGS(%rax)
+    mov %gs:CPU_USER_RSP, %rdx
+    mov %rdx, FRAME_SP(%rax)
+    mov $0x10, %dx
+    mov %dx, %ds
+    mov %dx, %es
+    mov %gs:CPU_RESUME_RSP, %rdx
+    mov (%rdx), %rdx
+    test %rdx, %rdx
+    jz .Lsyscall_spill
+    movl $1, (%rdx)
+    jmp .Lsyscall_saved
+.Lsyscall_spill:
+    fxsave64 FRAME_FP(%rax)
+    fxrstor64 %gs:CPU_KERNEL_FP
+.Lsyscall_saved:
+    mov $0xc0000100, %ecx
+    mov %gs:CPU_KERNEL_FS, %rax
+    mov %rax, %rdx
+    shr $32, %rdx
+    wrmsr
+    mov %rsp, %rdi
+    and $-16, %rsp
+    call ok_x86_execution_syscall
+    jmp .Lresume_kernel
 .size ok_x86_syscall_entry, . - ok_x86_syscall_entry
 
 .macro TRAP_NO_ERROR vector
@@ -221,6 +259,9 @@ TRAP_NO_ERROR 60
 TRAP_NO_ERROR 61
 TRAP_NO_ERROR 62
 TRAP_NO_ERROR 63
+.irp vector,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95
+    TRAP_NO_ERROR \vector
+.endr
 TRAP_NO_ERROR 239
 TRAP_NO_ERROR 240
 TRAP_NO_ERROR 255
@@ -246,16 +287,11 @@ ok_x86_trap_user:
     mov (%rdx), %rdx
     test %rdx, %rdx
     jz .Lspill_fp
-    cmpq $256, 120(%rsp)
-    sete %cl
-    movzbl %cl, %ecx
-    mov %ecx, (%rdx)
-    je .Lfp_saved
+    movl $0, (%rdx)
 .Lspill_fp:
     mov %gs:CPU_ACTIVE_FRAME, %rax
     fxsave64 FRAME_FP(%rax)
     fxrstor64 %gs:CPU_KERNEL_FP
-.Lfp_saved:
     mov $0xc0000100, %ecx
     mov %gs:CPU_KERNEL_FS, %rax
     mov %rax, %rdx
@@ -264,6 +300,7 @@ ok_x86_trap_user:
     mov %rsp, %rdi
     and $-16, %rsp
     call ok_x86_execution_trap
+.Lresume_kernel:
     mov %gs:CPU_RESUME_RSP, %rsp
     add $8, %rsp
     pop %r15
@@ -298,8 +335,8 @@ ok_x86_trap_user:
 .align 8
 .global ok_x86_execution_vectors
 ok_x86_execution_vectors:
-// Exceptions 0..31 and the platform lines on vectors 32..63.
-.irp vector,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
+// Exceptions 0..31 and the platform lines and messages on vectors 32..95.
+.irp vector,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95
     .quad ok_x86_trap_\vector
 .endr
 .section .note.GNU-stack,"",@progbits

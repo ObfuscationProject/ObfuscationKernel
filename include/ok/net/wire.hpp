@@ -172,7 +172,7 @@ struct Ipv4Packet
     Bytes payload{};
 };
 
-inline Result<Ipv4Packet> ipv4(Bytes packet)
+inline Result<Ipv4Packet> ipv4(Bytes packet, bool partial = false)
 {
     if (packet.size() < 20)
     {
@@ -201,11 +201,15 @@ inline Result<Ipv4Packet> ipv4(Bytes packet)
     {
         return Status::invalid_argument("IPv4 reserved fragment bit is set");
     }
-    if (fragments & 0x3fff)
+    if (!partial && (fragments & 0x3fff))
     {
-        return Status::unsupported("IPv4 fragment reassembly is not yet available");
+        return Status::unsupported("IPv4 fragment needs reassembly");
     }
-    if (header != 20)
+    if (header != 20
+        && !(
+            header == 24 && byte(packet, 9) == 2 && be16(packet, 20) == 0x9404 && !be16(packet, 22)
+            && !(fragments & 0x3fff)
+        ))
     {
         return Status::unsupported("IPv4 options are not yet available");
     }

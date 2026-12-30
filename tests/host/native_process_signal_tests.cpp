@@ -256,6 +256,76 @@ void routing(Kernel& kernel)
         );
         native::PrivateProcessQueue::Delivery ticket;
         expect(shared(kernel, g).peek({}, ticket) && ticket.info == queued && shared(kernel, g).consume(ticket));
+        using O = lu::Operation;
+        const auto send = [&](u64 to, u64 sig, uptr at = scratch)
+        { return call(kernel, sender, sender.pid, O::rt_sigqueueinfo, {to, sig, at}); };
+        const auto direct = [&](u64 group, u64 tid, u64 sig, uptr at = scratch)
+        { return call(kernel, sender, sender.pid, O::rt_tgsigqueueinfo, {group, tid, sig, at}); };
+        expect(send(g.pid, 10) == 0 && send(g.pid, 10) == 0);
+        expect(shared(kernel, g).peek({}, ticket) && ticket.info == queued && shared(kernel, g).consume(ticket));
+        expect(!shared(kernel, g).peek({}, ticket));
+        expect(send(g.pid, 0) == 0 && direct(g.pid, g.peer, 0) == 0);
+        expect(send(g.pid, 65) == -22 && direct(g.pid, g.peer, 65) == -22);
+        expect(send(0, 10) == -3 && send(999999, 10) == -3);
+        expect(direct(sender.pid, g.peer, 10) == -3 && direct(0, g.peer, 10) == -22);
+        expect(send(g.pid, 10, 1) == -14 && direct(g.pid, g.peer, 10, 1) == -14);
+        const auto set = [&](usize at, i32 word)
+        { std::memcpy(mock::memory.data() + (scratch - hw::user_begin) + at, &word, sizeof(word)); };
+        set(0, 12); // The syscall supplies the signal number.
+        set(Wire::error_offset, 91);
+        for (i32 code : {-1, -2, -4})
+        {
+            set(Wire::code_offset, code);
+            expect(direct(g.pid, g.peer, 10) == 0);
+            native::PrivateSignalQueue::Delivery record;
+            auto* queue = native::private_signal_queue(thread(kernel, g.pid, g.peer));
+            expect(queue && queue->peek({}, record) && queue->consume(record));
+            expect(record.info.signal == 10 && record.info.value == queued.value && record.info.sender_uid == 71);
+            expect(
+                record.info.code == sched::PendingSignalInfo::supplied && record.info.timer == code
+                && record.info.overrun == 91 && !shared(kernel, g).peek({}, ticket)
+            );
+        }
+        action(kernel, g, 35);
+        auto& peer = thread(kernel, g.pid, g.peer);
+        const auto saved = peer.native_signal_mask;
+        expect(direct(g.pid, g.peer, 35) == 0);
+        expect(native::private_signal_deliver(kernel, *kernel.scheduler().find(g.pid), peer));
+        const auto at = peer.native_frame.registers[10];
+        expect(
+            peer.native_frame.pc == handler && get(at, 4) == 35 && get(at + 4, 4) == 91
+            && get(at + 8, 4) == static_cast<u32>(-4) && get(at + 24) == queued.value
+        );
+        peer.native_signal_mask = saved;
+        reset_frame(peer);
+        // Exhaust each real-time queue independently. Values cannot degrade to a pending bit.
+        set(Wire::code_offset, -1);
+        set(Wire::error_offset, 0);
+        for (i32 i = 0; i < 32; ++i)
+        {
+            set(Wire::value_offset, i);
+            expect(send(g.pid, 35) == 0 && direct(g.pid, g.peer, 35) == 0);
+        }
+        expect(send(g.pid, 35) == -11 && direct(g.pid, g.peer, 35) == -11);
+        auto* queue = native::private_signal_queue(peer);
+        for (u32 i = 0; i < 32; ++i)
+        {
+            native::PrivateSignalQueue::Delivery record;
+            expect(queue->peek({}, record) && static_cast<u32>(record.info.value) == i && queue->consume(record));
+            expect(
+                shared(kernel, g).peek({}, ticket) && static_cast<u32>(ticket.info.value) == i
+                && shared(kernel, g).consume(ticket)
+            );
+        }
+        expect(!shared(kernel, g).peek({}, ticket) && !queue->maybe_pending());
+        for (i32 code : {0, 1, 128, -6})
+        {
+            set(Wire::code_offset, code);
+            expect(send(g.pid, 10) == -1 && direct(g.pid, g.peer, 10) == -1);
+            expect(direct(sender.pid, sender.peer, 0) == -1 && send(sender.pid, 0) == 0);
+            expect(direct(sender.pid, sender.pid, 0) == 0);
+            expect(call(kernel, sender, sender.peer, O::rt_sigqueueinfo, {sender.pid, 0, scratch}) == -1);
+        }
     }
     expect(call(kernel, sender, sender.pid, lu::Operation::pidfd_send_signal, {static_cast<u64>(fd.value()), 10}) == 0);
     expect(shared(kernel, g).pending_mask().contains(10));
@@ -690,7 +760,7 @@ void blocked_fatal(Kernel& kernel)
         thread(kernel, g.pid, tid).syscall_pending = true;
         kernel.scheduler().settle_park(0, sched::WaitClass::none, false);
     }
-    expect(kill(kernel, sender, g.pid, 10) == -95);
+    expect(kill(kernel, sender, g.pid, 10) == 0 && shared(kernel, g).pending_mask().contains(10));
     // A terminating default no thread can take now is the Linux fatal shortcut.
     expect(kill(kernel, sender, g.pid, 15) == 0 && native::private_signal_find(g.pid)->deferred_fatal == 15);
     expect(!shared(kernel, g).pending_mask().contains(15));

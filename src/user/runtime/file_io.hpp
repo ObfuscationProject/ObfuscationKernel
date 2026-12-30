@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../fs/inotify.hpp"
+#include "../../fs/mapped_file.hpp"
 #include "../../fs/split_sync.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -67,7 +68,7 @@ struct Request
     u16 description{sched::invalid_description};
     u16 source{sched::invalid_description}; // A copy reads this one.
     u64 writer{};
-    bool creating{}, admitted{}, position{}, source_position{}, owns{}, contested{}, unlocked{};
+    bool borrowed{}, creating{}, admitted{}, position{}, source_position{}, owns{}, contested{}, unlocked{};
     Request* next{};
     Request* polling_next{};
     sched::WaitTicket ticket{};
@@ -118,6 +119,7 @@ inline constinit ThreadTable<Request> requests{};
 using Lock = smp::FineLock<smp::LockRank::file_requests>;
 inline constinit Lock lock{};
 inline constinit Request* owners{};
+inline constinit std::array<std::atomic<u32>, sched::max_processes> readers{};
 inline constinit ThreadTable<std::atomic<u32>> active{};
 inline constinit std::array<std::atomic<u32>, sched::max_processes> stops{};
 
@@ -165,7 +167,7 @@ inline Status wait_for(sched::SchedulerState& scheduler, Request& owner, sched::
     return {};
 }
 
-inline Status acquire(sched::SchedulerState& scheduler, Request& request)
+inline Status acquire(sched::SchedulerState& scheduler, Request& request, bool queue = true)
 {
     if (request.owns)
     {
@@ -174,6 +176,14 @@ inline Status acquire(sched::SchedulerState& scheduler, Request& request)
     const Lock::Guard guard(lock);
     if (stop_signal(request).load(std::memory_order_relaxed))
     {
+        return {};
+    }
+    if (!request.position && !request.source_position && !request.writer)
+    {
+        // Stop still has to see a reader, but it conflicts with no position.
+        request.next = owners;
+        owners = &request;
+        request.owns = true;
         return {};
     }
     // Queue both claims together. Only older conflicts can block us.
@@ -189,6 +199,10 @@ inline Status acquire(sched::SchedulerState& scheduler, Request& request)
             predecessor = other;
         }
         link = &other->next;
+    }
+    if (predecessor && !queue)
+    {
+        return {};
     }
     *link = &request;
     if (predecessor)
@@ -223,7 +237,8 @@ inline bool prepare_stop(sched::SchedulerState& scheduler, sched::ProcessControl
     bool ready = true;
     {
         const Lock::Guard guard(lock);
-        stops[process.process_slot()].store(signal, std::memory_order_release);
+        stops[process.process_slot()].store(signal, std::memory_order_seq_cst);
+        ready = !readers[process.process_slot()].load(std::memory_order_seq_cst);
         scheduler.post_group_work(process);
         for (auto* item = owners; item;)
         {
@@ -358,7 +373,7 @@ inline void publish_write(sched::SchedulerState& scheduler, Request& request)
     {
         auto* open = scheduler.open_description(request.description);
         const sched::DescriptionPositionGuard position(scheduler.position_lock(open));
-        open->offset = sync.offset + sync.accepted;
+        open->set_position(sync.offset + sync.accepted);
     }
     if (sync.accepted)
     {
@@ -415,7 +430,7 @@ inline void release(sched::SchedulerState& scheduler, Request& request)
     {
         static_cast<void>(pending.node->release());
     }
-    if (request.description != sched::invalid_description)
+    if (!request.borrowed && request.description != sched::invalid_description)
     {
         static_cast<void>(scheduler.release_description(request.description));
     }
@@ -535,6 +550,45 @@ struct Slice
     };
     bool yielded{};
 
+    static std::optional<Result<usize>> try_page(
+        const sched::OpenFileDescription& entry,
+        const hw::AddressSpace& space,
+        bool writing,
+        uptr address,
+        usize size,
+        usize offset
+    )
+    {
+        if (!entry.node || entry.native_shared_file || !size || size > hw::page_size - offset % hw::page_size
+            || (writing ? !entry.writable : !entry.readable) || entry.pipe != sched::invalid_description
+            || entry.pty_endpoint || entry.console || entry.input_console || !fs::mapped::provider
+            || !fs::mapped::provider->transfer)
+        {
+            return {};
+        }
+        auto copy = [&](std::span<std::byte> bytes) { return uaccess::try_page_copy(space, address, bytes, writing); };
+        fs::mapped::Transfer transfer{
+            size,
+            writing,
+            &copy,
+            [](void* context, std::span<std::byte> bytes) { return (*static_cast<decltype(copy)*>(context))(bytes); }
+        };
+        const auto result = [&]() -> Result<usize>
+        {
+            const fs::mapped::Hold hold;
+            if (!entry.node->page_cache())
+            {
+                return transfer.decline();
+            }
+            return fs::mapped::provider->transfer(*entry.node, offset, transfer);
+        }();
+        if (transfer.retry && !result && result.status().code() == StatusCode::fault)
+        {
+            return {};
+        }
+        return fs::notify::transferred(entry, writing ? fs::notify::modify : fs::notify::access, result);
+    }
+
     bool stop()
     {
         if (scheduler.exit_pending(request.caller.pid) || stop_signal(request).load(std::memory_order_acquire))
@@ -622,10 +676,13 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         return result ? static_cast<i64>(result.value()) : error(result.status());
     }
     auto& sync = request.sync;
-    if (const auto now = arch::monotonic_nanoseconds(); now)
+    if (!request.borrowed)
     {
-        sync.started = now.value();
-        sync.yield = sync_slice;
+        if (const auto now = arch::monotonic_nanoseconds(); now)
+        {
+            sync.started = now.value();
+            sync.yield = sync_slice;
+        }
     }
     if (sync.mount)
     {
@@ -669,7 +726,10 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         {
             publish_write(scheduler, request);
             const auto done = request.progress.done;
-            if (sync.accepted < sync.length || done == call.size)
+            // A staged scalar write can fault before filling its input buffer.
+            const bool short_input = (call.kind == Kind::linux_positioned || call.kind == Kind::positioned)
+                                     && !call.vectors.count && request.progress.short_input;
+            if (sync.accepted < sync.length || done == call.size || short_input)
             {
                 if (call.vector_flags & (linux_file_io::rwf_dsync | linux_file_io::rwf_sync))
                 {
@@ -753,6 +813,7 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
                 scheduler,
                 kernel.posix(),
                 process,
+                pin,
                 fd,
                 call.size,
                 complete,
@@ -774,7 +835,6 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
                     );
                 },
                 nullptr,
-                &pin,
                 base
             );
         }
@@ -874,17 +934,24 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
         complete = false;
         return 0;
     }
-    if (call.kind == Kind::copy && call.copy.stream)
+    if (call.kind == Kind::copy && (call.copy.stream || call.copy.pipe_reader))
     {
+        // Wait on the end that refused: an empty source pipe or a full target.
+        auto* reader =
+            call.copy.pipe_reader && !call.copy.target_full ? scheduler.open_description(request.source) : nullptr;
         if (result == -32)
         {
             queue_pipe_sigpipe(kernel, process, request.caller.tid);
         }
-        if (result == -11 && !(open->flags & posix::o_NONBLOCK))
+        if (result == -11 && !call.copy.nonblocking && !((reader ? reader : open)->flags & posix::o_NONBLOCK))
         {
             using Reason = sched::ThreadWaitReason;
             const auto arm = [&]() -> Result<sched::WaitTicket>
             {
+                if (reader)
+                {
+                    return scheduler.arm_pipe_wait(Reason::pipe_read, reader->pipe);
+                }
                 if (open->native_tcp_handle)
                 {
                     const net::ServiceScope scope;
@@ -909,7 +976,11 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
                 }
                 const auto pipe =
                     open->unix_write_pipe != sched::invalid_description ? open->unix_write_pipe : open->pipe;
-                return scheduler.arm_pipe_wait(Reason::pipe_write, pipe, 1);
+                return scheduler.arm_pipe_wait(
+                    Reason::pipe_write,
+                    pipe,
+                    open->unix_write_pipe == sched::invalid_description ? sched::pipe_capacity : 1
+                );
             };
             const auto ticket = arm();
             if (!ticket)
@@ -923,7 +994,9 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
             request.owns = request.admitted = false;
             request.call.copy.started = false;
             request.ticket = ticket.value();
-            request.stream_wait = open->native_tcp_handle ? Reason::tcp_stream : Reason::pipe_write;
+            request.stream_wait = reader                    ? Reason::pipe_read
+                                  : open->native_tcp_handle ? Reason::tcp_stream
+                                                            : Reason::pipe_write;
             complete = false;
             return result;
         }
@@ -988,10 +1061,122 @@ i64 begin(
     {
         return -16;
     }
-    if (auto status = scheduler.retain_description(pin.id()); !status)
+    // A single RAM write cannot park in the provider or yield between chunks.
+    // Borrow the syscall pin, but join the same writer and stop protocol.
+    if (!source && call.writing && !call.vectors.count && !call.vector_flags && call.size <= sched::pipe_capacity
+        && (call.kind == Kind::sequential || call.kind == Kind::positioned || call.kind == Kind::linux_positioned)
+        && pin->node && pin->node->ram_node() && static_cast<fs::RamNode*>(pin->node)->type() == fs::NodeType::regular
+        && pin->pipe == sched::invalid_description && !pin->native_shared_file && !scheduler.shutdown_admission_closed()
+        && !exec_drain[process.process_slot()])
     {
-        return error(status);
+        {
+            const Lock::Guard guard(lock);
+            if (!owners && !stops[process.process_slot()].load(std::memory_order_relaxed))
+            {
+                publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
+                request.admitted = request.owns = true;
+                request.description = pin.id();
+                request.position = call.kind == Kind::sequential;
+                request.writer = sched::lock_file_key(pin.id(), *pin.get());
+                owners = &request;
+            }
+        }
+        if (request.owns)
+        {
+            linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, pin.get()};
+            using Policy = posix::PositionedWritePolicy;
+            bool blocked{};
+            const auto result = call.kind == Kind::sequential
+                                    ? linux_file_io::regular_rw(access, true, fd, call.address, call.size, blocked)
+                                : call.kind == Kind::linux_positioned
+                                    ? linux_file_io::positioned_rw<Policy::linux_append>(
+                                          access,
+                                          true,
+                                          fd,
+                                          call.address,
+                                          call.size,
+                                          call.offset,
+                                          call.limit
+                                      )
+                                    : linux_file_io::positioned_rw<Policy::native>(
+                                          access,
+                                          true,
+                                          fd,
+                                          call.address,
+                                          call.size,
+                                          call.offset,
+                                          call.limit
+                                      );
+            drop_claims(scheduler, request);
+            request.caller = {};
+            request.admitted = request.owns = request.position = false;
+            request.description = sched::invalid_description;
+            request.writer = 0;
+            active[request.index].store(0, std::memory_order_release);
+            return result;
+        }
     }
+    // A scalar pread cannot yield for a second chunk. The syscall pin
+    // covers this turn, including promotion if admission or a sync parks.
+    const bool borrow = !source && !call.writing && !call.vectors.count && call.size <= sched::pipe_capacity
+                        && (call.kind == Kind::positioned || call.kind == Kind::linux_positioned)
+                        && !scheduler.shutdown_admission_closed();
+    if (borrow && !exec_drain[process.process_slot()])
+    {
+        // Pair with prepare_stop. A read has no FIFO claim and only a
+        // checkpoint can require a continuation for a single chunk.
+        auto& count = readers[process.process_slot()];
+        count.fetch_add(1, std::memory_order_seq_cst);
+        if (!stops[process.process_slot()].load(std::memory_order_seq_cst))
+        {
+            publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
+            linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, pin.get()};
+            const auto result = [&]
+            {
+                const fs::SyncScope scope(pin->node, request.sync);
+                Slice slice{scheduler, request};
+                return linux_file_io::positioned_rw<posix::PositionedWritePolicy::native>(
+                    access,
+                    false,
+                    fd,
+                    call.address,
+                    call.size,
+                    call.offset,
+                    call.limit,
+                    slice
+                );
+            }();
+            request.progress = {};
+            if (!request.sync.mount)
+            {
+                request.caller = {};
+                active[request.index].store(0, std::memory_order_release);
+                count.fetch_sub(1, std::memory_order_release);
+                return result;
+            }
+            if (auto status = scheduler.retain_description(pin.id()); !status)
+            {
+                unpublish(request);
+                count.fetch_sub(1, std::memory_order_release);
+                return error(status);
+            }
+            request.description = pin.id();
+            request.fd = fd;
+            request.call = call;
+            count.fetch_sub(1, std::memory_order_release);
+            return park_sync(scheduler, request, complete);
+        }
+        count.fetch_sub(1, std::memory_order_release);
+    }
+    if (!borrow)
+    {
+        if (auto status = scheduler.retain_description(pin.id()); !status)
+        {
+            return error(status);
+        }
+    }
+    OK_PATH_COUNT(file_requests);
+    request.borrowed = borrow;
     if (source)
     {
         if (auto status = scheduler.retain_description(source->id()); !status)
@@ -1003,7 +1188,7 @@ i64 begin(
     publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
     request.description = pin.id();
     request.source = source ? source->id() : sched::invalid_description;
-    request.source_position = source && !call.copy.source_placed;
+    request.source_position = source && !call.copy.source_placed && !call.copy.pipe_reader;
     request.fd = fd;
     request.call = call;
     if (call.vector_flags)
@@ -1014,14 +1199,31 @@ i64 begin(
     request.position = !call.syncing() && call.kind != Kind::positioned && call.kind != Kind::linux_positioned
                        && call.kind != Kind::ftruncate && !(source && (call.copy.target_placed || call.copy.stream));
     request.writer = call.writing && !call.copy.stream ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
-    return run<Profile>(kernel, process, request, complete);
+    const auto result = run<Profile>(kernel, process, request, complete);
+    if (borrow && request.caller.tid)
+    {
+        if (auto status = scheduler.retain_description(pin.id()); !status)
+        {
+            if (request.ticket.thread)
+            {
+                unwatch(request);
+                scheduler.cancel_current_wait(request.ticket);
+                request.ticket = {};
+            }
+            release(scheduler, request);
+            complete = true;
+            return error(status);
+        }
+        request.borrowed = false;
+    }
+    return result;
 }
 
 inline i64 sync(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool persistent, bool& complete)
 {
     auto& service = kernel.posix();
     const auto pin = service.pin(fd);
-    if (!pin || !pin->node)
+    if (!pin || !pin->node || pin->node->ram_node())
     {
         const posix::PosixService::FileBinding binding(service, fd, &pin);
         return sync_result(persistent ? service.sync_persistent(fd) : service.fsync(fd), persistent);

@@ -7,6 +7,8 @@ import shlex
 import subprocess
 import tempfile
 
+from test_fat_fs import sparse_fat32
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -32,9 +34,11 @@ def main():
                         '-O', 'none,extent,filetype,sparse_super,large_file', '-m', '0', legacy, '8M'], check=True)
         subprocess.run([*shlex.split(args.cxx), '-std=c++23', '-O1', '-Wall', '-Wextra',
                         '-Wpedantic', '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections',
-                        '-Wl,--gc-sections', '-DOK_ARCH_TARGET_X86_64', '-DOK_LOCK_DEBUG',
+                        '-Wl,--gc-sections', '-DOK_ARCH_TARGET_X86_64', '-DOK_LOCK_DEBUG', '-DOK_HOST_PATH_METRICS',
                         '-I', root / 'include', *sources, '-o', binary], check=True)
-        subprocess.run([binary, image, legacy], check=True)
+        fat = Path(scratch) / 'fat.img'
+        sparse_fat32(fat)
+        subprocess.run([binary, image, legacy, fat], check=True)
 
 
 if __name__ == '__main__':

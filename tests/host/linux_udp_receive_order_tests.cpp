@@ -1,5 +1,6 @@
 // Actual protocol queues with synthetic user access, not syscall execution.
 #include "../../src/user/linux_udp_receive_order.hpp"
+#include "ok/net/socket_io.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -403,6 +404,8 @@ void ipv6_sources()
         CHECK(built);
         const auto queued = service.deliver({packet.data(), built.value()});
         CHECK(queued && queued.value().kind == NativeUdpFrameKind::udp_queued);
+        const auto head = service.peek(endpoint);
+        CHECK(head && head.value().hops == 64);
         Memory memory;
         memory.put_length<Target>(length_at, capacity);
         const auto value = scratch.receive<Target>(service, endpoint, memory, {payload_at, 5, source_at, length_at, 0});
@@ -494,9 +497,46 @@ void messages()
              .flags = request.flags,
              .message = request.message,
              .vectors = request.vectors,
-             .vector_count = request.vector_count}
+             .vector_count = request.vector_count,
+             .control = request.control,
+             .control_length = request.control_length}
         );
     };
+    {
+        Memory image;
+        layout(image, source_at, 128);
+        constexpr u64 control = 2600;
+        put(image, header_at + Message::control_offset, control);
+        put(image, header_at + Message::control_length_offset, 64);
+        auto req = decode(image, true, ReceiveScratch::errqueue);
+        CHECK(req);
+        CHECK(f.service.set_options(f.endpoint, {.receive_error = true}));
+        CHECK(f.service.connect(f.endpoint, udp_link.peer_ip, 41000));
+        CHECK(f.service
+                  .icmp_error(
+                      udp_link.local_ip,
+                      40000,
+                      udp_link.peer_ip,
+                      41000,
+                      {wire::IcmpErrorKind::refused, true},
+                      udp_link.peer_ip,
+                      3,
+                      3,
+                      std::span{f.data}.first(5)
+                  )
+                  .value());
+        const auto value = receive(image, req.value());
+        CHECK(
+            value && value.value() == 5 && image.bytes[first_at] == f.data[0] && image.bytes[second_at + 1] == f.data[4]
+        );
+        CHECK(get(image, header_at + Message::flags_offset, 4) == ReceiveScratch::errqueue);
+        CHECK(get(image, control + Message::cmsg_header_bytes - 4, 4) == 11);
+        CHECK(
+            get(image, control + Message::cmsg_header_bytes, 4) == tcp_errno_econnrefused[static_cast<usize>(Target)]
+        );
+        CHECK(receive(image, req.value()).status().code() == StatusCode::would_block);
+        CHECK(f.service.disconnect(f.endpoint));
+    }
     for (usize size : {usize{0}, usize{2}, usize{8}, usize{11}})
     {
         f.enqueue(size);
@@ -594,8 +634,44 @@ void messages()
     CHECK(!decode(memory, true, 0));
 }
 
+void local_datagram()
+{
+    EthernetInterface nic{};
+    NativeUdpService service{};
+    CHECK(service.attach_interface(nic) && service.configure(udp_link));
+    const IpAddress loop{127, 0, 0, 1};
+    const auto source = service.open();
+    const auto sink = service.open();
+    CHECK(source && sink && service.bind(source.value(), loop, 41000) && service.bind(sink.value(), loop, 41001));
+    std::array<std::byte, NativeUdpService::datagram_capacity + 1> bytes{};
+    unsigned copies{};
+    const auto copy = [&](auto)
+    {
+        ++copies;
+        return Status{};
+    };
+    CHECK(service.set_options(source.value(), {.bound_device = true}));
+    {
+        const SocketAdmission admission(service_gate);
+        CHECK(
+            !SocketIo::send(admission, service, source.value(), loop, 41001, std::span{bytes}.first(1), copy) && !copies
+        );
+    }
+    CHECK(service.set_options(source.value(), {}));
+    {
+        const SocketAdmission admission(service_gate);
+        CHECK(!SocketIo::send(admission, service, source.value(), loop, 41001, bytes, copy) && !copies);
+        const auto sent =
+            SocketIo::send(admission, service, source.value(), loop, 41001, std::span{bytes}.first(1), copy);
+        CHECK(sent && *sent && sent->value() == 1 && copies == 1);
+    }
+    const auto packet = service.peek(sink.value());
+    CHECK(packet && packet.value().hops == 64 && packet.value().payload.size() == 1);
+}
+
 int main()
 {
+    local_datagram();
     profile<Profile::i386>();
     messages<Profile::i386>();
     profile<Profile::x86_64>();

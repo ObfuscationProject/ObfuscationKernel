@@ -58,9 +58,10 @@ inline constexpr usize max_ram_file_buffers = 48;
 // directories, module mounts and boot-time files. A larger archive is refused
 // at boot instead of starving userland later.
 inline constexpr usize ram_runtime_reserve = 256;
-// A larger RAM directory has no index; its lookups walk the list.
+// Maximum size of an optional RCU snapshot.
 inline constexpr usize indexed_child_nodes = 64;
 inline constexpr usize max_file_data = 4096;
+inline constexpr usize positioned_bytes = 64 * 1024;
 
 enum class NodeType : u8
 {
@@ -129,6 +130,7 @@ inline constexpr u32 access_read = 4u;
 struct Metadata
 {
     NodeType type{NodeType::regular};
+    MountTraits provider{};
     usize size{0};
     u32 mode{mode_for(NodeType::regular, 0644u)};
     u32 uid{default_uid};
@@ -274,7 +276,8 @@ public:
 enum class DirectoryReadIntent : u8
 {
     access,
-    inspection
+    inspection,
+    dirents // RAM name, type and inode only
 };
 
 // Private destinations of one bounded executable read. Discard all on error.
@@ -706,9 +709,72 @@ public:
         return current + 1;
     }
 
+    // Positioned media I/O keeps offsets wide on ILP32. Buffer sizes stay native.
+    virtual Result<u64> size64() const
+    {
+        auto current = query_metadata();
+        return current ? Result<u64>{current.value().size} : Result<u64>{current.status()};
+    }
+
+    virtual Result<usize> read64(u64 offset, std::span<std::byte> out) const
+    {
+        if (offset > ~usize{} || out.size() > ~usize{} - offset)
+        {
+            return Status::overflow();
+        }
+        return read_chunk(static_cast<usize>(offset), out);
+    }
+
+    virtual Status write64(u64 offset, std::span<const std::byte> data)
+    {
+        if (offset > ~usize{} || data.size() > ~usize{} - offset)
+        {
+            return Status::overflow();
+        }
+        return write(static_cast<usize>(offset), data);
+    }
+
+    virtual Status truncate64(u64 size)
+    {
+        return size > ~usize{} ? Status::overflow() : truncate(static_cast<usize>(size));
+    }
+
     [[nodiscard]] bool ram_node() const
     {
         return ram_;
+    }
+
+    // A provider can check the type and read in one admission.
+    virtual Result<usize> read_positioned(usize offset, std::span<std::byte> out) const
+    {
+        auto info = query_metadata();
+        if (!info)
+        {
+            return info.status();
+        }
+        if (info.value().type == NodeType::directory)
+        {
+            return Status::is_directory("directory cannot be read as a byte stream");
+        }
+        return out.empty() ? Result<usize>{usize{0}} : read_chunk(offset, out);
+    }
+
+    // A retained lookup's checked metadata can satisfy the same stat walk.
+    [[nodiscard]] virtual bool reuse_lookup_metadata() const
+    {
+        return false;
+    }
+
+    // Opt in only when a provider accepts a whole staged range.
+    [[nodiscard]] virtual bool positioned_range() const
+    {
+        return false;
+    }
+
+    // End is exclusive. Providers commit the entire range or refuse it.
+    virtual Status allocate_range(usize, usize, u32)
+    {
+        return Status::unsupported("provider cannot reserve storage");
     }
 
     constexpr Node() = default;
@@ -732,6 +798,8 @@ struct PathHandle
     bool operator==(const PathHandle&) const = default;
 };
 
+struct RamNameProbe;
+
 struct ResolveContext
 {
     PathHandle root{};
@@ -740,6 +808,8 @@ struct ResolveContext
     bool check_search{false};
     bool for_change{false};
     notify::Alias* alias{};
+    const RamNameProbe* probe{};
+    bool defer_alias{};
 };
 
 struct RenameCheck
@@ -784,6 +854,7 @@ enum class FinalComponent : u8
     create_target,
     no_symlinks,
     create_directory,
+    create_no_follow,
 };
 
 class PathReference final
@@ -982,12 +1053,24 @@ public:
     [[nodiscard]] Metadata metadata() const override;
     Result<FileBuffer> read(usize offset, usize count) const override;
     Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
+
+    [[nodiscard]] bool positioned_range() const override
+    {
+        return static_cast<bool>(backing_);
+    }
+
+    Result<usize> read_positioned(usize offset, std::span<std::byte> out) const override
+    {
+        return out.empty() ? Node::read_positioned(offset, out) : read_chunk(offset, out);
+    }
+
     Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
+    Result<usize> write_some(usize& offset, std::span<const std::byte> data, bool at_end) override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
-    Status allocate_to(usize end, bool keep);
+    Status allocate_to(usize end, bool keep, usize clear_from = ~usize{0});
 
     // Data and metadata change under the node's own lock (WP7a: RAM file
     // I/O runs without the kernel lock).
@@ -1031,6 +1114,13 @@ public:
     ) const override;
     [[nodiscard]] Result<FilesystemStatistics> filesystem_statistics() const override;
 
+    // The original name and inode number are immutable across a retain.
+    void complete_alias(notify::Alias& alias) const
+    {
+        alias.self = {owner_, metadata_.attributes.inode};
+        static_cast<void>(alias.name.assign(name()));
+    }
+
     [[nodiscard]] FileBuffer* writable_storage() const
     {
         return data_;
@@ -1049,6 +1139,7 @@ public:
 private:
     friend class VirtualFileSystem;
     friend struct RamDirectoryIndex;
+    friend struct RamNameProbe;
     Status retain_locked();
     [[nodiscard]] bool reusable() const;
     // Gives up a node whose creation failed before it had a name.
@@ -1067,7 +1158,8 @@ private:
         std::string_view child,
         Operation&& operation,
         const ResolveContext* search = nullptr,
-        notify::Key* parent = nullptr
+        notify::Key* parent = nullptr,
+        RamNameProbe* probe = nullptr
     );
     template <bool Changing>
     Result<Node*> lookup_retained(
@@ -1075,7 +1167,8 @@ private:
         bool final = true,
         NodeType* type = nullptr,
         const ResolveContext* search = nullptr,
-        notify::Key* parent = nullptr
+        notify::Key* parent = nullptr,
+        RamNameProbe* probe = nullptr
     );
 
     // One name in a directory, on the directory's list in creation order.
@@ -1086,11 +1179,22 @@ private:
     {
         FixedString<max_path_segment> name{};
         RamNode* node{nullptr};
-        Child* next{nullptr};
+        Child* next{};
+        Child* previous{};
+        Child* collision{};
+        RamNode* directory{};
+
+        std::string_view label() const
+        {
+            return name.empty() ? node->name() : name.view();
+        }
     };
 
-    [[nodiscard]] Child* child_entry(std::string_view name) const;
-    [[nodiscard]] Node* find_child(std::string_view child);
+    [[nodiscard]] Child*& bucket(std::string_view name) const;
+    void index_child(Child& entry);
+    void unindex_child(Child& entry);
+    [[nodiscard]] Child* child_entry(std::string_view name, const RamNameProbe* probe = nullptr) const;
+    [[nodiscard]] Node* find_child(std::string_view child, RamNameProbe* probe);
     // A free entry for a new name of `child`: its embedded one, or for a
     // further hard link one of the VFS's pool. Null when that is exhausted.
     [[nodiscard]] Child* free_entry(RamNode& child);
@@ -1099,7 +1203,7 @@ private:
     VirtualFileSystem* owner_{nullptr};
     RamNode* parent_{nullptr};
     u32 references_{0};
-    u32 times_set_{}; // Counts set_times.
+    std::atomic<u32> times_set_{}; // Counts set_times.
     u16 pool_index_{};
     bool used_{false};
     bool borrowed_identity_exposed_{false};
@@ -1129,6 +1233,9 @@ private:
     Child* first_child_{nullptr};
     Child* last_child_{nullptr};
     usize child_count_{0};
+    u64 revision_{};
+    mutable Child* cursor_{};
+    mutable usize cursor_offset_{};
     mutable smp::SpinLock lock_{};
     static constexpr u8 initial_index_threshold = 8;
     u8 index_hits_{};
@@ -1220,10 +1327,10 @@ public:
         return bytes;
     }
 
-    Status allocate_ram(Node* node, usize end, bool keep)
+    Status allocate_ram(Node* node, usize end, bool keep, usize clear_from = ~usize{0})
     {
         auto* ram = ram_node(node);
-        return ram ? ram->allocate_to(end, keep) : Status::unsupported("provider cannot reserve storage");
+        return ram ? ram->allocate_to(end, keep, clear_from) : Status::unsupported("provider cannot reserve storage");
     }
 
     [[nodiscard]] bool shm_mounted() const
@@ -1267,7 +1374,9 @@ public:
         u32 mode,
         u32 uid,
         u32 gid,
-        bool follow_final
+        bool follow_final,
+        bool* created = nullptr,
+        ModuleDevice* device = nullptr
     );
     Result<SocketPathReference> create_socket(const ResolveContext& context, std::string_view path, u32 mode);
     // Traversal checks and final socket write permission use one captured ID pair.
@@ -1510,7 +1619,14 @@ private:
     struct Resolution
     {
         PathHandle object{};
-        FixedString<name_capacity> leaf{};
+        std::string_view leaf{};
+        FixedString<name_capacity> expanded_leaf{};
+
+        std::string_view component() const
+        {
+            return leaf.empty() ? expanded_leaf.view() : leaf;
+        }
+
         bool trailing_slash{false};
         std::optional<PathReference> retained{};
     };
@@ -1526,7 +1642,9 @@ private:
         u32 gid,
         std::string_view target,
         bool follow_final,
-        bool socket_reference = false
+        bool socket_reference = false,
+        bool* created = nullptr,
+        ModuleDevice* device = nullptr
     );
     // One attempt, from path resolution on. `changed`: another CPU changed a
     // name between its checks and the commit, so nothing was done.
@@ -1554,18 +1672,31 @@ private:
     [[nodiscard]] PathHandle root_handle() const;
     [[nodiscard]] Result<PathReference> parent_reference(PathHandle directory, PathHandle root);
     void name_directory_unlocked(PathHandle directory, notify::Alias& alias);
-    [[nodiscard]] Result<Node*> lookup_for_change(Node* parent, std::string_view name, bool final = true);
+    [[nodiscard]] Result<Node*> lookup_for_change(Node* parent, std::string_view name, RamNameProbe& probe);
     [[nodiscard]] Result<Resolution> resolve_unlocked(
         const ResolveContext& context,
         std::string_view path,
         FinalComponent policy,
-        ModuleDevice* device = nullptr
+        ModuleDevice* device = nullptr,
+        std::optional<Metadata>* snapshot = nullptr,
+        RamNameProbe* probe = nullptr
     );
     [[nodiscard]] Status parent_access(const ResolveContext& context, PathHandle parent, Node* victim = nullptr);
     [[nodiscard]] Result<bool> protects_mount(Node& node);
     [[nodiscard]] Node* lookup_unlocked(std::string_view path, usize* mount_id = nullptr);
-    [[nodiscard]] RamNode* allocate_node(std::string_view name, NodeType type, bool readonly = false);
-    [[nodiscard]] RamNode* take_node_locked(std::string_view name, NodeType type, bool readonly, usize& seen);
+    [[nodiscard]] RamNode* allocate_node(
+        std::string_view name,
+        NodeType type,
+        bool readonly = false,
+        const InitialNodeAttributes* initial = nullptr
+    );
+    [[nodiscard]] RamNode* take_node_locked(
+        std::string_view name,
+        NodeType type,
+        bool readonly,
+        usize& seen,
+        const InitialNodeAttributes* initial
+    );
     bool grow_nodes(usize seen);
     Status release_contents();
     [[nodiscard]] FilesystemStatistics ram_statistics() const;
@@ -1600,6 +1731,7 @@ private:
         }
 
         MountPhase phase{MountPhase::unused};
+        MountTraits provider{};
         FixedString<path_capacity> path{};
         Node* root{nullptr};
         Node* covered{nullptr};
@@ -1621,7 +1753,8 @@ private:
     // Under ram_pool_: pages are added and stay, so that a node of a page once
     // seen may be read under its own lock.
     std::array<RamNode*, (max_ram_nodes - built_in_ram_nodes + nodes_per_page - 1) / nodes_per_page> node_pages_{};
-    usize node_count_{built_in_ram_nodes};                            // Under ram_pool_.
+    usize node_count_{built_in_ram_nodes}; // Under ram_pool_.
+    std::array<RamNode::Child*, max_ram_nodes> names_{};
     std::array<RamNode::Child, max_ram_link_entries> link_entries_{}; // under ram_topology_
     std::array<RamNode::LinkChunk, built_in_ram_nodes> link_chunks_{};
     std::array<FileBuffer, max_ram_file_buffers> file_buffers_{};

@@ -13,6 +13,8 @@ namespace ok::arch
 // is below one returned earlier on any CPU; elsewhere reads stay serialized.
 Status initialize_clock();
 [[nodiscard]] Result<u64> monotonic_nanoseconds();
+// The scheduler uses zero when the platform clock cannot be sampled.
+[[nodiscard]] u64 accounting_nanoseconds() noexcept;
 [[nodiscard]] Result<time::MonotonicPoint> monotonic_sample();
 [[nodiscard]] Status clock_status();
 // Terminal for this boot. Call before known reset/suspend/restore/frequency

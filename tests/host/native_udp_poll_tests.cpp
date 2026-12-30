@@ -75,6 +75,23 @@ void event_vectors()
         CHECK(!result.value().console_input);
         CHECK(snapshot.receive.sequence == 123 && snapshot.executor.readiness_sequence == 456);
     }
+    NativeUdpReceiveReadiness stopped{};
+    const auto interest = Events::readable | Events::writable | Events::read_hangup;
+    auto check = [&](Events requested, Events expected)
+    {
+        const auto ready = native_udp_descriptor_readiness(stopped, true, true, requested);
+        CHECK(ready && ready.value().events == expected);
+    };
+    stopped.receive.read_shutdown = true;
+    CHECK(!stopped.may_receive_wait(0));
+    check(interest, Events::readable | Events::read_hangup);
+    check(Events::none, Events::none);
+    stopped.receive.write_shutdown = true;
+    check(interest, interest | Events::hangup);
+    check(Events::none, Events::hangup);
+    stopped.receive.read_shutdown = false;
+    CHECK(stopped.may_receive_wait(0));
+    check(interest, Events::writable);
     const Result<NativeUdpReceiveReadiness> stale = Status::bad_descriptor("ordinary stale endpoint");
     const auto invalid = native_udp_descriptor_readiness(stale, true, true, Events::none);
     CHECK(invalid.ok() && static_cast<u16>(invalid.value().events) == 32);

@@ -106,13 +106,16 @@ public:
             return selected.status();
         }
         result.original = selected.value();
-        if (result.original != TcpDescriptionKind::retained_tcp)
+        if (result.original != TcpDescriptionKind::retained_tcp && !(result.linux && original.udp_socket()))
         {
             return result;
         }
-        if (auto status = access.bind_original(original, fd); !status)
+        if (result.original == TcpDescriptionKind::retained_tcp)
         {
-            return status;
+            if (auto status = access.bind_original(original, fd); !status)
+            {
+                return status;
+            }
         }
         if (result.linux)
         {

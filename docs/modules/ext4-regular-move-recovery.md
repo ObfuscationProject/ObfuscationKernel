@@ -1,14 +1,13 @@
-# Regular move cold recovery prototype
+# Regular move cold recovery
 
-`Ext4RegularMoveRecoveryBinding` and `Ext4RegularMoveCompletion` form a separate
-source prototype for one active, committed cross-parent regular-file move. They
+`Ext4RegularMoveRecoveryBinding` and `Ext4RegularMoveCompletion` in
+`include/ok/fs/ext4/recovery.hpp` handle one active, committed cross-parent regular-file move. They
 consume the distinct `OKMVW001` witness. They do not select a legacy structural,
 namespace, rename, create, data-allocation or reclaim recovery fallback.
 
 The caller must continuously hold exclusive ownership of a quiesced device,
 exclude filesystem caches and other writers, prevent device replacement, and
-retain that session after any error until it is fenced or retired. These public
-prototype APIs support ordinary hosted source models. They neither acquire this
+retain that session after any error until it is fenced or retired. These APIs neither acquire this
 ownership nor produce a mounted transaction, capability, cache publication,
 permission decision or VFS admission.
 
@@ -84,26 +83,12 @@ verification. A failing write may already have modified the destination.
 
 Successful complete block operations before interruption leave whole old/new
 home prefixes while the active head remains published; a new binding can inspect
-those prefixes. Torn home/control blocks refuse recovery. This prototype does
+those prefixes. Torn home/control blocks refuse recovery. This path does
 not implement empty-head resume, torn-sector repair or retirement of the caller's
 exclusive session after failure.
 
-## Qualification boundary
+## Hosted checks
 
-This capsule adds source and handoff instructions only. Preparing and sealing it
-does not compile, link, execute a model, access a fixture, run guest/backend I/O,
-load a module, publish SDK artifacts, admit a mount or qualify physical hardware.
-The named parent source and retained qualification evidence remain unchanged.
-All ten kernel architecture profiles, twenty Debug/Release rows and four supplied
-musl profiles remain in the copied source manifest.
-
-The owning acceptance runner must use a fresh copied real image and exercise the
-actual public APIs. Important cases are a move retaining a 4096-byte source file,
-every whole-home old/new combination, shared and distinct table layouts, exact
-snapshot/geometry mutations between preparation and execution, malformed or
-missing witnesses, foreign/torn homes, sequence overflow, read-only binding,
-one-shot refusal, all-after zero-home-write completion, write/FLUSH failures and
-physical-readback mismatches. Tests must verify source bytes and allocation maps
-remain exact and the filesystem dirty flag remains set. Compiler dependency
-captures, actual commands and model evidence belong to that separate execution
-owner; this source capsule must not claim them as new successful execution.
+See `tests/host/ext4_regular_move_replay_tests.cpp` and the
+[integration model](ext4-regular-move-integration.md). Device faults
+in these tests are synthetic.

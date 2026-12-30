@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/block/patient_device.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/driver.hpp"
@@ -13,7 +14,7 @@ namespace ok::fs
 {
 
 inline constexpr usize fat_boot_sector_size = driver::block_sector_size;
-inline constexpr usize fat_volume_label_capacity = 12;
+inline constexpr usize fat_volume_label_capacity = 34;
 
 enum class FatVariant : u8
 {
@@ -57,9 +58,9 @@ private:
 
     bool mounted_{false};
     std::span<const std::byte> image_{};
-    driver::BlockDevice* device_{nullptr};
+    block::PatientDevice device_{};
     FatMountInfo info_{};
-    std::array<std::byte, fat_boot_sector_size> boot_sector_{};
+    u32 blocks_per_sector_{};
 };
 
 } // namespace ok::fs

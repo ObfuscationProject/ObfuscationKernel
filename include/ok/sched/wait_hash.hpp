@@ -17,6 +17,7 @@
 #include "ok/core/types.hpp"
 #include "ok/sched/file_pages.hpp"
 #include "ok/sched/run_queue.hpp"
+#include "ok/smp/lock.hpp"
 
 #include <array>
 #include <atomic>
@@ -127,6 +128,14 @@ public:
             list.lock.unlock();
             return false;
         }
+        if constexpr (smp::concurrent_locks)
+        {
+            if (!list.head)
+            {
+                // Acquire the last empty wake before the owner's readiness recheck.
+                list.populated.exchange(1, std::memory_order_acq_rel);
+            }
+        }
         auto** channel = locate(list, reason, key);
         if (auto* head = *channel)
         {
@@ -140,7 +149,7 @@ public:
             entry = {key, ++list.sequence, ticket, &entry, nullptr, reason, true, true};
             *channel = &entry;
         }
-        ++list.claims;
+        list.claims.store(list.claims.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         list.lock.unlock();
         return true;
     }
@@ -153,8 +162,9 @@ public:
         if (linked)
         {
             detach(list, entry);
+            list.check_empty();
         }
-        --list.claims;
+        list.claims.store(list.claims.load(std::memory_order_relaxed) - 1, std::memory_order_release);
         list.lock.unlock();
         return linked;
     }
@@ -199,6 +209,26 @@ public:
         return release(index, next);
     }
 
+    // A1 links under the condition lock. A3 links before rechecking it.
+    // Detached claims and hash collisions only cause an extra locked probe.
+    [[nodiscard]] bool interested(u8 reason, u64 key) const
+    {
+        return buckets_[bucket_of(reason, key)].claims.load(std::memory_order_acquire) != 0;
+    }
+
+    // A producer that finds no waiters still hands its condition stores
+    // to the next first linker. A plain empty load could lose a wake.
+    bool wake_empty(u8 reason, u64 key)
+    {
+        if constexpr (smp::concurrent_locks)
+        {
+            auto& list = buckets_[bucket_of(reason, key)];
+            u32 empty = 0;
+            return list.populated.compare_exchange_strong(empty, 0, std::memory_order_acq_rel);
+        }
+        return false;
+    }
+
     // A2: detaches up to wake_batch entries of the channel and copies their
     // tickets to `out`, oldest first. The caller completes them after this
     // returns and passes the same cutoff back while `more` is set.
@@ -234,6 +264,7 @@ public:
                     list.head = at;
                 }
             }
+            list.check_empty();
         }
         list.lock.unlock();
         return taken;
@@ -264,7 +295,7 @@ public:
         for (auto& list : buckets_)
         {
             list.lock.lock();
-            count += list.claims;
+            count += list.claims.load(std::memory_order_relaxed);
             list.lock.unlock();
         }
         return count;
@@ -284,12 +315,24 @@ private:
         std::atomic<u8> claimed{};
     };
 
-    struct Bucket
+    struct alignas(64) Bucket
     {
         mutable Lock lock{};
         u64 sequence{};
         WaitHashEntry* head{};
-        usize claims{};
+        std::atomic<usize> claims{};
+        std::atomic<u32> populated{};
+
+        void check_empty()
+        {
+            if constexpr (smp::concurrent_locks)
+            {
+                if (!head)
+                {
+                    populated.store(0, std::memory_order_release);
+                }
+            }
+        }
     };
 
     static constexpr usize page_entries = FilePages::page_size / sizeof(Entry);

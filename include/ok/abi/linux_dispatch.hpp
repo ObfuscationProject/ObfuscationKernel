@@ -12,6 +12,15 @@ template <Profile P>
 struct LinuxNumbers
 {
     static constexpr u32 base = P == Profile::mips ? 4000 : P == Profile::mips64 ? 5000 : 0;
+    static constexpr u32 splice = P == Profile::i386     ? 313
+                                  : P == Profile::x86_64 ? 275
+                                  : P == Profile::arm32  ? 340
+                                  : P == Profile::ppc    ? 283
+                                  : P == Profile::mips   ? 4304
+                                  : P == Profile::mips64 ? 5263
+                                                         : 76;
+    static constexpr u32 clone3 = base + 435;
+    static constexpr u32 epoll_pwait2 = base + 441;
     static constexpr auto operations = []() consteval
     {
         std::array<Operation, 512> table{};
@@ -98,20 +107,32 @@ class ClassifiedCall
                 case Operation::clone:
                 case Operation::wait4:
                 case Operation::waitid:
+                case Operation::semop:
+                case Operation::semtimedop:
+                case Operation::semtimedop_time64:
+                case Operation::msgsnd:
+                case Operation::msgrcv:
+                case Operation::ipc:
                 case Operation::futex:
                 case Operation::futex_time64:
+                case Operation::mq_timedsend:
+                case Operation::mq_timedreceive:
+                case Operation::mq_timedsend_time64:
+                case Operation::mq_timedreceive_time64:
                     row.restart = true;
                     break;
                 default:
                     break;
             }
         }
+        result[Numbers::splice - Numbers::base].restart = true;
         for (const u32 number :
              {D::epoll_create,
               D::epoll_create1,
               D::epoll_ctl,
               D::epoll_wait,
               D::epoll_pwait,
+              Numbers::epoll_pwait2,
               D::eventfd,
               D::eventfd2,
               D::flock,

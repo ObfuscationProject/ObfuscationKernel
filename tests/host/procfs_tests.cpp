@@ -3,8 +3,16 @@
 // modes and owners through the actual PosixService as root and uid 1000,
 // descriptors that outlive their process, more processes than one listing,
 // and CPU time on a stepped clock. Hosted model only; no guest claim.
+#include "../../src/core/network_accounting.hpp"
+#include "../../src/core/storage_accounting.hpp"
 #include "../../src/smp/cpu_time.hpp"
+#include "../../src/user/runtime/io_accounting.hpp"
+#include "ok/abi/linux_dispatch.hpp"
+#include "ok/abi/linux_open.hpp"
 #include "ok/fs/procfs.hpp"
+#include "ok/interrupt/interrupt.hpp"
+#include "ok/ipc/sysv.hpp"
+#include "ok/net/interface.hpp"
 #include "ok/posix/posix.hpp"
 
 #include <cstdio>
@@ -33,8 +41,18 @@ constinit fs::ProcFileSystem constant; // the kernel runs no dynamic initializer
 struct Model
 {
     std::array<fs::ProcProcess, sched::max_processes> processes{};
+    net::EthernetInterface nic{};
+
+    Model()
+    {
+        CHECK(nic.configure({{2, 1, 2, 3, 4, 5}, 1500, {}, true, []() -> std::optional<u64> { return 7; }}));
+    }
+
     usize count{};
-    u64 self{1};
+    u64 self{1}, installation{3};
+    u32 flags{02000002};
+    usize system_reads{}, descriptions{};
+    bool retire_during_lookup{};
     fs::ProcSystem system{
         .uptime_ns = 12'340'000'000,
         .boot_epoch_seconds = 1700000000,
@@ -61,7 +79,13 @@ struct Model
             .credentials = {.uid = uid, .gid = uid, .euid = uid, .egid = uid, .suid = uid, .sgid = uid},
             .threads = 1,
             .virtual_pages = 25,
-            .resident_pages = 25
+            .resident_pages = 25,
+            .shared_pages = 2,
+            .text_pages = 3,
+            .data_pages = 10,
+            .image = 7,
+            .first = 0x40000000,
+            .last = 0x40019000
         };
         CHECK(process.name.assign(name));
         return process;
@@ -114,22 +138,174 @@ struct Model
                 {
                     if (model.processes[i].pid == pid)
                     {
+                        ++model.descriptions;
                         out = model.processes[i];
+                        out.inspect = model.self == 1 || model.self == pid;
                         return true;
                     }
                 }
                 return false;
             },
-            .system = [](void* context) { return static_cast<Model*>(context)->system; },
-            .self = [](void* context) { return static_cast<Model*>(context)->self; },
-            .descriptor = [](void*, u64, i32 start, FixedString<96>& path) -> Result<i32>
+            .system =
+                [](void* context)
             {
+                auto& model = *static_cast<Model*>(context);
+                ++model.system_reads;
+                return model.system;
+            },
+            .self = [](void* context) { return static_cast<Model*>(context)->self; },
+            .descriptor = [](void* context, u64 pid, i32 start, fs::ProcDescriptor& file) -> Result<i32>
+            {
+                auto& model = *static_cast<Model*>(context);
+                if (model.self != 1 && model.self != pid)
+                {
+                    return Status::denied("private descriptor");
+                }
+                file.flags = model.flags;
+                file.position = 123;
+                file.inode = 321;
+                file.mount = 4;
+                file.installation = model.installation;
                 if (start > 42)
                 {
                     return i32{-1};
                 }
-                static_cast<void>(path.assign("/etc/test"));
+                static_cast<void>(file.target.assign("/etc/test"));
                 return start ? 42 : 0;
+            },
+            .executable = [](void*, u64 pid) -> Result<PathString>
+            {
+                if (pid != 1)
+                {
+                    return Status::denied("private path");
+                }
+                return PathString{"/bin/init"};
+            },
+            .task =
+                [](void* context, u64 pid, u64 after, fs::ProcProcess& out)
+            {
+                auto& model = *static_cast<Model*>(context);
+                if (pid != 42 || !model.source().process(context, pid, out))
+                {
+                    return false;
+                }
+                for (const u64 tid : {42, 49, 51})
+                {
+                    if (tid > after && (tid == 42 || out.threads > 1))
+                    {
+                        out.tid = tid;
+                        if (tid != 42)
+                        {
+                            CHECK(out.name.assign("worker"));
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            },
+            .detail = [](void*, u64, fs::ProcDetail kind, fs::ProcText& text) -> Status
+            {
+                text.put("record ").number(static_cast<u8>(kind));
+                return {};
+            },
+            .random = [](void*, std::span<std::byte> bytes) -> Result<usize>
+            {
+                static u8 seed = 0;
+                for (auto& b : bytes)
+                {
+                    b = static_cast<std::byte>(++seed);
+                }
+                return bytes.size();
+            },
+            .machine = "test",
+            .adjust =
+                [](void* context, u64 pid, u64 image, i32 value)
+            {
+                auto& model = *static_cast<Model*>(context);
+                for (usize i = 0; i < model.count; ++i)
+                {
+                    if (model.processes[i].pid == pid && model.processes[i].image == image)
+                    {
+                        return model.processes[i].oom.adjust(value, model.self == 1);
+                    }
+                }
+                return Status::no_process("ended");
+            },
+            .cwd = [](void* context, u64) -> Result<PathString>
+            {
+                auto& model = *static_cast<Model*>(context);
+                if (model.retire_during_lookup)
+                {
+                    ++model.processes[0].image;
+                }
+                return PathString{"/tmp"};
+            },
+            .mount = [](void*, u32 slot, fs::MountSnapshot& out) -> Status
+            {
+                out.generation = 42;
+                if (slot == 0)
+                {
+                    out.state = fs::MountSnapshotState::underlying_ram;
+                    out.covered = true;
+                    out.path[0] = '/';
+                    out.path_length = 1;
+                }
+                if (slot == 1)
+                {
+                    out.state = fs::MountSnapshotState::owned_ram;
+                    out.provider.type = fs::ProviderType::ramfs;
+                    out.path = {'/', 'a', ' ', '\t', '\n', '\\'};
+                    out.path_length = 6;
+                }
+                if (slot == 2)
+                {
+                    out.state = fs::MountSnapshotState::borrowed_provider;
+                    out.provider = {fs::ProviderType::ext4, true};
+                    out.path = {'/', 'p', 'r', 'o', 'c'};
+                    out.path_length = 5;
+                }
+                return {};
+            },
+            .socket = [](void*, std::string_view type, u32 cursor, fs::ProcSocket& out) -> Result<u32>
+            {
+                if (cursor)
+                {
+                    return u32{};
+                }
+                out.inode = 77;
+                out.uid = 23;
+                out.references = 2;
+                out.port = 443;
+                out.state = type == "unix" ? 3 : 10;
+                out.local[0] = 0x0100007f;
+                static_cast<void>(out.path.assign("/socket\nline"));
+                return u32{1};
+            },
+            .interface = [](void*) { return fs::ProcInterface{7, 9, 71, 92, 3, 5, 2, 1, true}; },
+            .hostname = [](void*) -> std::string_view { return "host"; },
+            .interrupt = [](void*, u16 vector, std::span<u64> counts) -> std::string_view
+            {
+                if (vector != 9)
+                {
+                    return {};
+                }
+                counts[0] = 5;
+                counts[2] = 6;
+                return "timer";
+            },
+            .ipv6_conf =
+                [](void* context, std::string_view key, std::optional<i32> value)
+            {
+                auto& model = *static_cast<Model*>(context);
+                bool admin = false;
+                for (usize i = 0; i < model.count; ++i)
+                {
+                    if (model.processes[i].pid == model.self)
+                    {
+                        admin = model.processes[i].credentials.euid == 0;
+                    }
+                }
+                return model.nic.ipv6_setting(key, value, admin);
             }
         };
     }
@@ -154,6 +330,205 @@ bool has(const std::string& text, std::string_view part)
     return text.find(part) != std::string::npos;
 }
 
+namespace lu = abi::linux_user;
+
+template <lu::Profile Profile>
+void watch_profile()
+{
+    using namespace user::native;
+    using O = lu::Operation;
+    using Open = lu::OpenCodec<Profile>;
+    sched::ThreadControlBlock thread{};
+    for (auto op :
+         {O::read,
+          O::readv,
+          O::pread64,
+          O::preadv,
+          O::preadv2,
+          O::write,
+          O::writev,
+          O::pwrite64,
+          O::pwritev,
+          O::pwritev2,
+          O::sendfile,
+          O::sendfile64,
+          O::copy_file_range})
+    {
+        if (const auto number = lu::Codec<Profile>::syscall_number(op))
+        {
+            const auto call = io_call(lu::ClassifiedCall<Profile>{*number}.operation());
+            CHECK(call == io_call(op) && call != IoCall::none);
+        }
+    }
+    complete_io(thread, io_call(O::readv), 0xffffffff);
+    complete_io(thread, io_call(O::copy_file_range), 10);
+    complete_io(thread, io_call(syscall::Number::write), -9);
+    complete_io(thread, io_call(O::pread64), 0);
+    complete_io(thread, io_call(O::open), 8);
+    const auto counts = thread.io.read();
+    CHECK(counts.syscr == 3 && counts.syscw == 2 && counts.rchar == 0x100000009 && counts.wchar == 10);
+
+    Model model;
+    auto& process = model.add(42, "test", 1000);
+    process.io = counts;
+    process.io.read_bytes = 4096;
+    process.io.write_bytes = 8192;
+    process.io.cancelled_write_bytes = 1024;
+    sched::OpenFileDescription open{};
+    open.flags = posix::o_RDWR | posix::o_APPEND | posix::o_NONBLOCK;
+    open.large_file = true;
+    model.flags = Open::status_flags(open) | Open::cloexec;
+    constant.attach(model.source());
+    auto* info = at(constant, "42", "fdinfo");
+    CHECK(info && info->list().value().count == 2 && !info->lookup("1"));
+    const auto row = info->list().value().entries[1];
+    CHECK(info->next_directory_cookie(0, row) == 43 && row.metadata.type == fs::NodeType::regular);
+    auto* file = info->lookup("42");
+    CHECK(file && file->retain());
+    char expected[128];
+    std::snprintf(
+        expected,
+        sizeof expected,
+        "pos:\t123\nflags:\t0%o\nmnt_id:\t4\nino:\t321\n",
+        2u | Open::append | Open::nonblock | Open::cloexec | Open::largefile
+    );
+    CHECK(text(file) == expected);
+    CHECK(file->metadata().mode == (fs::mode_regular | 0400));
+    auto* link = at(constant, "42", "fd")->lookup("42");
+    CHECK(link && link->retain() && file->metadata().attributes.inode != link->metadata().attributes.inode);
+    ++model.installation;
+    CHECK(!file->read(0, 128) && !link->query_metadata());
+    CHECK(file->release() && link->release());
+
+    auto* io = at(constant, "42", "io");
+    CHECK(
+        text(io)
+        == "rchar: 4294967305\nwchar: 10\nsyscr: 3\nsyscw: 2\nread_bytes: 4096\nwrite_bytes: "
+           "8192\ncancelled_write_bytes: 1024\n"
+    );
+    auto* rollup = at(constant, "42", "smaps_rollup");
+    CHECK(text(rollup).starts_with("40000000-40019000 ---p ") && has(text(rollup), "100 kB\n"));
+    CHECK(text(at(constant, "42", "wchan")) == "0");
+    CHECK(text(at(constant, "42", "cwd")) == "/tmp" && text(at(constant, "42", "root")) == "/");
+    CHECK(!model.system_reads);
+    model.self = 51;
+    CHECK(!io->read(0, 20) && !rollup->read(0, 10) && !info->list() && !at(constant, "42", "cwd")->query_metadata());
+    CHECK(text(at(constant, "42", "comm")) == "test\n");
+    model.self = 42;
+    auto* old = at(constant, "42", "status");
+    CHECK(old->retain() && old->read(0, 4));
+    model.retire_during_lookup = true;
+    CHECK(!at(constant, "42", "cwd")->read(0, 10));
+    CHECK(process.name.assign("another"));
+    CHECK(!old->read(4, 4096) && !old->query_metadata());
+    CHECK(text(at(constant, "42", "comm")) == "another\n");
+    CHECK(old->release());
+    old = at(constant, "42", "stat");
+    CHECK(old->retain() && old->read(0, 8));
+    process.state = 'Z';
+    CHECK(!old->read(8, 20) && !old->query_metadata());
+    CHECK(has(text(at(constant, "42", "stat")), ") Z ") && old->release());
+}
+
+void system_files()
+{
+    Model model;
+    model.system.cached_pages = 7;
+    model.system.dirty_pages = 2;
+    model.system.load = {1, 110, 273};
+    constant.attach(model.source());
+    model.system.stolen = 3;
+    model.system.restored = 4;
+    CHECK(
+        text(at(constant, "vmstat"))
+        == "nr_free_pages 10240\nnr_file_pages 7\nnr_dirty 2\npgsteal 3\npgscan_anon 0\nzswpin 4\nzero_pages "
+           "0\noom_kill 0\n"
+    );
+    CHECK(has(text(at(constant, "meminfo")), "Cached:               28 kB"));
+    CHECK(text(at(constant, "loadavg")) == "0.01 1.10 2.73 1/3 42\n");
+    CHECK(has(text(at(constant, "stat")), "\nintr 11\n"));
+    CHECK(!has(text(at(constant, "stat")), "procs_blocked"));
+    model.system.clock_known = false;
+    CHECK(!has(text(at(constant, "stat")), "btime "));
+    CHECK(has(text(at(constant, "interrupts")), "9:          5          6 timer\n"));
+    CHECK(has(text(at(constant, "mounts")), "/a\\040\\011\\012\\134 ramfs rw 0 0\n"));
+    CHECK(has(text(at(constant, "mounts")), "none /proc ext4 ro 0 0\n"));
+    CHECK(!has(text(at(constant, "mounts")), "none / ramfs"));
+    CHECK(has(text(at(constant, "filesystems")), "nodev\tproc\n"));
+    auto* kernel = at(constant, "sys", "kernel");
+    CHECK(kernel && kernel->lookup("..") == at(constant, "sys") && kernel->list().value().count == 14);
+    ipc::sysv::objects.limits = ipc::sysv::ShmLimits::from_pool(32768);
+    CHECK(text(kernel->lookup("shmmax")) == "33554432\n");
+    CHECK(text(kernel->lookup("shmmni")) == "16\n");
+    CHECK(text(kernel->lookup("shmall")) == "16384\n");
+    CHECK(text(kernel->lookup("sem")) == "32\t512\t32\t16\n");
+    CHECK(text(kernel->lookup("msgmax")) == "2048\n");
+    CHECK(text(kernel->lookup("msgmni")) == "16\n");
+    CHECK(text(kernel->lookup("msgmnb")) == "8192\n");
+    auto* inventory = at(constant, "sysvipc");
+    auto* queues = at(constant, "sys", "fs")->lookup("mqueue");
+    std::array<bool, 256> seen{};
+    for (auto* directory : {kernel, inventory, queues})
+    {
+        CHECK(directory);
+        const auto listing = directory->list();
+        CHECK(listing);
+        for (usize i = 0; i < listing.value().count; ++i)
+        {
+            const auto& entry = listing.value().entries[i];
+            const auto number = entry.metadata.attributes.inode;
+            CHECK(number && number < seen.size() && !seen[number]);
+            seen[number] = true;
+            auto* node = directory->lookup(entry.name.view());
+            CHECK(node && node->metadata().attributes.inode == number);
+        }
+    }
+    CHECK(inventory && inventory->list().value().count == 3 && inventory->lookup("..") == &constant.root());
+    auto& ipc_model = ipc::sysv::objects;
+    const auto set = ipc_model.semget({1, 10, 20}, -5, 2, 01640, 99);
+    CHECK(set > 0 && has(text(inventory->lookup("sem")), "-5 32768 640 2 10 20 10 20 0 99\n"));
+    ipc_model.sets.slots[0] = {};
+    auto& segment = ipc_model.segments.slots[0];
+    segment.id = 32768;
+    segment.bytes = 33554432;
+    segment.resident = 2;
+    CHECK(has(text(inventory->lookup("shm")), "key shmid perms size"));
+    CHECK(has(text(inventory->lookup("shm")), " 8192 0\n"));
+    segment = {};
+    CHECK(has(text(inventory->lookup("msg")), "key msqid perms cbytes"));
+    CHECK(text(kernel->lookup("osrelease")) == "6.13.0-obfuscation\n" && text(kernel->lookup("hostname")) == "host\n");
+    CHECK(has(text(at(constant, "net", "dev")), "eth0: 71 7 0 3 0 0 0 2 92 9 1 5 "));
+    CHECK(has(text(at(constant, "net", "tcp")), "0100007F:01BB 00000000:0000 0A "));
+    CHECK(has(text(at(constant, "net", "tcp6")), "0100007F000000000000000000000000:01BB "));
+    CHECK(has(text(at(constant, "net", "udp")), " 23 0 77\n"));
+    CHECK(has(text(at(constant, "net", "unix")), "00000000: 00000002 00000000 00000000 0001 03 77 /socket?line\n"));
+    auto* sockets = at(constant, "net", "tcp");
+    auto all = text(sockets);
+    std::string pieces;
+    for (usize offset = 0; offset < all.size(); offset += 7)
+    {
+        auto part = sockets->read(offset, 7);
+        CHECK(part);
+        pieces.append(reinterpret_cast<const char*>(part.value().data.data()), part.value().size);
+    }
+    CHECK(all == pieces);
+    CHECK(!at(constant, "softirqs") && !at(constant, "diskstats") && !at(constant, "partitions"));
+    std::array<std::byte, 7> frame{std::byte{1}};
+    received_frame(frame);
+    CHECK(sent_frame({}, 3));
+    CHECK(!sent_frame(Status::would_block(), 3));
+    CHECK(link_traffic[0].rx_bytes == 7 && link_traffic[0].tx_bytes == 3 && link_traffic[0].multicast == 1);
+    interrupt::InterruptDispatcher irqs;
+    CHECK(irqs.register_callback(77, "test", nullptr, [](void*, arch::TrapFrame&) { return Status{}; }));
+    arch::TrapFrame trap{};
+    {
+        const smp::ScopedHostedCpu cpu{2};
+        CHECK(irqs.dispatch_vector(77, trap));
+    }
+    std::array<u64, smp::max_cpus> counts{};
+    CHECK(irqs.sample(77, counts) == "test" && !counts[0] && counts[2] == 1 && irqs.handled_count(77) == 1);
+}
+
 void tree()
 {
     Model model;
@@ -176,7 +551,24 @@ void tree()
     CHECK(text(at(constant, "uptime")) == "12.34 22.34\n");
     CHECK(text(at(constant, "loadavg")) == "0.00 0.00 0.00 1/3 42\n");
     CHECK(text(at(constant, "version")).starts_with("Linux version "));
+    model.system.available = 1024;
+    model.system.stalls = {123456, {234, 56, 10}};
+    model.system.dirty_pages = 7;
+    CHECK(has(text(at(constant, "meminfo")), "MemAvailable:          1 kB"));
+    CHECK(has(text(at(constant, "vmstat")), "nr_dirty 7\n"));
+    auto* pressure = at(constant, "pressure");
+    CHECK(pressure && pressure->list().value().count == 1 && pressure->lookup("..") == &constant.root());
+    CHECK(text(pressure->lookup("memory")) == "some avg10=2.34 avg60=0.56 avg300=0.10 total=123456\n");
+    auto* adjustment = at(constant, "42", "oom_score_adj");
+    CHECK(adjustment && text(adjustment) == "0\n");
+    const auto adjust = [&](std::string_view value) { return adjustment->write(0, std::as_bytes(std::span{value})); };
+    CHECK(adjust("-900\n") && text(adjustment) == "-900\n");
     model.self = 42;
+    CHECK(!adjust("-901") && !adjust("-1001") && !adjust("+") && !adjust("12x"));
+    CHECK(adjust("+1000") && adjust("-900") && text(adjustment) == "-900\n");
+    shell.oom.killed = true;
+    shell.oom.score = -37;
+    CHECK(has(text(at(constant, "42", "status")), "ExitReason:\tout of memory\nOomPages:\t0\nOomScore:\t-37\n"));
     CHECK(
         text(at(constant, "self")) == "42" && at(constant, "self")->metadata().size == 2
         && at(constant, "self")->metadata().type == fs::NodeType::symlink
@@ -197,7 +589,7 @@ void tree()
         position = stat.find(' ', position + 1);
     }
     CHECK(stat.substr(position, 3) == " 2 "); // processor
-    CHECK(text(at(constant, "42", "statm")) == "25 25 0 0 0 25 0\n");
+    CHECK(text(at(constant, "42", "statm")) == "25 25 2 3 0 10 0\n");
     const auto status = text(at(constant, "42", "status"));
     CHECK(status.starts_with("Name:\ta) b\\nc\nState:\tR (running)\nTgid:\t42\nPid:\t42\nPPid:\t1\n"));
     CHECK(has(status, "\nUid:\t1000\t1000\t1000\t1000\n") && has(status, "\nVmRSS:\t     100 kB\nThreads:\t3\n"));
@@ -218,7 +610,7 @@ void tree()
     {
         CHECK(!at(constant, name));
     }
-    for (const auto name : {"environ", "maps", "mem", "exe", "cwd", "root"})
+    for (const auto name : {"mem", "cgroup", "sessionid", "oom_score"})
     {
         CHECK(!at(constant, "1", name));
     }
@@ -226,12 +618,78 @@ void tree()
     CHECK(owner.uid == 1000 && owner.mode == (fs::mode_directory | 0555) && at(constant, "stat")->metadata().size == 0);
     CHECK(at(constant, "42")->lookup("..") == &constant.root() && constant.root().lookup("..") == &constant.root());
     auto listing = constant.root().list();
+    constexpr auto first = fs::ProcFileSystem::system_file_count + 1;
     CHECK(
-        listing && listing.value().count == 9 && listing.value().entries[6].name.view() == "1"
-        && listing.value().entries[7].name.view() == "7" && listing.value().entries[8].name.view() == "42"
-        && listing.value().entries[8].metadata.uid == 1000
+        listing && listing.value().count == first + 3 && listing.value().entries[first].name.view() == "1"
+        && listing.value().entries[first + 1].name.view() == "7"
+        && listing.value().entries[first + 2].name.view() == "42"
+        && listing.value().entries[first + 2].metadata.uid == 1000
     );
-    CHECK(at(constant, "42")->list().value().count == 6);
+    CHECK(at(constant, "42")->list().value().count == fs::ProcFileSystem::pid_file_count);
+    CHECK(has(text(at(constant, "cpuinfo")), "processor\t: 2"));
+    auto* sys = at(constant, "sys");
+    CHECK(sys && sys->list().value().count == 4);
+    auto* conf = sys->lookup("net")->lookup("ipv6")->lookup("conf");
+    auto* eth = conf->lookup("eth0");
+    CHECK(eth && eth->lookup("..") == conf && eth->list().value().count == 3);
+    CHECK(eth->directory_path(constant.root()).value().view() == "/sys/net/ipv6/conf/eth0");
+    auto* disable = eth->lookup("disable_ipv6");
+    auto* privacy = eth->lookup("use_tempaddr");
+    auto* accept = eth->lookup("accept_ra");
+    CHECK(text(disable) == "0\n" && text(privacy) == "2\n" && text(accept) == "1\n");
+    auto set = [](auto* node, std::string_view input, usize offset = 0)
+    { return node->write(offset, std::as_bytes(std::span{input})); };
+    model.self = 1;
+    CHECK(set(privacy, "-1\n") && text(privacy) == "-1\n");
+    CHECK(set(accept, "0") && text(accept) == "0\n");
+    CHECK(!set(accept, "1x") && !set(accept, "3") && !set(disable, "1", 1) && !set(privacy, "-2"));
+    CHECK(!set(disable, "") && !set(disable, "100000000000000000000000000000000") && text(disable) == "0\n");
+    CHECK(set(disable, "1\n") && !model.nic.config().ipv6);
+    model.self = 42;
+    CHECK(!set(disable, "0") && !set(privacy, "2") && !set(accept, "1") && text(disable) == "1\n");
+    auto* mq = sys->lookup("fs")->lookup("mqueue");
+    CHECK(mq && mq->lookup("..") == sys->lookup("fs") && mq->list().value().count == 8);
+    CHECK(mq->directory_path(constant.root()).value().view() == "/sys/fs/mqueue");
+    CHECK(text(mq->lookup("queues_max")) == "256\n" && text(mq->lookup("msg_max")) == "10\n");
+    CHECK(text(mq->lookup("msgsize_max")) == "8192\n" && text(mq->lookup("msg_default")) == "10\n");
+    CHECK(text(mq->lookup("msgsize_default")) == "8192\n" && text(mq->lookup("bytes_max")) == "8388608\n");
+    CHECK(text(mq->lookup("user_default")) == "819200\n" && text(mq->lookup("waiters_max")) == "256\n");
+    CHECK(!mq->lookup("msg_max")->write(0, {}));
+    auto* random = sys->lookup("kernel")->lookup("random");
+    CHECK(random && random->lookup("..") == sys->lookup("kernel"));
+    CHECK(text(random->lookup("uuid")) != text(random->lookup("uuid")));
+    auto id = text(random->lookup("boot_id"));
+    CHECK(id.size() == 37 && id[14] == '4' && id == text(random->lookup("boot_id")));
+    CHECK(text(sys->lookup("vm")->lookup("overcommit_memory")) == "0\n");
+    unsigned index = 0;
+    for (const auto name : {"maps", "limits", "environ", "auxv", "mountinfo"})
+    {
+        CHECK(text(at(constant, "42", name)) == "record " + std::to_string(index++));
+    }
+    model.self = 1;
+    auto* exe = at(constant, "1", "exe");
+    std::array<std::byte, 4> bytes{};
+    CHECK(
+        exe && exe->metadata().size == 9 && exe->metadata().type == fs::NodeType::symlink
+        && exe->read_link(bytes).value() == 4
+    );
+    CHECK(text(exe) == "/bin/init" && std::string_view(reinterpret_cast<char*>(bytes.data()), 4) == "/bin");
+    model.self = 42;
+    CHECK(at(constant, "42", "exe")->read_link(bytes).status().code() == StatusCode::denied);
+    auto* tasks = at(constant, "42", "task");
+    CHECK(tasks && tasks->list().value().count == 3 && !tasks->lookup("43"));
+    const auto next = tasks->next_directory_cookie(0, tasks->list().value().entries[0]);
+    CHECK(next == 42 && tasks->list_from(next).value().entries[0].name.view() == "49");
+    auto* worker = tasks->lookup("49");
+    CHECK(worker && worker->directory_path(constant.root()).value().view() == "/42/task/49");
+    CHECK(!worker->lookup("io") && !worker->lookup("cwd") && !worker->lookup("fdinfo"));
+    CHECK(!worker->lookup("task") && text(worker->lookup("comm")) == "worker\n");
+    CHECK(text(worker->lookup("stat")).starts_with("49 (worker)"));
+    auto* status_file = worker->lookup("status");
+    CHECK(status_file->retain() && has(text(status_file), "Tgid:\t42\nPid:\t49\n"));
+    shell.threads = 1;
+    CHECK(!tasks->lookup("49") && status_file->read(0, 1).status().code() == StatusCode::no_process);
+    CHECK(status_file->release());
     auto* fds = at(constant, "42")->lookup("fd");
     CHECK(fds && fds->list().value().count == 2);
     CHECK(fds->list_from(1).value().entries[0].name.view() == "42");
@@ -292,6 +750,7 @@ void many()
     }
     CHECK(stat->read(0, 10).status().code() == StatusCode::no_process);
     CHECK(stat->release() && !stat->release());
+    CHECK(model.descriptions < 6000 && !model.system_reads);
 }
 
 struct Fixture
@@ -374,6 +833,23 @@ usize opens()
     {
         CHECK(f->posix.activate(pid));
         model.self = pid;
+        constexpr auto path6 = "/proc/sys/net/ipv6/conf/eth0/accept_ra";
+        const auto change = f->posix.open(path6, posix::o_WRONLY | posix::o_TRUNC);
+        if (pid == root.value())
+        {
+            CHECK(change);
+            constexpr std::array<std::byte, 2> input{std::byte{'0'}, std::byte{'\n'}};
+            CHECK(f->posix.write(change.value(), input));
+            CHECK(f->posix.close(change.value()));
+        }
+        else
+        {
+            CHECK(!change && change.status().code() == StatusCode::denied);
+        }
+        const auto read6 = f->posix.open(path6, 0);
+        std::array<std::byte, 2> data{};
+        CHECK(read6 && f->posix.read(read6.value(), data).value() == 2 && data[0] == std::byte{'0'});
+        CHECK(f->posix.close(read6.value()));
         // Everyone reads everyone's; nobody writes, root included.
         for (const auto other : {root.value(), user.value()})
         {
@@ -429,7 +905,12 @@ void accounting()
     scheduler->account_user_mode(sched::SchedulerState::UserEntry::trapped);
     clock_now = 1500;
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 0 && scheduler->cpu_busy_ns(0) == 500);
+    sched::block_traffic[0].reads += 4096;
+    sched::block_traffic[0].writes += 512;
+    sched::block_traffic[0].cancelled += 8192;
     CHECK(scheduler->clear_on_cpu(a.value(), a.value(), 0));
+    CHECK(pa.io_totals().cancelled_write_bytes == 8192);
+    CHECK(pa.io_totals().read_bytes == 4096 && pa.io_totals().write_bytes == 512);
     // An empty slot still runs system work. Only the actual wait is idle.
     using Mode = smp::CpuTime::Mode;
     const auto clock = [] { return clock_now; };
@@ -532,10 +1013,30 @@ void accounting()
     CHECK(scheduler->total_dispatches() == 4);
     CHECK(scheduler->cpu_stats(0).dispatches == 4);
     CHECK(scheduler->cpu_slot(0).times.read().current.pid == 0);
+    auto user = scheduler->create_user_process("worker", {.mode = arch::PrivilegeMode::user});
+    CHECK(user && scheduler->set_runnable(user.value()));
+    scheduler->sample_load(5'000'000'000);
+    const auto average = scheduler->load_average();
+    CHECK(average[0] > average[1] && average[1] > average[2] && average[2]);
+    auto tid = scheduler->create_thread(user.value(), {.mode = arch::PrivilegeMode::user});
+    CHECK(tid);
+    auto* group = scheduler->find(user.value());
+    scheduler->find_thread(user.value(), tid.value())->io.complete(true, 5);
+    CHECK(group->io_totals().wchar == 5);
+    CHECK(scheduler->exit_thread(user.value(), tid.value()));
+    auto next_worker = scheduler->create_thread(user.value(), {.mode = arch::PrivilegeMode::user});
+    CHECK(next_worker && group->io_totals().wchar == 5);
+    scheduler->find_thread(user.value(), next_worker.value())->io.complete(false, 7);
+    CHECK(group->io_totals().rchar == 7);
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
+    CHECK(pa.executable() == "/usr/bin/a-program-with-a-long-name");
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
+    // A script runs its interpreter's image under its own name.
+    pa.set_command("/bin/sh", std::string_view("/bin/sh\0/usr/bin/tool\0", 22), "/usr/bin/tool");
+    CHECK(pa.executable() == "/bin/sh" && pa.command_name() == "tool");
     const std::string longer(300, 'x');
     pa.set_command("plain", longer);
+    CHECK(pa.executable().empty());
     CHECK(pa.command_name() == "plain" && pa.command_line().size() == 128 && pa.command_line().back() == '\0');
 }
 } // namespace
@@ -543,6 +1044,17 @@ void accounting()
 int main()
 {
     tree();
+    watch_profile<lu::Profile::i386>();
+    watch_profile<lu::Profile::x86_64>();
+    watch_profile<lu::Profile::aarch64>();
+    watch_profile<lu::Profile::arm32>();
+    watch_profile<lu::Profile::rv64>();
+    watch_profile<lu::Profile::rv32>();
+    watch_profile<lu::Profile::loongarch64>();
+    watch_profile<lu::Profile::mips>();
+    watch_profile<lu::Profile::mips64>();
+    watch_profile<lu::Profile::ppc>();
+    system_files();
     many();
     listing_after_reap<posix::DirectoryPolicy::native>();
     listing_after_reap<posix::DirectoryPolicy::linux>();

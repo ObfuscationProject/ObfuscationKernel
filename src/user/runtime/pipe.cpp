@@ -118,26 +118,33 @@ Status pipe_scatter(
     const hw::AddressSpace& space,
     uptr address,
     std::span<const std::byte> bytes,
-    const PipeVectors& vectors
+    const PipeVectors& vectors,
+    usize skip
 )
 {
     if (!vectors.count)
     {
-        return uaccess::copy_to_user(space, address, bytes.data(), bytes.size());
+        return uaccess::copy_to_user(space, address + skip, bytes.data(), bytes.size());
     }
     usize offset = 0;
     for (usize i = 0; i < vectors.count && offset < bytes.size(); ++i)
     {
-        const auto length =
-            vectors.entries[i].length < bytes.size() - offset ? vectors.entries[i].length : bytes.size() - offset;
+        const auto& entry = vectors.entries[i];
+        if (skip >= entry.length)
+        {
+            skip -= entry.length;
+            continue;
+        }
+        const auto left = entry.length - skip;
+        const auto length = left < bytes.size() - offset ? left : bytes.size() - offset;
         if (length)
         {
-            if (auto status = uaccess::copy_to_user(space, vectors.entries[i].base, bytes.data() + offset, length);
-                !status)
+            if (auto status = uaccess::copy_to_user(space, entry.base + skip, bytes.data() + offset, length); !status)
             {
                 return status;
             }
         }
+        skip = 0;
         offset += length;
     }
     return offset == bytes.size() ? Status::success() : Status::fault("short copied pipe vector output");
@@ -145,6 +152,48 @@ Status pipe_scatter(
 
 namespace
 {
+// Keep the bounded staging buffer even when a Linux pipe has several pages.
+// After progress a competing reader or a fault can only shorten the result.
+Result<usize> read_pipe_chunks(
+    Kernel& kernel,
+    const hw::AddressSpace& space,
+    u16 pipe,
+    uptr output,
+    usize count,
+    const PipeVectors& vectors,
+    std::span<std::byte> buffer
+)
+{
+    usize total{};
+    do
+    {
+        const auto length = count - total < buffer.size() ? count - total : buffer.size();
+        auto read = kernel.scheduler().read_pipe(pipe, buffer.first(length), true);
+        if (!read)
+        {
+            if (total)
+            {
+                break;
+            }
+            return read.status();
+        }
+        if (!pipe_scatter(space, output, buffer.first(read.value()), vectors, total))
+        {
+            if (total)
+            {
+                break;
+            }
+            return Status::fault();
+        }
+        total += read.value();
+        if (read.value() < length)
+        {
+            break;
+        }
+    } while (total < count);
+    return total;
+}
+
 PipeSlot* pipe_slot(const sched::ThreadControlBlock& thread)
 {
     if (thread.entry_stack.pool)
@@ -415,7 +464,7 @@ i64 resume_pipe_read(Kernel& kernel, sched::ProcessControlBlock& process, memory
         return -14;
     }
     std::array<std::byte, sched::pipe_capacity> buffer;
-    auto read = kernel.scheduler().read_pipe(wait.pipe, {buffer.data(), wait.count}, true);
+    auto read = read_pipe_chunks(kernel, space, wait.pipe, wait.output, wait.count, wait.vectors, buffer);
     if (!read && read.status().code() == StatusCode::would_block && !(description->flags & posix::o_NONBLOCK))
     {
         auto registration = kernel.scheduler().arm_pipe_wait(sched::ThreadWaitReason::pipe_read, wait.pipe);
@@ -443,10 +492,6 @@ i64 resume_pipe_read(Kernel& kernel, sched::ProcessControlBlock& process, memory
         return -11;
     }
     i64 result = read ? static_cast<i64>(read.value()) : error(read.status());
-    if (read && !pipe_scatter(space, wait.output, {buffer.data(), read.value()}, wait.vectors))
-    {
-        result = -14;
-    }
     cancel_pipe_read(
         kernel,
         object,
@@ -472,18 +517,27 @@ i64 begin_pipe_read(
 )
 {
     auto& space = process.resources().native_space;
-    if (count > sched::pipe_capacity || (vectors.count && vectors.staged_count(sched::pipe_capacity) != count))
+    const auto* description = kernel.scheduler().open_description(description_id);
+    if (!description || !description->readable)
+    {
+        return -9;
+    }
+    const auto limit = process.resources().personality == sched::UserPersonality::linux
+                               && description->unix_write_pipe == sched::invalid_description
+                               && !description->unix_datagram
+                           ? sched::max_pipe_capacity
+                           : sched::pipe_capacity;
+    if (count > limit)
+    {
+        count = limit;
+    }
+    if (vectors.count && vectors.staged_count(limit) != count)
     {
         return -22;
     }
     if (!pipe_ranges(space, output, count, vectors, true))
     {
         return -14;
-    }
-    const auto* description = kernel.scheduler().open_description(description_id);
-    if (!description || !description->readable)
-    {
-        return -9;
     }
     std::array<std::byte, sched::pipe_capacity> buffer;
     if (description->unix_datagram)
@@ -503,7 +557,7 @@ i64 begin_pipe_read(
                     0,
                     false,
                     false,
-                    true,
+                    false, // The description's own flag decides.
                     ~usize{0},
                     description
                 );
@@ -520,11 +574,10 @@ i64 begin_pipe_read(
             }
         );
     }
-    auto read = kernel.scheduler().read_pipe(description->pipe, {buffer.data(), count}, true);
+    auto read = read_pipe_chunks(kernel, space, description->pipe, output, count, vectors, buffer);
     if (read)
     {
-        return pipe_scatter(space, output, {buffer.data(), read.value()}, vectors) ? static_cast<i64>(read.value())
-                                                                                   : -14;
+        return static_cast<i64>(read.value());
     }
     if (read.status().code() != StatusCode::would_block || (description->flags & posix::o_NONBLOCK))
     {
@@ -961,13 +1014,17 @@ Status gather_pipe_write(
 
 } // namespace
 
-// The free bytes a parked write waits for: all of an atomic (small, non-UNIX)
-// write, one byte otherwise (spec 4.3 A1 recheck in arm_pipe_wait).
+// A Linux pipe may merge a leading remainder. Otherwise it needs a slot.
 usize pipe_write_needed(Kernel& kernel, const PipeWriteWait& wait)
 {
     const auto* description = kernel.scheduler().open_description(wait.description);
     const bool atomic =
         wait.count <= sched::pipe_capacity && description && description->unix_write_pipe == sched::invalid_description;
+    if (wait.linux_pipe)
+    {
+        const auto tail = (wait.count - wait.committed) % sched::pipe_capacity;
+        return tail ? tail : sched::pipe_capacity;
+    }
     return atomic ? wait.count : 1;
 }
 
@@ -980,6 +1037,7 @@ Result<usize> attempt_pipe_write(Kernel& kernel, sched::ProcessControlBlock& pro
     const bool atomic =
         wait.count <= sched::pipe_capacity && description && description->unix_write_pipe == sched::invalid_description;
     usize staged = wait.count - wait.committed;
+    usize prefix{};
     if (atomic)
     {
         // Preserve existing small-write validation and EFAULT precedence.
@@ -1003,9 +1061,23 @@ Result<usize> attempt_pipe_write(Kernel& kernel, sched::ProcessControlBlock& pro
         {
             return Status::would_block("pipe buffer is full");
         }
-        if (staged > ready.value().available)
+        auto room = ready.value().available;
+        if (wait.linux_pipe)
         {
-            staged = ready.value().available;
+            const auto remainder = staged % sched::pipe_capacity;
+            if (remainder <= room % sched::pipe_capacity)
+            {
+                prefix = remainder;
+            }
+            room = room - room % sched::pipe_capacity + prefix;
+            if (!room)
+            {
+                return Status::would_block("no free pipe slot");
+            }
+        }
+        if (staged > room)
+        {
+            staged = room;
         }
     }
     std::array<std::byte, sched::pipe_capacity> buffer;
@@ -1017,7 +1089,9 @@ Result<usize> attempt_pipe_write(Kernel& kernel, sched::ProcessControlBlock& pro
     usize progress{};
     do
     {
-        const auto count = staged - progress < buffer.size() ? staged - progress : buffer.size();
+        const auto count = !progress && prefix                 ? prefix
+                           : staged - progress < buffer.size() ? staged - progress
+                                                               : buffer.size();
         const auto copied = atomic ? pipe_gather(space, {buffer.data(), count}, wait.input, wait.vectors)
                                    : gather_pipe_write(space, {buffer.data(), count}, wait, progress);
         if (!copied)
@@ -1028,7 +1102,8 @@ Result<usize> attempt_pipe_write(Kernel& kernel, sched::ProcessControlBlock& pro
             }
             return copied;
         }
-        auto written = kernel.scheduler().write_pipe_fragment(wait.pipe, {buffer.data(), count}, atomic, sender);
+        auto written = kernel.scheduler()
+                           .write_pipe_fragment(wait.pipe, {buffer.data(), count}, atomic || wait.linux_pipe, sender);
         if (!written)
         {
             if (progress)
@@ -1304,6 +1379,8 @@ i64 begin_pipe_write(
         return 0;
     }
     PipeWriteWait initial{};
+    initial.linux_pipe = process.resources().personality == sched::UserPersonality::linux
+                         && description->unix_write_pipe == sched::invalid_description;
     initial.pid = process.pid();
     initial.tid = tid;
     initial.input = input;
@@ -1319,6 +1396,12 @@ i64 begin_pipe_write(
         initial.committed = write.value();
     }
     const bool blocking = !(description->flags & posix::o_NONBLOCK);
+    // Even a refused nonblocking write makes an edge-triggered reader
+    // recheck the unread data in a full pipe.
+    if (initial.linux_pipe && !blocking && !write && write.status().code() == StatusCode::would_block)
+    {
+        kernel.scheduler().wake_waiters(sched::ThreadWaitReason::pipe_read, initial.pipe);
+    }
     if (!write && write.status().code() == StatusCode::broken_pipe)
     {
         queue_pipe_sigpipe(kernel, process, tid);

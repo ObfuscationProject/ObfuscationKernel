@@ -146,7 +146,9 @@ struct PlatformClock
         // A vCPU stall can hide wraps. Reject a large gap even if the
         // two endpoints happened to fall in the same reference period.
         Status failure = Status::io_error("PIT reference did not calibrate the TSC");
-        for (unsigned attempt = 0; attempt < 4; ++attempt)
+        // A busy host stalls many windows in a row, and without a clock the
+        // system does not start.
+        for (unsigned attempt = 0; attempt < 32; ++attempt)
         {
             const auto start = tight_read();
             u32 elapsed = 0;
@@ -401,7 +403,7 @@ u64 detail::read_clock_counter()
     return PlatformClock::read();
 }
 
-static Result<u64> sample_clock(u64* origin)
+[[gnu::always_inline]] static inline Result<u64> sample_clock(u64* origin)
 {
     if (invalidated())
     {
@@ -411,7 +413,7 @@ static Result<u64> sample_clock(u64* origin)
     {
         return clock_failure;
     }
-    auto sample = [origin]
+    auto sample = [origin]() __attribute__((always_inline))
     {
         const auto counter = PlatformClock::read();
         if (origin)
@@ -438,6 +440,12 @@ static Result<u64> sample_clock(u64* origin)
     }
     const smp::RankedSpinLock<smp::LockRank::monotonic_clock>::Guard guard(clock_lock);
     return sample();
+}
+
+u64 accounting_nanoseconds() noexcept
+{
+    const auto now = sample_clock(nullptr);
+    return now ? now.value() : 0;
 }
 
 Result<u64> monotonic_nanoseconds()

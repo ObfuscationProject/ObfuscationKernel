@@ -13,6 +13,7 @@
 //   ext4-durable-test IMAGE automatic     compare batch traces and inject faults
 
 #include "../../src/fs/mapped_file.hpp"
+#include "../../src/fs/path_metrics.hpp"
 #include "../../src/fs/split_sync.hpp"
 #include "ext4_realtime_model.hpp"
 #include "ok/fs/ext4/layout.hpp"
@@ -801,6 +802,8 @@ std::string read_all(fs::Node& node)
     return out;
 }
 
+#include "ext4_queued_io.hpp"
+
 std::vector<std::string> names(fs::Node& directory)
 {
     std::vector<std::string> out;
@@ -821,6 +824,10 @@ std::vector<std::string> names(fs::Node& directory)
     std::sort(out.begin(), out.end());
     return out;
 }
+
+#ifdef OK_HOST_PATH_METRICS
+#include "ext4_storage_work.hpp"
+#endif
 
 u64 fnv(std::string_view text)
 {
@@ -1856,6 +1863,276 @@ bool commit_record(const RecordingDevice::Operation& op)
     return op.data.size() >= 8 && !std::memcmp(op.data.data(), "\xc0\x3b\x39\x98\0\0\0\2", 8);
 }
 
+// A power cut between the two sectors of the primary superblock.
+bool covers_superblock(const RecordingDevice::Operation& op)
+{
+    return !op.flush && op.sector <= 2 && op.sector + op.data.size() / 512 > 3;
+}
+
+usize superblock_tear(const RecordingDevice::Operation& op)
+{
+    return (3 - op.sector) * 512;
+}
+
+void apply(std::vector<std::byte>& image, const RecordingDevice::Operation& op)
+{
+    if (!op.flush)
+    {
+        std::memcpy(image.data() + op.sector * 512, op.data.data(), op.data.size());
+    }
+}
+
+// Either sector may be the one that reached the disk.
+std::vector<std::byte> tear_superblock(std::vector<std::byte> image, const RecordingDevice::Operation& op, bool second)
+{
+    const usize at = superblock_tear(op);
+    const usize from = second ? at : 0, size = second ? op.data.size() - at : at;
+    std::memcpy(image.data() + op.sector * 512 + from, op.data.data() + from, size);
+    return image;
+}
+
+void refuse_superblock(const std::vector<std::byte>& image, bool writable, StatusCode code)
+{
+    RecordingDevice disk(image);
+    fs::Ext4FileSystem filesystem;
+    const auto mounted = filesystem.mount(disk, options(writable));
+    CHECK(mounted.code() == code && !disk.writes() && disk.image() == image);
+    CHECK(code != StatusCode::io_error || mounted.message() == "ext4 superblock checksum mismatch");
+}
+
+// Damage that no torn write explains stays refused, without a write.
+void damaged_superblock(const std::vector<std::byte>& torn, bool home)
+{
+    refuse_superblock(torn, false, home ? StatusCode::io_error : StatusCode::denied);
+    // The volume name, then a word of each sector that this writer never changes.
+    for (const usize at : {usize{0x78}, usize{0x1f0}, usize{0x300}})
+    {
+        auto image = torn;
+        image[1024 + at] ^= std::byte{0x10};
+        refuse_superblock(image, true, StatusCode::io_error);
+    }
+    // Neither sector is the logged one any more.
+    auto image = torn;
+    image[1024 + 12] ^= std::byte{1};
+    image[1024 + 0x3fc] ^= std::byte{1};
+    refuse_superblock(image, true, StatusCode::io_error);
+}
+
+// Tears every write of the primary superblock between its sectors, in both
+// orders, then cuts the repair itself at each of its own device operations.
+int torn_superblocks(const char* image_path, const char* outdir)
+{
+    const auto base = load(image_path);
+    RecordingDevice recorder(base, true);
+    {
+        fs::Ext4FileSystem filesystem;
+        CHECK_OK(filesystem.mount(recorder, options(true)));
+        auto& root = *filesystem.root();
+        const auto name = [](u32 i) { return "f" + std::to_string(i); };
+        for (u32 i = 0; i < 24; ++i)
+        {
+            auto file = make(root, name(i));
+            CHECK_OK(file->write(0, bytes(pattern(3000 * (i % 5 + 1), i))));
+            CHECK_OK(filesystem.sync());
+        }
+        for (u32 i = 0; i < 24; i += 4)
+        {
+            // An open orphan keeps the flag set across the first sync.
+            auto held = find(root, name(i));
+            CHECK_OK(root.remove(name(i), false));
+            CHECK_OK(filesystem.sync());
+            held = Held{};
+            CHECK_OK(filesystem.sync());
+        }
+    }
+    const auto recover = [](RecordingDevice& disk)
+    {
+        fs::Ext4FileSystem filesystem;
+        const auto mounted = filesystem.mount(disk, options(true));
+        if (!mounted)
+        {
+            const auto message = mounted.message();
+            std::fprintf(stderr, "torn superblock: %.*s\n", int(message.size()), message.data());
+        }
+        CHECK_OK(mounted);
+        auto state = tree(filesystem);
+        CHECK_OK(filesystem.sync());
+        return state;
+    };
+    const auto flag = [](const std::vector<std::byte>& image)
+    { return (std::to_integer<u8>(image[1024 + 96]) & 4) != 0; };
+    std::array<usize, 2> torn{}, checked{};
+    usize recuts = 0, saved = 0;
+    auto image = base;
+    for (const auto& op : recorder.log())
+    {
+        if (!covers_superblock(op))
+        {
+            apply(image, op);
+            continue;
+        }
+        const auto before = image;
+        apply(image, op);
+        if (!std::memcmp(before.data() + 1024, image.data() + 1024, 1024))
+        {
+            continue;
+        }
+        const bool home = flag(before) && flag(image);
+        // The untorn image of the same moment gives the tree to expect.
+        std::vector<std::string> expected;
+        {
+            RecordingDevice disk(image);
+            expected = recover(disk);
+        }
+        for (const bool second : {false, true})
+        {
+            const auto cut = tear_superblock(before, op, second);
+            CHECK(cut != before && cut != image);
+            const bool sample = torn[home]++ % 16 < 4;
+            RecordingDevice disk(cut, true);
+            CHECK(recover(disk) == expected);
+            if (saved < 4 && sample)
+            {
+                save((std::string(outdir) + "/torn-" + std::to_string(saved++) + ".img").c_str(), disk.image());
+            }
+            if (!sample)
+            {
+                continue;
+            }
+            ++checked[home];
+            damaged_superblock(cut, home);
+            auto partial = cut;
+            for (const auto& repair : disk.log())
+            {
+                const auto prior = partial;
+                apply(partial, repair);
+                for (int half = 0; half < (covers_superblock(repair) ? 3 : 1); ++half)
+                {
+                    RecordingDevice again(half ? tear_superblock(prior, repair, half == 2) : partial);
+                    CHECK(recover(again) == expected);
+                    ++recuts;
+                }
+            }
+        }
+    }
+    CHECK(torn[0] && torn[1] && checked[0] && checked[1]);
+    // The log no longer holds the superblock, so nothing can vouch for it.
+    for (const u8 set : {0, 4})
+    {
+        auto lone = image;
+        lone[1024 + 96] |= std::byte{set};
+        lone[1024 + 12] ^= std::byte{1};
+        refuse_superblock(lone, true, StatusCode::io_error);
+    }
+    std::printf(
+        "PASS torn superblock: %zu flag and %zu home writes torn, %zu cuts of the repair, damage refused\n",
+        torn[0],
+        torn[1],
+        recuts
+    );
+    return 0;
+}
+
+void ranges(const char* path)
+{
+    RecordingDevice disk(load(path), true);
+    static fs::Ext4FileSystem filesystem;
+    CHECK_OK(filesystem.mount(disk, options(true)));
+    auto& root = *filesystem.root();
+    const usize b = root.metadata().block_size;
+    auto pending = make(root, "pending");
+    CHECK_OK(pending->write(0, bytes("fresh")));
+    CHECK_OK(pending->allocate_range(1, b, 0));
+    CHECK(read_all(*pending.node) == "fresh" + std::string(b - 5, 0));
+    auto file = make(root, "ranges");
+    CHECK_OK(file->allocate_range(1, 3, 0));
+    CHECK(read_all(*file.node) == std::string(3, 0));
+    CHECK_OK(file->write(0, bytes("abc")));
+    CHECK_OK(file->allocate_range(2 * b + 9, 4 * b, 1));
+    CHECK_OK(file->allocate_range(2 * b + 9, 4 * b, 1));
+    CHECK(read_all(*file.node) == "abc" && file->metadata().blocks == 3 * b / 512);
+    CHECK_OK(file->truncate(4 * b));
+    CHECK(read_all(*file.node) == "abc" + std::string(4 * b - 3, 0));
+    CHECK_OK(file->write(3 * b + 7, bytes("x")));
+    CHECK_OK(filesystem.sync());
+    CHECK(read_all(*file.node) == "abc" + std::string(3 * b + 4, 0) + "x" + std::string(b - 8, 0));
+    auto expected = pattern(5 * b, 7);
+    write_all(*file.node, 0, expected);
+    CHECK_OK(file->allocate_range(0, 5 * b, 0));
+    CHECK(read_all(*file.node) == expected);
+    CHECK_OK(file->allocate_range(9, 3 * b + 7, 3));
+    expected.replace(9, 3 * b - 2, 3 * b - 2, 0);
+    CHECK(read_all(*file.node) == expected && file->metadata().blocks == 3 * b / 512);
+    CHECK_OK(file->allocate_range(7, 2 * b, 17));
+    expected.replace(7, 2 * b - 7, 2 * b - 7, 0);
+    CHECK(read_all(*file.node) == expected && file->metadata().blocks == 4 * b / 512);
+    CHECK_OK(file->allocate_range(4 * b + 5, 6 * b, 16));
+    expected.resize(6 * b, 0);
+    expected.replace(4 * b + 5, 2 * b - 5, 2 * b - 5, 0);
+    CHECK(read_all(*file.node) == expected);
+    CHECK(file->allocate_range(0, b, 8).code() == StatusCode::unsupported);
+    CHECK(file->allocate_range(b, b, 0).code() == StatusCode::invalid_argument);
+    CHECK(read_all(*file.node) == expected);
+
+    auto tree = make(root, "range-tree");
+    for (usize i = 0; i < 12; i += 2)
+    {
+        CHECK_OK(tree->allocate_range(i * b, (i + 1) * b, 0));
+    }
+    CHECK_OK(tree->allocate_range(0, 3 * b, 3));
+    CHECK_OK(tree->allocate_range(0, 11 * b, 3));
+    CHECK(!tree->metadata().blocks && read_all(*tree.node) == std::string(11 * b, 0));
+
+    auto full = make(root, "range-full");
+    const auto before = pattern(100 * b, 16);
+    write_all(*full.node, 0, before);
+    CHECK_OK(filesystem.sync());
+    auto space = [&]
+    {
+        auto stats = root.filesystem_statistics();
+        CHECK(stats);
+        return stats.value().free_blocks;
+    };
+    const auto free = space();
+    CHECK(!full->allocate_range(0, 101 * b, 16));
+    CHECK(read_all(*full.node) == before && space() == free);
+    CHECK(full->allocate_range(0, disk.image().size(), 1).code() == StatusCode::no_space);
+    CHECK(space() == free && read_all(*full.node) == before);
+    CHECK_OK(full->allocate_range(102 * b, 103 * b, 1));
+    CHECK(full->metadata().size == before.size() && space() < free);
+
+    // Replay exactly through the commit barrier, before any home write.
+    CHECK_OK(filesystem.sync());
+    RecordingDevice cut(disk.image());
+    const auto start = disk.log().size();
+    CHECK_OK(file->allocate_range(2, 4 * b + 1, 3));
+    expected.replace(2, 4 * b - 1, 4 * b - 1, 0);
+    bool committed{};
+    for (usize i = start; i < disk.log().size(); ++i)
+    {
+        const auto& op = disk.log()[i];
+        if (op.flush)
+        {
+            if (committed)
+            {
+                break;
+            }
+            continue;
+        }
+        CHECK_OK(cut.write_blocks(op.sector, op.data));
+        committed = commit_record(op);
+    }
+    CHECK(committed);
+    static fs::Ext4FileSystem recovered;
+    CHECK_OK(recovered.mount(cut, options(true)));
+    CHECK(recovered.durable_report().replayed_transactions);
+    auto result = find(*recovered.root(), "ranges");
+    CHECK(result && read_all(*result.node) == expected && read_all(*file.node) == expected);
+    CHECK_OK(recovered.sync());
+    save(path, cut.image());
+    std::printf("PASS ext4 allocation, keep size, punch, zero, refusal and commit replay block=%zu\n", b);
+}
+
 int crash_matrix(const char* image_path, const char* outdir, std::string_view workload)
 {
     const bool mixed = workload == "mixed";
@@ -1999,13 +2276,12 @@ int crash_matrix(const char* image_path, const char* outdir, std::string_view wo
                     {
                         continue;
                     }
-                    // Sector-granular tearing of the newest write. The 1 KiB
-                    // primary superblock is the one in-place update that the
-                    // model (like Linux ext4) treats as atomic: its feature
-                    // word and its checksum sit in different sectors.
-                    if (policy == torn && i == last_write && op.sector != 2)
+                    // Sector-granular tearing of the newest write. A write of the
+                    // primary superblock tears inside it: its feature word and its
+                    // checksum sit in different sectors.
+                    if (policy == torn && i == last_write)
                     {
-                        length = std::max<usize>(512, length / 2);
+                        length = covers_superblock(op) ? superblock_tear(op) : std::max<usize>(512, length / 2);
                     }
                 }
                 std::memcpy(image.data() + op.sector * 512, op.data.data(), length);
@@ -2257,6 +2533,11 @@ int main(int argc, char** argv)
     testing::ext4_clock::reset();
     CHECK(argc >= 3);
     const std::string mode = argv[2];
+    if (mode == "ranges")
+    {
+        ranges(argv[1]);
+        return 0;
+    }
     if (mode == "recovery-reads")
     {
         recovery_reads(load(argv[1]));
@@ -2338,10 +2619,37 @@ int main(int argc, char** argv)
         CHECK(argc == 4);
         return crash_matrix(argv[1], argv[3], mode);
     }
+    if (mode == "torn-super")
+    {
+        CHECK(argc == 4);
+        return torn_superblocks(argv[1], argv[3]);
+    }
     if (mode == "commit-cuts")
     {
         CHECK(argc == 5);
         return commit_cuts(argv[1], argv[3], static_cast<usize>(std::atoi(argv[4])));
+    }
+#ifdef OK_HOST_PATH_METRICS
+    if (mode == "install-work")
+    {
+        package_work(load(argv[1]), Install::single);
+        return 0;
+    }
+    if (mode == "metadata-work")
+    {
+        metadata_work(load(argv[1]));
+        return 0;
+    }
+    if (mode == "directory-work")
+    {
+        directory_work(argv[1]);
+        return 0;
+    }
+#endif
+    if (mode == "queued")
+    {
+        queued_io(load(argv[1]));
+        return 0;
     }
     if (mode == "automatic")
     {

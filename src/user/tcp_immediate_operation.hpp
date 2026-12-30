@@ -140,6 +140,12 @@ requires abi::linux_user::SupportedProfile<Selected>
     {
         return operation;
     }
+    if ((operation == Call::getsockopt || operation == Call::setsockopt)
+        && scheduler.socket_provider(process.resources(), static_cast<i32>(call.arguments[0]))
+               == sched::SchedulerState::SocketProvider::route)
+    {
+        return Call::none;
+    }
     if (operation == Call::bind || operation == Call::connect || operation == Call::getsockname
         || operation == Call::getpeername || operation == Call::read || operation == Call::write
         || operation == Call::readv || operation == Call::writev || operation == Call::sendto

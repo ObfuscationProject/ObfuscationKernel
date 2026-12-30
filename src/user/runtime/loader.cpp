@@ -725,6 +725,7 @@ struct Image
         frame = other.frame;
         memory = std::move(other.memory);
         program_break = other.program_break;
+        vectors = other.vectors;
         stack_begin = other.stack_begin;
         stack_end = other.stack_end;
     }
@@ -769,6 +770,7 @@ struct Image
     sched::MemoryMap memory{&page_pool};
     uptr program_break{hw::user_begin};
     uptr stack_begin{}, stack_end{};
+    sched::ExecVectors vectors{};
 };
 
 namespace
@@ -778,9 +780,12 @@ struct Executable
     std::optional<fs::PathReference> reference;
     fs::Metadata metadata{};
     ElfPrefix prefix;
+    PathString location;
 
     Status open(Kernel& kernel, std::string_view path, i32 dirfd = posix::at_FDCWD, u32 flags = 0, bool by_fd = false)
     {
+        // Keep the final interpreter path separate from AT_EXECFN and argv.
+        location.clear();
         auto resolved = [&]() -> Result<fs::PathReference>
         {
             if (!by_fd)
@@ -796,11 +801,31 @@ struct Executable
             {
                 return Status::bad_descriptor("exec descriptor closed");
             }
+            static_cast<void>(location.assign(pin->open_path()));
             return fs::PathReference::retain({pin->node, pin->mount_id});
         }();
         if (!resolved)
         {
             return resolved.status();
+        }
+        if (!by_fd && !path.starts_with('/'))
+        {
+            if (dirfd == posix::at_FDCWD)
+            {
+                if (auto cwd = kernel.posix().current_directory(); cwd)
+                {
+                    location = std::move(cwd.value());
+                }
+            }
+            else if (auto directory = kernel.posix().pin(dirfd); directory)
+            {
+                static_cast<void>(location.assign(directory->open_path()));
+            }
+            if (!location.view().starts_with('/') || (!(location == "/") && !location.append('/'))
+                || !location.append(path))
+            {
+                location.clear();
+            }
         }
         auto queried = resolved.value().node()->query_metadata();
         if (!queried)
@@ -1288,7 +1313,9 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             return fail(status);
         }
     }
-    for (uptr address = stack_top - stack_size + cold * hw::page_size; address < stack_top; address += hw::page_size)
+    const auto first_hot = image.pages.size();
+    const uptr hot_begin = stack_top - stack_size + cold * hw::page_size;
+    for (uptr address = hot_begin; address < stack_top; address += hw::page_size)
     {
         if (auto status = allocate(image.pages, address, hw::page_read | hw::page_write); !status.ok())
         {
@@ -1304,6 +1331,32 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     {
         return fail(status);
     }
+    // The admitted stack follows all segments. Index its resident suffix
+    // directly, even when a later clock mapping moves directory storage.
+    auto stack_store = [&](uptr address, const void* data, usize count) -> Status
+    {
+        if (address < hot_begin || address > stack_top || count > stack_top - address)
+        {
+            return Status::fault("initial stack write exceeds backed pages");
+        }
+        const auto* source = static_cast<const std::byte*>(data);
+        while (count)
+        {
+            const auto index = first_hot + (address - hot_begin) / hw::page_size;
+            const auto offset = address % hw::page_size;
+            if (index >= image.pages.size() || image.pages[index].virtual_address != address - offset
+                || !image.pages[index].physical_address || !(image.pages[index].flags & hw::page_write))
+            {
+                return Status::fault("initial stack lost its backing");
+            }
+            const auto chunk = count < hw::page_size - offset ? count : hw::page_size - offset;
+            copy_bytes(reinterpret_cast<void*>(image.pages[index].physical_address + offset), source, chunk);
+            address += chunk;
+            source += chunk;
+            count -= chunk;
+        }
+        return {};
+    };
     // Strings ascend from argv[0] to the last environment string, as on Linux.
     const uptr strings_begin = stack_top - string_bytes;
     uptr sp = strings_begin;
@@ -1315,7 +1368,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             {
                 const auto text = environment ? args.envp(i) : args.argv(i);
                 // Arguments owns the trailing NUL as well.
-                if (auto status = store(image.pages, cursor, text.data(), text.size() + 1); !status.ok())
+                if (auto status = stack_store(cursor, text.data(), text.size() + 1); !status.ok())
                 {
                     return status;
                 }
@@ -1339,12 +1392,12 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     if (image.personality == Personality::linux)
     {
         sp -= path.size() + 1;
-        if (auto status = store(image.pages, sp, path.data(), path.size()); !status.ok())
+        if (auto status = stack_store(sp, path.data(), path.size()); !status.ok())
         {
             return fail(status);
         }
         const char terminator = 0;
-        if (auto status = store(image.pages, sp + path.size(), &terminator, 1); !status.ok())
+        if (auto status = stack_store(sp + path.size(), &terminator, 1); !status.ok())
         {
             return fail(status);
         }
@@ -1359,7 +1412,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             return fail(Status::would_block("incomplete AT_RANDOM entropy"));
         }
         sp -= random.size();
-        if (auto status = store(image.pages, sp, random.data(), random.size()); !status.ok())
+        if (auto status = stack_store(sp, random.data(), random.size()); !status.ok())
         {
             return fail(status);
         }
@@ -1408,7 +1461,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         uptr cursor = sp, string = strings_begin;
         auto word = [&](uptr value) -> Status
         {
-            const auto status = store(image.pages, cursor, &value, sizeof(value));
+            const auto status = stack_store(cursor, &value, sizeof(value));
             cursor += sizeof(value);
             return status;
         };
@@ -1427,6 +1480,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return fail(status);
         }
+        image.vectors.environment = string;
         for (usize i = 0; i < args.envc(); string += args.envp(i).size() + 1, ++i)
         {
             if (auto status = word(string); !status.ok())
@@ -1438,7 +1492,11 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return fail(status);
         }
-        if (auto status = store(image.pages, cursor, auxv.data(), auxv_bytes); !status.ok())
+        image.vectors.environment_bytes = string - image.vectors.environment;
+        static_assert(auxv_capacity <= std::tuple_size_v<decltype(image.vectors.auxiliary)>);
+        image.vectors.auxiliary_bytes = auxv_bytes;
+        copy_bytes(image.vectors.auxiliary.data(), auxv.data(), auxv_bytes);
+        if (auto status = stack_store(cursor, auxv.data(), auxv_bytes); !status.ok())
         {
             return fail(status);
         }
@@ -1650,6 +1708,7 @@ Status install(
     sched::publish_native_space(resources, image.space);
     resources.program_break_base = image.program_break;
     resources.program_break = image.program_break;
+    resources.vectors = image.vectors;
     resources.stack_begin = image.stack_begin;
     resources.stack_end = image.stack_end;
     resources.program_break_limit = stack_floor(resources) - stack_gap;
@@ -1666,15 +1725,11 @@ Status install(
     thread.native_deadline.cancel();
     thread.wait_registration.cancel();
     process.memory_map() = std::move(image.memory);
-    if (auto status = syscall_origins.prepare(thread); !status)
+    if (auto status = syscall_origins.prepare_image(thread, vfs_continuations); !status)
     {
         return fail_prepare(status);
     }
     origin_prepared = true;
-    if (auto status = vfs_continuations.prepare(thread); !status)
-    {
-        return fail_prepare(status);
-    }
 #ifdef OK_PRIVATE_PPC32_SIGNAL
     if (image.personality == Personality::linux && !private_ppc_initial(process, thread, image.signal_image))
     {
@@ -1696,6 +1751,7 @@ Status install(
     // Every fallible origin and signal preparation has completed while the
     // staged image still owns records borrowed by its backend. Transfer only
     // now; block addresses do not change when the directory moves.
+    resources.lock_future = {};
     resources.native_pages = std::move(image.pages);
     image.space = {};
     image.retirement.cancel();
@@ -2232,7 +2288,16 @@ i64 exec_image(
     {
         return error(previous_image_retirement.status());
     }
-    auto image = load(kernel, command.view(), arguments, input);
+    auto image = [&]
+    {
+        // The group remains frozen. Only the retained executable and the
+        // unpublished image cross the gap before the exit recheck.
+        const smp::ProcessWork work{
+            smp::ProcessPhase::image,
+            kernel.scheduler().current_pid() == pid && input.reference->node()->concurrent_io()
+        };
+        return load(kernel, command.view(), arguments, input);
+    }();
     input.prefix.release();
     if (!image)
     {
@@ -2243,15 +2308,15 @@ i64 exec_image(
         return error(status); // The quota survives exec.
     }
     auto context = kernel.arch().make_user_context({image.value().frame.pc, image.value().frame.sp});
+    auto& caller = *kernel.scheduler().find_thread(pid, calling_tid);
 #ifdef OK_PRIVATE_POLL_MASK
-    const auto& mask_owner = *kernel.scheduler().find_thread(pid, calling_tid);
+    const auto& mask_owner = caller;
     const auto inherited_mask =
         signal_waits.find(mask_owner) ? signal_waits.exec_mask(mask_owner) : poll_signal_masks.exec_mask(mask_owner);
 #else
-    const auto inherited_mask = kernel.scheduler().find_thread(pid, calling_tid)->native_signal_mask;
+    const auto inherited_mask = caller.native_signal_mask;
 #endif
-    const auto inherited_affinity =
-        kernel.scheduler().thread_affinity(*process, *kernel.scheduler().find_thread(pid, calling_tid));
+    const auto inherited_affinity = kernel.scheduler().thread_affinity(*process, caller);
     // The old image owns these leases through commit, including the surviving leader's.
     std::array<RetainedEntryStack, sched::max_threads_per_process> old_owners{};
     usize old_owner_count{};
@@ -2266,8 +2331,8 @@ i64 exec_image(
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     const auto personality_before_exec = process->resources().personality;
-    auto* pending_before_exec = private_signal_queue(*kernel.scheduler().find_thread(pid, calling_tid));
-    const auto altstack_before_exec = *private_signal_altstack(*kernel.scheduler().find_thread(pid, calling_tid));
+    auto* pending_before_exec = private_signal_queue(caller);
+    const auto altstack_before_exec = *private_signal_altstack(caller);
 #endif
     ExecRetirement retirement{*process, calling_tid};
     VfsImageRetirement vfs_retirement;
@@ -2350,6 +2415,10 @@ i64 exec_image(
     }
     // The point of no return: replacement releases the siblings' leases.
     thaw.disarm();
+    {
+        const sched::AddressSpaceGate::Hold hold(process->resources().mm);
+        process->resources().replacing_image = true;
+    }
     const auto replaced = commit_entry_stacks(
         entry_stacks,
         *process,
@@ -2428,6 +2497,10 @@ i64 exec_image(
     {
         if (!replaced.committed)
         {
+            {
+                const sched::AddressSpaceGate::Hold hold(process->resources().mm);
+                process->resources().replacing_image = false;
+            }
             // The leases are back in their TCBs: the old image continues,
             // its siblings thawed with their frames.
             kernel.scheduler().unfreeze(pid, calling_tid);
@@ -2464,7 +2537,12 @@ i64 exec_image(
                 auto status = install(*process, image.value(), inherited_mask, inherited_affinity);
                 if (status)
                 {
-                    process->set_command(command.view(), arguments.command_line(command_line));
+                    process->set_command(
+                        input.location.empty() ? path.view() : input.location.view(),
+                        arguments.command_line(command_line),
+                        command.view()
+                    );
+                    process->resources().replacing_image = false;
                 }
                 return status;
             }
@@ -2476,6 +2554,7 @@ i64 exec_image(
         complete = false;
         return 0;
     }
+    sysv_release(*process, false);
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))

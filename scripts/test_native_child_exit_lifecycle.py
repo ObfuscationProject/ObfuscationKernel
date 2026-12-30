@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 
+from hosted_objects import cached_cxx
+
 ARCHITECTURES = ('i386', 'x86_64', 'aarch64', 'arm32', 'rv64', 'rv32', 'loongarch64', 'mips', 'mips64', 'ppc')
 SOURCES = ('tests/host/native_child_exit_lifecycle_tests.cpp', 'src/sched/scheduler.cpp', 'src/sched/descriptions.cpp',
            'src/sched/process.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp', 'src/fs/vfs.cpp',
@@ -60,6 +62,7 @@ def main():
         files.update(path for path in (root / 'src').rglob('*')
                      if path.is_file() and path.suffix in ('.hpp', '.inc'))
         files.add(Path(__file__).resolve())
+        files.add(root / 'scripts/hosted_objects.py')
         for path in sorted(files):
             relative = str(path.relative_to(root))
             digest = sha(path)
@@ -76,6 +79,7 @@ def main():
         if not cxx.is_file() or not xmake.is_file():
             raise ValueError('explicit host compiler and xmake are required')
         record['tool_sha256'] = {str(path): sha(path) for path in (cxx, xmake)}
+        cxx = cached_cxx(source, cxx, record)
         flags = ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections']
         ldflags = ['-Wl,--gc-sections']
         if args.sanitize:

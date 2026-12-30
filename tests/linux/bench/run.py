@@ -9,7 +9,11 @@ import re
 import select
 import struct
 import subprocess
+import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
+import bios_image
 
 HERE = Path(__file__).resolve().parent
 OS = HERE.parents[3] / "os-batch"
@@ -106,12 +110,9 @@ def link_sdk(work, sdk):
     sector = (sdk / "boot/boot16.bin").read_bytes()
     payload = (work / "payload").read_bytes()
     capacity = spec["bios_payload_bytes"]
-    if (len(sector) != 512 or sector[496:504] != struct.pack("<4sI", b"OKB2", capacity)
-            or not 0 < len(payload) <= capacity):
+    if bios_image.capacity(sector) != capacity:
         raise ValueError("invalid BIOS sector or payload extent")
-    with (work / "kernel.bin").open("wb") as image:
-        image.write(sector + payload)
-        image.truncate(512 + capacity)
+    (work / "kernel.bin").write_bytes(bios_image.assemble(sector, payload))
     return spec["mode"]
 
 

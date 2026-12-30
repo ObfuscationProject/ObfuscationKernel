@@ -224,16 +224,9 @@ Result<AddressSpace> create_space(MappingView mappings)
     {
         return Status::not_initialized("native execution is not initialized");
     }
-    if (!mappings.valid() || mappings.empty())
+    if (!admit_mappings<false>(mappings, admissible))
     {
-        return Status::invalid_argument("invalid user mapping directory");
-    }
-    for (const auto& page : mappings)
-    {
-        if (!admissible(page))
-        {
-            return Status::invalid_argument("invalid Sv32 user mapping");
-        }
+        return Status::invalid_argument("invalid native user mapping directory or permissions");
     }
     auto entry = spaces.acquire();
     if (!entry)
@@ -355,6 +348,30 @@ static u32* leaf_slot(Table& root, uptr address, LeafPages* leaves)
     return &reinterpret_cast<Table*>((directory_entry >> 10) << 12)->entries[(address >> 12) & 1023u];
 }
 
+#if defined(OK_MEMORY_PRESSURE) && defined(OK_KERNEL_FREESTANDING)
+Reference sample_reference(const AddressSpace& space, uptr address)
+{
+    auto* value = lookup(space);
+    if (!value)
+    {
+        return Reference::recent;
+    }
+    auto* leaf = leaf_slot(*value->root, address, nullptr);
+    if (!leaf || !(*leaf & 1))
+    {
+        return Reference::recent;
+    }
+    if (!(*leaf & pte_accessed))
+    {
+        return Reference::cold;
+    }
+    *leaf &= ~pte_accessed;
+    user_tlb.changed();
+    asm volatile("fence rw,rw" ::: "memory");
+    return Reference::recent;
+}
+#endif
+
 // Pages that appear, go or change (execution.hpp). One CPU
 // runs this profile and the next entry fences edits.
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
@@ -374,10 +391,19 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         Space& value;
         StagedTables<Table> staged{};
 
+        LeafCursor<u32, 1024> cursor{};
+        bool changed{};
+
+        u32* word(uptr address)
+        {
+            return cursor.get(address, [&](uptr base) { return leaf_slot(*value.root, base, nullptr); });
+        }
+
         void install(usize index, Table* table)
         {
             value.root->entries[index] = table_entry(*table);
             value.leaves.add(index);
+            cursor.installed();
         }
 
         Status prepare(const PageMapping& page, bool described)
@@ -390,7 +416,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return {}; // PROT_NONE has no user translation.
             }
-            const auto* entry = leaf_slot(*value.root, page.virtual_address, nullptr);
+            const auto* entry = word(page.virtual_address);
             if (!entry)
             {
                 return staged.stage(page.virtual_address >> 22, allocate_table);
@@ -401,27 +427,33 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
 
         void write(const PageMapping& page)
         {
-            *leaf_slot(*value.root, page.virtual_address, nullptr) = leaf_entry(page);
+            *word(page.virtual_address) = leaf_entry(page);
         }
 
         void clear(uptr address)
         {
-            *leaf_slot(*value.root, address, nullptr) = 0;
+            *word(address) = 0;
         }
 
         void settle()
         {
+            changed = true;
         }
 
         void publish()
         {
+            changed = true;
         }
     };
 
-    auto status = update_tables(previous, next, Tables{*stored});
+    Tables tables{*stored};
+    auto status = update_tables(previous, next, tables);
     if (status)
     {
-        user_tlb.changed();
+        if (tables.changed)
+        {
+            user_tlb.changed(space);
+        }
         stored->mappings = next;
         asm volatile("fence rw,rw\nfence.i" ::: "memory");
     }
@@ -498,7 +530,7 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::invalid_argument("stale native address space");
     }
-    user_tlb.changed();
+    user_tlb.changed(space);
     device_pages.clear(reinterpret_cast<uptr>(stored->root), 0, 0, [](const auto&) {});
     const auto released = release_tables(*stored);
     const auto retired = spaces.release(*stored);

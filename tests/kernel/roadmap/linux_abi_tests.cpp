@@ -1,4 +1,5 @@
 #include "../../../src/fs/inotify.hpp"
+#include "../../../src/user/runtime/mqueue_abi.hpp"
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_sleep.hpp"
 #include "ok/abi/linux_stat.hpp"
@@ -265,6 +266,18 @@ Status verify_linux_abi_decode_and_errno()
     static_assert(Profile::syscall_number(lu::Operation::inotify_add_watch));
     static_assert(Profile::syscall_number(lu::Operation::inotify_rm_watch));
     constexpr bool big = Profile::profile.big_endian;
+    using Queue = lu::QueueCodec<lu::configured_native_profile()>;
+    static_assert(Profile::syscall_number(lu::Operation::mq_open));
+    static_assert(
+        Profile::syscall_number(lu::Operation::mq_timedreceive)
+        || Profile::syscall_number(lu::Operation::mq_timedreceive_time64)
+    );
+    const lu::QueueAttributes queue_attributes{Queue::Flags::nonblock, 2, 3, 1};
+    const auto record = Queue::encode(queue_attributes);
+    if (Queue::decode(record) != queue_attributes || record[big ? 3 * Queue::width - 1 : 2 * Queue::width] != 3)
+    {
+        return Status::fault("Linux mq_attr record model failed");
+    }
     const fs::notify::Event moved{7, fs::notify::moved_to, 0x11223344, "new"};
     std::array<std::byte, 272> bytes{};
     moved.encode(bytes, big);

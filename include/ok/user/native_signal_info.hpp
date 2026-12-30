@@ -23,10 +23,50 @@ struct SignalInfoCodec
     static constexpr usize overrun_offset = pid_offset + 4, value_offset = pid_offset + 8;
     static constexpr i32 timer_code = sched::PendingSignalInfo::timer_code(maximum_signal);
     static constexpr u32 alarm_signal = 14;
+    static constexpr u32 cpu_limit = job::translate(job::generic, job::linux_numbering<Profile>, 24);
     static constexpr u32 virtual_alarm = job::translate(job::generic, job::linux_numbering<Profile>, 26);
     static constexpr u32 profiling_alarm = job::translate(job::generic, job::linux_numbering<Profile>, 27);
     static constexpr usize utime_offset = Abi::profile.word_bytes == 8 ? 32 : 24;
     static constexpr usize stime_offset = utime_offset + Abi::profile.word_bytes;
+
+    static constexpr usize error_offset = Mask::mips ? 8 : 4;
+
+    static constexpr sched::PendingSignalInfo queued(const std::array<std::byte, bytes>& data, u32 signal)
+    {
+        const auto read = [&](usize start, usize width = 4)
+        {
+            u64 value = 0;
+            for (usize i = 0; i < width; ++i)
+            {
+                value =
+                    (value << 8) | std::to_integer<u64>(data[start + (Abi::profile.big_endian ? i : width - 1 - i)]);
+            }
+            return value;
+        };
+        const auto code = static_cast<i32>(read(code_offset)), error = static_cast<i32>(read(error_offset));
+        sched::PendingSignalInfo
+            info{signal, -1, static_cast<u32>(read(pid_offset)), static_cast<u32>(read(uid_offset))};
+        info.value = read(value_offset, Abi::profile.word_bytes);
+        if (code != -1 || error)
+        {
+            info.code = sched::PendingSignalInfo::supplied;
+            info.timer = code;
+            info.overrun = error;
+        }
+        return info;
+    }
+
+    // The synchronous delivery path uses the value word for si_addr.
+    template <typename Info>
+    [[nodiscard]] static constexpr bool fault(const Info& info)
+    {
+        const auto signal = static_cast<u32>(info.signal);
+        const auto code = info.code;
+        return !info.sender_pid && !info.sender_uid && !info.child_status && !info.timer && !info.overrun && code > 0
+               && ((signal == 4 && code <= 8) || (signal == 5 && code <= 4)
+                   || (signal == 8 && (code <= 8 || code == 14)) || (signal == 11 && code <= 2)
+                   || (signal == (Mask::mips ? 10u : 7u) && code <= 3));
+    }
 
     template <typename Info>
     [[nodiscard]] static constexpr bool valid(const Info& info)
@@ -41,7 +81,7 @@ struct SignalInfoCodec
             info.overrun,
             info.value
         };
-        return value.valid(maximum_signal);
+        return value.valid(maximum_signal) || fault(info);
     }
 
     // Terminal, hangup and orphan signals the kernel sends as SI_KERNEL, in
@@ -60,9 +100,10 @@ struct SignalInfoCodec
     [[nodiscard]] static constexpr bool frame_valid(const Info& info)
     {
         return valid(info)
-               && (info.code != 128 || (AllowKernelFpe && info.signal == 8)
+               && (info.code != 128 || (AllowKernelFpe && info.signal == 8) || info.signal == 5
                    || static_cast<u32>(info.signal) == alarm_signal || info.signal == virtual_alarm
-                   || info.signal == profiling_alarm || kernel_terminal_signal(static_cast<u32>(info.signal)));
+                   || info.signal == profiling_alarm || info.signal == cpu_limit
+                   || kernel_terminal_signal(static_cast<u32>(info.signal)));
     }
 
     template <typename Info>
@@ -81,10 +122,28 @@ struct SignalInfoCodec
             }
         };
         put(0, static_cast<u32>(info.signal));
-        put(code_offset, static_cast<u32>(info.code));
-        if (info.code == timer_code || info.code == -1)
+        const bool supplied = info.code == sched::PendingSignalInfo::supplied;
+        put(code_offset, static_cast<u32>(supplied ? info.timer : info.code));
+        if (supplied)
         {
-            if (info.code == -1)
+            put(error_offset, static_cast<u32>(info.overrun));
+        }
+        if (fault(info))
+        {
+            constexpr usize word = Abi::profile.word_bytes;
+            for (usize i = 0; i < word; ++i)
+            {
+                next[pid_offset + i] =
+                    static_cast<std::byte>(info.value >> (8 * (Abi::profile.big_endian ? word - 1 - i : i)));
+            }
+            out = next;
+            return true;
+        }
+        const bool sender_value =
+            info.code == -1 || supplied || info.code == sched::PendingSignalInfo::message_code(maximum_signal);
+        if (info.code == timer_code || sender_value)
+        {
+            if (sender_value)
             {
                 put(pid_offset, info.sender_pid);
                 put(uid_offset, info.sender_uid);

@@ -73,6 +73,17 @@ i64 desktop_signalfd(
 
 inline namespace runtime_detail
 {
+inline constexpr uptr linux_map_fixed_noreplace = 0x100000;
+inline constexpr uptr linux_map_locked = 0x2000;
+Status native_mlock(
+    sched::ProcessResources& resources,
+    uptr address,
+    usize length,
+    bool lock,
+    bool privileged = false,
+    bool on_fault = false
+);
+Status native_mlockall(sched::ProcessResources& resources, u32 flags, bool privileged);
 Status native_madvise(sched::ProcessResources& resources, uptr address, usize length, u32 advice);
 } // namespace runtime_detail
 

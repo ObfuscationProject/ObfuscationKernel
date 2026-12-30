@@ -1,7 +1,8 @@
 # Distinct mounted regular-file move owner
 
-This source slice composes the dedicated `OKMVW001` writer and strict completion
-with the canonical ext4 owner. It retains absent-destination, different-parent,
+`Ext4OwnedTransaction` includes `detail/owned_regular_move.inc` from
+`include/ok/fs/ext4/mount.hpp`. It uses the `OKMVW001` writer and completion.
+It retains absent-destination, different-parent,
 singly linked ordinary regular files, two checked one-block directories,
 unmodified allocation and an independently empty orphan chain. Existing
 same-parent, directory-create, namespace and orphan recovery families retain
@@ -30,12 +31,8 @@ the strict ordinary decoder, including actual canonical cache misses. Terminal
 physical/cache bookends and exact empty-head equality precede owner rearm and
 ordinary root admission. There is no namespace fallback or new Session.
 
-`ext4_owned_regular_move_tests.cpp` authors normal-access hosted cases for
+`tests/host/ext4_owned_regular_move_tests.cpp` covers
 reader quiescence, resident stale head/ancillary rejection before eviction,
 post-publication ancillary drift, exact separate completion evidence, every
 whole-home old/new cold mixture, continuing mounted root admission and transport
-failure without publication. The test and xmake source are authored here;
-Root separately controls compilation, models, existing fixtures, fsck, SDK
-exports and guest execution. Source composition alone does not claim mounted
-execution, hardware qualification, SDK promotion, default Files workflow
-readiness or full M0–M12 completion. M11 hardware and manual M12 remain reserved.
+failure without publication.

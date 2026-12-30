@@ -1,5 +1,6 @@
 #pragma once
 #include "ok/core/lowest_bit.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/sched/file_pages.hpp"
 #include "ok/sched/process_charges.hpp"
 #include "ok/sched/resources.hpp"
@@ -7,7 +8,39 @@
 namespace ok::sched
 {
 inline constexpr usize descriptions_per_uid = max_open_descriptions / 2;
-using DescriptionPositionLock = smp::RankedSpinLock<smp::LockRank::ofd_position>;
+
+class DescriptionPositionLock final
+{
+public:
+    void lock()
+    {
+        // Socket table reads need the service before the position lock.
+        const bool acquired = control && control->network && net::service_gate.enter_scope();
+        lock_.lock();
+        entered_ = acquired;
+    }
+
+    void unlock()
+    {
+        const bool acquired = entered_;
+        lock_.unlock();
+        if (acquired)
+        {
+            net::service_gate.leave();
+        }
+    }
+
+    bool owned_by_current_cpu() const
+    {
+        return lock_.owned_by_current_cpu();
+    }
+
+    const fs::ControlNode* control{};
+
+private:
+    smp::RankedSpinLock<smp::LockRank::ofd_position> lock_{};
+    bool entered_{};
+};
 
 // Mutations under ofd_table. A descriptor or pin keeps its page and lock stable.
 class DescriptionStore final : private NonCopyable
@@ -79,6 +112,40 @@ class DescriptionStore final : private NonCopyable
     }
 
 public:
+    struct RouteMonitor
+    {
+        // Images are serialized by the network service. Final close can
+        // release a subscription independently under the description lock.
+        std::atomic<u32> listeners{};
+
+        // Returns the count before. i386 has no XADD, and one CPU that keeps
+        // interrupts masked here.
+        u32 count_listener(bool added)
+        {
+            const u32 step = added ? 1 : ~u32{0};
+            if constexpr (!smp::concurrent_locks && !__STDC_HOSTED__)
+            {
+                const u32 before = listeners.load(std::memory_order_relaxed);
+                listeners.store(before + step, std::memory_order_relaxed);
+                return before;
+            }
+            else
+            {
+                return listeners.fetch_add(step, std::memory_order_acq_rel);
+            }
+        }
+
+        struct Image
+        {
+            RouteDump::Buffer bytes{};
+            usize size{};
+        };
+
+        Image images[2]{};
+        u8 current{};
+        u64 epoch{};
+    } routes{};
+
     DescriptionStore()
     {
         providers_.fill(none);
@@ -102,6 +169,14 @@ public:
 
     ~DescriptionStore()
     {
+        visit(
+            [](auto& open)
+            {
+                release_file_page(open.path_pool, open.long_path);
+                auto route = open.route;
+                route.clear();
+            }
+        );
         for (usize i = boot_.size(); i < ordinary / width; ++i)
         {
             if (auto* page = pages_[i])
@@ -221,6 +296,7 @@ public:
         open = initial;
         open.used = true;
         open.slot_id = id;
+        pages_[id / width]->positions[id % width].control = &open.control;
         if (open.native_tcp_handle || open.native_shared_file)
         {
             auto& head = providers_[bucket(open)];
@@ -332,6 +408,13 @@ public:
         {
             charges_.release(uid);
         }
+        release_file_page(open.path_pool, open.long_path);
+        open.long_path = nullptr;
+        if (open.route.groups)
+        {
+            routes.count_listener(false);
+        }
+        open.route.clear();
         // Publication overwrites every field before the next lookup.
         open.used = false;
         auto& list = id < ordinary ? normal_ : reserve_;

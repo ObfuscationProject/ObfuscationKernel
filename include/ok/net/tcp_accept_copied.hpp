@@ -137,7 +137,10 @@ public:
         if (address)
         {
             const auto peer = operation.peer();
-            const auto name = abi::linux_user::encode_socket_name<Selected>(peer.address, peer.port);
+            const auto name = abi::linux_user::encode_socket_name<Selected>(
+                peer.address.named(record == 28 ? Family::ipv6 : Family::ipv4),
+                peer.port
+            );
             if (!name)
             {
                 return name.status();

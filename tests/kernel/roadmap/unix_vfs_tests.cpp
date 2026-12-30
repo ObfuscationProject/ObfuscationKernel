@@ -616,7 +616,12 @@ Status verify_procfs(Kernel& kernel)
     const bool process = directory && read(directory->lookup("stat")).starts_with(name.view())
                          && read(directory->lookup("comm")) == "proc-probe\n"
                          && vfs_contains(read(directory->lookup("status")), "\nVmSize") == false;
-    const bool system = read(proc.root().lookup("stat")).starts_with("cpu  ")
+    auto* pressure = proc.root().lookup("pressure");
+    const bool system = pressure && read(pressure->lookup("memory")).starts_with("some avg10=")
+                        && read(proc.root().lookup("vmstat")).starts_with("nr_free_pages ")
+                        && read(directory ? directory->lookup("oom_score_adj") : nullptr) == "0\n"
+                        && read(directory ? directory->lookup("wchan") : nullptr) == "0"
+                        && read(proc.root().lookup("stat")).starts_with("cpu  ")
                         && vfs_contains(read(proc.root().lookup("meminfo")), "MemTotal:")
                         && !vfs_contains(read(proc.root().lookup("meminfo")), "MemTotal:              0 kB");
     if (auto status = kernel.scheduler().kill_process(pid.value()); !status)

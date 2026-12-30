@@ -89,6 +89,16 @@ public:
         return Enqueue::queued;
     }
 
+    [[nodiscard]] typename Queue::Enqueue enqueue_message(sched::PendingSignalInfo info)
+    {
+        const auto result = owner_.process ? queue_.enqueue_message(info) : Queue::Enqueue::invalid;
+        if (result == Queue::Enqueue::queued && info.signal >= 32)
+        {
+            clear_fallback(info.signal);
+        }
+        return result;
+    }
+
     // A queued value must never degrade to a bare pending bit.
     [[nodiscard]] typename Queue::Enqueue enqueue_value(sched::PendingSignalInfo info)
     {

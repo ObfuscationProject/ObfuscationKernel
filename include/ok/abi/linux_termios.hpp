@@ -34,6 +34,7 @@ enum class TerminalIoctl : u8
     input_pending,
     get_pty_number,
     set_pty_lock,
+    flow,
     count
 };
 inline constexpr usize console_terminal_ioctls = static_cast<usize>(ConsoleIoctlOperation::count);
@@ -66,6 +67,7 @@ enum class TerminalArgument : u8
         case TerminalIoctl::acquire:
         case TerminalIoctl::drain_break:
         case TerminalIoctl::flush:
+        case TerminalIoctl::flow:
             return TerminalArgument::scalar;
         case TerminalIoctl::get_session:
         case TerminalIoctl::get_foreground:
