@@ -618,14 +618,14 @@ Status process_detail(void* context, u64 pid, fs::ProcDetail what, fs::ProcText&
             .put(permissions & memory::page_write ? 'w' : '-')
             .put(permissions & memory::page_execute ? 'x' : '-')
             .put(permissions & memory::page_shared ? 's' : 'p')
-            .put(" 00000000 00:00 0");
+            .put(" 00000000 00:00 0 "); // Programs count on the last space.
         if (area.base < resources.stack_end && area.base + area.length > resources.stack_begin)
         {
-            text.put(" [stack]");
+            text.put("[stack]");
         }
         else if (area.base < resources.program_break && area.base + area.length > resources.program_break_base)
         {
-            text.put(" [heap]");
+            text.put("[heap]");
         }
         text.put('\n');
         if (what == fs::ProcDetail::smaps)
