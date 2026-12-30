@@ -730,6 +730,10 @@ i64 create_timer(
 {
     auto& space = process.resources().native_space;
     const auto clock = static_cast<i32>(static_cast<u32>(a[0]));
+    if (clock == 4 || clock == 5 || clock == 6)
+    {
+        return -95; // Readable RAW and COARSE clocks have no timer operations.
+    }
     lu::SignalEvent event{0, static_cast<i32>(alarm_signal), lu::sigev_signal, 0};
     if (a[1])
     {
@@ -951,7 +955,7 @@ i64 set_itimer(sched::ProcessControlBlock& process, const std::array<u64, 6>& a,
     }
     auto& timer = which ? timers->cpu[which - 1].timer : timers->real;
     const auto old = timer.itimer(now);
-    timer.set(now, {next.value, next.interval}, false);
+    timer.set(now, {next.value, next.interval}, false, which != 0);
     if (which)
     {
         // A sibling may already be in an unbounded user entry.

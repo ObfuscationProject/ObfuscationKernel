@@ -55,6 +55,8 @@ descriptors. Immediate readiness returns have a separate admission below.
 
 ## Timers and signals
 
+A zero initial timerfd expiration disarms the descriptor. The supplied
+interval remains visible to `timerfd_gettime` and the next set operation.
 A timerfd keeps its next expiration and interval in nanoseconds
 and accounts expirations when it is read, polled or set (Linux counts them
 in its hrtimer). It has no interrupt of its own: a parked read arms its

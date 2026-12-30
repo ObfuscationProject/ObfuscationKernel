@@ -89,6 +89,16 @@ Status PosixService::mkdir(std::string_view path, u32 mode)
 
 Status PosixService::mkfifoat(Fd dirfd, std::string_view path, u32 mode)
 {
+    return mknodat(dirfd, path, fs::mode_fifo | (mode & fs::mode_permission_mask));
+}
+
+Status PosixService::mknodat(Fd dirfd, std::string_view path, u32 mode)
+{
+    const auto type = mode & fs::mode_type_mask;
+    if (type && type != fs::mode_regular && type != fs::mode_fifo)
+    {
+        return Status::unsupported("unsupported node type");
+    }
     auto context = path_context(dirfd, path);
     if (!context)
     {
@@ -97,8 +107,8 @@ Status PosixService::mkfifoat(Fd dirfd, std::string_view path, u32 mode)
     return vfs_->create(
         context.value(),
         path,
-        fs::NodeType::fifo,
-        mode & ~resources().file_mode_mask,
+        type == fs::mode_fifo ? fs::NodeType::fifo : fs::NodeType::regular,
+        mode & fs::mode_permission_mask & ~resources().file_mode_mask,
         context.value().credentials.uid,
         context.value().credentials.gid
     );
@@ -215,9 +225,49 @@ Status PosixService::link(std::string_view oldpath, std::string_view newpath)
 
 Status PosixService::linkat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags)
 {
-    if (flags & ~at_SYMLINK_FOLLOW)
+    if (flags & ~(at_SYMLINK_FOLLOW | at_EMPTY_PATH))
     {
         return Status::invalid_argument("unsupported linkat flags");
+    }
+    if (oldpath.empty())
+    {
+        if (!(flags & at_EMPTY_PATH))
+        {
+            return Status::not_found("empty hard link source");
+        }
+        if (olddirfd == at_FDCWD)
+        {
+            return Status::permission("directories cannot be hard linked");
+        }
+        auto pinned = pin(olddirfd);
+        if (!pinned || !pinned->used)
+        {
+            return Status::bad_descriptor("bad hard link source");
+        }
+        if (!pinned->node)
+        {
+            return Status::cross_device("descriptor has no filesystem node");
+        }
+        auto info = pinned->node->query_metadata();
+        if (!info)
+        {
+            return info.status();
+        }
+        if (!info.value().link_count || (euid() && euid() != info.value().uid))
+        {
+            return Status::not_found("inaccessible hard link source");
+        }
+        auto target = path_context(newdirfd, newpath);
+        if (!target)
+        {
+            return target.status();
+        }
+        const fs::ResolveContext held{
+            .start = {pinned->node, pinned->mount_id},
+            .credentials = credentials(),
+            .check_search = true
+        };
+        return vfs_->link(held, {}, target.value(), newpath);
     }
     auto source = path_context(olddirfd, oldpath);
     if (!source)
@@ -742,6 +792,11 @@ Status PosixService::utimensat(
     }
     const auto apply = [&](fs::Node& node) -> Status
     {
+        if ((access.kind == Kind::value && access.nanoseconds >= 1000000000u)
+            || (modification.kind == Kind::value && modification.nanoseconds >= 1000000000u))
+        {
+            return Status::invalid_argument("invalid timestamp nanoseconds");
+        }
         auto metadata = node.query_metadata();
         if (!metadata)
         {
@@ -750,9 +805,9 @@ Status PosixService::utimensat(
         const bool owner = euid() == user::root_uid || euid() == metadata.value().uid;
         if (!owner)
         {
-            if (access.kind == Kind::value || modification.kind == Kind::value)
+            if (access.kind != Kind::now || modification.kind != Kind::now)
             {
-                return Status::permission("explicit timestamps require the owner");
+                return Status::permission("selective or explicit timestamps require the owner");
             }
             if (auto status = fs::require_access(metadata.value(), credentials(), fs::access_write); !status)
             {
@@ -761,11 +816,34 @@ Status PosixService::utimensat(
         }
         return node.set_times(access, modification);
     };
+    if (path.empty() && dirfd == at_FDCWD && (flags & at_EMPTY_PATH))
+    {
+        auto held = cwd_context();
+        if (!held)
+        {
+            return held.status();
+        }
+        if (auto* cwd = held.value().start.node)
+        {
+            auto result = apply(*cwd);
+            if (result)
+            {
+                fs::notify::PathName alias;
+                vfs_->name_directory(held.value().start, alias);
+                attributes(*cwd, alias);
+            }
+            return result;
+        }
+        path = "/";
+    }
     if (path.empty())
     {
         auto pinned = pin(dirfd);
         auto* description = pinned.get();
-        if (!description || !description->used || !description->node)
+        // A null pathname selects futimens. Only the empty-string form
+        // with AT_EMPTY_PATH accepts an O_PATH description.
+        if (!description || !description->used || !description->node
+            || ((description->flags & o_PATH) && !(flags & at_EMPTY_PATH)))
         {
             return Status::bad_descriptor("timestamp change needs an open file");
         }

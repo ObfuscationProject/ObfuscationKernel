@@ -40,6 +40,7 @@ retain the provider precision.
 | --- | --- | --- |
 | MONOTONIC_RAW, REALTIME_COARSE, MONOTONIC_COARSE | Provider above | EOPNOTSUPP |
 | BOOTTIME | Monotonic | Relative and absolute |
+| REALTIME_ALARM, BOOTTIME_ALARM | Realtime and monotonic respectively | EPERM for a valid request without wake-alarm capability |
 | TAI | Realtime with zero offset | Relative elapsed time, absolute wall time |
 | Process CPU, current or named | Process residency including exited threads | Relative and absolute |
 | Thread CPU, current or named | Live thread in the caller's group | Relative and absolute for another thread in the group, EINVAL for self |

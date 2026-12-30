@@ -1007,7 +1007,7 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(
         timer->expirations = 0;
         timer->realtime = realtime && next;
         timer->next = next;
-        timer->interval = next ? interval : 0;
+        timer->interval = interval;
         expire_timer(description, *timer, timer->now(sample), true);
     }
     wake_waiters(desktop_wait, key);

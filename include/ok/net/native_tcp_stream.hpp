@@ -303,6 +303,12 @@ public:
         {
             if ((other.used || other.closing)
                 && other.local.overlaps(local, !other.options.v6_only, !entry->options.v6_only)
+                // Explicit SO_REUSEADDR binds can coexist before listen.
+                // Protocol reservations and listener uniqueness still apply.
+                && !(
+                    entry->options.reuse_address && other.options.reuse_address && !automatic && !other.automatic
+                    && other.used && !other.closing && !other.endpoint
+                )
                 && !(
                     entry->options.reuse_port && !automatic && other.options.reuse_port && !other.automatic
                     && other.uid == entry->uid

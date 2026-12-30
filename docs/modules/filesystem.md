@@ -343,6 +343,21 @@ non-durable ext4 profiles and the mounted-metadata lane refuse socket
 creation (EOPNOTSUPP). The [mounted metadata provider](ext4-storage.md)
 accepts names through 255 bytes in its namespace plans.
 
+Linux `mknod` and `mknodat` create regular files with a zero type or
+`S_IFREG`, and FIFOs with `S_IFIFO`. Both apply the caller's umask.
+`linkat` with `AT_EMPTY_PATH` and an empty source pins the open node
+through the link, even after rename. The node must still have a link
+and the effective user must own it or be root. Ordinary directory and
+mount restrictions still apply. A no-follow mode change on a RAM symlink
+returns EOPNOTSUPP.
+
+For `utimensat`, two omitted fields succeed without looking up the
+target. A non-owner with write access can set both fields to now.
+Selective updates and explicit times require the owner or root.
+An empty string with `AT_EMPTY_PATH` targets a descriptor (including
+`O_PATH`) or the held working directory for `AT_FDCWD`. A null path
+requires an ordinary descriptor with zero flags.
+
 Overwrites preserve bytes beyond the written range, zero-length writes preserve
 file size, reads beyond EOF return zero, and extension fills holes with zeros.
 `O_TRUNC` and whole-file replacement explicitly truncate. File vector I/O

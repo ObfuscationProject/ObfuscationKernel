@@ -156,7 +156,7 @@ void run()
         "out of slice selector errno"
     );
     check(!C::decode_error_number(StatusCode::busy), "arbitrary authority status not translated");
-    check(C::send_flags_mask() == 0x4040 && C::receive_flags_mask() == 0x62, "explicit supported slice masks");
+    check(C::send_flags_mask() == 0x4040 && C::receive_flags_mask() == 0x162, "explicit supported slice masks");
 
     Call socket{
         numbers[0],
