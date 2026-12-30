@@ -207,6 +207,12 @@ void transmit_versus_poller()
         [&]
         {
             const smp::ScopedHostedCpu cpu{3};
+            // The first pass follows a refusal: the ring filled directly, then
+            // the backlog, however the host runs these threads.
+            while (!refused.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
             for (bool last = false;;)
             {
                 const bool finishing = senders_done.load(std::memory_order_acquire);

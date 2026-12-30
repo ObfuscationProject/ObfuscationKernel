@@ -51,8 +51,8 @@ struct UnixPathCodec final
     static constexpr u32 so_protocol = Native ? OK_SO_PROTOCOL : tcp_so_protocol[static_cast<usize>(Selected)];
     static constexpr u32 so_error = Native ? OK_SO_ERROR : tcp_so_error[static_cast<usize>(Selected)];
 
-    static constexpr u32 sndbuf = tcp_so_sndbuf[static_cast<usize>(Selected)],
-                         rcvbuf = tcp_so_rcvbuf[static_cast<usize>(Selected)];
+    static constexpr u32 sndbuf = Native ? OK_SO_SNDBUF : tcp_so_sndbuf[static_cast<usize>(Selected)],
+                         rcvbuf = Native ? OK_SO_RCVBUF : tcp_so_rcvbuf[static_cast<usize>(Selected)];
     static constexpr u32 passcred = peercred - 1;
     static constexpr u32 reuseaddr = Native ? OK_SO_REUSEADDR : tcp_so_reuseaddr[static_cast<usize>(Selected)];
 
@@ -93,7 +93,9 @@ struct UnixPathCodec final
         return arguments;
     }
 
-    static constexpr u32 datagram = SocketPairCodec<Selected>::datagram;
+    // Linux exchanges the two types on MIPS; the native interface has one numbering.
+    static constexpr u32 datagram = Native ? OK_SOCK_DGRAM : SocketPairCodec<Selected>::datagram;
+    static_assert(stream != datagram);
 
     template <class Copy>
     static Result<sched::UnixName> destination(u64 address, u64 size, Copy&& copy)

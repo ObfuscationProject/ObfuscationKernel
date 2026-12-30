@@ -518,6 +518,10 @@ root's provisional timestamp.
   every 200th arming, the old ppc kernel stopped within a second behind a busy
   loop (2 of 2), the old mips kernel paused for up to 55 s (2 of 2), and the
   new ones kept a 100 ms sleeper running (4 of 4).
+  One gap was left on ppc, found on 2026-12-30: TCR[DIE] was written after that
+  check. QEMU judges the interrupt level of a control write before it takes the
+  lock to apply it, so a virtual CPU that lost the host there lowered the
+  interrupt that had just been raised. Both paths now set TCR[DIE] first.
 
 ### Pre-merge review
 
