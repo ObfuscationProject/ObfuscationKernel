@@ -133,8 +133,8 @@ checks until a public `ok_utsname` layout is frozen.
 
 Pointers, syscall arguments and the OS shim's `off_t` follow the native word
 size; fixed-width UAPI integers remain the declared width on ELF32 and ELF64.
-Vectored I/O accepts up to 1024 checked native-word `ok_iovec` entries, moves the first 16 that are not empty and a
-4096-byte total transfer. Positioned I/O leaves the shared descriptor offset
+Vectored I/O accepts up to 1024 checked native-word `ok_iovec` entries and
+moves the first 16 that are not empty, 4096 bytes at most. Positioned I/O leaves the shared descriptor offset
 unchanged. `fsync` and `fdatasync` synchronize mounted ext4 through device FLUSH;
 RAM files have no persistent backing.
 
