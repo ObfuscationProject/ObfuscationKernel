@@ -183,6 +183,18 @@ int main()
     setters(kernel, process.value(), other.value());
     getters(kernel, process.value(), other.value());
     CHECK(calls == 84);
+    static_assert(OK_SYS_OK_DEBUG == static_cast<u64>(N::ok_debug));
+    static_assert(OK_SYS_LOAD_MODULE == static_cast<u64>(N::load_module));
+    for (auto credentials : {user::default_user_credentials(), user::root_credentials()})
+    {
+        kernel.scheduler().find(process.value())->set_credentials(credentials);
+        for (auto number : {N::ok_debug, N::load_module})
+        {
+            const auto copies = mock::copies, outputs = mock::outputs;
+            CHECK(invoke(kernel, process.value(), number, {~uptr{}, ~uptr{}, 1}) == -OK_ENOSYS);
+            CHECK(mock::copies == copies && mock::outputs == outputs);
+        }
+    }
     std::puts(
         "NATIVE_CREDENTIALS_MODEL_PASS forms=8 caller_identity=1 checked_copy=1 permanent_drop=1 thread_gate=1 guest=0"
     );

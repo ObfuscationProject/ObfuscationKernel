@@ -373,6 +373,11 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     }
     const auto calling_tid = caller->tid;
     using N = syscall::Number;
+    // Kernel-table handlers take trusted arguments. Neither has a user ABI.
+    if (call.number == static_cast<uptr>(N::ok_debug) || call.number == static_cast<uptr>(N::load_module))
+    {
+        return -OK_ENOSYS;
+    }
     if (free)
     {
         // Answered here rather than through the builtin table, whose

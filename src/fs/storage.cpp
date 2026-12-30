@@ -1,6 +1,7 @@
 #include "ok/fs/storage.hpp"
 
 #include "ok/arch/bytes.hpp"
+#include "ok/block/contention.hpp"
 
 #include <cstddef>
 
@@ -8,6 +9,30 @@ namespace ok::fs
 {
 namespace
 {
+
+// Poll parked volumes outside the cache lock. Recheck the attachment
+// and look up the entry again after every refusal.
+template <typename Request>
+Status cache_request(smp::SpinLock& lock, driver::BlockDevice* const& current, Request request)
+{
+    driver::BlockDevice* device{};
+    return block::wait_out(
+        [&]
+        {
+            smp::ScopedSpinLock guard(lock);
+            if (!current)
+            {
+                return Status::not_initialized("block cache has no device");
+            }
+            if (device && current != device)
+            {
+                return Status::no_device();
+            }
+            device = current;
+            return request();
+        }
+    );
+}
 
 u32 read_le32(std::span<const std::byte> bytes, usize offset)
 {
@@ -43,20 +68,20 @@ BlockCacheStats BlockCache::stats() const
 
 Status BlockCache::read_block(u64 block, std::span<std::byte> out)
 {
-    smp::ScopedSpinLock guard(lock_);
-    if (device_ == nullptr)
-    {
-        return Status::not_initialized("block cache has no device");
-    }
+    return cache_request(lock_, device_, [&] { return try_read_block(block, out); });
+}
+
+Status BlockCache::try_read_block(u64 block, std::span<std::byte> out)
+{
     if (out.size() != driver::block_sector_size)
     {
         ++stats_.errors;
         return Status::invalid_argument("block cache reads exactly one sector");
     }
-    ++stats_.read_requests;
     const auto geometry = device_->geometry();
     if (block >= geometry.block_count)
     {
+        ++stats_.read_requests;
         ++stats_.errors;
         return Status::invalid_argument("block read is out of range");
     }
@@ -64,17 +89,25 @@ Status BlockCache::read_block(u64 block, std::span<std::byte> out)
     {
         if (entry.valid && entry.block == block)
         {
+            ++stats_.read_requests;
             ++stats_.hits;
             stats_.bytes_read += out.size();
             bulk::copy(out.data(), entry.data.data(), out.size());
             return Status::success();
         }
     }
-    ++stats_.misses;
-    auto& victim = entries_[next_victim_++ % entries_.size()];
+    auto& victim = entries_[next_victim_ % entries_.size()];
     // A failed device read may already have overwritten part of the buffer.
     victim.valid = false;
-    if (auto status = device_->read_blocks(block, victim.data); !status.ok())
+    const auto status = device_->read_blocks(block, victim.data);
+    if (block::refused(status))
+    {
+        return status;
+    }
+    ++stats_.read_requests;
+    ++stats_.misses;
+    ++next_victim_;
+    if (!status)
     {
         ++stats_.errors;
         return status;
@@ -89,24 +122,30 @@ Status BlockCache::read_block(u64 block, std::span<std::byte> out)
 
 Status BlockCache::write_block(u64 block, std::span<const std::byte> in)
 {
-    smp::ScopedSpinLock guard(lock_);
-    if (device_ == nullptr)
-    {
-        return Status::not_initialized("block cache has no device");
-    }
+    return cache_request(lock_, device_, [&] { return try_write_block(block, in); });
+}
+
+Status BlockCache::try_write_block(u64 block, std::span<const std::byte> in)
+{
     if (in.size() != driver::block_sector_size)
     {
         ++stats_.errors;
         return Status::invalid_argument("block cache writes exactly one sector");
     }
-    ++stats_.write_requests;
     const auto geometry = device_->geometry();
     if (block >= geometry.block_count)
     {
+        ++stats_.write_requests;
         ++stats_.errors;
         return Status::invalid_argument("block write is out of range");
     }
-    if (auto status = device_->write_blocks(block, in); !status.ok())
+    const auto status = device_->write_blocks(block, in);
+    if (block::refused(status))
+    {
+        return status;
+    }
+    ++stats_.write_requests;
+    if (!status)
     {
         // Completion failure does not prove that the media stayed unchanged.
         for (auto& entry : entries_)

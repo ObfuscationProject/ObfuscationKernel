@@ -450,6 +450,8 @@ extern "C" [[noreturn]] void kernel_main()
         }
 #if defined(OK_ENABLE_KERNEL_GUI)
         ok::detail::desktop_loop(true);
+#else
+        platform_write("Halting because no boot extension was supplied and kernel_gui is disabled.\n");
 #endif
     }
 #endif

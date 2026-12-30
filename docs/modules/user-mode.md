@@ -14,8 +14,8 @@ exercise context records. A boot archive uses a separate execution path.
    [the bounded return](scheduler.md#bounded-return).
 3. Inspect `src/arch/<profile>/execution.cpp` and `execution.S` for the
    actual privilege transition. The profile strings describe models.
-   For example, `include/ok/arch/profiles.hpp` names `sret` on RISC-V.
-   Both backends install `mtvec` and return with `mret`.
+   Both RISC-V backends install `mtvec` and return with `mret`, the
+   instruction named by their user transition profiles.
 
 | Profile | Return to user |
 | --- | --- |

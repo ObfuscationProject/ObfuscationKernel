@@ -43,8 +43,10 @@ declarations live under `include/ok/`. Most definitions live under `src/`.
 
 In debug mode, a successful userland start enters the loop before
 the debug exit hook. In release mode, the boot CPU enters the loop
-through a started extension or `kernel_gui`. Otherwise it halts, even
-if the archive supplied a program. See [the release benchmark fixture](../tests/linux/bench/fixture.cpp).
+through a started extension or `kernel_gui`. If both are absent, the
+console prints “Halting because no boot extension was supplied and
+kernel_gui is disabled.” The CPU then halts even if the archive supplied
+a program. See [the release benchmark fixture](../tests/linux/bench/fixture.cpp).
 The `OK_NATIVE scope=hardware init=loaded` marker precedes user execution.
 
 ## Follow a system call

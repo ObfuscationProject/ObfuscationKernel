@@ -54,7 +54,17 @@ Registration samples the optional [device queue](drivers.md#tagged-block-io).
 The session exposes at most eight slots and caps each transfer at the
 lesser of the registration and driver limits. Its synchronous methods
 submit and wait for their own tag when a queue is present. A device with
-no queue retains the original single-call path.
+no queue uses the synchronous driver methods directly.
+
+A raw device can share slots with another registered device. On `busy`
+or `would_block` a synchronous call with no earlier tag waits for a slot
+and repeats only the refused request. The pin, translated block number and
+attempt count stay fixed. Each retry rechecks geometry and any borrowed
+guard. Waiters [poll parked peers](drivers.md#shared-slots) outside the
+session lock. Guard failures and local admission conflicts stay visible.
+The asynchronous queue still returns refusals so its caller can poll
+outstanding tags. Once a tag is accepted, only polling can finish it.
+Neither drain nor shutdown restarts a transfer.
 
 Each slot records the operation, a nonwrapping session-service tag and
 the underlying device tag. The service checks the partition, translates
@@ -76,7 +86,7 @@ Session attempted/completed READ, WRITE and FLUSH history uses the fixed
 transfer sizes and indices keep native `usize`. The metadata spinlock protects
 all six counters and report snapshots, including on 32-bit targets. Before any
 selected dispatch, both its attempted and completed counters must have one
-remaining credit; refusal causes no runtime device callback or transport. An
+remaining credit. Insufficient credit prevents any device callback or transport. An
 attempt is counted before callbacks and successful completion is credited only
 after the original guarded authority remains exact. Pure finite-width policies
 use checked `capacity <= limit - used` arithmetic without changing a Session.

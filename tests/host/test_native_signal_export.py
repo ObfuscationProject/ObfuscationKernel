@@ -254,6 +254,17 @@ class NativeSignalProfile(unittest.TestCase):
         self.assertEqual(numbers[1036], 'OK_SYS_CHILD_EVENTS')
         self.assertEqual(numbers[0x6f570013], 'OK_WINDOW_IOC_GET_TITLE')
 
+    def test_kernel_only_calls_documented_in_uapi(self):
+        header = (ROOT / 'include/ok/uapi/syscall.h').read_text()
+        reserved = header.split('#define OK_SYS_FACCESSAT2')[1].split('#define OK_SYS_FSTAT_V2')[0]
+        self.assertIn('ENOSYS', reserved)
+        self.assertIn('#define OK_SYS_OK_DEBUG 1024ULL', reserved)
+        self.assertIn('#define OK_SYS_LOAD_MODULE 1025ULL', reserved)
+        guide = (ROOT / 'docs/USERLAND.md').read_text()
+        self.assertNotIn('OK_SYS_OK_DEBUG` passthrough', guide)
+        for name in ('OK_SYS_OK_DEBUG', 'OK_SYS_LOAD_MODULE'):
+            self.assertIn(name, guide)
+
     def test_profiles_refuse_stale_and_future_abis(self):
         cases = ((export_sdk.COMMON_HEADERS, export_sdk.COMMON_HEADERS[0], COMMON_HEADER, export_sdk.validate_common_profile),
                  (export_sdk.UDP_PROFILE_HEADERS, export_sdk.UDP_PROFILE_HEADER, UDP_HEADER, export_sdk.validate_udp_profile),

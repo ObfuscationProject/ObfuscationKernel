@@ -3,6 +3,7 @@
 // ext4 journal module: JBD2 on-disk records, the bounded journal replay executor and the ext4
 // journal recovery binding.
 
+#include "ok/block/contention.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/driver.hpp"
 
@@ -729,19 +730,15 @@ public:
         {
             return Status::invalid_argument("JBD2 recovery journal read bounds");
         }
-        if (const auto stable = stable_geometry(); !stable)
-        {
-            return stable;
-        }
-        if (const auto status = device_->read_blocks(
-                sector(layout_.journal_first_block + journal_block),
-                std::as_writable_bytes(buffer)
-            );
-            !status)
-        {
-            return status;
-        }
-        return stable_geometry();
+        return transfer(
+            [&]
+            {
+                return device_->read_blocks(
+                    sector(layout_.journal_first_block + journal_block),
+                    std::as_writable_bytes(buffer)
+                );
+            }
+        );
     }
 
     [[nodiscard]] Status write_block(u64 target, std::span<const u8> buffer)
@@ -750,28 +747,12 @@ public:
         {
             return Status::denied("JBD2 recovery write outside destination or inside journal");
         }
-        if (const auto stable = stable_geometry(); !stable)
-        {
-            return stable;
-        }
-        if (const auto status = device_->write_blocks(sector(target), std::as_bytes(buffer)); !status)
-        {
-            return status;
-        }
-        return stable_geometry();
+        return transfer([&] { return device_->write_blocks(sector(target), std::as_bytes(buffer)); });
     }
 
     [[nodiscard]] Status flush()
     {
-        if (const auto stable = stable_geometry(); !stable)
-        {
-            return stable;
-        }
-        if (const auto status = device_->flush(); !status)
-        {
-            return status;
-        }
-        return stable_geometry();
+        return transfer([&] { return device_->flush(); });
     }
 
 private:
@@ -785,6 +766,19 @@ private:
     [[nodiscard]] u64 sector(u64 filesystem_block) const
     {
         return layout_.first_sector + filesystem_block * (layout_.block_size / geometry_.block_size);
+    }
+
+    template <typename Request>
+    Status transfer(Request request)
+    {
+        const auto status = block::wait_out(
+            [&]
+            {
+                const auto stable = stable_geometry();
+                return stable ? request() : stable;
+            }
+        );
+        return status ? stable_geometry() : status;
     }
 
     [[nodiscard]] Status stable_geometry() const

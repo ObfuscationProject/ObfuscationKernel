@@ -1,5 +1,7 @@
 #include "ok/fs/simplefs.hpp"
 
+#include "ok/block/patient_device.hpp"
+
 namespace ok::fs
 {
 namespace
@@ -109,8 +111,7 @@ Status SimpleDiskFileSystem::format(driver::BlockDevice& device, std::string_vie
     }
     for (u64 table_block = 1; table_block < simplefs_data_start_block; ++table_block)
     {
-        if (auto status = device.write_blocks(table_block, std::span<const std::byte>(block.data(), block.size()));
-            !status.ok())
+        if (auto status = block::PatientDevice(device_).write_blocks(table_block, block); !status.ok())
         {
             mounted_ = false;
             return status;
@@ -368,7 +369,10 @@ Status SimpleDiskFileSystem::write_file(std::string_view path, std::span<const s
         }
         start_block = allocation.value();
         // The new extent may overlap the old file.
-        if (auto status = device_->prepare_write(start_block, required_blocks * driver::block_sector_size); !status)
+        if (auto status = block::wait_out(
+                [&] { return device_->prepare_write(start_block, required_blocks * driver::block_sector_size); }
+            );
+            !status)
         {
             return status;
         }
@@ -384,10 +388,7 @@ Status SimpleDiskFileSystem::write_file(std::string_view path, std::span<const s
             {
                 block[i] = data[written + i];
             }
-            if (auto status = device_->write_blocks(
-                    start_block + block_index,
-                    std::span<const std::byte>(block.data(), block.size())
-                );
+            if (auto status = block::PatientDevice(device_).write_blocks(start_block + block_index, block);
                 !status.ok())
             {
                 return status;
@@ -439,10 +440,7 @@ Result<FileBuffer> SimpleDiskFileSystem::read_file(std::string_view path)
     usize copied = 0;
     for (u32 block_index = 0; block_index < entry.value().block_count && copied < out.size; ++block_index)
     {
-        if (auto status = device_->read_blocks(
-                entry.value().start_block + block_index,
-                std::span<std::byte>(block.data(), block.size())
-            );
+        if (auto status = block::PatientDevice(device_).read_blocks(entry.value().start_block + block_index, block);
             !status.ok())
         {
             return status;
@@ -493,10 +491,7 @@ Result<usize> SimpleDiskFileSystem::read_file_into(std::string_view path, std::s
     const auto size = static_cast<usize>(entry.value().size);
     for (u32 block_index = 0; block_index < entry.value().block_count && copied < size; ++block_index)
     {
-        if (auto status = device_->read_blocks(
-                entry.value().start_block + block_index,
-                std::span<std::byte>(block.data(), block.size())
-            );
+        if (auto status = block::PatientDevice(device_).read_blocks(entry.value().start_block + block_index, block);
             !status.ok())
         {
             return status;
@@ -564,8 +559,7 @@ Result<SimpleDiskFileSystem::DiskEntry> SimpleDiskFileSystem::read_entry(usize i
     const auto byte_offset = index * simplefs_entry_size;
     const auto block_number = 1 + byte_offset / driver::block_sector_size;
     const auto block_offset = byte_offset % driver::block_sector_size;
-    if (auto status = device_->read_blocks(block_number, std::span<std::byte>(block.data(), block.size()));
-        !status.ok())
+    if (auto status = block::PatientDevice(device_).read_blocks(block_number, block); !status.ok())
     {
         return status;
     }
@@ -613,8 +607,7 @@ Status SimpleDiskFileSystem::write_entry(usize index, const DiskEntry& entry)
     const auto byte_offset = index * simplefs_entry_size;
     const auto block_number = 1 + byte_offset / driver::block_sector_size;
     const auto block_offset = byte_offset % driver::block_sector_size;
-    if (auto status = device_->read_blocks(block_number, std::span<std::byte>(block.data(), block.size()));
-        !status.ok())
+    if (auto status = block::PatientDevice(device_).read_blocks(block_number, block); !status.ok())
     {
         return status;
     }
@@ -637,7 +630,7 @@ Status SimpleDiskFileSystem::write_entry(usize index, const DiskEntry& entry)
     {
         block[block_offset + 16 + i] = static_cast<std::byte>(name[i]);
     }
-    return device_->write_blocks(block_number, std::span<const std::byte>(block.data(), block.size()));
+    return block::PatientDevice(device_).write_blocks(block_number, block);
 }
 
 Result<usize> SimpleDiskFileSystem::find_entry(std::string_view path)
@@ -767,7 +760,7 @@ Status SimpleDiskFileSystem::flush_info()
     {
         block[24 + i] = static_cast<std::byte>(label[i]);
     }
-    return device_->write_blocks(0, std::span<const std::byte>(block.data(), block.size()));
+    return block::PatientDevice(device_).write_blocks(0, block);
 }
 
 Status SimpleDiskFileSystem::load_info()
@@ -777,7 +770,7 @@ Status SimpleDiskFileSystem::load_info()
         return status;
     }
     Block block{};
-    if (auto status = device_->read_blocks(0, std::span<std::byte>(block.data(), block.size())); !status.ok())
+    if (auto status = block::PatientDevice(device_).read_blocks(0, block); !status.ok())
     {
         return status;
     }

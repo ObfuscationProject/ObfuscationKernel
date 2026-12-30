@@ -139,6 +139,8 @@ static_assert(valid_profile<arch::Architecture::aarch64>());
 static_assert(valid_profile<arch::Architecture::arm32>());
 static_assert(valid_profile<arch::Architecture::rv64>());
 static_assert(valid_profile<arch::Architecture::rv32>());
+static_assert(arch::ArchitectureOperations<arch::Architecture::rv64>{}.user_transition_model() == "mret");
+static_assert(arch::ArchitectureOperations<arch::Architecture::rv32>{}.user_transition_model() == "mret");
 static_assert(valid_profile<arch::Architecture::loongarch64>());
 static_assert(valid_profile<arch::Architecture::mips>());
 static_assert(valid_profile<arch::Architecture::mips64>());

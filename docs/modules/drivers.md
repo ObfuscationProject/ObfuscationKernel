@@ -310,6 +310,13 @@ submissions of the other mounts (`ok/block/contention.hpp`). It only tries
 their gates, so two waiting volumes cannot block each other. A volume with no
 request in flight owns no slot and takes no lock that reclaim needs.
 
+[Block sessions](block-sessions.md#tagged-transfers), SimpleFS, the sector
+cache and ext4 recovery also wait per refused request. This includes a
+SimpleFS device reservation before an extent write. The sector cache
+releases its lock before helping a parked peer and checks the attachment
+and cache entries again on return. Recovery rechecks the device geometry
+before retrying a read, write or flush.
+
 Captured ext4 calls park while they wait. FAT, ISO 9660 and synchronous ext4
 steps poll under their provider gate and serve interrupts, as they do for
 their own requests. While anyone waits, a volume makes a short pause before

@@ -43,6 +43,10 @@ private:
         std::array<std::byte, driver::block_sector_size> data{};
     };
 
+    // One attempt with lock_ held, including the device call.
+    Status try_read_block(u64 block, std::span<std::byte> out);
+    Status try_write_block(u64 block, std::span<const std::byte> in);
+
     driver::BlockDevice* device_{nullptr};
     std::array<Entry, block_cache_entries> entries_{};
     BlockCacheStats stats_{};

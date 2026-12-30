@@ -5,8 +5,12 @@
 // CPUs. No transport or guest executes.
 #include "../../src/fs/split_sync.hpp"
 #include "media_images.hpp"
+#include "ok/block/sessions.hpp"
+#include "ok/fs/ext4/journal.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/fat_fs.hpp"
+#include "ok/fs/simplefs.hpp"
+#include "ok/fs/storage.hpp"
 #include "ok/memory/physical_map.hpp"
 
 #include <algorithm>
@@ -101,7 +105,7 @@ public:
         if (fenced || live.size() == controller_.depth)
         {
             controller_.starved += !mine();
-            return Status::busy("queue full or fenced");
+            return Status::would_block("queue full or fenced");
         }
         live.push_back({++controller_.tags, this, transfer, 2});
         return controller_.tags;
@@ -133,6 +137,11 @@ public:
     Status read_blocks(u64 first, std::span<B> out) override
     {
         return synchronous(false, [&] { return media_.read_blocks(first, out); });
+    }
+
+    Status prepare_write(u64 first, usize bytes) override
+    {
+        return synchronous(false, [&] { return media_.prepare_write(first, bytes); });
     }
 
     Status write_blocks(u64 first, std::span<const B> in) override
@@ -193,6 +202,138 @@ private:
     Controller& controller_;
     Disk& media_;
 };
+
+void session_requests(usize depth)
+{
+    Controller controller(depth);
+    Disk disk(32);
+    Port port(controller, disk);
+    block::BlockSessions<1> service;
+    block::BlockSessions<1>::Session session;
+    auto key = service.register_device(port, 1);
+    CHECK(key && service.acquire(key.value(), {5, 12}, block::SessionAccess::writable, session));
+
+    // A parked peer owns the only raw slot. Only polling it can free the slot.
+    Disk other(32);
+    Port peer(controller, other);
+    std::array<B, 512> scratch{}, bytes{};
+    block::Batch batch;
+    auto poll = [&] { batch.poll(peer, true); };
+    block::SlotHolder holder;
+    holder.join([](void* p) { (*static_cast<decltype(poll)*>(p))(); }, &poll);
+    const auto occupy = [&]
+    {
+        if (depth)
+        {
+            batch.reset();
+            CHECK(batch.add({driver::BlockTransfer::Kind::read, 1, scratch}));
+            CHECK(!batch.poll(peer));
+        }
+    };
+    bytes.front() = B{42};
+    occupy();
+    CHECK(session.write_blocks(2, bytes));
+    CHECK(disk[7].front() == B{42});
+    occupy();
+    CHECK(session.flush());
+    occupy();
+    bytes.fill({});
+    CHECK(session.read_blocks(2, bytes) && bytes.front() == B{42});
+    auto report = session.report().value();
+    CHECK(report.reads == 1 && report.writes == 1 && report.flushes == 1);
+    CHECK(report.completed_reads == 1 && report.completed_writes == 1 && report.completed_flushes == 1);
+    CHECK(!report.in_flight && !report.pending_writes && controller.starved >= 3);
+    CHECK(disk.writes == 1 && disk.reads == 1 && disk.flushes == 1);
+
+    // Guarded I/O always uses the synchronous raw method, even with tags.
+    struct Guard
+    {
+        Status in_flight_exact(block::BlockSessions<1>::Session& active)
+        {
+            const auto progress = active.report().value();
+            CHECK(progress.in_flight && progress.reads == 2 && progress.completed_reads == 1);
+            return {};
+        }
+    } guard;
+
+    occupy();
+    CHECK(session.read_blocks_guarded(2, bytes, guard));
+    CHECK(session.report().value().completed_reads == 2 && disk.reads == 2);
+    occupy();
+    port.fault = Fault::write;
+    CHECK(session.write_blocks(2, bytes).code() == StatusCode::io_error);
+    report = session.report().value();
+    CHECK(report.state == block::DeviceState::quarantined && report.first_error == StatusCode::io_error);
+    CHECK(report.writes == 2 && report.completed_writes == 1 && controller.live.empty());
+    CHECK(controller.tags == depth * 9 && !block::contention.waiters.load());
+}
+
+void revoked_guard()
+{
+    Controller controller(0);
+    Disk disk(32);
+    Port port(controller, disk);
+    block::BlockSessions<1> service;
+    block::BlockSessions<1>::Session session;
+    auto key = service.register_device(port, 1);
+    CHECK(key && service.acquire(key.value(), {0, 32}, block::SessionAccess::readonly, session));
+
+    struct Guard
+    {
+        bool revoked{};
+
+        Status in_flight_exact(block::BlockSessions<1>::Session&)
+        {
+            return revoked ? Status::busy("lost authority") : Status{};
+        }
+    } guard;
+
+    block::SlotHolder holder;
+    holder.join([](void* p) { static_cast<Guard*>(p)->revoked = true; }, &guard);
+    std::array<B, 512> bytes{};
+    CHECK(session.read_blocks_guarded(0, bytes, guard).code() == StatusCode::busy);
+    const auto report = session.report().value();
+    CHECK(guard.revoked && controller.calls == 1 && !disk.reads);
+    CHECK(report.state == block::DeviceState::quarantined && !report.in_flight && !report.completed_reads);
+}
+
+void synchronous_providers()
+{
+    Controller controller(0);
+    Disk disk(4096);
+    Port port(controller, disk);
+    SimpleDiskFileSystem simple;
+    CHECK(simple.format(port, "queue") && simple.mount(port));
+    CHECK(disk.writes == simplefs_data_start_block);
+    CHECK(simple.create("sample", NodeType::regular));
+    std::array<B, 512> bytes{};
+    bytes.front() = B{73};
+    CHECK(simple.write_file("sample", bytes));
+    bytes.fill({});
+    CHECK(simple.read_file_into("sample", bytes) && bytes.front() == B{73});
+
+    BlockCache cache;
+    CHECK(cache.attach(port));
+    {
+        // A waiter must let the peer inspect the cache without taking a held lock.
+        block::SlotHolder holder;
+        holder.join([](void* p) { CHECK(!static_cast<BlockCache*>(p)->stats().errors); }, &cache);
+        CHECK(cache.read_block(15, bytes) && cache.write_block(15, bytes));
+    }
+    CHECK(cache.stats().read_requests == 1 && cache.stats().write_requests == 1 && cache.stats().misses == 1);
+    CHECK(!cache.stats().errors && cache.stats().device_reads == 1 && cache.stats().device_writes == 1);
+    port.fault = Fault::write;
+    CHECK(cache.write_block(15, bytes).code() == StatusCode::io_error && cache.stats().errors == 1);
+    port.fault = Fault::none;
+
+    Ext4RecoveryBinding binding;
+    CHECK(binding.inspect(port, {0, disk.blocks}).code() == StatusCode::unsupported);
+    auto io = jbd2::RecoveryIo::open(port, {0, 2048, 1024, 1024, 1024});
+    std::array<u8, 1024> data{};
+    CHECK(io && io.value().read_block(0, data) && io.value().write_block(8, data) && io.value().flush());
+    port.fault = Fault::removed;
+    CHECK(io.value().flush().code() == StatusCode::no_device && !block::contention.waiters.load());
+}
 
 memory::MemoryManager& pages()
 {
@@ -430,6 +571,10 @@ int main(int argc, char** argv)
     ext4_image = argv[1];
     // A volume that waits for ever must not hold up the caller.
     alarm(240);
+    session_requests(0);
+    session_requests(1);
+    revoked_guard();
+    synchronous_providers();
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     constexpr std::array faults{Fault::none, Fault::write, Fault::removed};
     for (const usize depth : {1u, 2u, 32u})

@@ -29,6 +29,13 @@ def main():
     parser.add_argument("--sanitize", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    # A strong host may never exhibit publication reordering. Check both
+    # ways a writer can see an odd generation but skip on a different root.
+    source = (root / "include/ok/smp/bringup.hpp").read_text()
+    for operation in ("store(root, std::memory_order_release)", "store(0, std::memory_order_release)",
+                      "load(std::memory_order_acquire)"):
+        if f"record.user_root.{operation}" not in source:
+            raise SystemExit(f"missing user window publication: {operation}")
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
              "-fno-omit-frame-pointer"] if args.sanitize else []
     with tempfile.TemporaryDirectory(prefix="ok-translation-windows-") as directory:
