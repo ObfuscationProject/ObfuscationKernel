@@ -15,6 +15,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bios_image
+
 COMMON_PROFILE = "serialized-common-eight-family-directory-create-ordered-free-init-zero-refill-optional-revoke-legacy-v4"
 NATIVE_TERMINATION_PROFILE = "bootcpu-positive-pid-probe-term-kill-deferred-v1"
 NATIVE_CONSOLE_INPUT_PROFILE = "pid1-issued-epoch-fork-exec-leader-revoke-ntty-compat-default-v2"
@@ -1730,14 +1733,10 @@ def kernel_module_exports(kernel_elf: Path) -> list[str]:
 
 
 def validate_bios_extent(boot: bytes, image_size: int) -> int:
-    """Match the fixed disk image to the code-visible BIOS transfer extent."""
-    capacity = 1024 * 32 * 512
-    if image_size != 512 + capacity:
-        raise ValueError("BIOS image does not match the exported 16 MiB loader extent")
-    if (len(boot) != 512 or boot[0x1f0:0x1f4] != b"OKB2" or
-            int.from_bytes(boot[0x1f4:0x1f8], "little") != capacity or
-            boot[-2:] != b"\x55\xaa"):
-        raise ValueError("BIOS boot sector does not declare the exported 16 MiB loader extent")
+    """Match the disk image to the unmodified sector's extent and transfers."""
+    capacity = bios_image.capacity(boot)
+    if not 512 < image_size <= 512 + capacity or (image_size - 512) % bios_image.CHUNK:
+        raise ValueError("BIOS image does not match the exported loader's transfers")
     return capacity
 
 
