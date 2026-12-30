@@ -1330,6 +1330,7 @@ struct IoOwner
 
 struct PipeWriteWait : IoOwner
 {
+    bool linux_pipe{};
     usize slot{};
     sched::ProcessId pid{};
     sched::ThreadId tid{};
@@ -1754,7 +1755,8 @@ Status pipe_scatter(
     const hw::AddressSpace& space,
     uptr address,
     std::span<const std::byte> bytes,
-    const PipeVectors& vectors
+    const PipeVectors& vectors,
+    usize skip = 0
 );
 memory::ObjectHandle pipe_read_object(sched::ProcessId pid, sched::ThreadId tid);
 void cancel_pipe_read(

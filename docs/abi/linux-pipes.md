@@ -42,11 +42,18 @@ buffered data in order across a resize. Without a pool the capacity is
 4096 bytes.
 
 `F_GETPIPE_SZ` reads the shared limit. `F_SETPIPE_SZ` rounds up to a power
-of two from 4096 through 65536. A shrink below occupancy fails with
-`EBUSY` and growth beyond the limit or budget with `EPERM`. A write of
-at most PIPE_BUF (4096) reserves space for the whole request before
-publishing any byte. Larger writes can commit a prefix. FIONREAD copies
-the unread byte count to a target int. FIONBIO changes O_NONBLOCK on
+of two from 4096 through 65536. A shrink that would discard an occupied
+page slot fails with `EBUSY` and growth beyond the limit or budget with
+`EPERM`. Each slot survives until its last byte is read. Poll and epoll
+report writable space when a whole slot is free. A short write can still
+fit in the unused end of a mergeable slot.
+
+A write of at most PIPE_BUF (4096) reserves space for the whole request
+before publishing any byte. A larger write can merge its remainder into
+the last slot before filling whole slots. File-to-pipe splice needs
+fresh slots. Reads can cross slots, including inside a single iovec.
+
+FIONREAD copies the unread byte count to a target int. FIONBIO changes O_NONBLOCK on
 the open description, including its duplicates and inherited descriptors.
 Every open file takes it, sockets and terminals included, as in Linux.
 FIONBIO updates only that bit in the shared atomic status word. F_GETFL

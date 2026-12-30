@@ -403,6 +403,12 @@ bool desktop_io(
         result = writing ? -9 : inotify_read(kernel, process, target, {&vector, 1}, a[2], complete);
         return true;
     }
+    // Check the caller's count before bounding the scratch transfer.
+    if (writing && target.description->desktop.kind == sched::DesktopKind::eventfd && a[2] != sizeof(u64))
+    {
+        result = -22;
+        return true;
+    }
     auto& space = process.resources().native_space;
     std::array<std::byte, 128 * 8> buffer{};
     const auto limit = target.description->desktop.kind == sched::DesktopKind::signalfd ? buffer.size() : sizeof(u64);

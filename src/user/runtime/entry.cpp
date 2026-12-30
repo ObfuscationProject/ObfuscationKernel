@@ -1438,8 +1438,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         if (description->pipe != sched::invalid_description)
         {
             const PipeVectors request{vectors, a[2]};
-            const usize limit = sched::pipe_capacity + (writing ? 1 : 0);
-            const usize staged = total < limit ? total : limit;
             return writing ? begin_pipe_write(
                                  kernel,
                                  *process,
@@ -1458,7 +1456,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                                  static_cast<i32>(a[0]),
                                  pinned.id(),
                                  a[1],
-                                 staged,
+                                 total,
                                  complete,
                                  request
                              );
@@ -1658,7 +1656,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             static_cast<i32>(a[0]),
             pinned.id(),
             a[1],
-            a[2] < sched::pipe_capacity ? a[2] : sched::pipe_capacity,
+            a[2],
             complete
         );
     }

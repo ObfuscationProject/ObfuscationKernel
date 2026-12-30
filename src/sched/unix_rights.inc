@@ -525,7 +525,15 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         // A right the receive would hold whose description cannot take another
         // reference fails the receive before anything changes.
         u16 pending = invalid_description;
-        static_cast<void>(unix_read_count(pipe, preview.size(), pending));
+        // Linux stream MSG_PEEK can return the next queued rights even when
+        // the data buffer only covers the preceding ordinary bytes. Never
+        // look past a credential boundary or consume the record on a peek.
+        auto extent = preview.size();
+        if (peek && extent && !buffer.datagram && resources.personality == UserPersonality::linux)
+        {
+            extent = pass && buffer.ranges ? buffer.writers_by_range[0].end : buffer.size;
+        }
+        const auto bytes = unix_read_count(pipe, extent, pending);
         if (pending != invalid_description)
         {
             const auto& record = buffer.rights[pending];
@@ -577,7 +585,8 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
             operation.credentials_ =
                 buffer.ranges ? buffer.writers_by_range[0].identity : UnixPeerCredentials{0, 65534, 65534};
         }
-        operation.bytes_ = unix_read_count(pipe, preview.size(), operation.record_);
+        operation.record_ = pending;
+        operation.bytes_ = bytes < preview.size() ? bytes : preview.size();
         operation.message_size_ = operation.bytes_;
         if (buffer.datagram && operation.record_ != invalid_description)
         {

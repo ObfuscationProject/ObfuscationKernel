@@ -1175,7 +1175,8 @@ Result<DescriptorReadiness> provider_readiness(
         }
         if (entry->writable)
         {
-            if (state.available && (Policy == ReadinessPolicy::linux || state.readers))
+            if (Policy == ReadinessPolicy::linux ? state.available >= sched::pipe_capacity
+                                                 : state.available && state.readers)
             {
                 ready.events |= requested & ReadyEvents::writable;
             }

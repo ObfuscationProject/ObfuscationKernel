@@ -539,7 +539,7 @@ Status SchedulerState::release_description(u16 id)
     // Locked phase: the reference, the endpoint counts and the slot.
     OpenFileDescription retired{};
     std::optional<fs::notify::Batch> notices;
-    bool last{}, collect{};
+    bool last{}, collect{}, quiet_fifo{};
     u16 pipe = invalid_description, unix_write_pipe = invalid_description;
     // flock keys this release unlocked; their waiters are woken below.
     std::array<u64, max_flock_entries> unlocked_keys{};
@@ -573,7 +573,15 @@ Status SchedulerState::release_description(u16 id)
             {
                 if (index < pipes_.size())
                 {
-                    ++pipes_[index].closing;
+                    auto& buffer = pipes_[index];
+                    ++buffer.closing;
+                    // Only the loss of the last peer changes FIFO readiness.
+                    if (buffer.fifo && !(open->readable && buffer.readers == 1)
+                        && !(open->writable && buffer.writers == 1))
+                    {
+                        quiet_fifo = true;
+                        continue;
+                    }
                     owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), index);
                     owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), index);
                 }
@@ -753,8 +761,11 @@ Status SchedulerState::release_description(u16 id)
         {
             return;
         }
-        wake_waiters(ThreadWaitReason::pipe_read, index);
-        wake_waiters(ThreadWaitReason::pipe_write, index);
+        if (!quiet_fifo)
+        {
+            wake_waiters(ThreadWaitReason::pipe_read, index);
+            wake_waiters(ThreadWaitReason::pipe_write, index);
+        }
         const auto released = finish_pipe_close(index);
         if (result && !released)
         {
@@ -1358,6 +1369,49 @@ void SchedulerState::cancel_descriptor_slot(ProcessResources& resources, Descrip
     reserved = {};
 }
 
+namespace
+{
+// Linux pipes have one logical slot per page. Payload stays in the packed
+// ring. Plain pipes have no sender credentials or datagrams, so their range
+// ends track slots (consume_writers already retires them on read), and
+// packet_head holds the used length of the last slot, independent of reads.
+// Zero selects the native byte ring. A full tail cannot accept a merge.
+bool slot_pipe(const PipeBuffer& pipe)
+{
+    return (pipe.inode || pipe.fifo) && pipe.packet_head;
+}
+
+usize pipe_space(const PipeBuffer& pipe)
+{
+    if (!slot_pipe(pipe))
+    {
+        return pipe.available();
+    }
+    const auto tail = pipe.ranges ? pipe_capacity - pipe.packet_head : 0;
+    return pipe.capacity - pipe.ranges * pipe_capacity + tail;
+}
+
+void append_slots(PipeBuffer& pipe, usize bytes, bool merge)
+{
+    static_assert(max_pipe_capacity / pipe_capacity <= PipeBuffer{}.writers_by_range.size());
+    if (merge && pipe.ranges && bytes <= pipe_capacity - pipe.packet_head)
+    {
+        pipe.packet_head += bytes;
+        pipe.writers_by_range[pipe.ranges - 1].end += bytes;
+        return;
+    }
+    usize end = pipe.size;
+    while (bytes)
+    {
+        const auto part = bytes < pipe_capacity ? bytes : pipe_capacity;
+        end += part;
+        pipe.writers_by_range[pipe.ranges++].end = end;
+        pipe.packet_head = merge ? part : pipe_capacity;
+        bytes -= part;
+    }
+}
+} // namespace
+
 Result<WaitTicket> SchedulerState::arm_pipe_wait(ThreadWaitReason reason, u16 pipe, usize needed)
 {
     if (pipe >= pipes_.size())
@@ -1376,7 +1430,7 @@ Result<WaitTicket> SchedulerState::arm_pipe_wait(ThreadWaitReason reason, u16 pi
         const auto& buffer = pipes_[pipe];
         return !buffer.used || buffer.shut
                || (reason == ThreadWaitReason::pipe_read ? buffer.size != 0 || !buffer.writers
-                                                         : buffer.available() >= needed || !buffer.readers);
+                                                         : pipe_space(buffer) >= needed || !buffer.readers);
     }();
     if (ready)
     {
@@ -1561,7 +1615,7 @@ Result<PipeReadiness> SchedulerState::pipe_readiness(u16 pipe) const
         .buffered = pipes_[pipe].datagram && pipes_[pipe].rights_count
                         ? pipes_[pipe].rights[pipes_[pipe].packet_head].end
                         : pipes_[pipe].size,
-        .available = pipes_[pipe].available(),
+        .available = pipe_space(pipes_[pipe]),
         .readers = !pipes_[pipe].shut && pipe_has_endpoint(pipe, false),
         .writers = !pipes_[pipe].shut && pipe_has_endpoint(pipe, true),
         .reader_generation = pipes_[pipe].reader_generation,
@@ -1671,6 +1725,7 @@ Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
             }
             auto& buffer = pipes_[pipe];
             buffer.fifo = open->node;
+            buffer.packet_head = pipe_capacity;
             buffer.uid = uid;
             buffer.gid = gid;
             buffer.paged = pipe_pages_ != nullptr;
@@ -1682,6 +1737,8 @@ Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
         open->pipe = pipe;
         const PipeGuard guard(pipe_locks_[pipe]);
         auto& buffer = pipes_[pipe];
+        // Additional opens leave both readiness and the rendezvous unchanged.
+        const bool first = (open->readable && !buffer.readers) || (open->writable && !buffer.writers);
         if (open->readable)
         {
             ++buffer.readers;
@@ -1699,6 +1756,10 @@ Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
         if (!buffer.readers)
         {
             open->fifo_peer_generation = buffer.reader_generation;
+        }
+        if (!first)
+        {
+            return {};
         }
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
@@ -1788,9 +1849,9 @@ Result<usize> SchedulerState::pipe_size(u16 pipe, std::optional<u32> requested)
         {
             capacity *= 2;
         }
-        if (capacity < buffer.size)
+        if (capacity < buffer.size || (slot_pipe(buffer) && capacity < buffer.ranges * pipe_capacity))
         {
-            return Status::busy("pipe holds more bytes");
+            return Status::busy("pipe data does not fit the requested capacity");
         }
         if (capacity > buffer.capacity
             && (!buffer.paged || pipe_charge(buffer.uid) + capacity - buffer.capacity > pipe_extra_budget))
@@ -1949,6 +2010,10 @@ Result<std::array<i32, 2>> SchedulerState::create_pipe(
         const PipeGuard guard(pipe_locks_[pipe[0]]);
         auto& buffer = pipes_[pipe[0]];
         buffer.inode = next_pipe_inode_++;
+        if (resources.personality == UserPersonality::linux)
+        {
+            buffer.packet_head = pipe_capacity;
+        }
         buffer.uid = uid;
         buffer.gid = gid;
         buffer.paged = pipe_pages_ != nullptr;
@@ -2165,6 +2230,7 @@ Result<usize> SchedulerState::read_pipe_data(
     }
     UnixRightsRecord detached{};
     usize count{};
+    bool wake_writers{};
     // The writers' wake, owed from the dequeue until wake_waiters returned
     // (spec 4.10).
     OwedWakeBatch owed{owed_wakes_};
@@ -2214,10 +2280,19 @@ Result<usize> SchedulerState::read_pipe_data(
             buffer.splice_read = count != 0;
             return count;
         }
+        // Reading a pipe that already had a spare slot is not a new
+        // EPOLLOUT edge. UNIX streams and native byte rings wake as before.
+        wake_writers = !slot_pipe(buffer) || pipe_space(buffer) < pipe_capacity;
         detached = consume_unix_bytes_locked(pipe, count, record);
-        owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
+        if (wake_writers)
+        {
+            owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
+        }
     }
-    wake_waiters(ThreadWaitReason::pipe_write, pipe);
+    if (wake_writers)
+    {
+        wake_waiters(ThreadWaitReason::pipe_write, pipe);
+    }
     if (detached.used)
     {
         record_resource_failure(release_unix_record(detached), -1, invalid_description, 0, false);
@@ -2300,7 +2375,13 @@ Result<usize> SchedulerState::write_pipe_fragment(
         {
             return Status::overflow("stream revision cannot wrap");
         }
-        const auto available = buffer.available();
+        auto available = pipe_space(buffer);
+        // Copies from files always need fresh slots. A short write either
+        // fits entirely in the tail or starts a new slot.
+        if (slot_pipe(buffer) && (!atomic_request || in.size() > available % pipe_capacity))
+        {
+            available -= available % pipe_capacity;
+        }
         if (available == 0 || (atomic_request && in.size() > available))
         {
             return Status::would_block("pipe buffer is full");
@@ -2310,7 +2391,11 @@ Result<usize> SchedulerState::write_pipe_fragment(
         {
             return status;
         }
-        if (!buffer.mark_writer(sender, count))
+        if (slot_pipe(buffer))
+        {
+            append_slots(buffer, count, atomic_request);
+        }
+        else if (!buffer.mark_writer(sender, count))
         {
             return Status::would_block("UNIX sender table full");
         }

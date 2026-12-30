@@ -71,11 +71,11 @@ static void volatile_shared_file()
             }
             return value;
         };
-        for (const usize length : {usize{0}, usize{8192}})
+        for (const usize length : {usize{0}, usize{1}, usize{4097}, usize{8192}})
         {
             auto status = base;
             status.size = length;
-            status.blocks = length / 512;
+            status.blocks = ((length + 4095) / 4096) * 8;
             actual.fill(0xa5);
             check(C::encode(status, layout, {actual.data(), size}).ok());
             std::array<u8, 258> unaligned{};
@@ -90,7 +90,7 @@ static void volatile_shared_file()
             {
                 check(get(0, 4) == 0x71f && !(get(0, 4) & 0xe0));
                 check(get(4, 4) == 4096 && get(16, 4) == 0 && get(20, 4) == 1200 && get(24, 4) == 1300);
-                check(get(28, 2) == 0100600 && get(32, 8) == 33 && get(40, 8) == length && get(48, 8) == length / 512);
+                check(get(28, 2) == 0100600 && get(32, 8) == 33 && get(40, 8) == length && get(48, 8) == status.blocks);
                 check(get(136, 4) == 0 && get(140, 4) == 0);
                 for (usize index = 64; index < 128; ++index)
                 {
@@ -99,7 +99,7 @@ static void volatile_shared_file()
             }
             else
             {
-                check(get(0, 8) == 0 && get(8, 8) == 33 && get(48, 8) == length && get(64, 8) == length / 512);
+                check(get(0, 8) == 0 && get(8, 8) == 33 && get(48, 8) == length && get(64, 8) == status.blocks);
                 if constexpr (P == Profile::x86_64)
                 {
                     check(get(16, 8) == 0 && get(24, 4) == 0100600 && get(28, 4) == 1200 && get(32, 4) == 1300);
@@ -152,6 +152,7 @@ static void volatile_shared_file()
         reject(status);
         status = base;
         status.size = 1;
+        status.blocks = 16;
         reject(status);
         status = base;
         status.blocks = 1;

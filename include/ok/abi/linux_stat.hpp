@@ -250,9 +250,9 @@ private:
         {
             constexpr u32 fields = static_cast<u32>(fs::Attribute::inode) | static_cast<u32>(fs::Attribute::blocks512);
             if (status.type != fs::NodeType::regular || status.mode != fs::mode_for(fs::NodeType::regular, 0600u)
-                || status.link_count || status.block_size != 4096 || status.size % status.block_size
-                || status.blocks != status.size / 512 || a.valid != fields || !a.inode || a.device.major
-                || a.device.minor)
+                || status.link_count || status.block_size != 4096 || status.blocks % 8
+                || status.blocks / 8 > status.size / 4096 + (status.size % 4096 != 0) || a.valid != fields || !a.inode
+                || a.device.major || a.device.minor)
             {
                 return Status::unsupported("Linux volatile shared file metadata unavailable");
             }

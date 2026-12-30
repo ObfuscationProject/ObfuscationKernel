@@ -225,3 +225,5 @@ The Linux personality serves [getrusage, times, wait4 usage and CPU
 clocks](process-resources.md#cpu-accounting), [pipe controls](../abi/linux-pipes.md),
 [UNIX stream names, options and shutdown](../abi/linux-unix-pathname.md)
 and [advisory file locks](desktop-abi.md#advisory-file-locks).
+The [hosted Linux comparisons](../qualification/LINUX_DIFFERENTIAL.md)
+check results, errors and observable state against a local x86_64 Linux host.

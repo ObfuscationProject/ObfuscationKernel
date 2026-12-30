@@ -226,7 +226,7 @@ void owned(Kernel& kernel, bool writing, unsigned mode)
     mock::memory[first - hw::user_begin] = std::byte{'X'};
     if (writing)
     {
-        static_cast<void>(take(kernel, a.value()[0], 6));
+        static_cast<void>(take(kernel, a.value()[0], sched::pipe_capacity));
     }
     else
     {
@@ -237,7 +237,6 @@ void owned(Kernel& kernel, bool writing, unsigned mode)
     leader(kernel, group);
     if (writing)
     {
-        static_cast<void>(take(kernel, a.value()[0], sched::pipe_capacity - 6));
         auto bytes = take(kernel, a.value()[0], 6);
         expect(
             bytes[0] == std::byte{'X'} && bytes[1] == std::byte{'B'} && bytes[2] == std::byte{'C'}
@@ -276,7 +275,7 @@ void mapping(Kernel& kernel, bool writing, bool permission)
     leader(kernel, group);
     if (writing)
     {
-        static_cast<void>(take(kernel, fds.value()[0], 6));
+        static_cast<void>(take(kernel, fds.value()[0], sched::pipe_capacity));
     }
     else
     {
@@ -297,7 +296,7 @@ void mapping(Kernel& kernel, bool writing, bool permission)
     const auto desc = kernel.scheduler().open_description(description(kernel, group, fds.value()[0]));
     auto readiness = kernel.scheduler().pipe_readiness(desc->pipe);
     CHECK(readiness);
-    expect(readiness.value().buffered == (writing ? sched::pipe_capacity - (fault ? 6 : 0) : 6));
+    expect(readiness.value().buffered == (writing && fault ? 0 : 6));
     retire(kernel, group);
 }
 
@@ -317,30 +316,41 @@ void boundary(Kernel& kernel, usize total, bool nonblock)
     {
         CHECK(kernel.posix().fcntl(fds.value()[1], posix::f_SETFL, posix::o_NONBLOCK));
     }
-    if (total > sched::pipe_capacity && !nonblock)
+    if (total > sched::pipe_capacity)
     {
-        arm(kernel, group, true, fds.value()[1], 2);
-        leader(kernel, group);
-        static_cast<void>(take(kernel, fds.value()[0], sched::pipe_capacity - 2));
-        expect(resume(kernel, group, false) == -11);
-        leader(kernel, group);
-        auto bytes = take(kernel, fds.value()[0], sched::pipe_capacity);
-        for (auto byte : bytes)
+        // Only the leading remainder merges with the existing page.
+        const auto prefix = total - sched::pipe_capacity;
+        if (nonblock)
         {
-            expect(byte == std::byte{'V'});
+            bool complete = true;
+            expect(call(kernel, group, true, fds.value()[1], 2, complete) == static_cast<i64>(prefix) && complete);
         }
-        expect(resume(kernel, group) == static_cast<i64>(total));
-        leader(kernel, group);
-        bytes = take(kernel, fds.value()[0], total - sched::pipe_capacity);
-        expect(bytes[0] == std::byte{'V'});
-    }
-    else if (total > sched::pipe_capacity)
-    {
-        bool complete = true;
-        expect(call(kernel, group, true, fds.value()[1], 2, complete) == 2 && complete);
+        else
+        {
+            arm(kernel, group, true, fds.value()[1], 2);
+            leader(kernel, group);
+        }
         static_cast<void>(take(kernel, fds.value()[0], sched::pipe_capacity - 2));
-        auto bytes = take(kernel, fds.value()[0], 2);
-        expect(bytes[0] == std::byte{'V'} && bytes[1] == std::byte{'V'});
+        if (!nonblock)
+        {
+            expect(resume(kernel, group, false) == -11);
+            leader(kernel, group);
+        }
+        auto bytes = take(kernel, fds.value()[0], prefix);
+        for (usize i = 0; i < prefix; ++i)
+        {
+            expect(bytes[i] == std::byte{'V'});
+        }
+        if (!nonblock)
+        {
+            expect(resume(kernel, group) == static_cast<i64>(total));
+            leader(kernel, group);
+            bytes = take(kernel, fds.value()[0], sched::pipe_capacity);
+            for (auto byte : bytes)
+            {
+                expect(byte == std::byte{'V'});
+            }
+        }
     }
     else if (nonblock)
     {

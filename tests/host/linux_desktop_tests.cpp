@@ -641,6 +641,7 @@ int main()
         std::puts("PASS hosted inotify path lookup, no-follow, reuse and teardown");
     }
     // epoll_ctl over a pipe.
+    kernel.scheduler().bind_pipe_pages(native::page_pool);
     auto pipes = kernel.posix().pipe(posix::o_NONBLOCK);
     CHECK(pipes);
     const auto readfd = pipes.value()[0], writefd = pipes.value()[1];
@@ -1169,6 +1170,8 @@ int main()
         CHECK(scheduler.read_pipe(late, {&data, 1}, true));
         const auto wrapper = linux_call(D::epoll_create1, 0);
         CHECK(wrapper >= 3 && scheduler.epoll_control(id(wrapper), 1, root, outer, D::epollin, outer));
+        // Registering the wrapper may allocate a watch page from the pool.
+        const auto registered_pages = native::page_pool.object_count();
         const auto collect = [](native::ChannelScan& scan)
         {
             for (usize i = 0; i < 600; ++i)
@@ -1181,11 +1184,11 @@ int main()
             native::ChannelScan scan{};
             collect(scan);
             CHECK(scan.status && scan.channels.size() == 600 && scan.channels[599].key == 599);
-            CHECK(native::page_pool.object_count() > pages + 1);
+            CHECK(native::page_pool.object_count() > registered_pages + 1);
         }
-        CHECK(native::page_pool.object_count() == pages);
+        CHECK(native::page_pool.object_count() == registered_pages);
         // Leave only the poll object. The three instance links still fit.
-        const auto held = native::page_pool.kernel_reserve_count() - pages - 1;
+        const auto held = native::page_pool.kernel_reserve_count() - registered_pages - 1;
         const auto pressure = native::page_pool.allocate_object_run(held, 4096, false);
         CHECK(pressure);
         {

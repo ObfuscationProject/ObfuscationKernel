@@ -430,7 +430,15 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         };
         for (u32 o : {10, 11, 12})
         {
-            CHECK(option(true, 270, o, 4) == -92);
+            // CAP_ACK, EXT_ACK and GET_STRICT_CHK are integer toggles.
+            for (u32 enabled : {1, 0})
+            {
+                put(input, enabled, 4);
+                CHECK(!option(true, 270, o, 4));
+                put(record, 4, 4);
+                put(input, 2, 4);
+                CHECK(!option(false, 270, o, record) && get(input, 4) == enabled);
+            }
         }
         const u32 level = lu::tcp_sol_socket[profile];
         for (u32 o : {lu::tcp_so_sndbuf[profile], lu::tcp_so_rcvbuf[profile]})

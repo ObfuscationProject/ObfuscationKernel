@@ -4523,16 +4523,27 @@ Result<uptr> native_mremap(
     {
         return Status::denied("kernel-provided user page is reserved");
     }
-    if (new_size < old_size)
+    if (new_size <= old_size)
     {
-        if (auto status = native_munmap(resources, address + new_size, old_size - new_size); !status)
+        const MappedRetirement retired_files{resources};
+        const sched::AddressSpaceGate::Hold hold(resources.mm);
+        if (resources.mm.dead)
         {
-            return status;
+            return Status::no_process("native address space was torn down");
         }
-        return address;
-    }
-    if (new_size == old_size)
-    {
+        // Even a no-op remap needs an existing mapping at the start.
+        if (!occupied_range(resources, address, hw::page_size)
+            && !module_mappings.occupied(&resources, address, address + hw::page_size))
+        {
+            return Status::fault("mremap starts in a hole");
+        }
+        if (new_size < old_size)
+        {
+            if (auto status = unmap_range(resources, address + new_size, old_size - new_size); !status)
+            {
+                return status;
+            }
+        }
         return address;
     }
     const usize added = new_size - old_size;
