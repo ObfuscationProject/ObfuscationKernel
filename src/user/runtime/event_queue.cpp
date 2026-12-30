@@ -431,9 +431,11 @@ void attempt_watch(Turn& turn, Operation& item, const sched::PinnedDescription& 
     {
         return turn.settle(item, -OK_EBADF);
     }
-    const i64 mask = (has(Events::readable) ? EQ_IN : 0) | (has(Events::writable) ? EQ_OUT : 0)
+    i64 mask = (has(Events::readable) ? EQ_IN : 0) | (has(Events::writable) ? EQ_OUT : 0)
                      | (has(Events::read_hangup) ? EQ_RDHUP : 0) | (has(Events::hangup) ? EQ_HUP : 0)
                      | (has(Events::error) ? EQ_ERR : 0);
+    // Providers may report more than they were asked for.
+    mask &= wanted | EQ_HUP | EQ_ERR;
     if (mask)
     {
         return turn.settle(item, mask);
