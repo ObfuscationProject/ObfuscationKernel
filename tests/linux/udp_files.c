@@ -3,20 +3,21 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define CHECK(x)                                                                                                       \
     do                                                                                                                 \
@@ -127,6 +128,11 @@ static void exchange(int family)
     REFUSED(read(b, text, sizeof(text)), EAGAIN);
     REFUSED(readv(b, in, 2), EAGAIN);
     CHECK(fcntl(b, F_SETFL, 0) == 0);
+    struct timeval limit = {.tv_usec = 50000};
+    CHECK(setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0);
+    REFUSED(read(b, text, sizeof(text)), EAGAIN);
+    limit.tv_usec = 0;
+    CHECK(setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0);
 
     // A blocked read is woken by the datagram, and restarted after a signal.
     for (int vectored = 0; vectored < 2; ++vectored)

@@ -143,15 +143,16 @@ public:
                 return Status::fault("Linux UDP receive image access expired");
             }
             const auto bytes = packet.payload.first(copied);
-            const auto status = output.message || output.vectors ? each_vector<Target>(
-                                                     access,
-                                                     output.vectors,
-                                                     output.vector_count,
-                                                     bytes,
-                                                     [&](u64 address, std::span<const std::byte> piece)
-                                                     { return access.write(address, piece); }
-                                                 )
-                                               : access.write(output.payload, bytes);
+            const auto status =
+                output.message || output.vectors
+                    ? each_vector<Target>(
+                          access,
+                          output.vectors,
+                          output.vector_count,
+                          bytes,
+                          [&](u64 address, std::span<const std::byte> piece) { return access.write(address, piece); }
+                      )
+                    : access.write(output.payload, bytes);
             if (!status)
             {
                 return status;

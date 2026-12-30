@@ -976,14 +976,14 @@ private:
             }
             const auto bytes = staging.first(count);
             const auto gathered = request.vectored() ? each_vector<Target>(
-                                                        access,
-                                                        request.vectors,
-                                                        request.vector_count,
-                                                        bytes,
-                                                        [&](u64 address, std::span<std::byte> piece)
-                                                        { return access.read(address, piece); }
-                                                    )
-                                                  : access.read(request.payload, bytes);
+                                                           access,
+                                                           request.vectors,
+                                                           request.vector_count,
+                                                           bytes,
+                                                           [&](u64 address, std::span<std::byte> piece)
+                                                           { return access.read(address, piece); }
+                                                       )
+                                                     : access.read(request.payload, bytes);
             if (auto status = gathered; !status)
             {
                 return status_error<Target>(status);

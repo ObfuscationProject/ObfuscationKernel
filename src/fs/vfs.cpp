@@ -291,6 +291,31 @@ bool valid_component(std::string_view name)
            && name.find('/') == std::string_view::npos && name.find('\0') == std::string_view::npos;
 }
 
+bool names_parent(FinalComponent policy)
+{
+    return policy == FinalComponent::parent || policy == FinalComponent::unlink_parent
+           || policy == FinalComponent::rmdir_parent || policy == FinalComponent::rename_parent;
+}
+
+// Linux's answers for a path that ends in the root, "." or "..": the name
+// exists, and nothing can take it away.
+Status special_name(FinalComponent policy, std::string_view name)
+{
+    switch (policy)
+    {
+        case FinalComponent::unlink_parent:
+            return Status::is_directory("unlink of a directory");
+        case FinalComponent::rmdir_parent:
+            return name == "."    ? Status::invalid_argument("rmdir of the current directory")
+                   : name == ".." ? Status::not_empty("rmdir of a parent directory")
+                                  : Status::busy("rmdir of the root");
+        case FinalComponent::rename_parent:
+            return Status::busy("rename of a special name");
+        default:
+            return Status::already_exists("the name is a directory");
+    }
+}
+
 Status ram_component(std::string_view name, const char* invalid)
 {
     if (name.size() >= max_path_segment)
@@ -1823,6 +1848,30 @@ Result<DirectoryListing> RamNode::list_from(usize start, DirectoryReadIntent int
 
 // The pools and the storage are shared by every RAM filesystem of the VFS, so
 // each reports the same counts.
+Result<FilesystemStatistics> Node::filesystem_statistics() const
+{
+    const auto data = query_metadata();
+    if (!data)
+    {
+        return data.status();
+    }
+    FilesystemStatistics out{.block_size = 4096, .name_max = max_path_segment - 1};
+    switch (data.value().provider.type)
+    {
+        case ProviderType::devfs:
+            out.type = 0x01021994; // devtmpfs answers as tmpfs.
+            return out;
+        case ProviderType::proc:
+            out.type = 0x9fa0;
+            return out;
+        case ProviderType::sysfs:
+            out.type = 0x62656572;
+            return out;
+        default:
+            return Status::unsupported("filesystem statistics unavailable");
+    }
+}
+
 Result<FilesystemStatistics> RamNode::filesystem_statistics() const
 {
     if (!owner_)
@@ -3877,7 +3926,7 @@ Status VirtualFileSystem::rename_unlocked(
     auto from = resolve_unlocked(
         source_context,
         shared && newpath.size() > oldpath.size() ? newpath : oldpath,
-        FinalComponent::parent
+        FinalComponent::rename_parent
     );
     if (!from)
     {
@@ -3993,7 +4042,11 @@ Status VirtualFileSystem::rename_unlocked(
             {
                 return move(from.value().object, newpath.substr(split), false);
             }
-            auto to = resolve_unlocked(target_context, newpath, FinalComponent::parent);
+            auto to = resolve_unlocked(
+                target_context,
+                newpath,
+                no_replace ? FinalComponent::parent : FinalComponent::rename_parent
+            );
             if (!to)
             {
                 return to.status();
@@ -4033,7 +4086,8 @@ Status VirtualFileSystem::remove_unlocked(
     bool& changed
 )
 {
-    auto result = resolve_unlocked(context, path, FinalComponent::parent);
+    auto result =
+        resolve_unlocked(context, path, directory ? FinalComponent::rmdir_parent : FinalComponent::unlink_parent);
     if (!result)
     {
         return result.status();
@@ -4684,7 +4738,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         const bool trailing = final && suffix != cursor;
         const bool parent_only =
             final
-            && (policy == FinalComponent::parent
+            && (names_parent(policy)
                 || (policy == FinalComponent::create_directory && segment != "." && segment != ".."));
         auto* ram = ram_node(current.node);
         const ResolveContext* search = nullptr;
@@ -4726,6 +4780,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             {
                 return Status::name_too_long("pathname component exceeds capacity");
             }
+            if (segment == "." || segment == "..")
+            {
+                return special_name(policy, segment);
+            }
             if (!valid_component(segment))
             {
                 return Status::invalid_argument("invalid final pathname component");
@@ -4760,8 +4818,8 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             // Before the lookup: a later move or removal counts up.
             context.alias->changes = notify::change_count(parent_key).load();
         }
-        const bool changing = context.for_change || policy == FinalComponent::parent
-                              || policy == FinalComponent::create_directory || policy == FinalComponent::create_target;
+        const bool changing = context.for_change || names_parent(policy) || policy == FinalComponent::create_directory
+                              || policy == FinalComponent::create_target;
         NodeType type{};
         auto* parent = final && context.alias ? &parent_key : nullptr;
         auto found = !ram ? current.node->lookup_child_retained(segment)
@@ -4932,9 +4990,9 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             }
         }
     }
-    if (policy == FinalComponent::parent)
+    if (names_parent(policy))
     {
-        return Status::invalid_argument("root has no final pathname component");
+        return special_name(policy, "/");
     }
     if (pending.back() == '/')
     {
