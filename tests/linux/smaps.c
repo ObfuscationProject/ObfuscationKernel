@@ -35,6 +35,17 @@ static struct area look(const void* address)
         char mode[5];
         if (sscanf(line, "%lx-%lx %4s", &first, &last, mode) == 3)
         {
+            // The name starts after the fifth space, also when there is none.
+            const char* name = line;
+            for (int i = 0; name && i < 5; ++i)
+            {
+                name = strchr(name + 1, ' ');
+            }
+            if (!name)
+            {
+                bad = 1;
+                printf("SMAPS_FAIL short line: %s", line);
+            }
             here = first <= (unsigned long)address && (unsigned long)address < last;
             if (here)
             {
