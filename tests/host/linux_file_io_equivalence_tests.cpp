@@ -1510,10 +1510,7 @@ void differential(Kernel& kernel, sched::ProcessId pid, unsigned sequences)
         caller.native_frame = frame;
         // Network dispatch consumes a captured operation and original file
         // description. Present a synthetic trap through the normal capture path.
-        // A UNIX socket's transfer is never captured and takes the ordinary path.
-        const auto* file = process.resources().files.entry(static_cast<i32>(args[0]));
-        const bool local = file && file->used && file->open && file->open->pipe != sched::invalid_description;
-        if (model.pid == pid && !local
+        if (model.pid == pid
             && (native::tcp_immediate_frame(kernel, process, t) || native::linux_udp_frame(kernel, process, t)))
         {
             auto active = native::entry_stacks.activate_entry(t.entry_stack, {pid, t.tid}, 0);
@@ -1529,15 +1526,35 @@ void differential(Kernel& kernel, sched::ProcessId pid, unsigned sequences)
                 )
             );
             CHECK(native::entry_stacks.deactivate_entry(t.entry_stack, {pid, t.tid}, 0));
-            t.syscall_pending = true;
-            std::optional<native::SignalHold> signals;
-            if (native::syscall_origins.has_tcp_immediate(t))
+            if (native::syscall_origins.has_tcp_immediate(t) || native::syscall_origins.has_linux_udp_immediate(t))
             {
-                signals.emplace();
+                t.syscall_pending = true;
+                std::optional<native::SignalHold> signals;
+                if (native::syscall_origins.has_tcp_immediate(t))
+                {
+                    signals.emplace();
+                }
+                native::dispatch_captured_socket(kernel, process, t);
+                if (const auto status = native::runtime_status(); !status || t.syscall_pending)
+                {
+                    std::fprintf(
+                        stderr,
+                        "network call %ld(%ld, , %ld, %#lx) %s: %.*s\n",
+                        number,
+                        long(args[0]),
+                        long(args[2]),
+                        args[3],
+                        t.syscall_pending ? "is still pending" : "failed",
+                        int(status.message().size()),
+                        status.message().data()
+                    );
+                    std::exit(1);
+                }
+                return static_cast<long>(t.native_frame.registers[model.number_slot]);
             }
-            native::dispatch_captured_socket(kernel, process, t);
-            CHECK(native::runtime_status() && !t.syscall_pending);
-            return static_cast<long>(t.native_frame.registers[model.number_slot]);
+            // A UNIX socket takes the ordinary path.
+            native::syscall_origins.revoke(t);
+            native::vfs_continuations.revoke(t);
         }
         caller.syscall_pending = true;
         i64 result{};
