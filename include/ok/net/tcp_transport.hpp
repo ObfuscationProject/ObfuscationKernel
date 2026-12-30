@@ -1426,12 +1426,11 @@ private:
 
     struct Timer
     {
+        u64 deadline{}, interval{};
         bool active{};
-        u64 deadline{};
         u8 retries{};
         bool due{};
         Persist persist{};
-        u64 interval{};
     };
 
     struct RouteRetry
@@ -1445,10 +1444,10 @@ private:
         bool active{};
         u64 token{};
         Kind kind{};
+        u16 fallback_mss{};
         Endpoint destination{};
         TcpFields fields{};
         usize payload{}, offset{};
-        u16 fallback_mss{};
     };
 
     struct Range
@@ -1719,7 +1718,7 @@ private:
             {
                 progress_at_ = now;
             }
-            rtx_ = {true, deadline(now, rto_), 0, false, state, rto_};
+            rtx_ = {.deadline = deadline(now, rto_), .interval = rto_, .active = true, .persist = state};
         }
         else if (previous != Persist::off && state == Persist::off)
         {
@@ -1752,7 +1751,7 @@ private:
             OK_NET_POINT(arms, 1);
 #endif
             progress_at_ = now;
-            rtx_ = {true, deadline(now, rto_), 0};
+            rtx_ = {.deadline = deadline(now, rto_), .active = true};
         }
     }
 
@@ -2511,7 +2510,6 @@ private:
     bool scaled_{}, sack_{}, sack_recovery_{}, backed_window_{};
     Scoreboard score_{};
     u64 receive_consumed_{};
-    // Keep the dynamic control block in the 1024-byte slab class.
     KeepAlive keep_{};
     u8 probes_{};
     bool cork_ : 1 {}, quick_ack_ : 1 {};

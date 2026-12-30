@@ -2412,6 +2412,7 @@ private:
         }
         else if (!slot.used)
         {
+            static_assert(sizeof(Core) <= 1024, "a connection record takes more than a third of a slab page");
             auto block = storage_.allocate(sizeof(Core), charge_);
             if (!block)
             {

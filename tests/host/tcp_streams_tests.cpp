@@ -1315,7 +1315,9 @@ void interface_mss(typename IP::Address self, typename IP::Address remote, u16 m
         poll(3004);
         CHECK(f.nic.ipv6_mtu() == 1500 && state().peer_mss == peer_limit);
         quiet(3004);
-        const auto raised = std::min(mss, 1340u);
+        // Two timeouts without an answer: the third try uses the base size of
+        // the family, in case the path drops its size reports.
+        const auto raised = std::min(mss, 1220u);
         flight(7002, raised, raised);
         // The path-sized segment is short after the local MTU rises.
         CHECK(table.read(handle.value(), data).value() == data.size());
