@@ -457,12 +457,12 @@ void returns()
     }
     for (i32 sig = 1; sig <= 128; ++sig)
     {
-        // FPE; ITIMER_REAL SIGALRM; kernel terminal and orphan signals in MIPS
+        // FPE; TRAP; ITIMER_REAL SIGALRM, VTALRM 28, PROF 29; XCPU 30; kernel terminal and orphan signals in MIPS
         // numbering: HUP, INT, QUIT, WINCH 20, TSTP 24, CONT 25, TTIN 26, TTOU 27.
         CHECK(
             C::valid_info({sig, 128, 0, 0})
-            == (sig == 8 || sig == 14 || sig == 1 || sig == 2 || sig == 3 || sig == 20 || sig == 24 || sig == 25
-                || sig == 26 || sig == 27 || sig == 28 || sig == 29)
+            == (sig == 8 || sig == 14 || sig == 1 || sig == 2 || sig == 3 || sig == 5 || sig == 20 || sig == 24
+                || sig == 25 || sig == 26 || sig == 27 || sig == 28 || sig == 29 || sig == 30)
         );
         CHECK(!C::valid_info({sig, 128, 1, 0}) && !C::valid_info({sig, 128, 0, 1}));
     }

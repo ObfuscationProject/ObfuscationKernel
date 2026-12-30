@@ -130,10 +130,10 @@ void error_order()
         seam.control = {};
         if (kind == Kind::scalar)
         {
-            // Only TCFLSH keeps the whole word, so its high bits reach control as invalid.
+            // TCFLSH and TCXONC keep the whole word, so high bits reach control as invalid.
             CHECK(
-                run(operation, 0xffffffff00000002ULL) == 0 && seen.scalar == (operation == Op::flush ? -1 : 2)
-                && untouched() == false
+                run(operation, 0xffffffff00000002ULL) == 0
+                && seen.scalar == (operation == Op::flush || operation == Op::flow ? -1 : 2) && untouched() == false
             );
             CHECK(run(operation, 0xffffffffULL) == 0 && seen.scalar == -1);
         }

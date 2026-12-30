@@ -37,11 +37,12 @@ def main() -> int:
                          ("entry", "src/arch/x86_64/execution.S"), ("ops", "src/arch/x86_64/ops.cpp"),
                          ("smp", "src/arch/x86_64/smp.cpp"), ("trampoline", "src/arch/x86_64/smp.S"),
                          ("clock", "src/arch/clock.cpp"), ("acpi", "src/boot/acpi_madt.cpp"),
+                         ("pci", "src/arch/pci_config.cpp"),
                          ("user", "tests/native/x86_64_execution_user.S"),
                          ("test", "tests/native/x86_64_execution_test.cpp")):
         target = out / (name + ".o")
         command = [gxx, *flags] if source.endswith(".cpp") else [gcc]
-        if name in ("execution", "ops", "smp", "clock", "acpi", "irq", "test"):
+        if name in ("execution", "ops", "smp", "clock", "acpi", "irq", "pci", "test"):
             command += kernel
         source_path = project / source
         if name == "boot" and args.poison_bootstrap_tables:
