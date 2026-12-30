@@ -19,7 +19,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +53,7 @@ enum
 struct queue
 {
     int fd;
-    _Atomic uint64_t next;
+    uint64_t next;
 };
 
 typedef struct
@@ -109,7 +108,7 @@ static int enter(struct queue* q, const ops* in, uint32_t n, answers* out, uint3
 static struct eq_op make(struct queue* q, int op, int fd, void* buffer, uint32_t size)
 {
     struct eq_op r = {0};
-    r.id = atomic_fetch_add(&q->next, 1);
+    r.id = __atomic_fetch_add(&q->next, 1, __ATOMIC_RELAXED);
     r.user_data = r.id ^ UINT64_C(0xabcdef0123456789);
     r.addr = (uintptr_t)buffer;
     r.len = size;
