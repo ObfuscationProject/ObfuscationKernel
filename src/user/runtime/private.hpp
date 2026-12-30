@@ -1952,6 +1952,14 @@ Result<posix::DescriptorReadiness> watched_description_readiness(
     posix::ReadyEvents requested
 );
 Result<sched::TimerfdTime> timerfd_sample(sched::SchedulerState& scheduler, u16 id, bool require_wall = false);
+u16 desktop_events(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    sched::ThreadId tid,
+    u16 description_id,
+    sched::DesktopHandle handle,
+    std::optional<sched::SchedulerState::TimerfdReadiness>& timer
+);
 bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopHandle handle, u16& events);
 bool desktop_io(
     Kernel& kernel,

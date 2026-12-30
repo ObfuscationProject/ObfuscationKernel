@@ -983,6 +983,13 @@ Result<posix::DescriptorReadiness> watched_description_readiness(
 )
 {
     const auto source = kernel.scheduler().poll_source(id);
+    if (source && source->desktop && !(source->flags & posix::o_PATH))
+    {
+        // No signalfd or epoll instance comes here, so no thread is asked for.
+        std::optional<sched::SchedulerState::TimerfdReadiness> timer;
+        const auto events = desktop_events(kernel, pid, {}, id, source->desktop, timer);
+        return posix::DescriptorReadiness{.events = static_cast<posix::ReadyEvents>(events)};
+    }
     return source_readiness<posix::ReadinessPolicy::linux>(
         kernel,
         pid,
