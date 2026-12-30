@@ -651,9 +651,9 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     const auto kernel_pid = read_spr<48>();
     write_spr<48>(1);
     asm volatile("isync" ::: "memory");
+    arch::ppc::enable_decrementer();
     // ppce500 timebase 400 MHz: 10 ms quantum.
     const u64 user_deadline = arch::ppc::arm_decrementer(4000000);
-    write_spr<340>(0x04000000); // TCR.DIE; no automatic reload.
     Trap trap{};
     for (;;)
     {

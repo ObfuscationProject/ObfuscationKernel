@@ -20,6 +20,14 @@ constexpr bool decrementer_live(u64 start, u64 now, u32 count)
     return now - start < count;
 }
 
+// TCR.DIE; no automatic reload. Write it before the count: QEMU lowers the
+// interrupt for a control or status write that it judged before the count ran
+// out, and only what is written before the timebase is read again is checked.
+inline void enable_decrementer()
+{
+    asm volatile("mtspr 340, %0\n\tisync" : : "r"(u32{0x04000000}) : "memory");
+}
+
 // The one-shot decrementer counts at the timebase rate.
 // TSR[DIS] is cleared after the count is
 // written, so an older count that ran out first does not end the new one

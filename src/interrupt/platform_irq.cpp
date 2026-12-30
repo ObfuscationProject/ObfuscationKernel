@@ -686,8 +686,16 @@ bool halt_until_interrupt([[maybe_unused]] HaltDeadline* idle)
     asm volatile("mfmsr %0" : "=r"(msr));
     asm volatile("mfspr %0, 1008" : "=r"(hid0));
     asm volatile("mfspr %0, 340" : "=r"(tcr));
-    const u32 doze = hid0 | 0x00800000u, die = 0x04000000, dis = 0x08000000;
+    const u32 doze = hid0 | 0x00800000u, dis = 0x08000000;
     asm volatile("mtspr 1008, %0\n\tisync" : : "r"(doze) : "memory");
+    if (arm.disarmed)
+    {
+        asm volatile("mtspr 340, %0\n\tisync" : : "r"(u32{0}) : "memory");
+    }
+    else
+    {
+        arch::ppc::enable_decrementer();
+    }
     u64 deadline = arm.origin + arm.ticks;
     if (!idle)
     {
@@ -695,10 +703,12 @@ bool halt_until_interrupt([[maybe_unused]] HaltDeadline* idle)
     }
     else if ((!arm.disarmed && !arm.countdown(timer, timebase, arch::ppc::load_decrementer)) || !admit_halt(idle))
     {
-        asm volatile("mtspr 336, %0\n\tmtspr 1008, %1\n\tisync" : : "r"(dis), "r"(hid0) : "memory");
+        asm volatile("mtspr 340, %0\n\tmtspr 336, %1\n\tmtspr 1008, %2\n\tisync"
+                     :
+                     : "r"(tcr), "r"(dis), "r"(hid0)
+                     : "memory");
         return false;
     }
-    asm volatile("mtspr 340, %0\n\tisync" : : "r"(arm.disarmed ? 0u : die) : "memory");
     begin_idle_wait(idle);
     ok_ppc_idle(msr | 0x8000u | 0x00040000u);
     finish_idle_wait();
