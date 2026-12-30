@@ -178,6 +178,11 @@ Status validate_group_stacks(const sched::ProcessControlBlock& process)
         {
             return status;
         }
+        // Checked before the memory goes: a borrow may still copy into it.
+        if (syscall_origins.borrowed(thread))
+        {
+            return Status::busy("syscall origin retirement has a live Linux UDP borrow");
+        }
     }
     return Status::success();
 }
