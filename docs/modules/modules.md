@@ -245,7 +245,7 @@ ABI 109 adds [event queues](event-queue.md): `/dev/events` and
 `ok/uapi/event_queue.h`. `OpenFileDescription`, `ProcessResources`, the epoll
 table (32 instances) and the lock ranks change layout, and the module file
 table reserves misc 10:245 and the name `events`. UAPI 0.25.0 adds that header,
-`OK_E2BIG` and `OK_ECANCELED`.
+`OK_E2BIG`, `OK_EPROTO`, `OK_ENETDOWN`, `OK_EHOSTUNREACH` and `OK_ECANCELED`.
 
 ABI 108 adds tagged block queues (`driver::BlockQueue`, `block::Batch`), PCI
 functions claimed by a module with their BARs, DMA memory and MSI-X lines

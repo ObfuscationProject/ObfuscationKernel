@@ -37,6 +37,8 @@ struct Hooks
     // The result of an EQ_ENTER whose sleep `ticket` on `key` a signal ends.
     // `retire`: the call goes, and with it its claim as the queue's reader.
     i64 (*interrupted)(u64 key, sched::WaitTicket ticket, bool retire){};
+    // The same for a sleep that ended after the call's descriptor went.
+    i64 (*abandoned)(sched::WaitTicket ticket){};
     // A descriptor left a process. No spin lock is held.
     void (*descriptor_closed)(const sched::ProcessResources& resources, i32 fd, u16 description){};
 };

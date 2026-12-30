@@ -59,7 +59,8 @@ struct Queue
     const sched::ProcessResources* owner{};
     sched::DesktopHandle set{};
     u16 interest{sched::invalid_description};
-    bool timers{}; // A timerfd was watched: its set needs sampling.
+    bool timers{};      // A timerfd was watched: its set needs sampling.
+    bool accept_owed{}; // The last reader left with an accept due but untried.
 
     [[nodiscard]] u64 key() const
     {
@@ -470,14 +471,16 @@ std::optional<sched::PinnedDescription> target_of(Turn& turn, Operation& item)
 }
 
 // Attempts what is due except accepts. True if the turn's budget ended it.
-bool drive(Turn& turn)
+// Busy streams leave one attempt to an accept that `reads` may deliver.
+bool drive(Turn& turn, bool reads)
 {
     while (true)
     {
         Operation* item{};
         {
             const QueueGuard guard(turn.queue.lock);
-            if (!turn.attempts || !turn.bytes)
+            const usize kept = reads && turn.queue.accept_owed && turn.queue.table.has_accepts();
+            if (turn.attempts <= kept || !turn.bytes)
             {
                 return turn.queue.table.has_ready();
             }
@@ -518,20 +521,30 @@ Delivery attempt_accept(Turn& turn, Operation& item, uptr output)
         turn.settle(item, error(status));
         return Delivery::none;
     }
+    // The number may name something else by now.
+    const auto refusal = [&](const Status& status) -> i64
+    {
+        return turn.process.resources().installed(item.request.fd, item.description, item.installation) ? error(status)
+                                                                                                        : -OK_EBADF;
+    };
     auto begun = turn.kernel.native_tcp_operations().begin_accept(turn.process.pid(), item.request.fd, true, true);
     if (!begun)
     {
-        turn.settle(item, error(begun.status()));
+        turn.settle(item, refusal(begun.status()));
         return Delivery::none;
     }
     auto& operation = begun.value();
     auto outcome = Delivery::none;
     std::optional<i64> answer;
-    if (auto status = operation.prepare_child(); !status)
+    if (!operation.from(item.description, item.installation))
+    {
+        answer = -OK_EBADF;
+    }
+    else if (auto status = operation.prepare_child(); !status)
     {
         if (status.code() != StatusCode::would_block)
         {
-            answer = error(status);
+            answer = refusal(status);
         }
     }
     else
@@ -548,7 +561,7 @@ Delivery attempt_accept(Turn& turn, Operation& item, uptr output)
         }
         else
         {
-            answer = error(fd.status());
+            answer = refusal(fd.status());
         }
     }
     if (auto status = operation.retire(); !status)
@@ -597,12 +610,18 @@ std::optional<u32> deliver(Turn& turn, uptr output, u32 capacity)
     std::array<eq_result, part> records{};
     u16 last = Operation::none;
     u32 count{};
-    while (count < capacity)
+    // Answers that always fill the array leave a place to an accept in time.
+    u32 answers{};
+    {
+        const QueueGuard guard(queue.lock);
+        answers = capacity - (queue.accept_owed && queue.table.has_accepts());
+    }
+    while (count < answers)
     {
         usize filled{};
         {
             const QueueGuard guard(queue.lock);
-            const usize room = capacity - count < part ? capacity - count : part;
+            const usize room = answers - count < part ? answers - count : part;
             filled = queue.table.peek(std::span{records}.first(room), last);
         }
         if (!filled)
@@ -652,6 +671,8 @@ std::optional<u32> deliver(Turn& turn, uptr output, u32 capacity)
             ++count;
         }
     }
+    const QueueGuard guard(queue.lock);
+    queue.accept_owed = queue.table.has_accepts();
     return count;
 }
 
@@ -768,11 +789,13 @@ u64 collect(Queue& queue)
             const QueueGuard guard(queue.lock);
             for (usize i = 0; i < listed.value(); ++i)
             {
-                // A registration without a channel stays announced; its operation
-                // comes back by its retry time.
-                if (!entries.ticket(i).scan)
+                // A registration without a channel stays announced. Its operation
+                // comes back by its retry time, which it has from its first
+                // attempt after the channel went.
+                const auto slot = static_cast<u16>(entries[i].fd);
+                if (!entries.ticket(i).scan || !queue.table.retries(slot))
                 {
-                    static_cast<void>(queue.table.announce(static_cast<u16>(entries[i].fd), entries[i].data));
+                    static_cast<void>(queue.table.announce(slot, entries[i].data));
                 }
             }
         }
@@ -1022,7 +1045,8 @@ i64 enter(const Request& request, Queue& queue, bool& complete)
         // A call that slept continues; its batch was taken the first time.
         const auto& wait = thread->wait_registration;
         const QueueGuard guard(queue.lock);
-        if (queue.reader.asleep && queue.reader.tid == thread->tid && queue.reader.ticket == wait.ticket()
+        if (thread->module_read == request.handle && thread->module_fd == request.fd && queue.reader.asleep
+            && queue.reader.tid == thread->tid && queue.reader.ticket == wait.ticket()
             && (wait.completion() == sched::WaitCompletion::ready
                 || wait.completion() == sched::WaitCompletion::timeout))
         {
@@ -1098,7 +1122,7 @@ i64 enter(const Request& request, Queue& queue, bool& complete)
             queue.table.expire(turn.now);
         }
         static_cast<void>(collect(queue));
-        bool again = drive(turn);
+        bool again = drive(turn, reader.capacity != 0);
         if (!reader.capacity)
         {
             {
@@ -1239,6 +1263,27 @@ i64 interrupted(u64 key, sched::WaitTicket ticket, bool retire)
     return result;
 }
 
+// A call whose batch was admitted cannot fail: the next one says EBADF.
+i64 abandoned(sched::WaitTicket ticket)
+{
+    i64 result = -OK_EBADF;
+    const RegistryGuard registered(registry_lock);
+    for (auto* queue : registry)
+    {
+        if (!queue)
+        {
+            continue;
+        }
+        const QueueGuard guard(queue->lock);
+        if (queue->reader.asleep && queue->reader.ticket == ticket)
+        {
+            result = queue->reader.admitted ? static_cast<i64>(EQ_AGAIN) : result;
+            queue->reader = {};
+        }
+    }
+    return result;
+}
+
 void descriptor_closed(const sched::ProcessResources& resources, i32 fd, u16 description)
 {
     if (!queue_count.load(std::memory_order_relaxed))
@@ -1285,7 +1330,7 @@ Status start_service()
     {
         return region.status();
     }
-    hooks = {&node, control, interrupted, descriptor_closed};
+    hooks = {&node, control, interrupted, abandoned, descriptor_closed};
     auto status = files.add_node(fs::kernel_file_slot, region.value(), fs::events_minor, "events", 0666);
     if (!status)
     {

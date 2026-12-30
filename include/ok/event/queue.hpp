@@ -322,6 +322,12 @@ public:
         make_ready(item);
     }
 
+    // Whether the operation of `slot` waits for a retry time.
+    [[nodiscard]] bool retries(u16 slot)
+    {
+        return slot < depth_ && at(slot).retry_at;
+    }
+
     // The source of `id` announced a change. False if nothing waits for it.
     bool announce(u16 slot, u64 id)
     {
@@ -500,7 +506,8 @@ private:
         auto& target = targets_[item.description % targets_.size()];
         (item.before == none ? target.first : at(item.before).after) = item.after;
         (item.after == none ? target.last : at(item.after).before) = item.before;
-        for (u16 i = item.after; i != none; i = at(i).after)
+        // A watch has no lane, and one target may have a thousand of them.
+        for (u16 i = item.request.op == EQ_WATCH ? none : item.after; i != none; i = at(i).after)
         {
             if (same_lane(at(i), item))
             {

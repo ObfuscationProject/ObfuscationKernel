@@ -45,6 +45,12 @@ public:
         return descriptor_.descriptor();
     }
 
+    // Whether the listener is this installation of this description.
+    [[nodiscard]] bool from(u16 description, u64 installation) const
+    {
+        return listener_description_ == description && installation_ == installation;
+    }
+
     [[nodiscard]] tcp::Endpoint peer() const
     {
         return stream_.endpoint.peer;

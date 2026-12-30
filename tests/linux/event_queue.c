@@ -542,6 +542,10 @@ static void* later(void* argument)
             CHECK(!control(h->q->fd, EQ_SHUTDOWN, 0));
             break;
         }
+        case 6:
+            close(h->q->fd);
+            CHECK(!control(h->fd, EQ_KICK, 0));
+            break;
         default:
         {
             ops in;
@@ -593,6 +597,142 @@ static void test_wakes(void)
     REFUSED(enter(&q, NULL, 0, &out, 1, FOREVER), EBADF);
     pthread_join(thread, NULL);
     close(pair[0]);
+}
+
+// The descriptor of a sleeping call goes, but the queue has another one.
+static void test_replaced(void)
+{
+    struct queue q;
+    answers out, old;
+    ops in;
+    int pair[2];
+    char byte = 0;
+    pthread_t thread;
+    open_queue(&q, 16);
+    stream(pair);
+    const int copy = fcntl(q.fd, F_DUPFD_CLOEXEC, 0);
+    struct helper h = {&q, copy, 6, &byte};
+    CHECK(copy >= 0 && !pthread_create(&thread, NULL, later, &h));
+    in.op[0] = make(&q, EQ_RECV, pair[1], &byte, 1);
+    CHECK(enter(&q, &in, 1, &old, 1, FOREVER) == EQ_AGAIN);
+    pthread_join(thread, NULL);
+    const uint64_t first = in.op[0].id;
+    REFUSED(enter(&q, NULL, 0, &out, 1, 0), EBADF);
+    // The next call is a new one: its batch and its array count.
+    q.fd = copy;
+    memset(&old, 0x5a, sizeof old);
+    memset(&out, 0, sizeof out);
+    const answers before = old;
+    in.op[0] = make(&q, EQ_SEND, pair[0], "r", 1);
+    int n = enter(&q, &in, 1, &out, 1, FOREVER);
+    CHECK(n > 0 && (n & EQ_COUNT) == 1 && !memcmp(&old, &before, sizeof old));
+    const uint64_t second = out.result[0].id == first ? in.op[0].id : first;
+    CHECK(out.result[0].result == 1 && answer(&q, second) == 1 && byte == 'r');
+    close(copy);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+// A watched connection is refused, and another call takes the error first.
+static void test_refused(void)
+{
+    enum
+    {
+        most = 40
+    };
+
+    struct queue q;
+    answers out;
+    struct sockaddr_in name;
+    int fds[most], count = 0;
+    const int from = listener(&name);
+    open_queue(&q, 4);
+    // A full backlog leaves the last connection in progress.
+    struct pollfd last;
+    do
+    {
+        CHECK(count < most);
+        last.fd = fds[count++] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        last.events = POLLOUT;
+        CHECK(last.fd >= 0);
+        connect(last.fd, (struct sockaddr*)&name, sizeof name);
+    } while (poll(&last, 1, 20) == 1);
+    const uint64_t id = watch(&q, last.fd, EQ_OUT);
+    CHECK(nothing(&q));
+    close(from);
+    CHECK(poll(&last, 1, 20000) == 1);
+    REFUSED(connect(last.fd, (struct sockaddr*)&name, sizeof name), ECONNREFUSED);
+    CHECK((enter(&q, NULL, 0, &out, 1, in_ms(2000)) & EQ_COUNT) == 1 && out.result[0].id == id);
+    while (count)
+    {
+        close(fds[--count]);
+    }
+    close(q.fd);
+}
+
+// Streams that are always ready leave room for a connection.
+static void test_fairness(void)
+{
+    enum
+    {
+        streams = 40
+    };
+
+    static char sent[4096], received[streams];
+    struct queue q;
+    answers out;
+    ops in;
+    struct sockaddr_in name;
+    int pair[streams][2];
+    open_queue(&q, 64);
+    for (int i = 0; i < streams; ++i)
+    {
+        stream(pair[i]);
+        CHECK(write(pair[i][0], sent, sizeof sent) == sizeof sent);
+        in.op[i] = make(&q, EQ_RECV, pair[i][1], &received[i], 1);
+        in.op[i].user_data = (uint64_t)i;
+    }
+    CHECK(enter(&q, &in, streams, NULL, 0, 0) >= 0);
+    for (uint32_t capacity = EQ_MAX_BATCH;; capacity = 1)
+    {
+        const int from = listener(&name);
+        const uint64_t id = post(&q, EQ_ACCEPT, from, NULL, 0);
+        const int client = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(client >= 0 && !connect(client, (struct sockaddr*)&name, sizeof name));
+        int child = -1;
+        for (int turn = 0; turn < 40 && child < 0; ++turn)
+        {
+            uint32_t next = 0;
+            const int n = enter(&q, NULL, 0, &out, capacity, 0) & EQ_COUNT;
+            for (int i = 0; i < n; ++i)
+            {
+                const struct eq_result* r = &out.result[i];
+                if (r->id == id)
+                {
+                    child = (int)r->result;
+                    continue;
+                }
+                CHECK(r->result == 1);
+                in.op[next] = make(&q, EQ_RECV, pair[r->user_data][1], &received[r->user_data], 1);
+                in.op[next++].user_data = r->user_data;
+            }
+            CHECK(!next || enter(&q, &in, next, NULL, 0, 0) >= 0);
+        }
+        CHECK(child >= 0);
+        close(child);
+        close(client);
+        close(from);
+        if (capacity == 1)
+        {
+            break;
+        }
+    }
+    for (int i = 0; i < streams; ++i)
+    {
+        close(pair[i][0]);
+        close(pair[i][1]);
+    }
+    close(q.fd);
 }
 
 static volatile sig_atomic_t signals;
@@ -841,6 +981,9 @@ int main(void)
         {"watches", test_watches},
         {"ends", test_ends},
         {"wakes", test_wakes},
+        {"replaced", test_replaced},
+        {"refused", test_refused},
+        {"fairness", test_fairness},
         {"signals", test_signals},
         {"processes", test_processes},
         {"echo", test_echo}

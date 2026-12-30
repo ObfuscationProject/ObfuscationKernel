@@ -102,8 +102,9 @@ sleeping reader learns of everything they cause.
 | `EQ_FAULT` | The batch was accepted, but the answers could not be written. They stay |
 | `EQ_END` | The queue was shut down and its last answer taken |
 
-A call that submitted nothing reports a signal as `EINTR` and unwritable
-memory as `EFAULT`. `EQ_ENTER` is never restarted, with `SA_RESTART` either.
+A call that submitted nothing reports a signal as `EINTR`, unwritable memory as
+`EFAULT` and the loss of its descriptor during the sleep as `EBADF`. With a
+batch the last one is `EQ_AGAIN`. `EQ_ENTER` is never restarted, with `SA_RESTART` either.
 
 ### Cancelling and closing
 
@@ -149,7 +150,9 @@ told about therefore never exists, and a cancelled or abandoned accept loses no
 connection.
 
 One call makes at most 32 attempts and moves about 256 KiB, then returns
-`EQ_AGAIN`.
+`EQ_AGAIN`. If a reader leaves with an accept due but untried, the next one
+keeps an attempt and a place in its array for it, so streams that are always
+ready cannot shut out new connections.
 
 ### Locks and limits
 
