@@ -6,6 +6,10 @@
 #include "ok/abi/linux_unix_rights_data.hpp"
 #include "ok/sched/scheduler.hpp"
 
+#include <array>
+#include <optional>
+#include <utility>
+
 namespace ok::user::native
 {
 enum class LinuxUdpImmediateOperation : u8
@@ -20,8 +24,26 @@ enum class LinuxUdpImmediateOperation : u8
     connect,
     getpeername,
     sendmsg,
-    recvmsg
+    recvmsg,
+    // On a UDP descriptor only; the numbers belong to every kind of file.
+    read,
+    write,
+    readv,
+    writev
 };
+
+[[nodiscard]] constexpr bool linux_udp_file_operation(LinuxUdpImmediateOperation operation)
+{
+    using Op = LinuxUdpImmediateOperation;
+    return operation == Op::read || operation == Op::write || operation == Op::readv || operation == Op::writev;
+}
+
+// Calls that name a UDP socket by their descriptor, not by their number.
+[[nodiscard]] constexpr bool linux_udp_descriptor_operation(LinuxUdpImmediateOperation operation)
+{
+    using Op = LinuxUdpImmediateOperation;
+    return operation == Op::sendmsg || operation == Op::recvmsg || linux_udp_file_operation(operation);
+}
 
 // Numeric classification from the pinned Linux/musl inventory; no IO authority.
 template <abi::linux_user::Profile Selected>
@@ -44,6 +66,22 @@ template <abi::linux_user::Profile Selected>
     if (number == messages.sendmsg || number == messages.recvmsg)
     {
         return number == messages.sendmsg ? LinuxUdpImmediateOperation::sendmsg : LinuxUdpImmediateOperation::recvmsg;
+    }
+    using Codec = abi::linux_user::Codec<Selected>;
+    using File = abi::linux_user::Operation;
+    using Op = LinuxUdpImmediateOperation;
+    constexpr std::array<std::pair<std::optional<u32>, Op>, 4> transfers{{
+        {Codec::syscall_number(File::read), Op::read},
+        {Codec::syscall_number(File::write), Op::write},
+        {Codec::syscall_number(File::readv), Op::readv},
+        {Codec::syscall_number(File::writev), Op::writev},
+    }};
+    for (const auto& [transfer, operation] : transfers)
+    {
+        if (transfer == number)
+        {
+            return operation;
+        }
     }
     constexpr std::array<std::array<u32, 5>, 10> numbers{{
         {359, 361, 369, 371, 102},                                     // i386
@@ -88,16 +126,16 @@ template <abi::linux_user::Profile Selected>
     {
         return LinuxUdpImmediateOperation::none;
     }
-    // The number alone does not name the socket of a message call.
-    if (operation == LinuxUdpImmediateOperation::sendmsg || operation == LinuxUdpImmediateOperation::recvmsg)
+    // The number alone does not name the socket of these calls.
+    if (linux_udp_descriptor_operation(operation))
     {
         return LinuxUdpImmediateOperation::none;
     }
     return operation;
 }
 
-// The same with the caller's descriptors at hand: sendmsg and recvmsg belong to
-// UDP when their descriptor does. A legacy socketcall keeps its message
+// The same with the caller's descriptors at hand: sendmsg, recvmsg, read, write,
+// readv and writev belong to UDP when their descriptor does. A legacy socketcall keeps its message
 // selectors with Unix, since its descriptor is in user memory; musl calls
 // sendmsg and recvmsg by their own numbers everywhere.
 template <abi::linux_user::Profile Selected>
@@ -124,7 +162,7 @@ template <abi::linux_user::Profile Selected>
         return operation;
     }
     const auto message = linux_udp_immediate_operation<Selected>(raw.value().number);
-    if (message != LinuxUdpImmediateOperation::sendmsg && message != LinuxUdpImmediateOperation::recvmsg)
+    if (!linux_udp_descriptor_operation(message))
     {
         return LinuxUdpImmediateOperation::none;
     }

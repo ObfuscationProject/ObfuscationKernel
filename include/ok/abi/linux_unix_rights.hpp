@@ -101,6 +101,11 @@ public:
             return Status::invalid_argument("UNIX vector size mismatch");
         }
         UnixMessageVector vector{load(bytes.first(word_bytes)), load(bytes.subspan(word_bytes, word_bytes))};
+        // Linux looks at the sign of a length before it looks at the address.
+        if (vector.length >> (word_bytes * 8 - 1))
+        {
+            return Status::invalid_argument("vector length is negative");
+        }
         if (!range(vector.address, vector.length))
         {
             return Status::fault("UNIX vector address range wraps");

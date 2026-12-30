@@ -273,8 +273,9 @@ therefore ends with a short count on pipes, stream sockets, terminals and
 files. Loop on the count, as for any short transfer. On a pipe such a list
 is not whole even within PIPE_BUF, and a short `readv` does not mean that the
 pipe is empty. UNIX and UDP messages
-move the whole list. Vectored calls on datagram sockets, console input and
-event descriptors still refuse more than 16 vectors with `EINVAL`.
+move the whole list, as `readv` and `writev` on UDP sockets do. Vectored
+calls on UNIX datagram sockets, console input and event descriptors still
+refuse more than 16 vectors with `EINVAL`.
 
 `preadv`, `pwritev`, `preadv2` and `pwritev2` share these limits.
 On 32-bit profiles the two offset words are low first, including on MIPS

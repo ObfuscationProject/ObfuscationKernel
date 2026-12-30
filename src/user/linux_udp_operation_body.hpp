@@ -469,8 +469,8 @@ private:
     template <abi::linux_user::Profile Target, OperationAccess Access>
     static Status payload_range(Access& access, const abi::linux_user::UdpRequest& request)
     {
-        // A message's vectors are checked as the bytes move.
-        if (request.message)
+        // Vectors are checked as the bytes move.
+        if (request.vectored())
         {
             return {};
         }
@@ -530,6 +530,10 @@ private:
     )
     {
         namespace lu = abi::linux_user;
+        if (request.nothing)
+        {
+            return 0;
+        }
         if (request.call == lu::UdpCall::socket)
         {
             using C = Constants<Target>;
@@ -971,15 +975,15 @@ private:
                 return error<Target>(Error::e_msgsize);
             }
             const auto bytes = staging.first(count);
-            const auto gathered = request.message ? each_vector<Target>(
-                                                        access,
-                                                        request.vectors,
-                                                        request.vector_count,
-                                                        bytes,
-                                                        [&](u64 address, std::span<std::byte> piece)
-                                                        { return access.read(address, piece); }
-                                                    )
-                                                  : access.read(request.payload, bytes);
+            const auto gathered = request.vectored() ? each_vector<Target>(
+                                                           access,
+                                                           request.vectors,
+                                                           request.vector_count,
+                                                           bytes,
+                                                           [&](u64 address, std::span<std::byte> piece)
+                                                           { return access.read(address, piece); }
+                                                       )
+                                                     : access.read(request.payload, bytes);
             if (auto status = gathered; !status)
             {
                 return status_error<Target>(status);

@@ -60,6 +60,17 @@ template <abi::linux_user::Profile Target, CapturedArgumentAccess Access>
     {
         return Decoder::decode_message(snapshot, access.operation() == LinuxUdpImmediateOperation::recvmsg, copy);
     }
+    if (linux_udp_file_operation(access.operation()))
+    {
+        using Op = LinuxUdpImmediateOperation;
+        const auto operation = access.operation();
+        return Decoder::decode_transfer(
+            snapshot,
+            operation == Op::read || operation == Op::readv,
+            operation == Op::readv || operation == Op::writev,
+            copy
+        );
+    }
     std::array<u8, 24> copied_stack{};
     if constexpr (Target == lu::Profile::mips)
     {

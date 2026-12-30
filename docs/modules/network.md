@@ -108,6 +108,13 @@ Layers:
   pumps loopback before releasing the gate. A missing page, wait,
   outstanding TCP deadline or unsupported argument goes through capture.
   After a commit the return path publishes the result exactly once.
+- `read` and `readv` on a UDP socket receive one datagram, `write` and
+  `writev` send one to the connected peer. They wait, time out, restart and
+  fail as `recvfrom` and `sendto` without flags do. A `read`, `readv` or
+  `writev` of no bytes returns 0 and leaves the queue alone. An empty
+  `write` sends an empty datagram. A list may hold 1024 vectors.
+  [The guest program](../../tests/linux/udp_files.c) prints
+  `UDP_FILES_PASS` on Linux and in the guest.
 - Linux UDP shutdown affects the endpoint across duplicates and reconnects.
   It records the requested directions even when returning ENOTCONN.
   Read shutdown wakes receivers. Pending errors and queued datagrams still

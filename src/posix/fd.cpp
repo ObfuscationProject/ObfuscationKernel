@@ -1210,10 +1210,12 @@ Result<DescriptorReadiness> provider_readiness(
                 return metadata.status();
             }
             const auto type = metadata.value().type;
-            if (type == fs::NodeType::regular || type == fs::NodeType::directory)
+            if (type == fs::NodeType::regular || type == fs::NodeType::directory || type == fs::NodeType::device)
             {
                 // Regular filesystem I/O completes synchronously, including EOF
                 // and access-mode errors; poll readiness does not grant access.
+                // The devices that can wait have their providers above. The rest,
+                // such as /dev/null, are always ready.
                 ready.events = requested & (ReadyEvents::readable | ReadyEvents::writable);
                 return ready;
             }

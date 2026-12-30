@@ -376,6 +376,20 @@ i64 error(lu::UdpErrno value)
     return -static_cast<i64>(*lu::UdpConstants<P>::errno_number(value));
 }
 
+constexpr u64 vectors_at = 16;
+
+// Two vectors, {address, length} each, in the target's word size.
+template <lu::Profile P>
+void vectors(Memory& memory, std::array<u64, 4> words)
+{
+    constexpr usize word = lu::Codec<P>::profile.word_bytes;
+    auto* bytes = reinterpret_cast<u8*>(memory.bytes.data() + vectors_at);
+    for (usize at = 0; at < words.size(); ++at)
+    {
+        lu::UnixMessageCodec<P>::store({bytes + at * word, word}, words[at]);
+    }
+}
+
 template <lu::Profile P>
 void sockets()
 {
@@ -636,6 +650,28 @@ void sends_and_range()
             )
         );
     }
+    {
+        // A connected writev gathers its vectors without a message header.
+        CHECK(f.network.connect(f.endpoint(), udp_link.peer_ip, 42000));
+        f.submission = {};
+        Memory memory;
+        vectors<P>(memory, {payload_at + 4, 3, payload_at, 2});
+        const auto prior = f.submits;
+        CHECK(f.run<P>(
+            memory,
+            {.call = lu::UdpCall::sendto, .fd = 3, .count = 5, .vectors = vectors_at, .vector_count = 2}
+        ));
+        CHECK(f.value == 5 && f.submits == prior + 1);
+        auto packet = net::wire::udp(
+            net::wire::ipv4(net::wire::ethernet({f.transmitted.data(), f.transmitted_size}).value().payload).value()
+        );
+        CHECK(packet && packet.value().payload.size() == 5);
+        for (usize at = 0; at < 5; ++at)
+        {
+            CHECK(packet.value().payload[at] == memory.bytes[payload_at + (at < 3 ? at + 4 : at - 3)]);
+        }
+        CHECK(f.network.disconnect(f.endpoint()));
+    }
     Memory null;
     CHECK(
         f.run<P>(null, {.call = lu::UdpCall::sendto, .fd = 3, .payload = payload_at, .count = 1, .address_length = -1})
@@ -688,6 +724,27 @@ void receives()
     Fixture f;
     f.socket<P>();
     CHECK(f.network.bind(f.endpoint(), {}, 40000));
+    {
+        // A readv scatters one datagram; no bytes asked for leaves it queued.
+        f.enqueue(5);
+        Memory memory;
+        CHECK(f.run<P>(memory, {.call = lu::UdpCall::recvfrom, .fd = 3, .payload = payload_at, .nothing = true}));
+        CHECK(f.value == 0 && f.queued() == 1 && memory.calls == 0);
+        Memory whole;
+        CHECK(f.run<P>(whole, {.call = lu::UdpCall::recvfrom, .fd = 3, .payload = payload_at, .count = 5, .flags = 2}));
+        CHECK(f.value == 5 && f.queued() == 1);
+        Memory pieces;
+        vectors<P>(pieces, {payload_at + 64, 3, payload_at + 32, 9});
+        CHECK(f.run<P>(
+            pieces,
+            {.call = lu::UdpCall::recvfrom, .fd = 3, .count = 12, .vectors = vectors_at, .vector_count = 2}
+        ));
+        CHECK(f.value == 5 && f.queued() == 0);
+        for (usize at = 0; at < 5; ++at)
+        {
+            CHECK(pieces.bytes[payload_at + (at < 3 ? at + 64 : at + 29)] == whole.bytes[payload_at + at]);
+        }
+    }
     for (u32 flags : {0u, 2u, 32u, 34u, 64u, 66u, 96u, 98u})
     {
         for (usize size : {usize{0}, usize{1}, usize{1472}})

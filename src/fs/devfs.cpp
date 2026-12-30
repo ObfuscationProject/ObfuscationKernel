@@ -101,6 +101,7 @@ Metadata device_metadata(u64 inode, FilesystemDevice number, u32 mode, u32 uid, 
         .block_size = metadata_block_size,
         .blocks = 0
     };
+    result.provider.type = ProviderType::devfs;
     kernel_attributes(result.attributes, inode);
     result.attributes.special = number;
     result.attributes.mark(Attribute::special_device);
@@ -120,6 +121,7 @@ Metadata directory_metadata(u64 inode, u32 subdirectories)
         .block_size = metadata_block_size,
         .blocks = 0
     };
+    result.provider.type = ProviderType::devfs;
     kernel_attributes(result.attributes, inode);
     return result;
 }
@@ -280,9 +282,7 @@ Metadata DeviceFileSystem::Directory::metadata() const
     {
         subdirectories += !directory.name().empty();
     }
-    auto result = directory_metadata(directory_inode, subdirectories);
-    result.provider.type = ProviderType::devfs;
-    return result;
+    return directory_metadata(directory_inode, subdirectories);
 }
 
 // Every /dev directory fits one listing page.

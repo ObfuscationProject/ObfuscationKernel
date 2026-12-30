@@ -593,17 +593,21 @@ i64 desktop_epoll_control(Kernel& kernel, sched::ProcessId pid, i32 epfd, u32 op
     {
         return -22;
     }
-    // Linux ep_insert refuses files without poll (regular files and memfds)
-    // with EPERM; a watched epoll instance must close no loop (ELOOP).
+    // Linux ep_insert refuses files without poll (regular files, memfds and
+    // devices such as /dev/null) with EPERM; a watched epoll instance must close no loop (ELOOP).
     if (target.description->native_shared_file)
     {
         return -1;
     }
     if (target.description->node && target.description->node->display_node().kind == fs::DisplayNodeKind::none)
     {
-        if (auto metadata = target.description->node->query_metadata();
+        const auto& file = *target.description;
+        const bool waits = file.pty_endpoint || file.console || file.input_console || file.module_file
+                           || file.desktop.kind != sched::DesktopKind::none;
+        if (auto metadata = file.node->query_metadata();
             metadata
-            && (metadata.value().type == fs::NodeType::regular || metadata.value().type == fs::NodeType::directory))
+            && (metadata.value().type == fs::NodeType::regular || metadata.value().type == fs::NodeType::directory
+                || (metadata.value().type == fs::NodeType::device && !waits)))
         {
             return -1;
         }

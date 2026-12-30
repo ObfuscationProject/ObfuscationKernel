@@ -503,9 +503,29 @@ public:
         return Status::unsupported("timestamp changes unavailable");
     }
 
+    // Linux's simple_statfs for a filesystem without storage of its own.
     virtual Result<FilesystemStatistics> filesystem_statistics() const
     {
-        return Status::unsupported("filesystem statistics unavailable");
+        const auto data = query_metadata();
+        if (!data)
+        {
+            return data.status();
+        }
+        FilesystemStatistics out{.block_size = 4096, .name_max = max_path_segment - 1};
+        switch (data.value().provider.type)
+        {
+            case ProviderType::devfs:
+                out.type = 0x01021994; // devtmpfs answers as tmpfs.
+                return out;
+            case ProviderType::proc:
+                out.type = 0x9fa0;
+                return out;
+            case ProviderType::sysfs:
+                out.type = 0x62656572;
+                return out;
+            default:
+                return Status::unsupported("filesystem statistics unavailable");
+        }
     }
 
     [[nodiscard]] virtual const void* filesystem_identity() const
@@ -855,6 +875,10 @@ enum class FinalComponent : u8
     no_symlinks,
     create_directory,
     create_no_follow,
+    // As `parent`, for calls that take the last name away.
+    unlink_parent,
+    rmdir_parent,
+    rename_parent,
 };
 
 class PathReference final

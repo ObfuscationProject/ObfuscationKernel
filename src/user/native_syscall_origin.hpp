@@ -1173,6 +1173,8 @@ private:
             record->site = {};
             record->opcode = {};
             if (socket_operation == LinuxUdpImmediateOperation::recvmsg
+                || socket_operation == LinuxUdpImmediateOperation::read
+                || socket_operation == LinuxUdpImmediateOperation::readv
                 || Adapter::family(observation.frame()) == Adapter::Family::linux_udp_receive)
             {
                 const auto plan = Adapter::prepare_copy(

@@ -2,6 +2,7 @@
 #include "../../src/user/linux_udp_captured_decode.hpp"
 #include "../../src/user/linux_udp_immediate_access.hpp"
 #include "../../src/user/native_shared_capture.hpp"
+#include "ok/net/native_udp.hpp"
 #include "ok/user/native_entry_stacks.hpp"
 
 #include <cstdio>
@@ -423,6 +424,77 @@ void copied_cases(bool socketcall, lu::UdpCall call)
     }
 }
 
+// read, write, readv and writev belong to UDP only on a UDP descriptor.
+template <lu::Profile P>
+void file_calls()
+{
+    using F = Fixture<P>;
+    using Codec = lu::Codec<P>;
+    using O = lu::Operation;
+    constexpr u64 word = Codec::profile.word_bytes;
+    constexpr u64 vectors = hw::user_begin + 128;
+    const auto decode = [](F& f, O operation, std::array<u64, 6> values, bool udp = true)
+    {
+        values[0] = udp ? 3 : 0;
+        f.observe(*Codec::syscall_number(operation), values);
+        auto access = f.acquire();
+        CHECK(static_cast<bool>(access) == udp);
+        auto request = udp ? native::linux_udp::decode_captured<P>(f.thread().native_frame, access.value())
+                           : Result<lu::UdpRequest>{access.status()};
+        if (request)
+        {
+            CHECK(request.value().fd == 3);
+            request.value().fd = 0;
+        }
+        return request;
+    };
+    for (const auto operation : {O::read, O::write, O::readv, O::writev})
+    {
+        const bool reads_in = operation == O::read || operation == O::readv;
+        const bool vectored = operation == O::readv || operation == O::writev;
+        const auto call = reads_in ? lu::UdpCall::recvfrom : lu::UdpCall::sendto;
+        net::NativeUdpService service;
+        F f;
+        CHECK(f.scheduler->set_native_udp_service(service));
+        const auto endpoint = service.open();
+        CHECK(endpoint);
+        const auto description = f.scheduler->allocate_description(
+            {.readable = true, .writable = true, .native_udp_handle = endpoint.value()}
+        );
+        CHECK(description && f.scheduler->install_descriptor(f.process().resources(), 3, description.value()));
+        f.word(128, 0x4000);
+        f.word(128 + word, 5);
+        f.word(128 + 2 * word, 0x5000);
+        f.word(128 + 3 * word, 7);
+        const auto before = reads;
+        CHECK(!decode(f, operation, {0, vectors, 2}, false));
+        CHECK(reads == before);
+        const auto request = decode(f, operation, {0, vectors, 2});
+        CHECK(request);
+        CHECK(
+            request.value()
+            == (vectored ? lu::UdpRequest{.call = call, .count = 12, .vectors = vectors, .vector_count = 2}
+                         : lu::UdpRequest{.call = call, .payload = vectors, .count = 2})
+        );
+        // An empty write sends an empty datagram; the others do nothing.
+        const auto empty = decode(f, operation, {0, vectors, 0});
+        CHECK(empty && empty.value().nothing == (operation != O::write) && !empty.value().count);
+        if (vectored)
+        {
+            f.word(128 + word, 0);
+            CHECK(decode(f, operation, {0, vectors, 1}).value().nothing);
+            const auto many = decode(f, operation, {0, vectors, 1025});
+            CHECK(!many && many.status().code() == StatusCode::invalid_argument);
+            f.word(128 + word, Codec::word_mask);
+            const auto huge = decode(f, operation, {0, vectors, 1});
+            CHECK(!huge && huge.status().code() == StatusCode::invalid_argument);
+            const auto null = decode(f, operation, {0, 0, 1});
+            CHECK(!null && null.status().code() == StatusCode::fault);
+        }
+        CHECK(f.scheduler->close_descriptor(f.process().resources(), 3));
+    }
+}
+
 template <lu::Profile P>
 void exercise()
 {
@@ -486,6 +558,7 @@ void exercise()
         auto request = native::linux_udp::decode_captured<P>(other, access.value());
         CHECK(!request && request.status().code() == StatusCode::denied && reads == before && access.value().live());
     }
+    file_calls<P>();
     if constexpr (P == lu::Profile::mips)
     {
         F f;
