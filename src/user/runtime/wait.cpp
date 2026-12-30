@@ -975,6 +975,24 @@ Result<posix::DescriptorReadiness> retained_description_readiness(
     return source_readiness<Policy>(kernel, pid, id, requested, source ? &*source : nullptr, false);
 }
 
+Result<posix::DescriptorReadiness> watched_description_readiness(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    u16 id,
+    posix::ReadyEvents requested
+)
+{
+    const auto source = kernel.scheduler().poll_source(id);
+    return source_readiness<posix::ReadinessPolicy::linux>(
+        kernel,
+        pid,
+        id,
+        requested,
+        source ? &*source : nullptr,
+        true
+    );
+}
+
 namespace
 {
 Status load_epoll(Kernel& kernel, PollWait& wait, sched::EpollCursor& cursor)

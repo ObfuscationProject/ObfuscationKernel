@@ -291,6 +291,7 @@ struct OpenFileDescription
     user::native::SharedFileHandle native_shared_file{}; // One volatile file owner per canonical OFD.
     DesktopHandle desktop{};        // An epoll instance or eventfd counter (desktop_objects.hpp); none otherwise.
     ModuleFileHandle module_file{}; // A module's file (module-files.md): its last release drops the file's reference.
+    bool event_queue{};             // `module_file` is a file of /dev/events.
     fs::Node* node{nullptr};
     usize mount_id{0};
     fs::notify::Alias* alias{};
@@ -306,7 +307,7 @@ struct OpenFileDescription
 
     [[nodiscard]] bool process_local() const
     {
-        return child_events || process_job;
+        return child_events || process_job || event_queue;
     }
 };
 
@@ -1025,6 +1026,7 @@ struct ProcessResources
     ExecVectors vectors{};
     uptr next_mapping_address{0x2000'0000};
     u32 file_mode_mask{0022};
+    std::atomic<bool> event_queues_disabled{}; // EQ_DISABLE: for good, and for every child.
     ResourceLimits limits{};
     bool nproc_exceeded{};
     AddressSpaceGate mm{};

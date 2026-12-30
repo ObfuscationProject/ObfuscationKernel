@@ -260,6 +260,7 @@
 #define OK_EINTR 4
 #define OK_EIO 5
 #define OK_ENXIO 6
+#define OK_E2BIG 7
 #define OK_EBADF 9
 #define OK_EAGAIN 11
 #define OK_ENOMEM 12
@@ -291,6 +292,7 @@
 #define OK_ECONNREFUSED 111
 #define OK_EALREADY 114
 #define OK_EINPROGRESS 115
+#define OK_ECANCELED 125
 
 // Native diagnostic sockaddr_in uses native family and network-order port/IP
 // bytes. It is deliberately not an alias of any Linux personality structure.
