@@ -13,6 +13,25 @@ POSIX_RUNTIME = (
     "src/posix/path.cpp", "src/posix/process.cpp", "src/fs/vfs.cpp", "src/driver/driver.cpp", "src/smp/smp.cpp",
     "src/arch/arch.cpp", "src/arch/x86_64/ops.cpp", "src/syscall/linux.cpp", "tests/host/ext4_realtime_model.cpp")
 
+# Kernel::boot and the hosted runtime, linked with section collection. The
+# fixture includes the runtime units itself. Add the selected arch's ops.cpp.
+NATIVE_RUNTIME = (
+    "src/core/kernel.cpp", "src/core/kernel_syscalls.cpp", "src/core/module.cpp", "src/core/module_exports.cpp",
+    "src/core/module_file.cpp", "src/core/module_loader.cpp", "src/core/module_services.cpp",
+    "src/core/module_tasks.cpp", "src/core/procfs_source.cpp", "src/rescue/file_manager.cpp",
+    "src/rescue/shell.cpp", "src/rescue/task_manager.cpp", "src/driver/block.cpp", "src/driver/bus_input.cpp",
+    "src/driver/display.cpp", "src/driver/display_seat.cpp", "src/driver/driver.cpp", "src/fs/devfs.cpp",
+    "src/fs/ext4_fs.cpp", "src/fs/procfs.cpp", "src/fs/simplefs.cpp", "src/fs/vfs.cpp", "src/gui/desktop.cpp",
+    "src/gui/gui.cpp", "src/interrupt/interrupt.cpp", "src/interrupt/platform_irq.cpp",
+    "src/memory/kernel_mappings.cpp", "src/memory/memory.cpp", "src/memory/module_memory.cpp",
+    "src/memory/physical_map.cpp", "src/memory/slab.cpp", "src/net/native_udp.cpp", "src/net/net.cpp",
+    "src/posix/entropy.cpp", "src/posix/fd.cpp", "src/posix/path.cpp", "src/posix/posix.cpp",
+    "src/posix/process.cpp", "src/sched/descriptions.cpp", "src/sched/process.cpp", "src/sched/scheduler.cpp",
+    "src/smp/hotplug.cpp", "src/smp/smp.cpp", "src/syscall/linux.cpp", "src/syscall/syscall.cpp",
+    "src/user/user.cpp", "src/arch/arch.cpp")
+# The entry dispatcher also reaches power actions and CPU hotplug statistics.
+NATIVE_DISPATCH = (*NATIVE_RUNTIME, "src/core/native_shutdown.cpp", "src/smp/bringup.cpp", "src/arch/terminal_power.cpp")
+
 
 def run_suites(suites, *, sources=POSIX_RUNTIME, cxx="g++", sanitize=False) -> None:
     """Compile each source once, link every tests/host/ suite with them and run it."""

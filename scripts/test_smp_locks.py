@@ -15,6 +15,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from hosted_objects import build
+
 
 def rank_checks(root, directory):
     """Compile the documented order and classes into both debug models."""
@@ -47,11 +49,11 @@ def build_and_run(args, root, directory, name, source, defines):
     # A sanitizer report must fail the run, not just print.
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all",
              "-fno-omit-frame-pointer"] if args.sanitize else []
-    subprocess.run([
+    build([
         *shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
         "-fno-exceptions", "-pthread", *flags, *defines, f"-I{root / 'include'}", f"-I{root / 'src'}",
         str(root / source), str(root / "src/arch/x86_64/ops.cpp"),
-        "-o", str(output)], check=True)
+        "-o", str(output)])
     subprocess.run([str(output)], check=True)
 
 

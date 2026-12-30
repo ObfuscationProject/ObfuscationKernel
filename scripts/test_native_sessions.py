@@ -3,6 +3,8 @@
 from pathlib import Path
 import argparse,hashlib,json,os,shutil,subprocess,sys
 
+from hosted_objects import cached_cxx
+
 ARCHES=('x86_64',)
 DIRECTORIES=('core','rescue','driver','fs','gui','interrupt','ipc','memory','net','posix','sched','smp','syscall','user')
 
@@ -34,6 +36,7 @@ def main():
   for base in ('include','src','tests'):
    files.update(p for p in (root/base).rglob('*') if p.is_file() and p.suffix in ('.hpp','.h','.inc'))
   files.update(root/f'src/arch/{arch}/ops.cpp' for arch in ARCHES)
+  files.add(root / 'scripts/hosted_objects.py')
   for path in sorted(files):
    name=str(path.relative_to(root));digest=sha(path);target=source/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,target)
    if sha(target)!=digest or sha(path)!=digest:raise ValueError('snapshot changed: '+name)
@@ -41,6 +44,7 @@ def main():
   cxx=Path(shutil.which(args.cxx) or args.cxx).resolve();xmake=Path(shutil.which('xmake') or '').resolve()
   if not cxx.is_file() or not xmake.is_file():raise ValueError('xmake and compiler required')
   record['tool_sha256']={str(p):sha(p) for p in (cxx,xmake)}
+  cxx = cached_cxx(source, cxx, record)
   flags=['-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-Wl,--gc-sections']
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
   lua=['set_project("hosted-process-sessions")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']
