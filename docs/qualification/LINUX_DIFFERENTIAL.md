@@ -37,6 +37,16 @@ generation in each area and are excluded from the printed counts.
 | Memory | 3 | Anonymous, private memfd and shared memfd mappings. Check page occupancy with msync and file size and tail bytes after changes. No CPU memory accesses through these mappings. |
 | Processes | 1 | waitid including WNOWAIT, wait4, child process groups and sessions, soft descriptor limits and CLOEXEC. Linux execs the helper. The model forks through POSIX and applies the descriptor close pass. |
 
+## Host permissions
+
+A sandbox may refuse shutdown, sendto, SO_PASSCRED and bind. Run the
+comparison outside one before a release. The first such run found four
+more differences, now repaired: the end of a stream carries the
+credentials of nobody, a datagram socket with both halves shut reports a
+hang-up, a nonblocking datagram receive after a read shutdown answers
+EAGAIN, and a stream socket without a connection polls as writable and
+hung up.
+
 ## Deliberate boundaries
 
 - [Pipe capacity](../abi/linux-pipes.md) has a 64 KiB ceiling, a per-UID

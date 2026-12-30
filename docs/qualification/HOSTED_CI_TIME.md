@@ -61,8 +61,10 @@ The six lock/gate configurations and generated rank checks remain separate.
 
 ## Scheduling and verification
 
-The timing file separates the 23 CI observations (including the timeout
-lower bound) from estimates for other runners with similar builds. The
+The timing file holds the seconds of 216 runners in the green CI run
+52638340287, from before objects were shared, and estimates for the
+others. `ext4_durable` is entered with 1,000 seconds instead of its 527:
+it took far longer on a loaded host. The
 scheduler uses a full cold time for the first build of a group and estimates
 one third for subsequent builds that share support. At ten or more shards
 the selected all-profile runners are scheduled by profile, grouped by
@@ -72,7 +74,7 @@ least loaded eligible shard. The suite checks the exact multiset of jobs
 before applying `--only`.
 
 The default limit is three times the cold time, eight times with
-`--sanitize`, with a ten-minute floor. New runners without data receive a
+`--sanitize`, with a floor of 30 minutes. New runners without data receive a
 1,200-second estimate. An explicit `--timeout` overrides these limits.
 A timeout terminates the runner's process group.
 

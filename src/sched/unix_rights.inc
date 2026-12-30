@@ -466,7 +466,6 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
     const OpenFileDescription* expected
 )
 {
-    static_cast<void>(nonblocking);
     const auto capacity = descriptor_capacity;
     const auto destination = preview;
     i32 missing = -1;
@@ -503,6 +502,13 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
                                 : !preview.empty() && !buffer.size && pipe_has_endpoint(pipe, true)))
         {
             return Status::would_block("UNIX stream has no buffered data");
+        }
+        // On Linux only a receive that may wait learns that a datagram socket
+        // was shut for reading; the others keep finding it empty.
+        if (buffer.datagram && !buffer.rights_count && resources.personality == UserPersonality::linux
+            && (nonblocking || (open->flags & 0x0800u)))
+        {
+            return Status::would_block("UNIX datagram socket is empty");
         }
         if (buffer.revision == ~u64{0} || next_unix_receive_token_ == ~u64{0} || active_unix_receives_ == ~usize{0}
             || resources.unix_receive_operations == ~usize{0} || open->references == ~usize{0})
@@ -580,8 +586,9 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         auto& operation = *prepared;
         ++active_unix_receives_;
         ++resources.unix_receive_operations;
-        if (!buffer.datagram && pass && buffer.size)
+        if (!buffer.datagram && pass)
         {
+            // As on Linux, the end of the stream carries credentials too, those of nobody.
             operation.credentials_ =
                 buffer.ranges ? buffer.writers_by_range[0].identity : UnixPeerCredentials{0, 65534, 65534};
         }

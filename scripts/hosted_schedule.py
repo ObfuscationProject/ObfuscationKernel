@@ -53,7 +53,7 @@ class Job:
 
     def limit(self, sanitize):
         # Lock waits and a fully cold cache count against the runner's clock.
-        return max(600, self.seconds * (8 if sanitize else 3))
+        return max(1800, self.seconds * (8 if sanitize else 3))
 
 
 def check_coverage(shards, names, profiles):

@@ -1356,7 +1356,7 @@ Result<usize> PosixService::read(Fd fd, std::span<std::byte> out)
     }
     if (entry->unix_datagram)
     {
-        auto received = prepare_unix_receive(fd, out, 0, false, false, true, ~usize{0}, entry);
+        auto received = prepare_unix_receive(fd, out, 0, false, false, false, ~usize{0}, entry);
         if (!received)
         {
             return received.status();
