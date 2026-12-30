@@ -111,16 +111,16 @@ struct Fixture
     }
 };
 
-template <abi::linux_user::Profile Profile>
+template <abi::linux_user::Profile Profile, bool Native = false>
 void model()
 {
-    using C = abi::linux_user::UnixPathCodec<Profile>;
+    using C = abi::linux_user::UnixPathCodec<Profile, Native>;
     using Call = abi::linux_user::UnixPathCall;
     alignas(Fixture) static std::array<std::byte, sizeof(Fixture)> storage{};
     auto& f = *::new (storage.data()) Fixture;
     auto call = [&](Call operation, std::array<u64, 6> arguments)
     {
-        return user::native::unix_pathname<Profile>(
+        return user::native::unix_pathname<Profile, Native>(
             f.posix,
             f.scheduler,
             *f.scheduler.find(f.posix.getpid()),
@@ -226,6 +226,11 @@ void model()
         CHECK(fd >= 0);
         return static_cast<u64>(fd);
     };
+    if constexpr (Native)
+    {
+        CHECK(call(Call::socket, {1, C::datagram | C::nonblock}) == -95); // Native Unix sockets are streams.
+    }
+    else
     {
         using M = abi::linux_user::UnixMessageCodec<Profile>;
         const auto make = [&]()
@@ -317,7 +322,8 @@ void model()
         CHECK(f.posix.close(fresh) && f.posix.close(f.replacement) && f.posix.unlink(path));
     }
     auto automatic = socket();
-    constexpr bool mips = Profile == abi::linux_user::Profile::mips || Profile == abi::linux_user::Profile::mips64;
+    constexpr bool mips =
+        !Native && (Profile == abi::linux_user::Profile::mips || Profile == abi::linux_user::Profile::mips64);
     for (const auto option : {mips ? 0x1028u : 38u, mips ? 0x1029u : 39u})
     {
         const auto expected = option & 1u;
@@ -325,7 +331,7 @@ void model()
         word(300, 8);
         word(400, ~0u);
         CHECK(call(Call::getsockopt, args) == 0 && load(300) == 4 && load(400) == expected);
-        if constexpr (abi::linux_user::SocketPairCodec<Profile>::numbers.legacy_socketcall)
+        if constexpr (!Native && abi::linux_user::SocketPairCodec<Profile>::numbers.legacy_socketcall)
         {
             for (usize index = 0; index < 5; ++index)
             {
@@ -405,5 +411,8 @@ int main()
     model<P::mips>();
     model<P::mips64>();
     model<P::ppc>();
-    std::printf("UNIX_PATH_SYSCALL_MODEL profiles=10 checks=%zu pass=1\n", checks);
+    model<P::x86_64, true>();
+    model<P::mips, true>();
+    model<P::mips64, true>();
+    std::printf("UNIX_PATH_SYSCALL_MODEL profiles=10 native=3 checks=%zu pass=1\n", checks);
 }
