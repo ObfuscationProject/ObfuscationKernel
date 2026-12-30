@@ -219,7 +219,7 @@ Layers:
   consumes bytes while a partial peek sleeps, the peek wakes and returns
   the contiguous prefix already copied. Writes wait until
   all bytes are queued. `MSG_NOSIGNAL` suppresses SIGPIPE on EPIPE.
-  `O_NONBLOCK` and `MSG_DONTWAIT` skip the wait. The vector limit is 64.
+  `O_NONBLOCK` and `MSG_DONTWAIT` skip the wait. One call moves at most 64 vectors of up to 1024.
 - A blocking Linux accept or accept4 waits for a child. Only the winner
   takes it. Other waiters retry with their original deadlines. The flags
   passed to accept4 apply to the child. Accept and PTY creation reserve
@@ -702,7 +702,7 @@ port ID and request sequence in their netlink headers.
 | Socket calls | Supported behavior |
 | --- | --- |
 | socket, bind, getsockname, connect, getpeername | RAW or DGRAM, kernel peer, unicast requests and group subscriptions at bind. An occupied explicit port returns EADDRINUSE. Sending or connecting binds an unnamed socket. |
-| sendto, recvfrom, sendmsg, recvmsg, read, write, readv, writev | Up to eight vectors per message. PEEK preserves the datagram. TRUNC returns its full length. recvmsg sets MSG_TRUNC on short copies. WAITALL still ends at the first datagram. |
+| sendto, recvfrom, sendmsg, recvmsg, read, write, readv, writev | Up to eight vectors per message on this socket. PEEK preserves the datagram. TRUNC returns its full length. recvmsg sets MSG_TRUNC on short copies. WAITALL still ends at the first datagram. |
 | sendmmsg, recvmmsg | One datagram per message, per-message lengths, partial batch counts and receive timeout. |
 | poll, select, epoll | Writable, readable with queued data. Empty nonblocking receives and DONTWAIT return EAGAIN. |
 | setsockopt, getsockopt | SO_SNDBUF and SO_RCVBUF double and clamp the requested byte count. SO_RCVTIMEO supports legacy and time64 layouts. SOL_NETLINK accepts integer NETLINK_CAP_ACK, NETLINK_EXT_ACK and NETLINK_GET_STRICT_CHK. ADD_MEMBERSHIP and DROP_MEMBERSHIP are set-only. |

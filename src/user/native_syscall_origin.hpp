@@ -1322,7 +1322,7 @@ public:
                     binding.fd,
                     binding.vectors.count != 0,
                     writing ? input_of(binding) : output_of(binding),
-                    binding.vectors.count ? std::optional<usize>{binding.vectors.count} : std::nullopt
+                    binding.vectors.count ? std::optional<usize>{binding.vectors.called()} : std::nullopt
                 )
                 || !terminal_count(
                     record->frame,
@@ -1368,7 +1368,7 @@ public:
             if (binding.vectors.count)
             {
                 const auto bytes = binding.vectors.staged_count(sched::pipe_capacity);
-                if (call.value().arguments[2] != binding.vectors.count || !bytes || *bytes != binding.count)
+                if (call.value().arguments[2] != binding.vectors.called() || !bytes || *bytes != binding.count)
                 {
                     return false;
                 }
@@ -1400,7 +1400,7 @@ public:
             if (binding.vectors.count)
             {
                 const auto bytes = binding.vectors.staged_count(static_cast<usize>(__INTPTR_MAX__));
-                if (call.value().arguments[2] != binding.vectors.count || !bytes || *bytes != binding.count)
+                if (call.value().arguments[2] != binding.vectors.called() || !bytes || *bytes != binding.count)
                 {
                     return false;
                 }

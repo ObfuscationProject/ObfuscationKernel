@@ -123,7 +123,7 @@ Status import_tcp_transfer(Access& access, TcpTransfer& io)
         io.total = static_cast<usize>(count);
         return {};
     }
-    if (count > io.vectors.size())
+    if (count > PipeVectors::call_limit)
     {
         return message ? Status::message_size("TCP message vector limit")
                        : Status::invalid_argument("TCP vector limit");
@@ -132,6 +132,10 @@ Status import_tcp_transfer(Access& access, TcpTransfer& io)
     {
         return Status::fault("TCP vector array wraps");
     }
+    // A longer list keeps its first vectors that are not empty: the stream
+    // transfer ends short.
+    const bool clipped = count > io.vectors.size();
+    u64 given{};
     for (usize i = 0; i < count; ++i)
     {
         std::array<u8, 2 * word> bytes{};
@@ -140,9 +144,14 @@ Status import_tcp_transfer(Access& access, TcpTransfer& io)
             return status;
         }
         const auto size = Message::load(std::span{bytes}.last(word));
-        if (size > limit - io.total)
+        if (size > limit - given)
         {
             return Status::invalid_argument("TCP vector total exceeds ssize range");
+        }
+        given += size;
+        if (clipped && (!size || io.count == io.vectors.size()))
+        {
+            continue;
         }
         const auto base = Message::load(std::span{bytes}.first(word));
         io.vectors[io.count++] = {static_cast<uptr>(base), static_cast<usize>(size)};

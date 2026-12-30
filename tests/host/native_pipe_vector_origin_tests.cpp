@@ -344,13 +344,16 @@ void exercise(Kernel& kernel, unsigned mode, bool thumb)
     const auto decoded = lu::NativeBridge<profile>::decode_call(permit.value().plan().frame, 3);
     expect(decoded.ok());
     expect(decoded.value().number == frame.registers[number_register()] && decoded.value().arguments[2] == 4);
-    for (unsigned mutation = 0; mutation < 12; ++mutation)
+    for (unsigned mutation = 0; mutation < 13; ++mutation)
     {
         auto wrong = binding;
         switch (mutation)
         {
             case 0:
                 ++wrong.vectors.entries[0].base;
+                break;
+            case 12:
+                wrong.vectors.given = 60; // The call passed four.
                 break;
             case 1:
                 ++wrong.vectors.entries[0].length;

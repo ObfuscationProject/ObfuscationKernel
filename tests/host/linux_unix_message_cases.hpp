@@ -174,6 +174,45 @@ void unix_messages(Kernel& kernel, sched::ProcessId pid, usize number_slot, std:
     word(vector_at, C::maximum_address - 1);
     word(vector_at + C::word_bytes, 4);
     CHECK(call(true) == -14);
+    // tmux sends sixty vectors at once. The list is longer than what the kernel holds of it.
+    constexpr usize list_at = 4096, text_at = 2048, back_at = 3072, pieces = 100;
+    initialize(0);
+    word(header_at + C::vectors_offset, hw::user_begin + list_at);
+    word(header_at + C::vector_count_offset, pieces);
+    auto piece = [&](usize index, u64 address, u64 length)
+    {
+        word(list_at + index * C::word_bytes * 2, address);
+        word(list_at + index * C::word_bytes * 2 + C::word_bytes, length);
+    };
+    for (usize index = 0; index < pieces * 3; ++index)
+    {
+        mock::memory[text_at + index] = static_cast<std::byte>(index % 251 + 1);
+    }
+    for (usize index = 0; index < pieces; ++index)
+    {
+        piece(index, hw::user_begin + text_at + index * 3, 3);
+    }
+    piece(50, C::maximum_address - 1, 3);
+    CHECK(call(false) == -14);
+    piece(50, hw::user_begin + text_at + 150, 3);
+    CHECK(call(true) == -11); // The refused message left nothing behind.
+    word(header_at + C::vector_count_offset, C::max_vectors + 1);
+    CHECK(call(false) == -90 && call(true) == -90);
+    word(header_at + C::vector_count_offset, pieces);
+    CHECK(call(false) == pieces * 3);
+    for (usize index = 0; index < pieces; ++index)
+    {
+        piece(index, hw::user_begin + back_at + index * 5, index % 2 ? 5 : 1);
+    }
+    word(header_at + C::vectors_offset, hw::user_begin + list_at);
+    CHECK(call(true) == pieces * 3);
+    for (usize index = 0, at = 0; index < pieces; ++index)
+    {
+        for (usize offset = 0; offset < (index % 2 ? 5 : 1); ++offset, ++at)
+        {
+            CHECK(mock::memory[back_at + index * 5 + offset] == mock::memory[text_at + at]);
+        }
+    }
     if constexpr (!Native)
     {
         // A stream takes no address, and the peer of a pair has none to give.

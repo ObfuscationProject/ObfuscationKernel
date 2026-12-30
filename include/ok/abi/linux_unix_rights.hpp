@@ -30,7 +30,7 @@ public:
     static constexpr usize header_bytes = word_bytes == 8 ? 56 : 28;
     static constexpr usize cmsg_header_bytes = word_bytes + 8;
     static constexpr usize max_control_bytes = cmsg_header_bytes + sched::max_unix_rights * 4;
-    static constexpr usize max_vectors = 8;
+    static constexpr usize max_vectors = 1024; // Linux's UIO_MAXIOV.
     static constexpr u32 socket_level =
         !Native && (Selected == Profile::mips || Selected == Profile::mips64) ? 65535u : 1u;
     static constexpr u32 rights_type = 1u, peek = 2u, control_truncated = 8u, dontwait = 0x40u, nosignal = 0x4000u,

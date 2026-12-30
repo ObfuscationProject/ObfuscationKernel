@@ -103,7 +103,7 @@ File reads and writes, plain, positioned and vectored, cover the whole request i
 4096-byte steps; they return a short count only at end of file, or when a step
 fails after others succeeded. Pipes, terminals and sockets may return short
 counts at any time. Vectored
-I/O accepts up to 16 checked native-word iovecs; offsets and pointer fields follow
+I/O accepts up to 1024 checked native-word iovecs and moves the first 16 that are not empty; offsets and pointer fields follow
 the target word size, while fixed-width UAPI integers retain their declared width.
 The code's whitelist is authoritative. The syscall numbers are this project's
 common UAPI (based on x86_64 Linux numbering), including on the other CPUs;

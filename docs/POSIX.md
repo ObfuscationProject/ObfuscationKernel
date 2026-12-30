@@ -266,7 +266,15 @@ unsupported metrics and the scope of counters.
 
 ## Linux positioned vectors
 
-`preadv`, `pwritev`, `preadv2` and `pwritev2` decode up to 16 target iovecs.
+Vectored calls take up to 1024 iovecs, as Linux does. The whole list is
+checked. `readv`, `writev`, `preadv`, `pwritev` and their v2 forms move the
+first 16 vectors that are not empty, TCP calls the first 64. A longer list
+therefore ends with a short count on pipes, stream sockets, terminals and
+files. Loop on the count, as for any short transfer. UNIX and UDP messages
+move the whole list. Vectored calls on datagram sockets, console input and
+event descriptors still refuse more than 16 vectors with `EINVAL`.
+
+`preadv`, `pwritev`, `preadv2` and `pwritev2` share these limits.
 On 32-bit profiles the two offset words are low first, including on MIPS
 and PPC. On 64-bit profiles the first word holds the offset. The v2 flags
 are in argument six. An offset of -1 in v2 uses and advances the shared

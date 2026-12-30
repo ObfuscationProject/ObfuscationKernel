@@ -6,6 +6,43 @@
 
 namespace ok::user::native
 {
+// The vectors of one message, eight in memory at a time: a program may pass
+// 1024. Up to eight are read once. A longer list is read again by each pass.
+template <typename C>
+class UnixVectorWindow final
+{
+public:
+    explicit UnixVectorWindow(const abi::linux_user::UnixMessageHeader& header)
+        : address_{header.vectors}
+        , count_{static_cast<usize>(header.vector_count)}
+    {
+    }
+
+    template <typename CopyIn>
+    Result<abi::linux_user::UnixMessageVector> at(usize index, CopyIn& copy_in)
+    {
+        const auto first = index / slots * slots;
+        if (!held_ || first != first_)
+        {
+            const auto count = count_ - first < slots ? count_ - first : slots;
+            if (auto status = copy_in(address_ + first * stride, std::span<u8>{bytes_}.first(count * stride)); !status)
+            {
+                return status;
+            }
+            first_ = first;
+            held_ = true;
+        }
+        return C::decode_vector(std::span<const u8>{bytes_}.subspan((index - first_) * stride, stride));
+    }
+
+private:
+    static constexpr usize slots = 8, stride = C::word_bytes * 2;
+    u64 address_;
+    usize count_, first_{0};
+    bool held_{false};
+    std::array<u8, slots * stride> bytes_{};
+};
+
 // Immediate bounded message operation. All user-copy happens while a move-only
 // receive owns the stream preview and exact descriptor reservations. A receive
 // with a name buffer gets the name that `peer` returns, if any.
@@ -86,27 +123,16 @@ i64 unix_message(
     {
         return -106; // EISCONN: a stream takes no address.
     }
-    std::array<abi::linux_user::UnixMessageVector, C::max_vectors> vectors{};
-    std::array<u8, C::max_vectors * C::word_bytes * 2> vector_bytes{};
-    const auto vector_length = static_cast<usize>(header.vector_count * C::word_bytes * 2);
-    if (vector_length)
-    {
-        if (auto status = copy_in(header.vectors, std::span<u8>{vector_bytes.data(), vector_length}); !status)
-        {
-            return error(status);
-        }
-    }
+    UnixVectorWindow<C> vectors{header};
     usize payload_length{};
     bool clipped = false;
     for (usize index = 0; index < header.vector_count; ++index)
     {
-        auto vector =
-            C::decode_vector(std::span<const u8>{vector_bytes}.subspan(index * C::word_bytes * 2, C::word_bytes * 2));
+        const auto vector = vectors.at(index, copy_in);
         if (!vector)
         {
             return error(vector.status());
         }
-        vectors[index] = vector.value();
         const auto room = sched::pipe_capacity - payload_length;
         clipped |= vector.value().length > room;
         if (datagram && !receive && vector.value().length > room)
@@ -142,21 +168,28 @@ i64 unix_message(
         usize copied{};
         for (usize index = 0; index < header.vector_count && copied < payload_length; ++index)
         {
+            const auto vector = vectors.at(index, copy_in);
+            if (!vector)
+            {
+                return error(vector.status());
+            }
+            const auto [address, length] = vector.value();
             const auto remaining = payload_length - copied;
-            const auto count =
-                static_cast<usize>(vectors[index].length < remaining ? vectors[index].length : remaining);
+            const auto count = static_cast<usize>(length < remaining ? length : remaining);
             if (count)
             {
-                if (auto status = copy_in(
-                        vectors[index].address,
-                        std::span<u8>{reinterpret_cast<u8*>(payload.data() + copied), count}
-                    );
+                if (auto status =
+                        copy_in(address, std::span<u8>{reinterpret_cast<u8*>(payload.data() + copied), count});
                     !status)
                 {
                     return error(status);
                 }
             }
             copied += count;
+        }
+        if (copied != payload_length) // Another thread shortened a vector: the rest was never written.
+        {
+            return -14;
         }
         auto destination =
             abi::linux_user::UnixPathCodec<Profile, Native>::destination(header.name, header.name_length, copy_in);
@@ -255,9 +288,15 @@ i64 unix_message(
     usize checked{};
     for (usize index = 0; index < header.vector_count && checked < operation.bytes(); ++index)
     {
+        const auto vector = vectors.at(index, copy_in);
+        if (!vector)
+        {
+            return error(vector.status());
+        }
+        const auto [address, length] = vector.value();
         const auto remaining = operation.bytes() - checked;
-        const auto count = static_cast<usize>(vectors[index].length < remaining ? vectors[index].length : remaining);
-        if (count && !writable(vectors[index].address, count))
+        const auto count = static_cast<usize>(length < remaining ? length : remaining);
+        if (count && !writable(address, count))
         {
             return -14;
         }
@@ -266,14 +305,18 @@ i64 unix_message(
     usize copied{};
     for (usize index = 0; index < header.vector_count && copied < operation.bytes(); ++index)
     {
+        const auto vector = vectors.at(index, copy_in);
+        if (!vector)
+        {
+            return error(vector.status());
+        }
+        const auto [address, length] = vector.value();
         const auto remaining = operation.bytes() - copied;
-        const auto count = static_cast<usize>(vectors[index].length < remaining ? vectors[index].length : remaining);
+        const auto count = static_cast<usize>(length < remaining ? length : remaining);
         if (count)
         {
-            if (auto status = copy_out(
-                    vectors[index].address,
-                    std::span<const u8>{reinterpret_cast<const u8*>(payload.data() + copied), count}
-                );
+            if (auto status =
+                    copy_out(address, std::span<const u8>{reinterpret_cast<const u8*>(payload.data() + copied), count});
                 !status)
             {
                 return error(status);

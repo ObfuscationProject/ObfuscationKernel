@@ -294,7 +294,7 @@ inline constexpr u32 rwf_hipri = 1, rwf_dsync = 2, rwf_sync = 4, rwf_append = 16
 struct VectorRequest
 {
     native::PipeVectors vectors{};
-    usize size{};
+    usize size{}; // Of the vectors kept.
     std::optional<u64> position{};
     u64 limit{};
     u32 flags{};
@@ -330,7 +330,7 @@ Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::a
         }
         request.position = position;
     }
-    if (a[2] > native::PipeVectors::capacity || ((request.flags & rwf_append) && (request.flags & rwf_noappend)))
+    if (a[2] > native::PipeVectors::call_limit || ((request.flags & rwf_append) && (request.flags & rwf_noappend)))
     {
         return Status::invalid_argument("invalid vector count or append mode");
     }
@@ -338,12 +338,11 @@ Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::a
     {
         return Status::unsupported("unsupported RWF flags");
     }
-    request.vectors.count = static_cast<usize>(a[2]);
-    std::array<u8, native::PipeVectors::capacity * width * 2> bytes{};
-    const usize length = request.vectors.count * width * 2;
-    if (length
-        && (a[1] > Codec::word_mask - length + 1
-            || !uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[1]), length)))
+    constexpr usize held = native::PipeVectors::capacity;
+    const auto count = static_cast<usize>(a[2]);
+    request.vectors.given = count > held ? count : 0;
+    std::array<u8, held * width * 2> bytes{};
+    if (count && a[1] > Codec::word_mask - count * width * 2 + 1)
     {
         return Status::fault("vector array");
     }
@@ -356,10 +355,25 @@ Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::a
         }
         return value;
     };
-    for (usize i = 0; i < request.vectors.count; ++i)
+    u64 total{};
+    for (usize i = 0; i < count; ++i)
     {
-        const u64 base = word(2 * i), size = word(2 * i + 1);
-        if (size > request.limit - request.size)
+        const usize at = i % held;
+        if (!at)
+        {
+            const usize part = count - i < held ? count - i : held;
+            if (!uaccess::copy_from_user(
+                    space,
+                    bytes.data(),
+                    static_cast<uptr>(a[1]) + i * width * 2,
+                    part * width * 2
+                ))
+            {
+                return Status::fault("vector array");
+            }
+        }
+        const u64 base = word(2 * at), size = word(2 * at + 1);
+        if (size > request.limit - total)
         {
             return Status::invalid_argument("vector size overflow");
         }
@@ -367,8 +381,12 @@ Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::a
         {
             return Status::fault("vector range");
         }
-        request.vectors.entries[i] = {static_cast<uptr>(base), static_cast<usize>(size)};
-        request.size += size;
+        total += size;
+        request.vectors.take({static_cast<uptr>(base), static_cast<usize>(size)});
+    }
+    for (usize i = 0; i < request.vectors.count; ++i)
+    {
+        request.size += request.vectors.entries[i].length;
     }
     return request;
 }

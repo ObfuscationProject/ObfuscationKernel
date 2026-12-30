@@ -67,7 +67,7 @@ void exercise(bool expected)
 
     struct Copy
     {
-        std::array<u8, 128> data{};
+        std::array<u8, 2048> data{};
 
         Status read(u64 address, std::span<std::byte> bytes)
         {
@@ -104,8 +104,17 @@ void exercise(bool expected)
     user::native::TcpTransfer outbound{{Call::sendmsg, true, {3, 8, 0x4040}}};
     CHECK(user::native::import_tcp_transfer<P>(copy, outbound));
     CHECK(outbound.send && outbound.no_signal && outbound.dont_wait && outbound.total == 9);
-    user::native::TcpTransfer excess{{Call::readv, true, {3, 64, 65}}};
+    user::native::TcpTransfer excess{{Call::readv, true, {3, 64, 1025}}};
     CHECK(user::native::import_tcp_transfer<P>(copy, excess).code() == StatusCode::invalid_argument);
+    // Of a hundred vectors, with every fourth empty, the first 64 others are kept.
+    for (usize i = 0; i < 100; ++i)
+    {
+        put(256 + 2 * i * M::word_bytes, 0x4000 + i);
+        put(256 + (2 * i + 1) * M::word_bytes, i % 4 ? 1 : 0);
+    }
+    user::native::TcpTransfer clipped{{Call::writev, true, {3, 256, 100}}};
+    CHECK(user::native::import_tcp_transfer<P>(copy, clipped) && clipped.count == 64 && clipped.total == 64);
+    CHECK(clipped.vectors[0].base == 0x4001 && clipped.vectors[63].base == 0x4000 + 85);
     static_assert(S::nargs.size() == 21);
     CHECK(S::available == expected);
     const u32 number = lu::tcp_socketcall_numbers[static_cast<usize>(P)];
