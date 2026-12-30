@@ -20,6 +20,9 @@ import shutil
 import subprocess
 import tempfile
 
+from hosted_models import NATIVE_RUNTIME
+from hosted_objects import cached_cxx
+
 ARCHITECTURES = ('i386', 'x86_64', 'aarch64', 'arm32', 'rv64', 'rv32', 'loongarch64', 'mips', 'mips64', 'ppc')
 DIRECTORIES = ('core', 'rescue', 'driver', 'fs', 'gui', 'interrupt', 'ipc', 'memory', 'net', 'posix', 'sched', 'smp',
                'syscall', 'user')
@@ -84,6 +87,7 @@ def run_suite(args):
         for base in ('include', 'src', 'tests'):
             files.update(path for path in (root / base).rglob('*') if path.is_file() and path.suffix in ('.hpp', '.h', '.inc'))
         files.update(root / f'src/arch/{arch}/ops.cpp' for arch in ARCHITECTURES)
+        files.update((root / 'scripts/hosted_models.py', root / 'scripts/hosted_objects.py'))
         for path in sorted(files):
             relative = str(path.relative_to(root))
             digest = sha(path)
@@ -100,6 +104,9 @@ def run_suite(args):
         if not cxx.is_file() or not xmake.is_file():
             raise ValueError('explicit host compiler and xmake are required')
         record['tool_sha256'] = {str(path): sha(path) for path in (cxx, xmake)}
+        if not args.sanitize:
+            sources = [sources[0], *NATIVE_RUNTIME]
+        cxx = cached_cxx(source, cxx, record)
         flags = ['-frtti', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections']
         ldflags = ['-pthread', '-Wl,--gc-sections']
         if args.sanitize:

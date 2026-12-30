@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 
+from hosted_objects import cached_cxx
+
 ARCHITECTURES = ('i386', 'x86_64', 'aarch64', 'arm32', 'rv64', 'rv32', 'loongarch64', 'mips', 'mips64', 'ppc')
 SOURCES = ('tests/host/wait_park_race_tests.cpp', 'src/sched/scheduler.cpp', 'src/sched/descriptions.cpp', 'src/sched/process.cpp',
            'src/memory/memory.cpp', 'src/net/native_udp.cpp', 'src/fs/vfs.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp')
@@ -77,6 +79,7 @@ def run_suite(args):
         files.update((root / 'src').rglob('*.inc'))
         files.add(Path(__file__).resolve())
         files.add(root / 'tests/host/race_coverage.hpp')
+        files.add(root / 'scripts/hosted_objects.py')
         for path in sorted(files):
             relative = str(path.relative_to(root))
             digest = sha(path)
@@ -93,6 +96,7 @@ def run_suite(args):
         if not cxx.is_file() or not xmake.is_file():
             raise ValueError('explicit host compiler and xmake are required')
         record['tool_sha256'] = {str(path): sha(path) for path in (cxx, xmake)}
+        cxx = cached_cxx(source, cxx, record)
         flags = ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections']
         ldflags = ['-pthread', '-Wl,--gc-sections']
         if args.sanitize:

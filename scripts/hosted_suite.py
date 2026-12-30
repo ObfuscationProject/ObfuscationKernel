@@ -23,11 +23,14 @@ import concurrent.futures
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
-import zlib
 from pathlib import Path
+
+from hosted_objects import trim
+from hosted_schedule import schedule, timings
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'scripts'
@@ -141,9 +144,13 @@ def classify(name):
     return 'self'
 
 
-def argv(name, kind, output, toolchain_root, clean_image, sanitize):
+def argv(name, kind, output, toolchain_root, clean_image, sanitize, arch=None):
     declared, _ = options(name)
     command = [sys.executable, '-B', str(SCRIPTS / f'test_{name}.py')]
+    if arch:
+        if '--arch' not in declared:
+            raise ValueError(f'{name} cannot select {arch}')
+        command += ['--arch', arch]
     if kind == 'toolchain':
         command += [part.replace('{tc}', str(toolchain_root)) for part in TOOLCHAIN[name]]
     if kind == 'fixture':
@@ -155,17 +162,20 @@ def argv(name, kind, output, toolchain_root, clean_image, sanitize):
     return command
 
 
-def run(name, command, output, timeout):
+def run(name, command, output, timeout, objects):
     log = output / f'{name}.log'
     started = time.monotonic()
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
-    try:
-        with log.open('w') as stream:
-            completed = subprocess.run(command, cwd=ROOT, env=environment, stdout=stream,
-                                       stderr=subprocess.STDOUT, timeout=timeout)
-        status = 'pass' if completed.returncode == 0 else f'fail({completed.returncode})'
-    except subprocess.TimeoutExpired:
-        status = 'timeout'
+    environment['OK_HOSTED_OBJECTS'] = str(objects) if objects else ''
+    with log.open('w') as stream, subprocess.Popen(command, cwd=ROOT, env=environment, stdout=stream,
+                                                   stderr=subprocess.STDOUT, start_new_session=True) as process:
+        try:
+            code = process.wait(timeout=timeout)
+            status = 'pass' if code == 0 else f'fail({code})'
+        except subprocess.TimeoutExpired:
+            # A compiler outliving its runner can hold a lock for the next test.
+            os.killpg(process.pid, signal.SIGKILL)
+            status = 'timeout'
     return name, status, round(time.monotonic() - started)
 
 
@@ -174,13 +184,17 @@ def main():
     parser.add_argument('--output', type=Path, help='New directory outside the source tree for logs, runner output and summary.json')
     parser.add_argument('--toolchain-root', type=Path, help='SysToolchain root holding the ten <triple>/ trees')
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 2)
-    parser.add_argument('--shard', default='1/1', help='Run only shard I of N (I/N), by runner name')
+    parser.add_argument('--shard', default='1/1', help='Run shard I/N of the timing-based plan')
     parser.add_argument('--only', action='append', default=[], help='Run only these runners (repeatable)')
     parser.add_argument('--ext4-fixture', action='store_true',
                         help='Build the clean ext4 image with e2fsprogs and run the runners that take it')
     parser.add_argument('--quarantined', action='store_true', help='Also run quarantined runners')
     parser.add_argument('--sanitize', action='store_true', help='Pass --sanitize to runners that take it')
-    parser.add_argument('--timeout', type=int, default=3600, help='Per-runner timeout in seconds')
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument('--object-store', type=Path, help='Share hosted objects across invocations (default: under --output)')
+    cache.add_argument('--no-cache', action='store_true', help='Build directly without reading or writing hosted objects')
+    parser.add_argument('--cache-mib', type=int, help='Trim a private job store to this size before CI saves it')
+    parser.add_argument('--timeout', type=int, help='Override timing-based runner limits (seconds)')
     parser.add_argument('--list', action='store_true', help='Print the classification and exit')
     args = parser.parse_args()
 
@@ -206,16 +220,24 @@ def main():
     if toolchain_root and not all((toolchain_root / triple / 'bin').is_dir() for triple in TRIPLES.values()):
         parser.error('--toolchain-root must hold ' + ', '.join(f'{triple}/bin' for triple in TRIPLES.values()))
 
-    selected = []
-    for name in names:
-        if args.only and name not in args.only:
-            continue
-        if zlib.crc32(name.encode()) % int(count) != int(index) - 1:
-            continue
-        kind = kinds[name]
-        if kind == 'self' or (kind == 'toolchain' and toolchain_root) or \
-                (kind == 'fixture' and args.ext4_fixture) or (kind == 'quarantine' and args.quarantined):
-            selected.append((name, kind))
+    if args.timeout is not None and args.timeout <= 0:
+        parser.error('--timeout must be positive')
+    if args.cache_mib is not None and (args.cache_mib < 1 or args.no_cache):
+        parser.error('--cache-mib requires caching and a positive size')
+    index, count = int(index) - 1, int(count)
+    enabled = {'self'}
+    if toolchain_root:
+        enabled.add('toolchain')
+    if args.ext4_fixture:
+        enabled.add('fixture')
+    if args.quarantined:
+        enabled.add('quarantine')
+    eligible = {name for name in names if kinds[name] in enabled}
+    # Filter after assignment so --only can reproduce a CI shard.
+    shards = schedule(eligible, TRIPLES, count, timings())
+    selected = [job for job in shards[index] if not args.only or job.name in args.only]
+    skipped = {name: kinds[name] for name in sorted(set(names) - eligible)[index::count]
+               if not args.only or name in args.only}
     unknown = sorted(set(args.only) - set(names))
     if unknown:
         parser.error('unknown runners: ' + ', '.join(unknown))
@@ -224,22 +246,31 @@ def main():
     # Several runners refuse evidence inside the source tree; refuse it here, before any runs.
     if output.is_relative_to(ROOT):
         parser.error('--output must be outside the source tree')
+    objects = args.object_store.resolve() if args.object_store else output / 'objects'
+    if objects.is_relative_to(ROOT):
+        parser.error('--object-store must be outside the source tree')
     output.mkdir(parents=True, exist_ok=False)
     clean_image = output / 'fixtures' / 'clean.img'
-    if any(kind == 'fixture' for _, kind in selected):
+    if any(kinds[job.name] == 'fixture' for job in selected):
         subprocess.run([sys.executable, '-B', str(SCRIPTS / 'make_clean_ext4_fixture.py'), '--output',
                         str(clean_image)], check=True)
     results = {}
     with concurrent.futures.ThreadPoolExecutor(max(1, args.jobs)) as pool:
-        futures = [pool.submit(run, name, argv(name, kind, output, toolchain_root, clean_image, args.sanitize),
-                               output, args.timeout)
-                   for name, kind in selected]
+        futures = {}
+        for job in selected:
+            command = argv(job.name, kinds[job.name], output, toolchain_root, clean_image, args.sanitize, job.arch)
+            limit = args.timeout or job.limit(args.sanitize)
+            future = pool.submit(run, job.name, command, output, limit, None if args.no_cache else objects)
+            futures[future] = job, limit
         for future in concurrent.futures.as_completed(futures):
+            job, limit = futures[future]
             name, status, seconds = future.result()
-            results[name] = {'kind': kinds[name], 'status': status, 'seconds': seconds}
-            print(f'{status:<8} {seconds:>5}s test_{name}.py', flush=True)
-    skipped = {name: kinds[name] for name in names if name not in results and
-               (not args.only or name in args.only) and zlib.crc32(name.encode()) % int(count) == int(index) - 1}
+            results[name] = {'kind': kinds[name], 'status': status, 'seconds': seconds,
+                             'arch': job.arch, 'timeout': limit}
+            suffix = f' --arch {job.arch}' if job.arch else ''
+            print(f'{status:<8} {seconds:>5}s test_{name}.py{suffix}', flush=True)
+    if args.cache_mib:
+        trim(objects, args.cache_mib * 1024 * 1024)
     summary = {'shard': args.shard, 'toolchain_root': str(toolchain_root) if toolchain_root else None,
                'results': dict(sorted(results.items())), 'not_run': skipped}
     (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')

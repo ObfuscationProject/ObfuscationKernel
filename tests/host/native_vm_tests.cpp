@@ -5,7 +5,17 @@
 #endif
 #define OK_HOSTED_REMAP
 #define OK_PROCESS_COST_MODEL 1
+#ifdef OK_HOSTED_VM_ONLY
+// The VM fixture reaches private retirement and mapping state in these units.
+#include "../../src/user/runtime.cpp"
+#include "../../src/user/runtime/diagnostics.cpp"
+#include "../../src/user/runtime/loader.cpp"
+#include "../../src/user/runtime/module_files.cpp"
+#include "../../src/user/runtime/smp.cpp"
+#include "../../src/user/runtime/vm.cpp"
+#else
 #include "native_runtime_units.hpp"
+#endif
 #ifdef OK_MEMORY_PRESSURE
 #include "hosted_race.hpp"
 #endif

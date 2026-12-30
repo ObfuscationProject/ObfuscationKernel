@@ -6,6 +6,8 @@ drop also runs per profile, MIPS o32/n64 Linux numbering included, against nativ
 from pathlib import Path
 import argparse,hashlib,json,os,re,shutil,subprocess,resource,sys
 
+from hosted_objects import cached_cxx
+
 ARCHES=('x86_64',)
 # The orphaned-group stop drop on a generic and both MIPS Linux numberings (SIGSTOP 19 and 23).
 ORPHAN_STOP_ARCHES={'x86_64':19,'mips':23,'mips64':23}
@@ -40,6 +42,7 @@ def main():
   for base in ('include','src','tests'):
    files.update(p for p in (root/base).rglob('*') if p.is_file() and p.suffix in ('.hpp','.h','.inc'))
   files.update(root/f'src/arch/{arch}/ops.cpp' for arch in (*arches,*orphan_arches))
+  files.add(root / 'scripts/hosted_objects.py')
   for path in sorted(files):
    name=str(path.relative_to(root));digest=sha(path);target=source/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(path,target)
    if sha(target)!=digest or sha(path)!=digest:raise ValueError('snapshot changed: '+name)
@@ -47,6 +50,7 @@ def main():
   cxx=Path(shutil.which(args.cxx) or args.cxx).resolve();xmake=Path(shutil.which('xmake') or '').resolve()
   if not cxx.is_file() or not xmake.is_file():raise ValueError('xmake and compiler required')
   record['tool_sha256']={str(p):sha(p) for p in (cxx,xmake)}
+  cxx = cached_cxx(source, cxx, record)
   flags=['-DOK_HOSTED_LOCK_MODEL','-DOK_LOCK_DEBUG','-pthread','-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-pthread','-Wl,--gc-sections']
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
   lua=['set_project("hosted-job-control")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']

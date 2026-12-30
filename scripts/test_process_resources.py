@@ -7,6 +7,8 @@ import shlex
 import subprocess
 import tempfile
 
+from hosted_objects import build
+
 ARCHITECTURES = ("i386", "x86_64", "aarch64", "arm32", "rv64", "rv32", "loongarch64", "mips", "mips64", "ppc")
 
 def main():
@@ -21,7 +23,7 @@ def main():
         for arch in ARCHITECTURES if args.arch == "all" else (args.arch,):
             output = Path(directory) / arch
             command = [*shlex.split(args.cxx), "-std=c++23", "-O1" if args.sanitize else "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []), f"-I{root / 'include'}", f"-DOK_ARCH_TARGET_{arch.upper()}", *(str(root / name) for name in sources), str(root / f"src/arch/{arch}/ops.cpp"), "-o", str(output)]
-            subprocess.run(command, check=True)
+            build(command)
             subprocess.run([str(output)], check=True)
             print(f"PASS {arch}: process resource model", flush=True)
 

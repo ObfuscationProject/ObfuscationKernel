@@ -7,6 +7,8 @@ import shlex
 import subprocess
 import tempfile
 
+from hosted_objects import build
+
 ARCHITECTURES = ("i386", "x86_64", "aarch64", "arm32", "rv64", "rv32",
                  "loongarch64", "mips", "mips64", "ppc")
 
@@ -31,7 +33,7 @@ def main():
                        f"-DOK_ARCH_TARGET_{arch.upper()}", f"-I{root / 'include'}",
                        *(str(root / source) for source in sources),
                        str(root / f"src/arch/{arch}/ops.cpp"), "-o", str(output)]
-            subprocess.run(command, check=True)
+            build(command)
             environment = dict(os.environ)
             if args.sanitize:
                 # The app host uses ptrace; LeakSanitizer cannot run there.
