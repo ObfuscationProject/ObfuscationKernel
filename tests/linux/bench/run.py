@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Build a static probe and compare two x86_64 guests. No network or KVM."""
+"""Build a static probe and compare two x86_64 guests. No network or KVM.
+
+The environment names the inputs: OK_BENCH_OS, an ObfuscationOS checkout;
+OK_BENCH_TOOLS, the bin directory of the x86_64-elf toolchain; OK_BENCH_MUSL,
+musl-1.2.5.tar.gz; OK_BENCH_LINUX, the Linux image."""
 import argparse
 import hashlib
 import json
@@ -16,10 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
 import bios_image
 
 HERE = Path(__file__).resolve().parent
-OS = HERE.parents[3] / "os-batch"
-BIN = Path("/home/tab/.cache/systoolchain-0.1.0/tc/x86_64-elf/bin")
-ARCHIVE = Path("/media/data1/tab-work/alpha2/archives/musl-1.2.5.tar.gz")
-LINUX = Path("/media/data1/tab-work/linux-bench/deb/boot/vmlinuz-6.12.117+deb13-cloud-amd64")
+OS, BIN, ARCHIVE, LINUX = (Path(os.environ.get(f"OK_BENCH_{name}", f"set-OK_BENCH_{name}"))
+                           for name in ("OS", "TOOLS", "MUSL", "LINUX"))
 CASES = dict(re.findall(r'\{"(\w+)", \w+, (\d+)\}', (HERE / "bench.c").read_text()))
 ROW = re.compile(r"OKBENCH name=(\w+) status=(ok|unsupported|error) ops=(\d+) runs=5 "
                  r"median_ns=(\d+) min_ns=(\d+) max_ns=(\d+) errno=(\d+)")
@@ -195,7 +197,7 @@ def table(mode, left, right):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", required=True, type=Path, help="fresh directory under TMPDIR")
     parser.add_argument("--sdk", type=Path)
     parser.add_argument("--musl", type=Path, help="reuse installed x86_64 musl prefix (contains lib and include)")

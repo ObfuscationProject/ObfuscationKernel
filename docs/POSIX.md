@@ -270,7 +270,9 @@ Vectored calls take up to 1024 iovecs, as Linux does. The whole list is
 checked. `readv`, `writev`, `preadv`, `pwritev` and their v2 forms move the
 first 16 vectors that are not empty, TCP calls the first 64. A longer list
 therefore ends with a short count on pipes, stream sockets, terminals and
-files. Loop on the count, as for any short transfer. UNIX and UDP messages
+files. Loop on the count, as for any short transfer. On a pipe such a list
+is not whole even within PIPE_BUF, and a short `readv` does not mean that the
+pipe is empty. UNIX and UDP messages
 move the whole list. Vectored calls on datagram sockets, console input and
 event descriptors still refuse more than 16 vectors with `EINVAL`.
 
