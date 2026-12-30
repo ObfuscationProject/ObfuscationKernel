@@ -1,4 +1,4 @@
-"""Private ABI108 pathname profile producer/consumer admission; no code loading."""
+"""Private ABI109 pathname profile producer/consumer admission; no code loading."""
 from pathlib import Path
 import importlib.util
 import tempfile
@@ -56,7 +56,7 @@ class UnixPathnameSdkContract(unittest.TestCase):
                 continue
             for mutated in (PROFILE.replace(line, ''), PROFILE + line,
                             '#if 1\n' + PROFILE + '\n#endif\n',
-                            '#define unix_pathname_module_abi 108\n' + PROFILE):
+                            '#define unix_pathname_module_abi 109\n' + PROFILE):
                 self.profile.write_text(mutated)
                 with self.subTest(declaration=line, mutation=mutated):
                     self.refused()
@@ -64,11 +64,11 @@ class UnixPathnameSdkContract(unittest.TestCase):
         self.accepted()
 
     def test_old_future_and_broadened_bounded_contracts_are_refused(self):
-        for before, after in (('module_abi = 108', 'module_abi = 61'),
-                              ('module_abi = 108', 'module_abi = 64'),
-                              ('module_abi = 108', 'module_abi = 65'),
-                              ('module_abi = 108', 'module_abi = 102'),
-                              ('module_abi = 108', 'module_abi = 109'),
+        for before, after in (('module_abi = 109', 'module_abi = 61'),
+                              ('module_abi = 109', 'module_abi = 64'),
+                              ('module_abi = 109', 'module_abi = 65'),
+                              ('module_abi = 109', 'module_abi = 102'),
+                              ('module_abi = 109', 'module_abi = 110'),
                               ('endpoint_capacity = 512', 'endpoint_capacity = 32'),
                               ('backlog_capacity = 16', 'backlog_capacity = 17'),
                               ('text_capacity = 107', 'text_capacity = 108'),
@@ -103,7 +103,7 @@ class UnixPathnameSdkContract(unittest.TestCase):
         for arch, mode in (('aarch64', 'debug'), ('x86_64', 'release')):
             with self.subTest(arch=arch, mode=mode), self.assertRaises(ValueError):
                 CONSUMER.validate_sdk(fixture.sdk, arch, mode)
-        for version in (61, 63, 64, 65, 68, 69, 70, 71, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 109):
+        for version in (61, 63, 64, 65, 68, 69, 70, 71, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 110):
             fixture.manifest['abi_version'] = version
             fixture.save()
             with self.subTest(version=version), self.assertRaises(ValueError):

@@ -167,7 +167,7 @@ the x86_64 path and the assumptions behind its estimates.
 
 ## Native interface and shared services
 
-The native C header is `include/ok/uapi/syscall.h` (0.24.0).
+The native C header is `include/ok/uapi/syscall.h` (0.25.0).
 `ok::syscall::Table` registers handlers in `src/core/kernel_syscalls.cpp`.
 The x86_64 register decoder in `src/syscall/linux.cpp` exercises this
 table. Its startup stubs include `PosixService::rseq` and

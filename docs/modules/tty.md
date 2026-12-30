@@ -801,7 +801,7 @@ Beyond §3 and §5:
 
 ## 13. SDK markers and ABI
 
-UAPI 0.24.0 and module ABI 108 include these profiles in `include/ok/user/`.
+UAPI 0.25.0 and module ABI 109 include these profiles in `include/ok/user/`.
 
 - `native_tty_profile.hpp` gives the limits in §12 and PTY major 136.
 - `native_job_control_profile.hpp` sets `native_job_control_waitid_profiles`
