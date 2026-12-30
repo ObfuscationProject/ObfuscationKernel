@@ -88,7 +88,7 @@ template <>
 struct ArchTraits<Architecture::rv64>
 {
     static constexpr Architecture architecture = Architecture::rv64;
-    static constexpr std::string_view user_transition_model = "sret";
+    static constexpr std::string_view user_transition_model = "mret";
     static constexpr std::string_view syscall_model = "ecall";
     static constexpr std::string_view interrupt_model = "stvec-plic-sbi";
     static constexpr std::string_view name = "rv64";
@@ -103,7 +103,7 @@ template <>
 struct ArchTraits<Architecture::rv32>
 {
     static constexpr Architecture architecture = Architecture::rv32;
-    static constexpr std::string_view user_transition_model = "sret";
+    static constexpr std::string_view user_transition_model = "mret";
     static constexpr std::string_view syscall_model = "ecall";
     static constexpr std::string_view interrupt_model = "stvec-plic-sbi";
     static constexpr std::string_view name = "rv32";

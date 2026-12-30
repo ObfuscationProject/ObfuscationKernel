@@ -198,7 +198,8 @@ See the profile table for available Linux forms of each operation.
 - Linux `mlock`, `mlock2`, `munlock`, `mlockall` and `munlockall`
   enforce [RLIMIT_MEMLOCK](memory.md#memory-locking) in both pressure configurations.
 - The kernel table has `ok_debug` (1024) and `load_module` (1025).
-  Native user dispatch does not marshal either call. It returns ENOSYS.
+  The UAPI reserves both numbers. Native dispatch returns `-ENOSYS`
+  (-38) before inspecting arguments, including for root.
   See [module authority](native-module-loader.md#authority).
 
 Native parents can poll [child events](process-resources.md#native-child-events)

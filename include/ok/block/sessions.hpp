@@ -226,7 +226,7 @@ public:
     private:
         Status transfer(driver::BlockTransfer request)
         {
-            auto tag = submit(request);
+            auto tag = service_->submit(*this, request, true);
             if (!tag)
             {
                 return tag.status();
@@ -683,7 +683,14 @@ private:
         slot = {};
     }
 
-    Result<u64> submit(Session& session, Transfer request)
+    // The pin prevents reuse, but an abort can revoke ownership during a wait.
+    Status check_owner(const Entry& entry, const Session& session)
+    {
+        smp::ScopedSpinLock guard(lock_);
+        return entry.owner == &session ? Status{} : Status::io_error("block session was aborted in flight");
+    }
+
+    Result<u64> submit(Session& session, Transfer request, bool synchronous = false)
     {
         Entry* entry{};
         Pending* slot{};
@@ -741,6 +748,9 @@ private:
             {
                 return Status::overflow("block queue history exhausted");
             }
+            // A batch must return to its poller if it owns any tags.
+            // Only a synchronous caller without predecessors can wait here.
+            synchronous = synchronous && !entry->outstanding;
             *slot = {++entry->generation, 0, request.kind, true, request.barrier()};
             ++entry->outstanding;
             report.in_flight = true;
@@ -761,13 +771,19 @@ private:
                 request.first_block += session.first_;
             }
         }
-        auto result = same_geometry(entry->device->geometry(), entry->geometry)
-                          ? entry->queue->submit(request)
-                          : Result<u64>{Status::io_error("queued block geometry changed")};
+        const auto issue = [&]() -> Result<u64>
+        {
+            if (!same_geometry(entry->device->geometry(), entry->geometry))
+            {
+                return Status::io_error("queued block geometry changed");
+            }
+            return entry->queue->submit(request);
+        };
+        auto result = synchronous ? wait_out(issue, [&] { return check_owner(*entry, session); }) : issue();
         smp::ScopedSpinLock guard(lock_);
         if (!result)
         {
-            if (result.status().code() == StatusCode::busy || result.status().code() == StatusCode::would_block)
+            if (refused(result.status()))
             {
                 entry->report.in_flight = --entry->outstanding != 0;
                 *slot = {};
@@ -948,67 +964,50 @@ private:
             device = entry->device;
             expected = entry->geometry;
         }
-        Status result = guard.in_flight_exact(session);
-        if (!result)
+        // Geometry is a runtime callback. Check borrowed authority on
+        // both sides, including after a refusal or help from a parked peer.
+        const auto validate = [&](std::string_view error) -> Status
         {
-            static_cast<void>(abort(session, result));
-        }
-        else if (!same_geometry(device->geometry(), expected))
-        {
-            result = Status::io_error("block device geometry changed before request");
-        }
-        else
-        {
-            // geometry() is another runtime device callback. Re-check the
-            // borrowed authority after it and before the selected transport.
-            result = guard.in_flight_exact(session);
-            if (!result)
+            if (auto exact = guard.in_flight_exact(session); !exact)
             {
-                static_cast<void>(abort(session, result));
+                return exact;
+            }
+            return same_geometry(device->geometry(), expected) ? guard.in_flight_exact(session)
+                                                               : Status::io_error(error);
+        };
+        const auto issue = [&]
+        {
+            if constexpr (Kind == Operation::read)
+            {
+                return device->read_blocks(absolute, out);
+            }
+            else if constexpr (Kind == Operation::write)
+            {
+                return device->write_blocks(absolute, in);
             }
             else
             {
-                if constexpr (Kind == Operation::read)
-                {
-                    result = device->read_blocks(absolute, out);
-                }
-                if constexpr (Kind == Operation::write)
-                {
-                    result = device->write_blocks(absolute, in);
-                }
-                if constexpr (Kind == Operation::flush)
-                {
-                    result = device->flush();
-                }
+                return device->flush();
             }
-            // A successful transport has no completion credit yet. Prove its
-            // borrowed authority before another runtime device callback.
-            if (result)
-            {
-                result = guard.in_flight_exact(session);
-                if (!result)
+        };
+        // A refusal consumes no additional attempt. Only a raw request
+        // may be repeated, even if the guard itself reports busy.
+        const auto before = [&] { return validate("block device geometry changed before request"); };
+        auto result = before();
+        if (result)
+        {
+            result = wait_out(
+                issue,
+                [&]
                 {
-                    static_cast<void>(abort(session, result));
+                    const auto owner = check_owner(*entry, session);
+                    return owner ? before() : owner;
                 }
-                else
-                {
-                    if (!same_geometry(device->geometry(), expected))
-                    {
-                        result = Status::io_error("block device geometry changed after request");
-                    }
-                    // Geometry is also a callback. Re-check before granting
-                    // completion, while failed transport retains precedence
-                    // and performs no further device observation.
-                    if (result)
-                    {
-                        if (auto exact = guard.in_flight_exact(session); !exact)
-                        {
-                            static_cast<void>(abort(session, exact));
-                            result = exact;
-                        }
-                    }
-                }
-            }
+            );
+        }
+        if (result)
+        {
+            result = validate("block device geometry changed after request");
         }
         {
             smp::ScopedSpinLock guard(lock_);

@@ -111,7 +111,11 @@ Shared file mappings are unavailable on these mounts.
 - `exit`
 - `exit_group`
 - `umask`
-- `ok_debug`
+- `ok_debug` and `load_module` (kernel table only)
+
+The UAPI reserves numbers 1024 and 1025 for these two handlers. Native
+user calls return `-ENOSYS` (-38) even for effective UID 0. The dispatcher
+does not read a user path or call either handler.
 
 The native runtime adds real `fork`, `execve`, `wait4` and `pipe` over the
 canonical process table, with guarded user copies. Its supported subset is

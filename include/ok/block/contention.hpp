@@ -183,14 +183,20 @@ private:
     smp::SpinningScope spinning_{};
 };
 
-// Repeats a refused request, which borrowed nothing, until it is taken.
-template <typename Request>
-Status wait_out(Request request)
+[[nodiscard]] inline bool refused(const Result<u64>& tag) noexcept
 {
-    auto status = request();
-    if (!refused(status)) [[likely]]
+    return refused(tag.status());
+}
+
+// Repeats only a refused device request, which borrowed nothing. The
+// caller's authority check may itself return busy and must never be retried.
+template <typename Request, typename Check>
+auto wait_out(Request request, Check before_retry) -> decltype(request())
+{
+    auto result = request();
+    if (!refused(result)) [[likely]]
     {
-        return status;
+        return result;
     }
     const SlotWaiter waiter;
     do
@@ -198,8 +204,18 @@ Status wait_out(Request request)
         poll_holders();
         smp::serve_while_spinning();
         arch::ArchOperations::spin_pause();
-        status = request();
-    } while (refused(status));
-    return status;
+        if (auto status = before_retry(); !status)
+        {
+            return status;
+        }
+        result = request();
+    } while (refused(result));
+    return result;
+}
+
+template <typename Request>
+Status wait_out(Request request)
+{
+    return wait_out(std::move(request), [] { return Status{}; });
 }
 } // namespace ok::block

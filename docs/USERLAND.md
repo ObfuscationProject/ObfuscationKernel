@@ -14,7 +14,7 @@ Downstream code should include:
 This header is C-compatible and exposes:
 
 - `OK_UAPI_VERSION_*` version macros;
-- `OK_SYS_*` syscall numbers, including native-only calls from 1024 upward;
+- `OK_SYS_*` syscall numbers, including reserved numbers and native-only calls;
 - `OK_E*` errno values returned as negative syscall results;
 - file, access, memory-map, fcntl, seek, `arch_prctl`, futex, and file-mode
   constants;
@@ -79,8 +79,12 @@ The following areas are intended to remain stable across 0.1.x:
 - negative errno return convention;
 - descriptor constants and memory-map flags exposed by the UAPI header;
 - native layouts for `ok_timespec`, `ok_timeval`, `ok_iovec`, `ok_stat`,
-  `ok_rlimit`, and `ok_sysinfo`;
-- the debug-only `OK_SYS_OK_DEBUG` passthrough syscall used by smoke tests.
+  `ok_rlimit`, and `ok_sysinfo`.
+
+`OK_SYS_OK_DEBUG` (1024) and `OK_SYS_LOAD_MODULE` (1025) reserve numbers
+for the trusted kernel table. In both debug and release builds native
+programs receive `-OK_ENOSYS` (-38) for either call, including as root.
+No user arguments are read. See [module authority](modules/native-module-loader.md#authority).
 
 ## Implemented Syscall Groups
 

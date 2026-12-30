@@ -92,6 +92,43 @@ target_end()
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertIn("legacy=24 queued=64 passed; no platform execution claim", run.stdout)
 
+    def test_release_without_service_loop(self):
+        # Run the release decision with a captured console and a simulated halt.
+        main = function_source(self.source, 'extern "C" [[noreturn]] void kernel_main()')
+        release = main.split('OK_KERNEL_BOOT scope=kernel mode=release')[1]
+        decision = function_source(release, 'if (status.ok())')
+        self.assertIn("halt_forever();", release.split(decision)[1])
+        model = r"""
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
+struct Status { bool ok() const { return true; } };
+namespace ok {
+Status ok_start_boot_extension() { return {}; }
+namespace detail { void desktop_loop(bool) { std::exit(0); } }
+}
+void ok_platform_console_write_char(char c) { std::putchar(c); }
+void ok_platform_display_write_char(char) {}
+void ok_platform_debug_exit(unsigned) { std::abort(); }
+void halt_forever() { std::puts("halt"); }
+""" + function_source(self.source, "void platform_write(") + """
+int main(int argc, char**) {
+    struct { struct { void* extension; } kernel; } config{};
+    if (argc > 1) config.kernel.extension = &config;
+    Status status;
+""" + decision + "\nhalt_forever();\n}\n"
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "boot"
+            for gui in (False, True):
+                flags = ["-DOK_ENABLE_KERNEL_GUI"] if gui else []
+                subprocess.run(["c++", "-std=c++23", *flags, "-x", "c++", "-", "-o", binary],
+                               input=model, text=True, check=True)
+                output = subprocess.check_output([binary], text=True)
+                expected = "Halting because no boot extension was supplied and kernel_gui is disabled.\nhalt\n"
+                self.assertEqual(output, "" if gui else expected)
+                self.assertEqual(subprocess.check_output([binary, "extension"], text=True),
+                                 "OK_BOOT_EXTENSION boot=complete\n")
+
     def test_reboot_hook_removed_but_diagnostic_exit_retained(self):
         self.assertNotIn("ok_platform_reboot", self.source)
         self.assertNotIn("ok_system_power_action", self.loop)

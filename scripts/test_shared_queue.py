@@ -3,7 +3,8 @@
 
 Pairs of ext4, FAT32 and exFAT write and sync at queue depth 1, 2 and 32 and
 without tagged I/O, while one of them meets a medium error or is removed.
-Host threads stand in for CPUs. No transport or guest executes.
+Also force individual refusals during block sessions, SimpleFS operations,
+cache transfers and ext4 recovery. Host threads stand in for CPUs. No transport or guest executes.
 """
 
 import argparse
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 
 SOURCES = (
+    "src/fs/simplefs.cpp", "src/fs/storage.cpp", "src/fs/ext4_recovery.cpp",
     "tests/host/shared_queue_tests.cpp", "src/fs/fat.cpp", "src/fs/fat_fs.cpp", "src/fs/vfs.cpp",
     "src/fs/ext4_fs.cpp", "src/fs/ext4_journal.cpp", "src/fs/ext4_extent_tree.cpp",
     "src/fs/ext4_htree.cpp", "src/fs/ext4_page_cache.cpp", "src/fs/ext4_inline.cpp",

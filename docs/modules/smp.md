@@ -192,8 +192,12 @@ started and reported ids, stack bounds, IPI reasons, counters) with
 `send_ipi`, `receive_ipi`, `local_tick` and the user-window protocol:
 `begin_user(root)` and `end_user()` bracket the time a CPU may run user code
 under a translation root, and `quiesce_root(root)` sends every other CPU in
-such a window an IPI and waits until the window closed. Backends call it
-before a translation changes or its tables are freed. `started_mask()` names
+such a window an IPI and waits until the window closed. After observing
+an odd generation, the writer may see a cleared root or the next window's
+root and skip the wait. Its acquire load pairs with the release store of
+either value so the prior exit precedes reclamation. Backends publish
+translation changes and quiesce readers before freeing the old backing.
+`started_mask()` names
 the CPUs bring-up started; `online_mask()` the ones online now. `send_ipi`
 and `quiesce_root` never send to or wait for a CPU outside the online mask.
 

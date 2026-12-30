@@ -275,7 +275,7 @@ inline void begin_user(uptr root, CpuId cpu = current_cpu()) noexcept
 {
     require_outside_reader(RcuCheck::transition, "begin_user");
     auto& record = cpu_record(cpu);
-    record.user_root.store(root, std::memory_order_relaxed);
+    record.user_root.store(root, std::memory_order_release);
     // Only this CPU advances its window. Publish the root before the odd generation.
     record.user_generation.store(record.user_generation.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     detail::owner_add(record.user_entries);
@@ -285,7 +285,10 @@ inline void begin_user(uptr root, CpuId cpu = current_cpu()) noexcept
 inline void end_user(CpuId cpu = current_cpu()) noexcept
 {
     auto& record = cpu_record(cpu);
-    record.user_root.store(0, std::memory_order_relaxed);
+    // quiesce_root can sample the odd generation, then skip the wait on
+    // seeing zero or the next root. Both stores must publish this exit
+    // to its acquire load, even if it never reads the even generation.
+    record.user_root.store(0, std::memory_order_release);
     record.user_generation.store(record.user_generation.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 }
 
@@ -408,7 +411,7 @@ inline u32 quiesce_root(uptr root) noexcept
             kernel_waiting |= u32{1} << cpu;
         }
         const auto generation = record.user_generation.load(std::memory_order_acquire);
-        if ((generation & 1) == 0 || (root != 0 && record.user_root.load(std::memory_order_relaxed) != root))
+        if ((generation & 1) == 0 || (root != 0 && record.user_root.load(std::memory_order_acquire) != root))
         {
             continue;
         }

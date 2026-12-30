@@ -46,7 +46,8 @@ The scan refuses record 129 before its inode transport. Group count matches the
 binding before any group loop. All errors stop a prefix; overlay hits charge no
 Session READs, so counting them remains conservative. The in-memory JBD2 parser,
 checksum work, geometry/report queries and source-label lookup add no device
-READs. BlockSessions does not retry selected transport. The whole attempted and
+READs. A shared queue refusal consumes no additional Session credit.
+BlockSessions never repeats an accepted transfer. The whole attempted and
 completed read capacity is checked against the original counters before the
 first dispatch. This is only the preview's budget; later publication, checkpoint,
 recovery, final view reopening and mounted cache operations need separate derived
