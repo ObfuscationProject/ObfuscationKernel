@@ -13,6 +13,8 @@ import shlex
 import subprocess
 import tempfile
 
+from hosted_objects import build
+
 ARCHES = ("i386", "x86_64", "aarch64", "arm32", "rv64", "rv32", "loongarch64", "mips", "mips64", "ppc")
 
 
@@ -33,13 +35,13 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="ok-native-exec-arguments-") as directory:
         for arch in arches:
             executable = Path(directory) / f"services-{arch}"
-            subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra",
-                            "-Wpedantic", "-Werror", "-ffunction-sections", "-fdata-sections",
-                            "-Wl,--gc-sections",
-                            *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []),
-                            f"-DOK_ARCH_TARGET_{arch.upper()}", "-I", str(root / "include"),
-                            *(str(path) for path in sources), str(root / f"src/arch/{arch}/ops.cpp"),
-                            "-o", str(executable)], check=True)
+            build([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra",
+                   "-Wpedantic", "-Werror", "-ffunction-sections", "-fdata-sections",
+                   "-Wl,--gc-sections",
+                   *(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []),
+                   f"-DOK_ARCH_TARGET_{arch.upper()}", "-I", str(root / "include"),
+                   *(str(path) for path in sources), str(root / f"src/arch/{arch}/ops.cpp"),
+                   "-o", str(executable)])
             subprocess.run([str(executable)], check=True)
             print(f"PASS {arch} hosted native exec arguments", flush=True)
 

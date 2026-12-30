@@ -425,7 +425,9 @@ Status SchedulerState::shutdown_unix(u16 description, u32 how)
         // Keep the endpoint references until close, including queued rights.
         for (usize i = 0; i < 2; ++i)
         {
-            const auto pipe = i ? open->unix_write_pipe : open->pipe;
+            // A datagram socket has no pipe to its peer. Its own pollers still
+            // learn that the second half was shut.
+            const auto pipe = i && !open->unix_datagram ? open->unix_write_pipe : open->pipe;
             if (!(mask & (1u << i)) || pipe >= pipes_.size())
             {
                 continue;
@@ -433,7 +435,7 @@ Status SchedulerState::shutdown_unix(u16 description, u32 how)
             const PipeGuard guard(pipe_locks_[pipe]);
             owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
             owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
-            pipes_[pipe].shut = true;
+            pipes_[pipe].shut |= !(i && open->unix_datagram);
             changed[i] = pipe;
         }
     }
@@ -830,6 +832,7 @@ Result<UnixSocketReadiness> SchedulerState::unix_socket_readiness(u16 descriptio
         const auto* remote = datagram_peer(endpoint->destination);
         UnixSocketReadiness state{
             .writable = true,
+            .hangup = local->shutdown_mask == 3,
             .incoming = local->pipe,
             .outgoing = remote ? remote->pipe : local->pipe
         };
@@ -847,7 +850,8 @@ Result<UnixSocketReadiness> SchedulerState::unix_socket_readiness(u16 descriptio
     }
     if (endpoint && endpoint->state != UnixEndpointState::connected)
     {
-        return UnixSocketReadiness{};
+        // Linux calls a stream socket without a connection writable and hung up.
+        return UnixSocketReadiness{.writable = linux_stream, .hangup = linux_stream};
     }
     const auto* open = open_description(description);
     auto incoming = pipe_readiness(open->pipe);

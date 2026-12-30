@@ -1,12 +1,25 @@
 #include "../../src/fs/ext4/latch.hpp"
 #include "ext4_realtime_model.hpp"
-#include "ok/fs/ext4/layout.hpp"
+#include "ok/block/submission.hpp"
+#include "ok/smp/lock.hpp"
 
+#include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
+
+// The mutation guard is private. No operation leaves it uncommitted on purpose.
+#define private public
+#include "ok/fs/ext4/layout.hpp"
+#undef private
 
 #define CHECK(x)                                                                                                       \
     do                                                                                                                 \
@@ -200,8 +213,6 @@ Status mutate(fs::Ext4FileSystem& filesystem, fs::Node& file, int operation)
     }
 }
 
-void namespace_extent_limit(const Bytes& baseline);
-
 // The first latch since boot keeps its site and the device's Status message,
 // which the interrupt report prints once as OK_EXT4_LATCH; the EIO answers
 // after it carry only a generic text. Runs before every other latch here.
@@ -250,14 +261,22 @@ void latch_cause(const Bytes& baseline)
     std::puts("PASS ext4 latch keeps the first site and device status message and reports it once");
 }
 
-// A legacy namespace change that wrote metadata and then failed without an
-// I/O error latches in NamespaceMutation; the record names that site. Runs in
-// a fresh process, so this is the first latch.
+// A legacy namespace change that wrote metadata and then ends without an I/O
+// error latches in NamespaceMutation; the record names that site. The checks
+// before the first write leave no known way there, so the guard is driven
+// directly. Runs in a fresh process, so this is the first latch.
 void namespace_latch(const Bytes& baseline)
 {
     auto& record = fs::ext4_detail::latch_record;
     CHECK(!record.first());
-    namespace_extent_limit(baseline);
+    FaultDevice disk(baseline);
+    fs::Ext4FileSystem filesystem;
+    CHECK(filesystem.mount(disk));
+    {
+        const fs::Ext4FileSystem::NamespaceMutation mutation(filesystem);
+        ++filesystem.write_sequence_;
+    }
+    CHECK(!filesystem.root()->create("after-latch", fs::NodeType::regular) && !filesystem.sync());
     const auto cause = record.first();
     CHECK(cause && cause.site == fs::ext4_detail::latch_site::namespace_mutation);
     CHECK(cause.reason == "uncommitted namespace mutation");
@@ -346,20 +365,27 @@ void namespace_extent_limit(const Bytes& baseline)
         auto status = directory->link(name, *source);
         if (!status.ok())
         {
-            CHECK(status.code() == StatusCode::overflow);
-            CHECK(!directory->lookup(name));
+            CHECK(status.code() == StatusCode::no_space);
+            CHECK(directory->lookup_child(name).status().code() == StatusCode::not_found);
             exhausted = true;
             break;
         }
         ++links;
     }
     CHECK(exhausted && links > 0 && source->metadata().link_count == links + 1);
-    // Allocation and rollback wrote metadata before hitting the inline-extent
-    // limit. Never mark such an interrupted multi-step namespace change clean.
-    CHECK(!filesystem.sync());
-    CHECK(read16(disk.cache, 1082) == 0 && read16(disk.durable, 1082) == 0);
-    CHECK(!root->create("after-capacity", fs::NodeType::regular));
-    std::puts("PASS ext4 namespace extent-capacity failure preserves source links and quarantines partial mutation");
+    // The refusal comes before the first write, so the mount stays writable.
+    char name[32];
+    std::snprintf(name, sizeof(name), "%031u", links);
+    const auto writes = disk.writes;
+    CHECK(directory->link(name, *source).code() == StatusCode::no_space);
+    CHECK(root->rename("blocker-0", *directory, name).code() == StatusCode::no_space);
+    CHECK(disk.writes == writes && root->lookup("blocker-0"));
+    CHECK(directory->create_symlink(name, "target", 0, 0).code() == StatusCode::no_space);
+    CHECK(directory->create(name, fs::NodeType::directory).code() == StatusCode::no_space);
+    CHECK(filesystem.sync());
+    CHECK(read16(disk.cache, 1082) == 1 && read16(disk.durable, 1082) == 1);
+    CHECK(root->create("after-capacity", fs::NodeType::regular));
+    std::puts("PASS ext4 namespace extent-capacity failure preserves source links and keeps the mount writable");
 }
 
 void malformed_metadata(const Bytes& baseline)
@@ -582,7 +608,7 @@ void symlink_capacity(const Bytes& baseline)
     fs::Ext4FileSystem filesystem;
     CHECK(filesystem.mount(disk));
     disk.arm(~usize{0}, false);
-    CHECK(filesystem.root()->create_symlink("no-blocks", std::string(60, 'x'), 0, 0).code() == StatusCode::no_memory);
+    CHECK(filesystem.root()->create_symlink("no-blocks", std::string(60, 'x'), 0, 0).code() == StatusCode::no_space);
     const auto calls = disk.trace.size();
     CHECK(!filesystem.root()->lookup("no-blocks"));
     CHECK(read32(disk.cache, 1040) == read32(full, 1040));

@@ -7,6 +7,8 @@ import shlex
 import subprocess
 import tempfile
 
+from hosted_objects import build
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -22,11 +24,11 @@ def main():
     sources.extend(root/path for path in ('src/arch/arch.cpp', 'src/arch/terminal_power.cpp', 'src/arch/x86_64/ops.cpp'))
     with tempfile.TemporaryDirectory(prefix='ok-linux-sleep-') as directory:
         executable = Path(directory)/'sleep-tests'
-        subprocess.run([*shlex.split(args.cxx), '-std=c++23', '-O1' if args.sanitize else '-O2', '-g', '-Wall', '-Wextra',
-                        '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
-                        *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []),
-                        '-DOK_ARCH_TARGET_X86_64', '-I', str(root/'include'),
-                        *(str(path) for path in sources), '-o', str(executable)], check=True)
+        build([*shlex.split(args.cxx), '-std=c++23', '-O1' if args.sanitize else '-O2', '-g', '-Wall', '-Wextra',
+               '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+               *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []),
+               '-DOK_ARCH_TARGET_X86_64', '-I', str(root/'include'),
+               *(str(path) for path in sources), '-o', str(executable)])
         subprocess.run([str(executable)], check=True)
     print('PASS all ten Linux sleep profiles: hosted adapter/service models; no guest execution', flush=True)
 

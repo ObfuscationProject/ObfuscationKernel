@@ -9,6 +9,8 @@ import resource
 import shutil
 import subprocess
 
+from hosted_objects import cached_cxx
+
 CASES = ('pipe_signal', 'pipe_write_signal', 'pipe_vector_signal', 'child_wait_signal',
          'futex_signal', 'poll_signal', 'poll_temporary_mask', 'sleep_interruption', 'pipe_blocking_write')
 DIRECTORIES = ('core', 'rescue', 'driver', 'fs', 'gui', 'interrupt', 'ipc', 'memory', 'net', 'posix',
@@ -106,6 +108,7 @@ def main():
                            if p.name not in ('entry.cpp', 'kernel_main.cpp', 'runtime.cpp') and p.parent.name != 'runtime')
         support += ['src/arch/arch.cpp', 'src/arch/terminal_power.cpp', 'src/arch/x86_64/ops.cpp']
         files = {root / n for n in support} | {root / 'src/user/runtime.cpp', *(root / 'src/user/runtime').glob('*.cpp'), Path(__file__).resolve()}
+        files.add(root / 'scripts/hosted_objects.py')
         files.update(root / ('tests/host/native_' + case + '_tests.cpp') for case in CASES)
         for directory in ('include', 'src', 'tests'):
             files.update(p for p in (root / directory).rglob('*') if p.is_file() and p.suffix in ('.hpp', '.h', '.inc'))
@@ -121,6 +124,7 @@ def main():
             record['generated_tests'][case] = dict(original=name, generated=generated, sha256=sha(source / generated))
         cxx = Path(shutil.which('g++')).resolve(); xmake = Path(shutil.which('xmake')).resolve()
         record['tools'] = {str(p): sha(p) for p in (cxx, xmake)}
+        cxx = cached_cxx(source, cxx, record, 'tools')
         flags = ['-O1', '-frtti', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections',
                  '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie']
         lua = ['set_project("shared-process-signal-waits")', 'set_languages("c++23")', 'toolchain("host")',

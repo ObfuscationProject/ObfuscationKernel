@@ -15,6 +15,8 @@ import shlex
 import subprocess
 import tempfile
 
+from hosted_objects import build
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -39,12 +41,12 @@ def main():
     sources.extend(root/path for path in ('src/arch/arch.cpp', 'src/arch/terminal_power.cpp', 'src/arch/x86_64/ops.cpp'))
     with tempfile.TemporaryDirectory(prefix='ok-linux-file-io-') as directory:
         executable = Path(directory)/'file-io-equivalence-tests'
-        subprocess.run([*shlex.split(args.cxx), '-std=c++23', '-O1', '-g', '-Wall', '-Wextra',
-                        '-Wpedantic', '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
-                        *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []),
-                        *(['-DOK_LINUX_DIFFERENTIAL'] if differential else []),
-                        '-DOK_ARCH_TARGET_X86_64', '-DOK_LOCK_DEBUG', '-I', str(root/'include'),
-                        *(str(path) for path in sources), '-o', str(executable)], check=True)
+        build([*shlex.split(args.cxx), '-std=c++23', '-O1', '-g', '-Wall', '-Wextra',
+               '-Wpedantic', '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+               *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []),
+               *(['-DOK_LINUX_DIFFERENTIAL'] if differential else []),
+               '-DOK_ARCH_TARGET_X86_64', '-DOK_LOCK_DEBUG', '-I', str(root/'include'),
+               *(str(path) for path in sources), '-o', str(executable)])
         if differential:
             subprocess.run([str(executable), str(args.sequences)], cwd=directory, check=True)
         if args.differential_only:

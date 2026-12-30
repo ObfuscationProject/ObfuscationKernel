@@ -97,6 +97,16 @@ The four network changes were checked against model expectations where
 the host refused AF_INET. Run the same generator on an unrestricted
 loopback host to compare them with Linux.
 
+## Host permissions
+
+A sandbox may refuse shutdown, sendto, SO_PASSCRED and bind. Run the
+comparison outside one before a release. The first such run found four
+more differences, now repaired: the end of a stream carries the
+credentials of nobody, a datagram socket with both halves shut reports a
+hang-up, a nonblocking datagram receive after a read shutdown answers
+EAGAIN, and a stream socket without a connection polls as writable and
+hung up.
+
 ## Deliberate boundaries
 
 - [Pipe capacity](../abi/linux-pipes.md) has a 64 KiB ceiling, a per-UID

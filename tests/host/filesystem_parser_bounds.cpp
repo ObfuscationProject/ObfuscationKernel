@@ -302,7 +302,9 @@ static void directory(const char* path)
             const u32 number = operation == 5 ? static_cast<u32>(target_directory->metadata().attributes.inode) : 2;
             device.replacement_sector = u64{directory_block(baseline, number)} * (block_size / 512);
             device.replacement = malformed_directory(block_size, corruption);
-            device.skip_reads = operation >= 2 && operation <= 4 ? 1 : 0;
+            // Creation reads the directory once. A link searches it first and
+            // then looks for room.
+            device.skip_reads = operation == 3 || operation == 4 ? 1 : 0;
             Status result;
             switch (operation)
             {

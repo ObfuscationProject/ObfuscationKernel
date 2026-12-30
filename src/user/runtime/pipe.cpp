@@ -557,7 +557,7 @@ i64 begin_pipe_read(
                     0,
                     false,
                     false,
-                    true,
+                    false, // The description's own flag decides.
                     ~usize{0},
                     description
                 );
