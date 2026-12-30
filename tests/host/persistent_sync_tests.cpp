@@ -322,7 +322,7 @@ int main(int argc, char** argv)
     {
         return 2;
     }
-    static_assert(OK_NATIVE_PERSISTENT_SYNC_VERSION == 1 && OK_UAPI_VERSION_MINOR == 24);
+    static_assert(OK_NATIVE_PERSISTENT_SYNC_VERSION == 1 && OK_UAPI_VERSION_MINOR == 25);
     static_assert(OK_SYS_SYNC_PERSISTENT == static_cast<u64>(N::sync_persistent));
     std::ifstream input(argv[1], std::ios::binary);
     CHECK(input);

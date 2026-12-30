@@ -1,6 +1,6 @@
 # Userland Development
 
-This document describes the native C UAPI 0.24.0 for freestanding programs
+This document describes the native C UAPI 0.25.0 for freestanding programs
 and ABI tests. Linux personalities have separate syscall tables.
 
 ## Public UAPI
@@ -21,6 +21,7 @@ This header is C-compatible and exposes:
 - native 0.1.x structs: `ok_timespec`, `ok_timeval`, `ok_iovec`, `ok_stat`,
   `ok_rlimit`, and `ok_sysinfo`.
 
+The [event queue](modules/event-queue.md) uses `ok/uapi/event_queue.h`.
 The [window service](modules/window-service.md) uses `ok/uapi/window.h`.
 All roles must CONNECT with `OK_WINDOW_UAPI_VERSION` (3). Other versions
 fail with EOPNOTSUPP. Read whole 56-byte `ok_window_event` records.

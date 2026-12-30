@@ -48,10 +48,12 @@ enum class LockRank : u8
     net_stack = 38,
     ram_topology = 39,
     page_cache = 40,
-    sysv = 40, // IPC tables, outside task and shared-file locks.
+    event_queues = 40, // Which event queues exist; before one queue's lock.
+    sysv = 40,         // IPC tables, outside task and shared-file locks.
     mqueue = 41,
-    inotify = 41, // Never nested with the window service.
-    window = 41,  // The window service (ok/window/service.hpp).
+    inotify = 41,     // Never nested with the window service.
+    event_queue = 41, // One event queue's operations (ok/event/queue.hpp). A leaf.
+    window = 41,      // The window service (ok/window/service.hpp).
     futex_bucket = 42,
     futex_bucket_second = 43, // The higher bucket of a pair, through lock_as.
     module_maps = 44,         // Driver-backed user mappings: areas, zap generations (ok/user/module_mappings.hpp).

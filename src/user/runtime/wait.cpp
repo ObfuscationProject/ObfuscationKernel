@@ -975,6 +975,31 @@ Result<posix::DescriptorReadiness> retained_description_readiness(
     return source_readiness<Policy>(kernel, pid, id, requested, source ? &*source : nullptr, false);
 }
 
+Result<posix::DescriptorReadiness> watched_description_readiness(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    u16 id,
+    posix::ReadyEvents requested
+)
+{
+    const auto source = kernel.scheduler().poll_source(id);
+    if (source && source->desktop && !(source->flags & posix::o_PATH))
+    {
+        // No signalfd or epoll instance comes here, so no thread is asked for.
+        std::optional<sched::SchedulerState::TimerfdReadiness> timer;
+        const auto events = desktop_events(kernel, pid, {}, id, source->desktop, timer);
+        return posix::DescriptorReadiness{.events = static_cast<posix::ReadyEvents>(events)};
+    }
+    return source_readiness<posix::ReadinessPolicy::linux>(
+        kernel,
+        pid,
+        id,
+        requested,
+        source ? &*source : nullptr,
+        true
+    );
+}
+
 namespace
 {
 Status load_epoll(Kernel& kernel, PollWait& wait, sched::EpollCursor& cursor)

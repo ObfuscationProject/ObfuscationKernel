@@ -68,10 +68,16 @@ constexpr u64 signalfd_retry_ns = 10'000'000;
 // maximum), a timerfd (readable with an unread expiration) or a signalfd
 // (readable while the polling thread has a selected signal pending). An
 // epoll instance is wait.cpp's (nested_epoll_events).
-bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopHandle handle, u16& events)
+u16 desktop_events(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    sched::ThreadId tid,
+    u16 description_id,
+    sched::DesktopHandle handle,
+    std::optional<sched::SchedulerState::TimerfdReadiness>& timer
+)
 {
-    const auto description_id = wait.descriptions[index];
-    events = 0;
+    u16 events = 0;
     switch (handle.kind)
     {
         case sched::DesktopKind::mqueue:
@@ -103,23 +109,34 @@ bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::Des
             }
             else
             {
-                wait.watch_timer(ready.value().next);
-                if (wait.epoll)
-                {
-                    wait.reports[index].stamp_now = ready.value().stamp & ~sched::epoll_edge_valid;
-                }
+                timer = ready.value();
                 events = ready.value().readable ? OK_POLLIN : 0;
             }
             break;
         case sched::DesktopKind::signalfd:
             if (auto mask = kernel.scheduler().signalfd_mask(description_id);
-                mask && signalfd_pending(kernel, wait.pid, wait.tid, mask.value()))
+                mask && signalfd_pending(kernel, pid, tid, mask.value()))
             {
                 events = OK_POLLIN;
             }
             break;
         default:
             break;
+    }
+    return events;
+}
+
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopHandle handle, u16& events)
+{
+    std::optional<sched::SchedulerState::TimerfdReadiness> timer;
+    events = desktop_events(kernel, wait.pid, wait.tid, wait.descriptions[index], handle, timer);
+    if (timer)
+    {
+        wait.watch_timer(timer->next);
+        if (wait.epoll)
+        {
+            wait.reports[index].stamp_now = timer->stamp & ~sched::epoll_edge_valid;
+        }
     }
     return true;
 }

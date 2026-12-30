@@ -4446,6 +4446,14 @@ Status complete(hw::UserFrame& frame, i64 result)
     {
         error = lu::tcp_errno_ehostunreach[static_cast<usize>(Profile)];
     }
+    else if (error == 114)
+    {
+        error = lu::tcp_errno_ealready[static_cast<usize>(Profile)];
+    }
+    else if (error == 115)
+    {
+        error = lu::tcp_errno_einprogress[static_cast<usize>(Profile)];
+    }
     else if (error == 71)
     {
         error = lu::tcp_errno_eproto[static_cast<usize>(Profile)];

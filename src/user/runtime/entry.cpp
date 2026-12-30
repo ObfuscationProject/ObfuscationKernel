@@ -10,6 +10,7 @@
 #include "linux_fault.hpp"
 #include "mqueue_abi.hpp"
 #include "ok/audio/node.hpp"
+#include "ok/event/node.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/memory/task_runs.hpp"
@@ -6476,7 +6477,11 @@ user_entry:
                     result = linux_udp_delay_slot ? -95 : dispatch_batch(kernel, *process, *running, complete);
                 }
                 // A replacement may even route the saved connect to another socket family.
-                else if (module_closed || unix_connect_replaced(*process, *running))
+                else if (module_closed)
+                {
+                    result = event::hooks.abandoned ? event::hooks.abandoned(running->wait_registration.ticket()) : -9;
+                }
+                else if (unix_connect_replaced(*process, *running))
                 {
                     result = -9;
                 }

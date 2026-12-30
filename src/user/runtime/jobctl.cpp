@@ -6,6 +6,7 @@
 // parked in waits (a stop never interrupts a wait). The scheduler overlay keeps
 // a stopped process from being entered; its waits stay armed and still complete.
 #include "file_io.hpp"
+#include "ok/event/node.hpp"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -1830,12 +1831,13 @@ struct ModuleCallAccess
     static bool restartable(const Selection& selection)
     {
         return !selection.timed_socket && !ipc::sysv::wait_key(selection.binding.key)
-               && selection.binding.key != sched::mqueue_timed_key;
+               && !event::wait_key(selection.binding.key) && selection.binding.key != sched::mqueue_timed_key;
     }
 
-    static i64 interrupted_result(const Selection&)
+    static i64 interrupted_result(const Selection& selection)
     {
-        return -4;
+        const auto& binding = selection.binding;
+        return event::wait_key(binding.key) ? event::hooks.interrupted(binding.key, binding.ticket, false) : -4;
     }
 
     template <typename Visit>
@@ -1852,6 +1854,10 @@ struct ModuleCallAccess
         if (ipc::sysv::wait_key(selection.binding.key))
         {
             sysv_cancel(thread.owner, thread.tid);
+        }
+        if (event::wait_key(selection.binding.key))
+        {
+            static_cast<void>(event::hooks.interrupted(selection.binding.key, selection.binding.ticket, true));
         }
         cancel_queue_waits(kernel, thread.owner, thread.tid);
     }

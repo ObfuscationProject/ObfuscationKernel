@@ -84,7 +84,7 @@ The `OK_NATIVE scope=hardware init=loaded` marker precedes user execution.
 | Where does a signal go? | `src/user/runtime/signals.cpp`, `jobctl.cpp` and `timers.cpp`. See `include/ok/arch/*/signal.hpp` for frames. rv32 and rv64 share `riscv/`. |
 | Which file or descriptor? | [VFS](modules/filesystem.md) in `src/fs/vfs.cpp`. Follow `src/posix/path.cpp`, `fd.cpp` and `src/sched/descriptions.cpp`. For generated files see [procfs](modules/procfs.md) and [sysfs](modules/sysfs.md). |
 | Where does a write become durable? | `src/fs/page_cache.cpp`, [ext4](modules/ext4-storage.md) in `src/fs/ext4_fs.cpp` and `ext4_journal.cpp`, then [block I/O](modules/block-sessions.md) in `src/driver/block.cpp` and `include/ok/block/sessions.hpp`. For removable media see `volume.cpp`, `fat_fs.cpp` and `iso9660.cpp` under `src/fs/`. |
-| What wakes a reader? | `src/user/runtime/wait.cpp`, [epoll](modules/desktop-abi.md) in `desktop.cpp`, [inotify](modules/inotify.md) in `src/fs/inotify.hpp`. For [IPC](modules/ipc.md) see `pipe.cpp`, `futex.cpp`, [System V](modules/sysv-ipc.md) in `sysv.hpp` and [POSIX queues](modules/mqueue.md) in `mqueue.cpp` under `src/user/runtime/`. |
+| What wakes a reader? | `src/user/runtime/wait.cpp`, [epoll](modules/desktop-abi.md) in `desktop.cpp`, [inotify](modules/inotify.md) in `src/fs/inotify.hpp`, [event queues](modules/event-queue.md) in `event_queue.cpp`. For [IPC](modules/ipc.md) see `pipe.cpp`, `futex.cpp`, [System V](modules/sysv-ipc.md) in `sysv.hpp` and [POSIX queues](modules/mqueue.md) in `mqueue.cpp` under `src/user/runtime/`. |
 | Who owns a terminal? | [TTY](modules/tty.md) in `src/user/runtime/tty.cpp` and `pty.cpp`. Pair and foreground group changes live under `src/sched/`. |
 | Which socket or interface? | [Network](modules/network.md) in `src/user/runtime/net.cpp`, `src/net/` and `include/ok/net/`. Route netlink uses `include/ok/user/linux_route_dump.hpp` and `linux_route_change.hpp`. Local sockets use `src/sched/unix_*.inc`. |
 | Which CPU or interrupt? | [SMP](modules/smp.md) in `src/smp/`. [IRQs](modules/interrupts.md) in `src/interrupt/platform_irq.cpp`. See `src/arch/clock.cpp` and `realtime.cpp` for clocks. Check [lock ranks](modules/locking.md) in `include/ok/smp/lock.hpp` and [RCU](modules/rcu.md) in `rcu.hpp` there. |
@@ -104,8 +104,8 @@ and [rescue tools](modules/debug-shell.md). ObfuscationOS owns its desktop,
 session policy, external drivers and applications. It consumes the matching
 architecture and mode from `build/sdk/<arch>/<mode>`. See
 [the exporter](../tools/export_sdk.py) for manifest schema 1,
-[module.hpp](../include/ok/core/module.hpp) for module ABI 108 and
-[the C headers](../include/ok/uapi/) for UAPI 0.24.0.
+[module.hpp](../include/ok/core/module.hpp) for module ABI 109 and
+[the C headers](../include/ok/uapi/) for UAPI 0.25.0.
 
 Use `tests/host/` for models, `tests/kernel/` for in-kernel checks and
 `scripts/qemu_test.py` for boot marker requirements. A model can run

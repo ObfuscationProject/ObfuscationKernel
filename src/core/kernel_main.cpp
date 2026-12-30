@@ -10,6 +10,7 @@
 #include "ok/boot/boot_memory.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/native_shutdown.hpp"
+#include "ok/event/node.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
@@ -392,6 +393,10 @@ extern "C" [[noreturn]] void kernel_main()
     if (status.ok() && ok_boot_archive != nullptr)
     {
         status = ok::window::start_service();
+    }
+    if (status.ok() && ok_boot_archive != nullptr)
+    {
+        status = ok::event::start_service();
     }
     if (status.ok() && ok_boot_archive != nullptr)
     {

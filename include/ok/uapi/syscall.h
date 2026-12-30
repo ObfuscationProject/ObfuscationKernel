@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 #define OK_UAPI_VERSION_MAJOR 0
-#define OK_UAPI_VERSION_MINOR 24
+#define OK_UAPI_VERSION_MINOR 25
 #define OK_UAPI_VERSION_PATCH 0
 
 #define OK_UAPI_X86_64_SYSCALL 1
@@ -260,6 +260,7 @@
 #define OK_EINTR 4
 #define OK_EIO 5
 #define OK_ENXIO 6
+#define OK_E2BIG 7
 #define OK_EBADF 9
 #define OK_EAGAIN 11
 #define OK_ENOMEM 12
@@ -274,6 +275,7 @@
 #define OK_EPIPE 32
 #define OK_ENOSYS 38
 #define OK_ELOOP 40
+#define OK_EPROTO 71
 #define OK_EOVERFLOW 75
 #define OK_ENOTSOCK 88
 #define OK_EMSGSIZE 90
@@ -281,6 +283,7 @@
 #define OK_EOPNOTSUPP 95
 #define OK_EAFNOSUPPORT 97
 #define OK_EADDRINUSE 98
+#define OK_ENETDOWN 100
 #define OK_ENETUNREACH 101
 #define OK_ECONNABORTED 103
 #define OK_ECONNRESET 104
@@ -289,8 +292,10 @@
 #define OK_ENOTCONN 107
 #define OK_ETIMEDOUT 110
 #define OK_ECONNREFUSED 111
+#define OK_EHOSTUNREACH 113
 #define OK_EALREADY 114
 #define OK_EINPROGRESS 115
+#define OK_ECANCELED 125
 
 // Native diagnostic sockaddr_in uses native family and network-order port/IP
 // bytes. It is deliberately not an alias of any Linux personality structure.

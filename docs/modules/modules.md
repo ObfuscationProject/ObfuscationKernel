@@ -11,14 +11,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 108`;
+- `abi_version`, currently `kernel_module_abi_version == 109`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 108 with public UAPI 0.24.0 and SDK manifest
+The current contract is module ABI 109 with public UAPI 0.25.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer must check the generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -240,6 +240,12 @@ layouts. The [window service](window-service.md) uses version 3 and
 
 The entries below describe changes at each generation. Version checks
 and capacity values in older entries belong to that generation.
+
+ABI 109 adds [event queues](event-queue.md): `/dev/events` and
+`ok/uapi/event_queue.h`. `OpenFileDescription`, `ProcessResources`, the epoll
+table (32 instances) and the lock ranks change layout, and the module file
+table reserves misc 10:245 and the name `events`. UAPI 0.25.0 adds that header,
+`OK_E2BIG`, `OK_EPROTO`, `OK_ENETDOWN`, `OK_EHOSTUNREACH` and `OK_ECANCELED`.
 
 ABI 108 adds tagged block queues (`driver::BlockQueue`, `block::Batch`), PCI
 functions claimed by a module with their BARs, DMA memory and MSI-X lines

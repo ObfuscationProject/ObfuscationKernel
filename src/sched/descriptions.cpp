@@ -17,6 +17,7 @@
 #include "../fs/path_metrics.hpp"
 #include "../ipc/mqueue.hpp"
 #include "ok/audio/node.hpp"
+#include "ok/event/node.hpp"
 
 namespace ok::sched
 {
@@ -285,6 +286,10 @@ struct SchedulerState::ClosedDescriptor
         if (file)
         {
             audio::lifecycle.last_close(&resources.native_space, file);
+        }
+        if (event::hooks.descriptor_closed)
+        {
+            event::hooks.descriptor_closed(resources, fd, id);
         }
         return scheduler.retire_closed_slot(resources, fd, id);
     }

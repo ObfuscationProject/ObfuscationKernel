@@ -536,6 +536,7 @@ Result<Fd> PosixService::openat_limited(
         }
         module_file = opened.value();
         reserved->module_file = module_file;
+        reserved->event_queue = device.major == fs::events_major && device.minor == fs::events_minor;
     }
     // Character devices of modules ignore O_TRUNC, as Linux's do.
     const bool truncating = metadata.type != fs::NodeType::fifo && !created && !module_file && (flags & o_TRUNC) != 0;

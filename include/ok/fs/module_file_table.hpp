@@ -51,6 +51,7 @@ inline constexpr usize module_slot_capacity = 16; // The native module loader's 
 // The owner of the kernel's own regions and files.
 inline constexpr u16 kernel_file_slot = module_slot_capacity;
 inline constexpr u32 audio_major = 10, audio_minor = 244;
+inline constexpr u32 events_major = 10, events_minor = 245;
 inline constexpr usize module_name_capacity = 32;
 
 // The wait channel key (ThreadWaitReason::device_read) of a module file.
@@ -426,7 +427,8 @@ inline Result<ModuleCharRegion*> ModuleFileTable::register_region(
     }
     const bool window = owner == kernel_file_slot && major == window_major && first_minor == window_minor && count == 1;
     const bool audio = owner == kernel_file_slot && major == audio_major && first_minor == audio_minor && count == 1;
-    if (!window && !audio && (major > 511 || kernel_owned_major(major)))
+    const bool events = owner == kernel_file_slot && major == events_major && first_minor == events_minor && count == 1;
+    if (!window && !audio && !events && (major > 511 || kernel_owned_major(major)))
     {
         return Status::denied("major is not available to modules");
     }

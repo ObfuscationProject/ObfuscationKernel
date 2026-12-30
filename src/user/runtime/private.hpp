@@ -855,7 +855,9 @@ struct NestedResults
         bool timer{};
     };
 
-    std::array<Entry, sched::max_epoll_objects> entries{};
+    // Part of every nested level's stack. An instance beyond these is evaluated
+    // again on each path.
+    std::array<Entry, 16> entries{};
     usize count{};
 
     [[nodiscard]] const Entry* find(u32 generation) const
@@ -1942,7 +1944,22 @@ inline std::array<u8, 16> epoll_record(u32 events, u64 data, usize offset, bool 
 }
 
 Result<u64> sample_epoll_timers(sched::SchedulerState& scheduler, u16 instance, u32 generation);
+// The readiness an epoll instance would see for this description now.
+Result<posix::DescriptorReadiness> watched_description_readiness(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    u16 id,
+    posix::ReadyEvents requested
+);
 Result<sched::TimerfdTime> timerfd_sample(sched::SchedulerState& scheduler, u16 id, bool require_wall = false);
+u16 desktop_events(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    sched::ThreadId tid,
+    u16 description_id,
+    sched::DesktopHandle handle,
+    std::optional<sched::SchedulerState::TimerfdReadiness>& timer
+);
 bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, sched::DesktopHandle handle, u16& events);
 bool desktop_io(
     Kernel& kernel,
@@ -1984,6 +2001,16 @@ Status retire_display_owner(sched::ProcessId pid);
 // description. ioctl and mmap return false for a non-module file. A call
 // whose module returned -ERESTARTSYS parks for its restart or EINTR
 // (`complete` false; module-files.md "Signals").
+// A module file call of `thread` sleeps on `ticket`. It is dispatched again when
+// the wait ends, unless `fd` stopped naming the file; a caught signal ends it.
+void bind_module_wait(
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    sched::ModuleFileHandle file,
+    i32 fd,
+    sched::WaitTicket ticket,
+    u64 key
+);
 bool module_file_ioctl(
     Kernel& kernel,
     sched::ProcessControlBlock& process,

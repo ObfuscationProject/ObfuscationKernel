@@ -7,6 +7,7 @@
 // exit ("Signals").
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/core/module_services.hpp"
+#include "ok/event/node.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
@@ -415,6 +416,31 @@ usize populate_module_pages(sched::ProcessResources& resources, uptr address, us
     return installed;
 }
 
+void bind_module_wait(
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    sched::ModuleFileHandle file,
+    i32 fd,
+    sched::WaitTicket ticket,
+    u64 key
+)
+{
+    thread.module_read = file;
+    thread.module_fd = fd;
+    // A Linux call binds each wait of its re-dispatched call, so a caught signal
+    // interrupts or restarts it (module-files.md).
+    if (process.resources().personality != sched::UserPersonality::linux)
+    {
+        return;
+    }
+    const sched::AddressSpaceGate::Hold space(process.resources().vm().mm);
+    const auto origin = syscall_origins.identity(process, thread);
+    if (origin.capture && !syscall_origins.bind_module_call(origin, thread.native_frame, {ticket, fd, key}))
+    {
+        syscall_origins.revoke(thread);
+    }
+}
+
 bool module_file_ioctl(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -438,7 +464,20 @@ bool module_file_ioctl(
     {
         const ModuleCallScope scope{&process, kernel.scheduler().current_thread()};
         const DriverCallWindow unlocked;
-        result = file.value()->operations->ioctl(*file.value(), call, static_cast<u32>(a[1]), a[2]);
+        const auto command = static_cast<u32>(a[1]);
+        result = event::hooks.operations && file.value()->operations == event::hooks.operations
+                     ? event::hooks.control(
+                           kernel,
+                           process,
+                           call,
+                           *file.value(),
+                           target->module_file,
+                           static_cast<i32>(a[0]),
+                           command,
+                           a[2],
+                           complete
+                       )
+                     : file.value()->operations->ioctl(*file.value(), call, command, a[2]);
     }
     static_cast<void>(fs::kernel_module_files.put(file.value()));
     if (result == module_restart_syscall)
@@ -546,25 +585,7 @@ i64 module_file_vector_io(
                     static_cast<void>(fs::kernel_module_files.put(file.value()));
                     return -OK_EBADF;
                 }
-                caller->module_read = target.module_file;
-                caller->module_fd = fd;
-                // A Linux read binds each wait of its re-dispatched call, so a
-                // caught signal interrupts or restarts it (module-files.md).
-                if (caller && process.resources().personality == sched::UserPersonality::linux)
-                {
-                    const sched::AddressSpaceGate::Hold space(process.resources().vm().mm);
-                    if (const auto origin = syscall_origins.identity(process, *caller); origin.capture)
-                    {
-                        if (!syscall_origins.bind_module_call(
-                                origin,
-                                caller->native_frame,
-                                {ticket.value(), static_cast<i32>(fd), key}
-                            ))
-                        {
-                            syscall_origins.revoke(*caller);
-                        }
-                    }
-                }
+                bind_module_wait(process, *caller, target.module_file, fd, ticket.value(), key);
                 complete = false; // The re-dispatched call replaces it.
                 result = eagain;
                 static_cast<void>(fs::kernel_module_files.put(file.value()));

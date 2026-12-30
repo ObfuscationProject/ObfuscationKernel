@@ -3431,6 +3431,7 @@ Result<ProcessId> SchedulerState::build_fork(ProcessId parent, bool publish, boo
     child_resources.program_break_limit = parent_resources.vm().program_break_limit;
     child_resources.next_mapping_address = parent_resources.vm().next_mapping_address;
     child_resources.file_mode_mask = parent_resources.file_mode_mask;
+    child_resources.event_queues_disabled = __atomic_load_n(&parent_resources.event_queues_disabled, __ATOMIC_RELAXED);
     child_resources.limits = parent_resources.limits;
     child->has_execed_ = false;
     child->console_epoch_ = console_input_.inherit(source->console_epoch_);
