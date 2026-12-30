@@ -317,7 +317,8 @@ static void test_streams(void)
     {
         sent += (size_t)n;
     }
-    CHECK(errno == EAGAIN);
+    const int full = errno;
+    CHECK(n == -1 && full == EAGAIN);
     id = post(&q, EQ_SEND, pair[0], output, 16);
     CHECK(nothing(&q));
     while (drained < sent)
@@ -847,11 +848,33 @@ int main(void)
 
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
+    int failed = 0;
+    // Each part in its own process: one failure does not hide the others.
     for (size_t i = 0; i < sizeof tests / sizeof *tests; ++i)
     {
         const uint64_t start = now();
-        tests[i].run();
-        printf("event_queue %s ok %llu ms\n", tests[i].name, (unsigned long long)((now() - start) / 1000000));
+        const pid_t child = fork();
+        if (!child)
+        {
+            alarm(40);
+            tests[i].run();
+            exit(0);
+        }
+        int status = -1;
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+        {
+        }
+        failed |= status;
+        printf(
+            "event_queue %s status %#x %llu ms\n",
+            tests[i].name,
+            (unsigned)status,
+            (unsigned long long)((now() - start) / 1000000)
+        );
+    }
+    if (failed)
+    {
+        return 1;
     }
     puts("EVENT_QUEUE_PASS");
     return 0;
