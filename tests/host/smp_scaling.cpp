@@ -574,7 +574,12 @@ int main()
             cores[assigned++] = cpu;
         }
     }
-    check(assigned == workers);
+    check(assigned != 0);
+    // Fewer CPUs than workers share them: the checks hold, the rates mean little.
+    for (usize worker = assigned; worker < workers; ++worker)
+    {
+        cores[worker] = cores[worker % assigned];
+    }
     image_reuse();
     processes();
     memory_paths();

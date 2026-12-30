@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('export_sdk', ROOT / 'tools/export_sdk.py')
 export_sdk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(export_sdk)
+bios_image = export_sdk.bios_image
 RUNTIME = 'OK_NATIVE_SIGNAL_RUNTIME'
 PRIVATE = 'OK_PRIVATE_SIGNAL_DELIVERY_FIXTURE'
 TESTS = 'OK_ENABLE_TEST_POINTS'
@@ -663,27 +664,38 @@ class NativeSignalProfile(unittest.TestCase):
                 path.write_bytes(saved)
 
     def test_bios_extent_requires_versioned_loader_and_exact_image_size(self):
-        capacity = 1024 * 32 * 512
+        capacity = 2048 * 32 * 512
         boot = bytearray(512)
-        boot[0x1f0:0x1f8] = b'OKB2' + capacity.to_bytes(4, 'little')
+        boot[0x1f0:0x1fa] = b'OKB3' + capacity.to_bytes(4, 'little') + (2048).to_bytes(2, 'little')
         boot[-2:] = b'\x55\xaa'
-        self.assertEqual(export_sdk.validate_bios_extent(boot, 512 + capacity), capacity)
-        for size in (512 + capacity - 1, 512 + capacity + 512):
+        for size in (512 + 32 * 512, 512 + capacity):
+            self.assertEqual(export_sdk.validate_bios_extent(boot, size), capacity)
+        for size in (512, 512 + capacity - 1, 512 + capacity + 32 * 512):
             with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'BIOS image'):
                 export_sdk.validate_bios_extent(boot, size)
-        # The extent's top byte (16 MiB = 0x01000000), the marker and the signature.
-        for offset, value in ((0x1f0, ord('X')), (0x1f7, 0), (510, 0)):
+        # The marker, the extent's top byte, the transfers and the signature.
+        for offset, value in ((0x1f0, ord('X')), (0x1f7, 0), (0x1f9, 0), (510, 0)):
             corrupted = bytearray(boot)
             corrupted[offset] = value
             with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, 'BIOS boot sector'):
                 export_sdk.validate_bios_extent(corrupted, 512 + capacity)
-        # The earlier 8 MiB loader record is not this loader's extent.
-        earlier = 512 * 32 * 512
+        # The earlier 16 MiB loader record is not this loader's.
+        earlier = 1024 * 32 * 512
         old = bytearray(boot)
         old[0x1f0:0x1f8] = b'OKB2' + earlier.to_bytes(4, 'little')
         for size in (512 + earlier, 512 + capacity):
             with self.subTest(earlier=size), self.assertRaisesRegex(ValueError, 'BIOS'):
                 export_sdk.validate_bios_extent(old, size)
+        for size in (1, 32 * 512, 32 * 512 + 1, capacity):
+            image = bios_image.assemble(bytes(boot), b'k' * size)
+            chunks = int.from_bytes(image[0x1f8:0x1fa], 'little')
+            with self.subTest(payload=size):
+                self.assertEqual(len(image), 512 + chunks * 32 * 512)
+                self.assertTrue((chunks - 1) * 32 * 512 < size <= chunks * 32 * 512)
+                self.assertEqual(image[:0x1f8] + image[0x1fa:512], bytes(boot[:0x1f8] + boot[0x1fa:]))
+        for size in (0, capacity + 1):
+            with self.subTest(payload=size), self.assertRaises(ValueError):
+                bios_image.assemble(bytes(boot), bytes(size))
 
     def test_all_architecture_modes(self):
         for arch in ARCHES:
