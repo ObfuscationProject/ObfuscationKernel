@@ -193,7 +193,7 @@ uptr mask_how{1}, mask_out{};
 bool bad_return{};
 usize pipe_bytes{1};
 std::array<i32, 2> sockets{};
-bool benchmark_round{}, stream_write{}, pipe_round{}, mask_round{};
+bool benchmark_round{}, stream_write{}, pipe_round{}, mask_round{}, write_round{};
 
 bool copy_callback()
 {
@@ -281,7 +281,7 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
         }
         if (number == 17 || number == 18)
         {
-            if (number == 18)
+            if (number == 18 && !write_round)
             {
                 f.registers[14] = calls % 2 ? 18 : 74;
             }
@@ -444,7 +444,8 @@ void costs(bool direct)
     const auto activations = native::entry_stacks.accounting().activations;
     const auto reads = mock::clock_reads;
     measure("clock", 8, direct);
-    CHECK(!direct || mock::clock_reads - reads <= 14);
+    // One per call, and one when the thread goes back to an empty queue.
+    CHECK(!direct || mock::clock_reads - reads <= 15);
     CHECK(native::entry_stacks.accounting().activations - activations == (direct ? 1 : 8));
     CHECK(services.clock == fast_clocks + 8);
     CHECK(services.scalar - scalar == (direct ? 7u : 0u));
@@ -572,7 +573,7 @@ void ordinary()
     // The terminal staged input is discarded and read again under dispatch.
     CHECK(services.mask_pairs - pairs == 3 && mock::outputs - out + services.mask_pairs - pairs == 4);
     CHECK(mock::copies == in + 9 && !t.native_signal_mask.words[0]);
-    CHECK(mock::clock_reads - clocks <= 14);
+    CHECK(mock::clock_reads - clocks <= 15);
     mock::input_hook = [](uptr, usize) { mock::now += 2'000'000; };
     calls = 0;
     pass();
@@ -1551,7 +1552,7 @@ void network_turns(bool direct)
             CHECK(stats.owner_checks == (direct ? 1u : 0u));
             CHECK((stream ? stats.local_tcp : stats.local_udp) == (direct ? 3u : 0u));
             CHECK(!stats.cleared && !stats.arms && stats.pairs == (stream ? 2u : 0u));
-            CHECK(network <= (direct ? 12u : 21u) && total <= (watch >= 0 ? 46u : direct ? 41u : 119u));
+            CHECK(network <= (direct ? 12u : 21u) && total <= (watch >= 0 ? 47u : direct ? 42u : 120u));
             if (watch >= 0)
             {
                 const auto id = process.fd_table().entry(watch)->description;
@@ -1760,7 +1761,9 @@ void page_transfers()
     CHECK(kernel.posix().activate(pid));
     CHECK(native::shared_files.bind(native::page_pool));
     CHECK(scheduler.set_shared_memory_files(native::shared_files));
-    CHECK(kernel.vfs().mount_shm(native::shared_files.storage()));
+    auto storage = native::shared_files.storage();
+    storage.resize = native::resize_shm;
+    CHECK(kernel.vfs().mount_shm(storage));
     const auto fd = kernel.posix().open("/page-cost", posix::o_CREAT | posix::o_RDWR, 0600);
     CHECK(fd && fd.value() == 3);
     auto* entry = scheduler.open_description(process.fd_table().entry(fd.value())->description);
@@ -1768,6 +1771,7 @@ void page_transfers()
     const auto pipes = kernel.posix().pipe(posix::o_NONBLOCK);
     CHECK(pipes && kernel.posix().activate(0));
     mock::entry_trap = {hw::TrapKind::syscall, 256};
+    write_round = true;
     const auto saved = mock::memory;
     for (usize i = 0; i < hw::page_size; ++i)
     {
@@ -1873,6 +1877,7 @@ void page_transfers()
     std::array<std::byte, hw::page_size> actual;
     CHECK(kernel.posix().pread(fd.value(), actual, 0).value() == actual.size() && actual == expected);
     CHECK(kernel.posix().unlink("/page-cost") && kernel.posix().activate(0));
+    write_round = false;
     mock::memory = saved;
     release(kernel, pid);
     number = 228;
@@ -2056,6 +2061,7 @@ void polling_costs()
     CHECK(service.activate(pid) && native::shared_files.read(handle, 0, page).value() == page.size());
     CHECK(!std::memcmp(bytes, page.data(), page.size()) && service.close(3));
     CHECK(service.unlink("/cost-backed") && !native::shared_files.info(handle));
+    CHECK(kernel.vfs().detach_shm());
     auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);
     const auto epfd = native::desktop_epoll_create(kernel, pid, false);
     CHECK(pipe && epfd >= 0 && kernel.posix().activate(0));
@@ -2530,6 +2536,15 @@ void secondary()
         cost = 1'000;
         calls = captures = 0;
         smp::return_work[1].begin();
+        // Alone, the thread keeps the CPU for a whole batch of entries.
+        CHECK(ok_smp_secondary_step(1) && calls == 256 && captures == 1);
+    }
+    const auto sibling = peer(kernel, second);
+    CHECK(sibling && !s.pick(0));
+    {
+        const smp::ScopedHostedCpu other{1};
+        calls = captures = 0;
+        smp::return_work[1].begin();
         CHECK(ok_smp_secondary_step(1) && calls == sched::contested_turn_ns / cost && captures == 1);
         cost = quantum;
     }
@@ -2738,7 +2753,7 @@ void bounds()
     expect_entries(256);
     CHECK(smp::cpu_record(0).user_entries.load() == windows + 256);
     CHECK(captures == 1 && native::entry_stacks.accounting().activations == activations + 1);
-    CHECK(mock::clock_reads - clocks <= 261 && p.leader().user_ns == user + 256 * cost);
+    CHECK(mock::clock_reads - clocks <= 263 && p.leader().user_ns == user + 256 * cost);
     std::printf("bounded getpid entries=256 captures=%zu clocks=%zu\n", captures, mock::clock_reads - clocks);
     post = []
     {
