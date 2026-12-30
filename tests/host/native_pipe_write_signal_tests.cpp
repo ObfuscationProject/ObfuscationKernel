@@ -223,6 +223,9 @@ void completion(Kernel& kernel, unsigned mode)
     else
     {
         expect(drain(kernel, fds[0], 3) == 3);
+        // The prefix alone cannot free the pipe's only slot.
+        expect(!kernel.scheduler().pipe_readiness(original.pipe).value().available);
+        expect(drain(kernel, fds[0], sched::pipe_capacity - 3) == sched::pipe_capacity - 3);
     }
     if (mode == 1)
     {
@@ -248,11 +251,10 @@ void completion(Kernel& kernel, unsigned mode)
     mock::forbidden = 0;
     const auto ready = kernel.scheduler().pipe_readiness(original.pipe);
     CHECK(ready);
-    expect(ready.value().buffered == (mode == 1 ? sched::pipe_capacity - 3 : sched::pipe_capacity));
+    expect(ready.value().buffered == (mode == 1 ? 0 : mode == 3 ? sched::pipe_capacity : 3));
     if (mode == 0 || mode == 2)
     {
         leader(kernel, group);
-        expect(drain(kernel, fds[0], sched::pipe_capacity - 3) == sched::pipe_capacity - 3);
         std::array<std::byte, 3> bytes{};
         auto read = kernel.posix().read(fds[0], bytes);
         CHECK(read);
@@ -272,8 +274,8 @@ void rearm(Kernel& kernel)
     const auto object = native::pipe_write_object(group.pid, group.writer);
     const auto before = *native::pipe_write_objects.resolve(object).value();
     leader(kernel, group);
-    expect(drain(kernel, fds[0], 3) == 3);
-    const std::array<std::byte, 3> peer{};
+    expect(drain(kernel, fds[0], sched::pipe_capacity) == sched::pipe_capacity);
+    const std::array<std::byte, sched::pipe_capacity> peer{};
     CHECK(kernel.posix().write(fds[1], peer));
     bool complete = true;
     expect(resume(kernel, group, object, complete) == -11 && !complete);

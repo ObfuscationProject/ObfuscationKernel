@@ -3779,10 +3779,6 @@ Status VirtualFileSystem::link(
                 [&]() -> Status
                 {
                     const auto destination = target.value().object;
-                    if (target.value().trailing_slash)
-                    {
-                        return Status::not_directory("hard link destination has a trailing slash");
-                    }
                     if (source.value().object.mount_id != destination.mount_id
                         || source.value().object.node->filesystem_identity() != destination.node->filesystem_identity())
                     {
@@ -3793,7 +3789,7 @@ Status VirtualFileSystem::link(
                         return status;
                     }
                     const LookupCaller caller{target_context.credentials.uid};
-                    if (ram_node(destination.node))
+                    if (ram_node(destination.node) && !target.value().trailing_slash)
                     {
                         return destination.node
                             ->link_checked(target.value().component(), *source.value().object.node, target_context);
@@ -3805,7 +3801,7 @@ Status VirtualFileSystem::link(
                         PathReference held({existing.value(), destination.mount_id});
                         return Status::already_exists("hard link destination already exists");
                     }
-                    if (existing.status().code() != StatusCode::not_found)
+                    if (target.value().trailing_slash || existing.status().code() != StatusCode::not_found)
                     {
                         return existing.status();
                     }
@@ -3909,10 +3905,6 @@ Status VirtualFileSystem::rename_unlocked(
                             {
                                 return type.status();
                             }
-                            if (type.value() != NodeType::directory && (from.value().trailing_slash || trailing))
-                            {
-                                return Status::not_directory("file rename path has a trailing slash");
-                            }
                             if (old_parent.mount_id != new_parent.mount_id
                                 || old_parent.node->filesystem_identity() != new_parent.node->filesystem_identity())
                             {
@@ -3923,6 +3915,10 @@ Status VirtualFileSystem::rename_unlocked(
                             if (target && no_replace)
                             {
                                 return Status::already_exists("rename destination exists");
+                            }
+                            if (type.value() != NodeType::directory && (from.value().trailing_slash || trailing))
+                            {
+                                return Status::not_directory("file rename path has a trailing slash");
                             }
                             if (auto status = parent_access(source_context, old_parent, source); !status.ok())
                             {

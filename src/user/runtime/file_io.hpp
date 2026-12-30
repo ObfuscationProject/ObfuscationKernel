@@ -976,7 +976,11 @@ i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& reques
                 }
                 const auto pipe =
                     open->unix_write_pipe != sched::invalid_description ? open->unix_write_pipe : open->pipe;
-                return scheduler.arm_pipe_wait(Reason::pipe_write, pipe, 1);
+                return scheduler.arm_pipe_wait(
+                    Reason::pipe_write,
+                    pipe,
+                    open->unix_write_pipe == sched::invalid_description ? sched::pipe_capacity : 1
+                );
             };
             const auto ticket = arm();
             if (!ticket)

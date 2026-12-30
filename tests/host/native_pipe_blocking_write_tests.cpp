@@ -235,11 +235,12 @@ void final_suffix(Kernel& kernel, bool vector)
     step(kernel);
     drain(kernel, g, 7, 0);
     step(kernel);
-    expect(snapshot(g).committed == sched::pipe_capacity + 7);
-    drain(kernel, g, sched::pipe_capacity, 7);
+    // The first slot is still occupied. Only its last read admits the suffix.
+    expect(snapshot(g).committed == sched::pipe_capacity);
+    drain(kernel, g, sched::pipe_capacity - 7, 7);
     step(kernel);
     complete(kernel, g, sched::pipe_capacity + 17);
-    drain(kernel, g, 10, sched::pipe_capacity + 7);
+    drain(kernel, g, 17, sched::pipe_capacity);
     retire(kernel, g);
 }
 
@@ -277,7 +278,7 @@ void terminal(Kernel& kernel, bool vector, unsigned mode)
         CHECK(kernel.posix().fcntl(g.fds[1], posix::f_SETFL, posix::o_NONBLOCK));
     }
     step(kernel);
-    complete(kernel, g, sched::pipe_capacity + (mode == 4 ? 7 : 0));
+    complete(kernel, g, sched::pipe_capacity);
     expect(!native::pipe_write_objects.resolve(old));
     expect(!kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
 #ifdef OK_BLOCKING_WRITE_PRIVATE_TEST
@@ -289,7 +290,8 @@ void terminal(Kernel& kernel, bool vector, unsigned mode)
 #endif
     if (mode != 0 && mode != 1)
     {
-        drain(kernel, g, sched::pipe_capacity, mode == 4 ? 7 : 0);
+        const usize prefix = mode == 4 ? 7 : 0;
+        drain(kernel, g, sched::pipe_capacity - prefix, prefix);
     }
     retire(kernel, g);
 }

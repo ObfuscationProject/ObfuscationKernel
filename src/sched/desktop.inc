@@ -60,7 +60,7 @@ bool counter_ready(const EventfdObject& counter, u32 events)
 bool pipe_ready(const PipeReadiness& pipe, const OpenFileDescription& open, u32 events)
 {
     return (open.readable && (!pipe.writers || (pipe.buffered && (events & epoll_read))))
-           || (open.writable && (!pipe.readers || (pipe.available && (events & epoll_write))));
+           || (open.writable && (!pipe.readers || (pipe.available >= pipe_capacity && (events & epoll_write))));
 }
 
 // A rearmed registration keeps its place in the current rotation. Only
@@ -191,8 +191,8 @@ void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescript
         link_epoll_channel(id, 0, desktop_wait, mqueue_wait_key(open.desktop, false));
         link_epoll_channel(id, 1, desktop_wait, mqueue_wait_key(open.desktop, true));
         const auto events = mqueue::readiness(open.desktop);
-        ready = ((events & 1) && (node.entry.events & epoll_read))
-                || ((events & 4) && (node.entry.events & epoll_write));
+        ready =
+            ((events & 1) && (node.entry.events & epoll_read)) || ((events & 4) && (node.entry.events & epoll_write));
     }
     else if (open.desktop.kind == DesktopKind::inotify)
     {
@@ -1172,10 +1172,7 @@ Status SchedulerState::eventfd_write(u16 description, u64 value, bool park)
             }
             return Status::would_block("eventfd counter would overflow");
         }
-        if (!value)
-        {
-            return {};
-        }
+        // A successful write of zero also notifies edge-triggered readers.
         owed.owe(static_cast<u8>(desktop_wait), key);
         counter->counter += value;
         counter->publish();

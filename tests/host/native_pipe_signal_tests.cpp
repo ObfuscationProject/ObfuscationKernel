@@ -389,6 +389,13 @@ void transfer(Kernel& kernel, bool stream, bool writing, Event event)
     {
         std::array<std::byte, sched::pipe_capacity> bytes{};
         CHECK(kernel.posix().write(fd, bytes));
+        if (!stream)
+        {
+            // Leave the last three bytes in the only slot. The racing read
+            // must retire the slot to make a pipe writer runnable.
+            auto prefix = scheduler.read_pipe(pipe, {bytes.data(), bytes.size() - 3}, true);
+            CHECK(prefix && prefix.value() == bytes.size() - 3);
+        }
     }
     frame(kernel, group, fd);
     thread.native_frame.registers[14] = writing ? 1 : 0;
@@ -566,7 +573,7 @@ void transfer(Kernel& kernel, bool stream, bool writing, Event event)
         );
         if (event == Event::signal_ready)
         {
-            CHECK(ready.value().buffered == (writing ? sched::pipe_capacity - 3 : 3));
+            CHECK(ready.value().buffered == (writing ? (stream ? sched::pipe_capacity - 3 : 0) : 3));
         }
     }
     else
@@ -580,7 +587,7 @@ void transfer(Kernel& kernel, bool stream, bool writing, Event event)
         CHECK(static_cast<i64>(thread.native_frame.registers[14]) == expected);
         if (expected == 3)
         {
-            CHECK(ready.value().buffered == (writing ? sched::pipe_capacity : 0));
+            CHECK(ready.value().buffered == (writing ? (stream ? sched::pipe_capacity : 3) : 0));
         }
     }
     CHECK(!native::pipe_write_objects.accounting().live_objects);
