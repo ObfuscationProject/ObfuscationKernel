@@ -855,7 +855,9 @@ struct NestedResults
         bool timer{};
     };
 
-    std::array<Entry, sched::max_epoll_objects> entries{};
+    // Part of every nested level's stack. An instance beyond these is evaluated
+    // again on each path.
+    std::array<Entry, 16> entries{};
     usize count{};
 
     [[nodiscard]] const Entry* find(u32 generation) const
