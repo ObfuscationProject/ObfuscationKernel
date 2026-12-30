@@ -682,7 +682,15 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
         CHECK(
             call(O::preadv2, {out, record, 2, ~u64{0}, ~u64{0}, 0}) == 4100 && description(to.value())->offset == 8200
         );
-        CHECK(call(O::preadv, {out, record, 17, 0, 0}) == -22);
+        CHECK(call(O::preadv, {out, record, 1025, 0, 0}) == -22);
+        // Of thirty vectors with every other one empty, fifteen move whole. Of forty, the first sixteen others.
+        for (usize i = 0; i < 40; ++i)
+        {
+            put(record + 2 * i * width, width, output + i);
+            put(record + (2 * i + 1) * width, width, i % 2);
+        }
+        CHECK(call(O::preadv, {out, record, 30, 0, 0}) == 15 && call(O::preadv, {out, record, 40, 0, 0}) == 16);
+        CHECK(call(O::pwritev, {out, record, 40, 0, 0}) == 16);
         CHECK(call(O::preadv, {out, 8, 1, 0, 0}) == -14);
         // Only the returned bytes exist in the hosted user mapping.
         constexpr auto hole = hw::user_begin + mock::memory.size();

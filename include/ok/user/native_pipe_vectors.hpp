@@ -17,9 +17,26 @@ struct PipeVector
 struct PipeVectors
 {
     static constexpr usize capacity = 16;
+    static constexpr usize call_limit = 1024; // Linux's UIO_MAXIOV.
     std::array<PipeVector, capacity> entries{};
     usize count{}; // Zero denotes a scalar continuation.
+    usize given{}; // A call's own count when it is more than `capacity`, else zero.
     [[nodiscard]] constexpr bool operator==(const PipeVectors&) const = default;
+
+    [[nodiscard]] constexpr usize called() const
+    {
+        return given ? given : count;
+    }
+
+    // Takes the next vector of a call with `given` of them. A longer list
+    // keeps its first vectors that are not empty: the transfer ends short.
+    constexpr void take(const PipeVector& vector)
+    {
+        if (!given || (vector.length && count < capacity))
+        {
+            entries[count++] = vector;
+        }
+    }
 
     [[nodiscard]] constexpr std::optional<usize> staged_count(usize limit) const
     {

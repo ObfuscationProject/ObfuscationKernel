@@ -750,7 +750,7 @@ template <abi::linux_user::Profile P>
 struct RouteVectors
 {
     using M = abi::linux_user::UnixMessageCodec<P>;
-    std::array<abi::linux_user::UnixMessageVector, M::max_vectors> vectors{};
+    std::array<abi::linux_user::UnixMessageVector, 8> vectors{};
     u64 header{}, size{};
 
     template <class Read>
@@ -782,6 +782,10 @@ struct RouteVectors
                 return decoded.status().code() == StatusCode::message_size ? -90 : -14;
             }
             const auto& h = decoded.value();
+            if (h.vector_count > vectors.size())
+            {
+                return -90;
+            }
             if (call == RouteCall::sendmsg && h.control_length)
             {
                 return -95;

@@ -1350,40 +1350,61 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             return cpu_control_writev(kernel, pid, description->control.index, a[1], a[2], complete);
         }
-        using Vector = PipeVector;
-        std::array<Vector, PipeVectors::capacity> vectors{};
-        if (a[2] > vectors.size())
+        if (a[2] > PipeVectors::call_limit)
         {
             return -22;
         }
-        if (!uaccess::copy_from_user(space, vectors.data(), a[1], a[2] * sizeof(Vector)))
+        const usize given = a[2];
+        PipeVectors request{.given = given > PipeVectors::capacity ? given : 0};
+        usize total = 0;
+        bool wide = false, outside = false;
+        for (usize i = 0; i < given; i += PipeVectors::capacity)
         {
-            return -14;
+            std::array<PipeVector, PipeVectors::capacity> part{};
+            const auto count = given - i < part.size() ? given - i : part.size();
+            if (!uaccess::copy_from_user(space, part.data(), a[1] + i * sizeof(PipeVector), count * sizeof(PipeVector)))
+            {
+                return -14;
+            }
+            for (const auto& vector : std::span{part}.first(count))
+            {
+                wide = wide || vector.length > static_cast<usize>(__INTPTR_MAX__) - total;
+                total += wide ? 0 : vector.length;
+                outside = outside || !uaccess::user_bounds(vector.base, vector.length);
+                request.take(vector);
+            }
         }
         if (!description || !(writing ? description->writable : description->readable))
         {
             return -9;
         }
-        usize total = 0;
-        for (usize i = 0; i < a[2]; ++i)
+        // A malformed sum takes precedence over any payload address fault.
+        if (wide)
         {
-            if (vectors[i].length > static_cast<usize>(__INTPTR_MAX__) - total)
+            return -22;
+        }
+        if (outside)
+        {
+            return -14;
+        }
+        if (request.given)
+        {
+            // A byte stream or a file may end short. A record may not.
+            if (description->module_file || description->desktop || description->unix_datagram
+                || (!writing && description->input_console)
+                || !(
+                    description->pty_endpoint || description->pipe != sched::invalid_description || description->node
+                    || description->native_shared_file || (writing && description->console)
+                ))
             {
                 return -22;
             }
-            total += vectors[i].length;
+            request.count += !request.count; // Zero would denote a scalar request.
+            total = *request.staged_count(static_cast<usize>(__INTPTR_MAX__));
         }
-        // A malformed sum takes precedence over any payload address fault.
-        for (usize i = 0; i < a[2]; ++i)
-        {
-            if (!uaccess::user_bounds(vectors[i].base, vectors[i].length))
-            {
-                return -14;
-            }
-        }
+        const std::span<const PipeVector> vectors{request.entries.data(), request.count};
         if (description->pty_endpoint)
         {
-            const PipeVectors request{vectors, a[2]};
             const auto staged = writing || total < sched::private_pty::RawPtyTable<>::queue_capacity
                                     ? total
                                     : sched::private_pty::RawPtyTable<>::queue_capacity;
@@ -1402,27 +1423,11 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         if (description->desktop)
         {
-            return desktop_vector_io(
-                kernel,
-                *process,
-                static_cast<i32>(a[0]),
-                {vectors.data(), a[2]},
-                writing,
-                complete
-            );
+            return desktop_vector_io(kernel, *process, static_cast<i32>(a[0]), vectors, writing, complete);
         }
         if (description->module_file)
         {
-            return module_file_vector_io(
-                kernel,
-                *process,
-                fd,
-                {vectors.data(), a[2]},
-                writing,
-                complete,
-                *description,
-                std::nullopt
-            );
+            return module_file_vector_io(kernel, *process, fd, vectors, writing, complete, *description, std::nullopt);
         }
         if (!total)
         {
@@ -1437,7 +1442,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         if (description->pipe != sched::invalid_description)
         {
-            const PipeVectors request{vectors, a[2]};
             return writing ? begin_pipe_write(
                                  kernel,
                                  *process,
@@ -1464,7 +1468,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         // A console read checks its mappings after the job check.
         if (!writing && description->input_console)
         {
-            return tty_console_read(kernel, *process, *caller, *description, {vectors.data(), a[2]}, complete, a, true);
+            return tty_console_read(kernel, *process, *caller, *description, vectors, complete, a, true);
         }
         if (writing && description->console)
         {
@@ -1473,7 +1477,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 *process,
                 *caller,
                 *description,
-                {vectors.data(), a[2]},
+                vectors,
                 static_cast<i32>(a[0]),
                 complete
             );
@@ -1483,7 +1487,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             *process,
             pinned,
             fd,
-            {.writing = writing, .size = total, .vectors = {vectors, a[2]}},
+            {.writing = writing, .size = total, .vectors = request},
             complete
         );
     }

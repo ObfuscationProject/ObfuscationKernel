@@ -378,7 +378,7 @@ void controls(Kernel& kernel, bool writing)
     ordinary_vectors();
     bool complete = true;
     auto fd = fds.value()[writing ? 1 : 0];
-    expect(call(kernel, group, writing, fd, 17, complete) == -22 && complete);
+    expect(call(kernel, group, writing, fd, 1025, complete) == -22 && complete);
     expect(call(kernel, group, writing, fd, 4, complete, hw::user_end - 1) == -14);
     expect(call(kernel, group, writing, -1, 4, complete) == -9);
     expect(call(kernel, group, writing, fd, 0, complete) == 0);
@@ -394,6 +394,23 @@ void controls(Kernel& kernel, bool writing)
     const std::array<Vector, 1> bad{{{hw::user_end - 1, 2}}};
     vectors(bad);
     expect(call(kernel, group, writing, fd, 1, complete) == -14);
+    // Every other one of forty is empty: the first sixteen others move, and
+    // a wrong address behind them still fails the call.
+    std::array<Vector, 40> many{};
+    for (usize i = 0; i < many.size(); ++i)
+    {
+        many[i] = {first + i, i % 2};
+    }
+    vectors(many);
+    if (!writing)
+    {
+        fill(kernel, fds.value()[1], 20);
+    }
+    expect(call(kernel, group, writing, fd, many.size(), complete) == 16 && complete);
+    static_cast<void>(take(kernel, fds.value()[0], writing ? 16 : 4));
+    many.back() = {hw::user_end - 1, 2};
+    vectors(many);
+    expect(call(kernel, group, writing, fd, many.size(), complete) == -14);
     std::array<Vector, 16> maximum{};
     for (usize i = 0; i < maximum.size(); ++i)
     {
