@@ -667,8 +667,19 @@ int main(int argc, char** argv)
                 // Model a page admitted before the writer discovered the limitation.
                 const fs::mapped::Hold hold;
                 auto* file = native::disk::open(*foreign).value();
-                native::disk::mark(*native::disk::obtain(*file, 0).value());
-                CHECK(foreign->sync().code() == StatusCode::unsupported && file->dirty);
+                auto& page = *native::disk::obtain(*file, 0).value();
+                std::memset(native::disk::bytes(page), 'w', 4096);
+                native::disk::mark(page);
+                const auto synced = foreign->sync();
+                if (std::string_view(name) == "unwritten")
+                {
+                    // The writer initializes the reserved block. The runner reads it back.
+                    CHECK(synced && !file->dirty);
+                }
+                else
+                {
+                    CHECK(synced.code() == StatusCode::unsupported && file->dirty);
+                }
             }
             CHECK(foreign->release());
         }
@@ -678,7 +689,7 @@ int main(int argc, char** argv)
         CHECK(lost == (mode == "unsupported") && !mock::used_frames());
         if (lost)
         {
-            CHECK(console.find("OK_STORAGE_LOST file=\"unwritten\"") != std::string::npos);
+            CHECK(console.find("OK_STORAGE_LOST file=\"unwritten\"") == std::string::npos);
             CHECK(console.find("OK_STORAGE_LOST file=\"noatime\"") != std::string::npos);
         }
         const std::byte byte{1};

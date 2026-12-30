@@ -403,7 +403,9 @@ void job_reports()
             const bool signal_code =
                 (code == 2 || code == 5 || code == 6) && status > 0 && static_cast<u32>(status) <= Maximum;
             const bool exit_code = code == 1 && status >= 0 && status <= 255;
-            const bool plain = (code == 0 || code == -1 || code == -6) && status == 0;
+            const bool plain =
+                (code == 0 || code == -1 || code == -6 || code == PendingSignalInfo::message_code(Maximum))
+                && status == 0;
             if (code != PendingSignalInfo::timer_code(Maximum) && code != 128)
             {
                 CHECK(info.valid(Maximum) == (signal_code || exit_code || plain));

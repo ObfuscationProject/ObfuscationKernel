@@ -184,7 +184,9 @@ void profile()
         CHECK(Info::kernel_terminal_signal(signal) == terminal);
         // The kernel also sends SIGALRM, SIGVTALRM and SIGPROF, for the interval timers.
         const bool timer = signal == 14 || signal == (mips ? 28u : 26u) || signal == (mips ? 29u : 27u);
-        CHECK(Info::template frame_valid<>(kernel) == (terminal || timer));
+        // And SIGTRAP for a breakpoint, SIGXCPU for the processor time limit.
+        const bool program = signal == 5 || signal == (mips ? 30u : 24u);
+        CHECK(Info::template frame_valid<>(kernel) == (terminal || timer || program));
     }
     for (u32 signal : {n.stop, n.tstp, n.ttin, n.ttou, n.cont, n.max})
     {

@@ -13,6 +13,19 @@
 #include "../../src/user/runtime/module_files.cpp"
 #include "../../src/user/runtime/smp.cpp"
 #include "../../src/user/runtime/vm.cpp"
+
+// entry.cpp owns System V shared memory. No segment is ever attached here.
+namespace ok::user::native::runtime_detail
+{
+void sysv_unmap(sched::ProcessResources&, uptr, usize)
+{
+}
+
+void sysv_mapped(sched::ProcessResources&, ipc::sysv::Attachment&, uptr)
+{
+    __builtin_abort();
+}
+} // namespace ok::user::native::runtime_detail
 #else
 #include "native_runtime_units.hpp"
 #endif

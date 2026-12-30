@@ -85,6 +85,10 @@ def main():
                         fsck_clean(image, mode)
                     if mode in ('unsupported', 'last-loss') and not needs_recovery(image):
                         raise SystemExit(f'FAIL {mode} did not persist needs_recovery')
+                    if mode == 'unsupported':
+                        run(['e2fsck', '-fy', image], check=False)
+                        if debugfs(image, 'cat unwritten') != 'w' * 4096 + '\0' * 4096:
+                            raise SystemExit('FAIL a page over a reserved block did not reach the disk')
                     print(f'PASS mapped {mode}', flush=True)
                 image = work / 'enospc.img'
                 mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
