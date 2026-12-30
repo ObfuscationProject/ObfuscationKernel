@@ -29,6 +29,7 @@ and the [proc manual](https://man7.org/linux/man-pages/man5/proc.5.html).
 | `self` | Link to the reader's decimal PID |
 | `PID/stat`, `PID/status` | The 52 positional fields, and named state, IDs, thread count and process memory |
 | `PID/statm` | Virtual, resident, shared file, executable and writable pages. Legacy library and dirty slots are zero |
+| `PID/smaps` | Every mapping as in maps, with its resident, proportional, shared, private, anonymous, compressed (as Swap) and locked KiB. A page of a file is dirty when the mapping may write it. [smaps.c](../../tests/linux/smaps.c) compares it with Linux |
 | `PID/smaps_rollup` | User mapping bounds, resident KiB and zero swap, empty without user mappings |
 | `PID/comm`, `PID/cmdline` | Leader name up to 15 bytes and NUL-separated arguments captured at exec, capped at 128 bytes |
 | `PID/task/TID/` | Live threads, with stat, status, comm, statm and cmdline. Pid is the TID and Tgid is the PID |
@@ -130,7 +131,7 @@ Device IDs, file handles and timer flags that are not retained are absent.
 
 ## Who may read what
 
-Maps, environ and auxv use the private-link credential check. Exec records
+Maps, smaps, environ and auxv use the private-link credential check. Exec records
 the environment addresses and a copy of the auxiliary vector. Reading
 environ uses the current bytes at those original addresses under the
 address-space gate. Changing the libc environment pointer does not move

@@ -87,6 +87,13 @@ public:
         return frame_pages_;
     }
 
+    // How many mappings and other owners hold the page's frame, at least one.
+    [[nodiscard]] usize users(const Mapping& page) const
+    {
+        const auto count = pool_ ? pool_->reference_count(page.physical_address) : 0;
+        return count ? count : 1;
+    }
+
     [[nodiscard]] bool exact_frames() const
     {
         return exact_frames_;

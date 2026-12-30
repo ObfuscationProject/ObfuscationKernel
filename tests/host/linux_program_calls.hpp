@@ -104,6 +104,9 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         };
         CHECK(read(fs::ProcDetail::limits).find("Max open files") != std::string_view::npos);
         CHECK(read(fs::ProcDetail::maps).find("---p") != std::string_view::npos);
+        const auto areas = read(fs::ProcDetail::smaps);
+        CHECK(areas.find("---p") != std::string_view::npos && areas.find("\nRss: ") != std::string_view::npos);
+        CHECK(areas.find("\nPrivate_Dirty: ") != std::string_view::npos);
         CHECK(read(fs::ProcDetail::mountinfo).starts_with("0 0 0:0 / / rw - ramfs "));
         auto& v = process.resources().vectors;
         const auto saved = v;

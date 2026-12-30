@@ -16,6 +16,8 @@
 #include "ok/user/native_shared_files.hpp"
 #include "storage_accounting.hpp"
 
+#include <algorithm>
+
 namespace ok
 {
 namespace
@@ -489,6 +491,61 @@ void show_limits(fs::ProcText& text, sched::ResourceLimits& limits)
     }
 }
 
+// The pages of one area: what is resident, and with whom it is shared. Pss
+// divides a page by the number of its users.
+void area_pages(fs::ProcText& text, const sched::ProcessResources& resources, uptr first, uptr last)
+{
+    using arch::execution::PageMapping;
+    u64 resident = 0, anonymous = 0, proportional = 0, locked = 0, packed = 0;
+    std::array<u64, 4> kinds{};
+    const auto& pages = resources.native_pages;
+    const auto* page = std::lower_bound(
+        pages.begin(),
+        pages.end(),
+        first,
+        [](const PageMapping& record, uptr address) { return record.virtual_address < address; }
+    );
+    for (; page != pages.end() && page->virtual_address < last; ++page)
+    {
+        packed += page->packed();
+        if (page->deferred || (page->shm & PageMapping::shm_revoked))
+        {
+            continue;
+        }
+        const bool file = (page->shm && !page->private_anonymous) || page->image;
+        // The file holds its pages, too.
+        const auto owners = pages.users(*page), users = file && owners > 1 ? owners - 1 : owners;
+        const bool dirty = !file || (page->flags & arch::execution::page_write);
+        ++resident;
+        anonymous += !file;
+        locked += page->locked;
+        ++kinds[(users > 1 ? 0 : 2) + dirty];
+        proportional += arch::execution::page_size / users;
+    }
+    constexpr u64 page_kib = arch::execution::page_size / 1024;
+    const auto line = [&](std::string_view name, u64 kib)
+    {
+        text.put(name);
+        for (usize i = name.size(); i < 16; ++i)
+        {
+            text.put(' ');
+        }
+        text.number(kib, 8).put(" kB\n");
+    };
+    line("Size:", (last - first) / 1024);
+    line("KernelPageSize:", page_kib);
+    line("MMUPageSize:", page_kib);
+    line("Rss:", resident * page_kib);
+    line("Pss:", proportional / 1024);
+    line("Shared_Clean:", kinds[0] * page_kib);
+    line("Shared_Dirty:", kinds[1] * page_kib);
+    line("Private_Clean:", kinds[2] * page_kib);
+    line("Private_Dirty:", kinds[3] * page_kib);
+    line("Anonymous:", anonymous * page_kib);
+    line("Swap:", packed * page_kib);
+    line("Locked:", locked * page_kib);
+}
+
 Status process_detail(void* context, u64 pid, fs::ProcDetail what, fs::ProcText& text)
 {
     auto& kernel = kernel_of(context);
@@ -571,6 +628,10 @@ Status process_detail(void* context, u64 pid, fs::ProcDetail what, fs::ProcText&
             text.put(" [heap]");
         }
         text.put('\n');
+        if (what == fs::ProcDetail::smaps)
+        {
+            area_pages(text, resources, area.base, area.base + area.length);
+        }
     }
     return {};
 }
