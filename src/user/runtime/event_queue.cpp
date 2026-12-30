@@ -463,7 +463,9 @@ std::optional<sched::PinnedDescription> target_of(Turn& turn, Operation& item)
     }
     if (item.request.op != EQ_WATCH && !pin->native_tcp_handle)
     {
-        const bool socket = pin->native_udp_handle || pin->unix_endpoint || pin->route.socket;
+        // A connected UNIX stream is a pair of pipes.
+        const bool socket = pin->native_udp_handle || pin->unix_endpoint || pin->route.socket
+                            || pin->unix_write_pipe != sched::invalid_description;
         turn.settle(item, socket ? -OK_EOPNOTSUPP : -OK_ENOTSOCK);
         return {};
     }

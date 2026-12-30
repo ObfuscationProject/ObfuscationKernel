@@ -258,6 +258,18 @@ static void test_admission(void)
     const uint64_t closed = post(&q, EQ_RECV, 900, &byte, 1);
     CHECK(answer(&q, closed) == -GENERIC_EBADF);
     CHECK(answer(&q, post(&q, EQ_RECV, 0, &byte, 1)) == -GENERIC_ENOTSOCK);
+    // Sockets without transfers say so. A program then uses watches.
+    int others[5];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, others) && !socketpair(AF_UNIX, SOCK_DGRAM, 0, others + 2));
+    others[4] = socket(AF_INET, SOCK_DGRAM, 0);
+    for (int i = 0; i < 5; ++i)
+    {
+        CHECK(answer(&q, post(&q, EQ_RECV, others[i], &byte, 1)) == -GENERIC_EOPNOTSUPP);
+        close(others[i]);
+    }
+    others[0] = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(answer(&q, post(&q, EQ_ACCEPT, others[0], NULL, 0)) == -GENERIC_EOPNOTSUPP);
+    close(others[0]);
     const int unconnected = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(answer(&q, post(&q, EQ_RECV, unconnected, &byte, 1)) == -GENERIC_ENOTCONN);
     CHECK(answer(&q, post(&q, EQ_SEND, unconnected, &byte, 1)) == -GENERIC_EPIPE);

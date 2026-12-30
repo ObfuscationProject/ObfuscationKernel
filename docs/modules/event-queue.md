@@ -54,6 +54,9 @@ for (int i = 0; i < (r & EQ_COUNT); ++i)
 | `EQ_ACCEPT` | Listening TCP socket | A new descriptor, nonblocking and close-on-exec |
 | `EQ_WATCH` | See below | The ready mask, once |
 
+A transfer on another kind of socket answers `-EOPNOTSUPP` and leaves it alone:
+watch it and use the ordinary call. One on anything else answers `-ENOTSOCK`.
+
 `EQ_WATCH` takes TCP, UDP, Unix and route sockets, pipes, PTYs, eventfds,
 timerfds, message queues, inotify instances and `/dev/windows`. It answers
 `-EOPNOTSUPP` for files, other devices, consoles, epoll instances and other
