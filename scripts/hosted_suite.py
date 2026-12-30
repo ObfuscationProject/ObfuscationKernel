@@ -26,6 +26,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -167,15 +168,19 @@ def run(name, command, output, timeout, objects):
     started = time.monotonic()
     environment = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')
     environment['OK_HOSTED_OBJECTS'] = str(objects) if objects else ''
-    with log.open('w') as stream, subprocess.Popen(command, cwd=ROOT, env=environment, stdout=stream,
-                                                   stderr=subprocess.STDOUT, start_new_session=True) as process:
-        try:
-            code = process.wait(timeout=timeout)
-            status = 'pass' if code == 0 else f'fail({code})'
-        except subprocess.TimeoutExpired:
-            # A compiler outliving its runner can hold a lock for the next test.
-            os.killpg(process.pid, signal.SIGKILL)
-            status = 'timeout'
+    # xmake starts a cleaner of its own; two builds that share its directory trip over each other.
+    with tempfile.TemporaryDirectory(prefix='ok-xmake-', ignore_cleanup_errors=True) as scratch, \
+            log.open('w') as stream:
+        environment['XMAKE_TMPDIR'] = scratch
+        with subprocess.Popen(command, cwd=ROOT, env=environment, stdout=stream,
+                              stderr=subprocess.STDOUT, start_new_session=True) as process:
+            try:
+                code = process.wait(timeout=timeout)
+                status = 'pass' if code == 0 else f'fail({code})'
+            except subprocess.TimeoutExpired:
+                # A compiler outliving its runner can hold a lock for the next test.
+                os.killpg(process.pid, signal.SIGKILL)
+                status = 'timeout'
     return name, status, round(time.monotonic() - started)
 
 
