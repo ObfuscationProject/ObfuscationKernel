@@ -891,6 +891,13 @@ i64 setup(const Request& request)
         discard(queue);
         return error(interest.status());
     }
+    // The queue's own reference: no descriptor names the set.
+    if (auto status = scheduler.retain_description(interest.value()); !status)
+    {
+        scheduler.discard_description(interest.value());
+        discard(queue);
+        return error(status);
+    }
     queue->set = set.value();
     queue->interest = interest.value();
     i64 refused{};
