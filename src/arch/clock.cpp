@@ -146,7 +146,9 @@ struct PlatformClock
         // A vCPU stall can hide wraps. Reject a large gap even if the
         // two endpoints happened to fall in the same reference period.
         Status failure = Status::io_error("PIT reference did not calibrate the TSC");
-        for (unsigned attempt = 0; attempt < 4; ++attempt)
+        // A busy host stalls many windows in a row, and without a clock the
+        // system does not start.
+        for (unsigned attempt = 0; attempt < 32; ++attempt)
         {
             const auto start = tight_read();
             u32 elapsed = 0;

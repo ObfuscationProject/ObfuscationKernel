@@ -103,7 +103,7 @@ void check_copies()
     Table directory{}, leaves{};
     alignas(page_size) u8 low[page_size]{}, high[page_size]{};
     Space space{};
-    space.directory = &directory;
+    space.roots.directory = &directory;
     directory.entries[(user_begin >> 21) & 511] = reinterpret_cast<uptr>(&leaves) | present | arch::execution::user;
     auto& first = leaves.entries[(user_begin >> 12) & 511];
     auto& second = leaves.entries[((user_begin >> 12) + 1) & 511];

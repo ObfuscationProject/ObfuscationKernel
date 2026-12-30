@@ -797,6 +797,12 @@ public:
         return result;
     }
 
+    [[nodiscard]] bool borrowed(const sched::ThreadControlBlock& thread) const
+    {
+        const auto* record = owned(thread);
+        return record && record->linux_udp_borrows;
+    }
+
     Status retire_checked(const sched::ThreadControlBlock& thread)
     {
         if (auto* record = owned(thread))
