@@ -36,9 +36,20 @@
     } while (0)
 #define REFUSED(call, code) CHECK((call) == -1 && errno == (code))
 #define FOREVER UINT64_MAX
+
 // Completion errors keep these numbers on every profile.
-enum { GENERIC_EBADF = 9, GENERIC_EFAULT = 14, GENERIC_EINVAL = 22, GENERIC_EPIPE = 32, GENERIC_ENOTSOCK = 88,
-       GENERIC_EOPNOTSUPP = 95, GENERIC_ENOTCONN = 107, GENERIC_ETIMEDOUT = 110, GENERIC_ECANCELED = 125 };
+enum
+{
+    GENERIC_EBADF = 9,
+    GENERIC_EFAULT = 14,
+    GENERIC_EINVAL = 22,
+    GENERIC_EPIPE = 32,
+    GENERIC_ENOTSOCK = 88,
+    GENERIC_EOPNOTSUPP = 95,
+    GENERIC_ENOTCONN = 107,
+    GENERIC_ETIMEDOUT = 110,
+    GENERIC_ECANCELED = 125
+};
 
 struct queue
 {
@@ -80,7 +91,7 @@ static int setup(int fd, uint32_t depth)
     return ioctl(fd, (int)(EQ_COMMAND + EQ_SETUP), &record);
 }
 
-static void open_queue(struct queue *q, uint32_t depth)
+static void open_queue(struct queue* q, uint32_t depth)
 {
     q->fd = open("/dev/events", O_RDWR | O_CLOEXEC);
     q->next = 1;
@@ -88,14 +99,14 @@ static void open_queue(struct queue *q, uint32_t depth)
     CHECK(setup(q->fd, depth) == 0);
 }
 
-static int enter(struct queue *q, const ops *in, uint32_t n, answers *out, uint32_t cap, uint64_t until)
+static int enter(struct queue* q, const ops* in, uint32_t n, answers* out, uint32_t cap, uint64_t until)
 {
-    _Alignas(8) struct eq_batch batch = {
-        sizeof batch, EQ_VERSION, 0, n, cap, n ? (uintptr_t)in->op : 0, cap ? (uintptr_t)out->result : 0, until};
+    _Alignas(8) struct eq_batch batch =
+        {sizeof batch, EQ_VERSION, 0, n, cap, n ? (uintptr_t)in->op : 0, cap ? (uintptr_t)out->result : 0, until};
     return ioctl(q->fd, (int)(EQ_COMMAND + EQ_ENTER), &batch);
 }
 
-static struct eq_op make(struct queue *q, int op, int fd, void *buffer, uint32_t size)
+static struct eq_op make(struct queue* q, int op, int fd, void* buffer, uint32_t size)
 {
     struct eq_op r = {0};
     r.id = atomic_fetch_add(&q->next, 1);
@@ -108,7 +119,7 @@ static struct eq_op make(struct queue *q, int op, int fd, void *buffer, uint32_t
 }
 
 // Submits one operation without waiting. Returns its id.
-static uint64_t post(struct queue *q, int op, int fd, void *buffer, uint32_t size)
+static uint64_t post(struct queue* q, int op, int fd, void* buffer, uint32_t size)
 {
     ops in;
     in.op[0] = make(q, op, fd, buffer, size);
@@ -116,7 +127,7 @@ static uint64_t post(struct queue *q, int op, int fd, void *buffer, uint32_t siz
     return in.op[0].id;
 }
 
-static uint64_t watch(struct queue *q, int fd, uint32_t events)
+static uint64_t watch(struct queue* q, int fd, uint32_t events)
 {
     ops in;
     in.op[0] = make(q, EQ_WATCH, fd, NULL, 0);
@@ -126,7 +137,7 @@ static uint64_t watch(struct queue *q, int fd, uint32_t events)
 }
 
 // The next answer.
-static struct eq_result next(struct queue *q)
+static struct eq_result next(struct queue* q)
 {
     answers out;
     int r;
@@ -142,19 +153,23 @@ static struct eq_result next(struct queue *q)
     return out.result[0];
 }
 
-static int64_t answer(struct queue *q, uint64_t id)
+static int64_t answer(struct queue* q, uint64_t id)
 {
     const struct eq_result r = next(q);
     if (r.id != id)
     {
-        printf("answer of %llu (%lld) instead of %llu\n", (unsigned long long)r.id, (long long)r.result,
-               (unsigned long long)id);
+        printf(
+            "answer of %llu (%lld) instead of %llu\n",
+            (unsigned long long)r.id,
+            (long long)r.result,
+            (unsigned long long)id
+        );
     }
     CHECK(r.id == id);
     return r.result;
 }
 
-static int nothing(struct queue *q)
+static int nothing(struct queue* q)
 {
     answers out;
     int r;
@@ -164,15 +179,15 @@ static int nothing(struct queue *q)
     return r == 0;
 }
 
-static int listener(struct sockaddr_in *name)
+static int listener(struct sockaddr_in* name)
 {
     socklen_t size = sizeof *name;
     const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     memset(name, 0, sizeof *name);
     name->sin_family = AF_INET;
     name->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    CHECK(fd >= 0 && !bind(fd, (struct sockaddr *)name, sizeof *name) && !listen(fd, 16));
-    CHECK(!getsockname(fd, (struct sockaddr *)name, &size));
+    CHECK(fd >= 0 && !bind(fd, (struct sockaddr*)name, sizeof *name) && !listen(fd, 16));
+    CHECK(!getsockname(fd, (struct sockaddr*)name, &size));
     return fd;
 }
 
@@ -181,7 +196,7 @@ static void stream(int pair[2])
     struct sockaddr_in name;
     const int from = listener(&name);
     CHECK((pair[0] = socket(AF_INET, SOCK_STREAM, 0)) >= 0);
-    CHECK(!connect(pair[0], (struct sockaddr *)&name, sizeof name));
+    CHECK(!connect(pair[0], (struct sockaddr*)&name, sizeof name));
     CHECK((pair[1] = accept(from, NULL, NULL)) >= 0);
     close(from);
 }
@@ -206,7 +221,7 @@ static void test_admission(void)
     bad.zero = 0;
     bad.h.version = 2;
     REFUSED(ioctl(q.fd, (int)(EQ_COMMAND + EQ_SETUP), &bad), EOPNOTSUPP);
-    REFUSED(ioctl(q.fd, (int)(EQ_COMMAND + EQ_SETUP), (void *)8), EFAULT);
+    REFUSED(ioctl(q.fd, (int)(EQ_COMMAND + EQ_SETUP), (void*)8), EFAULT);
     REFUSED(setup(q.fd, 0), EINVAL);
     REFUSED(setup(q.fd, EQ_MAX_DEPTH + 1), EINVAL);
     CHECK(!setup(q.fd, 4));
@@ -235,8 +250,8 @@ static void test_admission(void)
     in.op[1].offset = 0;
     in.op[1].flags = EQ_MULTI;
     REFUSED(enter(&q, &in, 2, &out, 8, 0), EOPNOTSUPP);
-    REFUSED(enter(&q, (ops *)4096, 1, &out, 8, 0), EFAULT);
-    REFUSED(enter(&q, &in, 1, (answers *)4096, 8, 0), EFAULT);
+    REFUSED(enter(&q, (ops*)4096, 1, &out, 8, 0), EFAULT);
+    REFUSED(enter(&q, &in, 1, (answers*)4096, 8, 0), EFAULT);
     REFUSED(enter(&q, &in, 5, &out, 8, 0), E2BIG);
     CHECK(nothing(&q));
 
@@ -262,8 +277,8 @@ static void test_admission(void)
     in.op[0] = make(&q, EQ_RECV, 900, &byte, 1);
     REFUSED(enter(&q, &in, 1, &out, 8, 0), EAGAIN);
     // Answers that cannot be written stay, too.
-    char *page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    REFUSED(enter(&q, NULL, 0, (answers *)page, 8, 0), EFAULT);
+    char* page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    REFUSED(enter(&q, NULL, 0, (answers*)page, 8, 0), EFAULT);
     CHECK(enter(&q, NULL, 0, &out, 8, 0) == 4);
     CHECK(enter(&q, &in, 1, &out, 8, 0) == 1 && out.result[0].id == in.op[0].id);
     close(q.fd);
@@ -323,7 +338,7 @@ static void test_streams(void)
         drained += (size_t)n;
     }
     // A bad buffer moves nothing.
-    CHECK(answer(&q, post(&q, EQ_SEND, pair[0], (void *)4096, 4)) == -GENERIC_EFAULT);
+    CHECK(answer(&q, post(&q, EQ_SEND, pair[0], (void*)4096, 4)) == -GENERIC_EFAULT);
     CHECK(!shutdown(pair[0], SHUT_WR));
     int64_t moved;
     while ((moved = answer(&q, post(&q, EQ_RECV, pair[1], block, sizeof block))) > 0)
@@ -349,7 +364,7 @@ static void test_streams(void)
             accepted = post(&q, EQ_ACCEPT, from, NULL, 0);
             CHECK(nothing(&q));
         }
-        CHECK(!connect(client, (struct sockaddr *)&name, sizeof name));
+        CHECK(!connect(client, (struct sockaddr*)&name, sizeof name));
         if (!before)
         {
             accepted = post(&q, EQ_ACCEPT, from, NULL, 0);
@@ -497,14 +512,14 @@ static void test_ends(void)
 
 struct helper
 {
-    struct queue *q;
+    struct queue* q;
     int fd, what;
-    char *buffer;
+    char* buffer;
 };
 
-static void *later(void *argument)
+static void* later(void* argument)
 {
-    const struct helper *h = argument;
+    const struct helper* h = argument;
     usleep(30000);
     switch (h->what)
     {
@@ -668,7 +683,7 @@ static void test_processes(void)
     _Alignas(struct cmsghdr) char room[CMSG_SPACE(sizeof(int))] = {0};
     struct iovec data = {&byte, 1};
     struct msghdr message = {.msg_iov = &data, .msg_iovlen = 1, .msg_control = room, .msg_controllen = sizeof room};
-    struct cmsghdr *head = CMSG_FIRSTHDR(&message);
+    struct cmsghdr* head = CMSG_FIRSTHDR(&message);
     head->cmsg_level = SOL_SOCKET;
     head->cmsg_type = SCM_RIGHTS;
     head->cmsg_len = CMSG_LEN(sizeof(int));
@@ -711,7 +726,12 @@ static void test_processes(void)
     close(unix_pair[1]);
 }
 
-enum { CLIENTS = 24, ROUNDS = 200, SIZE = 700 };
+enum
+{
+    CLIENTS = 24,
+    ROUNDS = 200,
+    SIZE = 700
+};
 
 struct client
 {
@@ -719,12 +739,12 @@ struct client
     int seed;
 };
 
-static void *run_client(void *argument)
+static void* run_client(void* argument)
 {
-    const struct client *c = argument;
+    const struct client* c = argument;
     unsigned char out[SIZE], in[SIZE];
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(!connect(fd, (const struct sockaddr *)&c->name, sizeof c->name));
+    CHECK(!connect(fd, (const struct sockaddr*)&c->name, sizeof c->name));
     for (int i = 0; i < ROUNDS; ++i)
     {
         memset(out, c->seed + i, sizeof out);
@@ -765,7 +785,7 @@ static void test_echo(void)
         pending = 0;
         for (int i = 0; i < (r & EQ_COUNT); ++i)
         {
-            const struct eq_result *a = &out.result[i];
+            const struct eq_result* a = &out.result[i];
             struct eq_op op;
             if (!a->user_data)
             {
@@ -813,11 +833,19 @@ int main(void)
 {
     static const struct
     {
-        const char *name;
+        const char* name;
         void (*run)(void);
-    } tests[] = {{"admission", test_admission}, {"streams", test_streams}, {"watches", test_watches},
-                 {"ends", test_ends},           {"wakes", test_wakes},     {"signals", test_signals},
-                 {"processes", test_processes}, {"echo", test_echo}};
+    } tests[] = {
+        {"admission", test_admission},
+        {"streams", test_streams},
+        {"watches", test_watches},
+        {"ends", test_ends},
+        {"wakes", test_wakes},
+        {"signals", test_signals},
+        {"processes", test_processes},
+        {"echo", test_echo}
+    };
+
     setvbuf(stdout, NULL, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
     for (size_t i = 0; i < sizeof tests / sizeof *tests; ++i)

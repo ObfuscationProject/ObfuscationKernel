@@ -38,7 +38,7 @@ struct Operation
     u32 result_flags{};
     u16 index{}, previous{none}, next{none}, chain{none};
     u16 before{none}, after{none}; // Operations on the same target, oldest first.
-    u16 description{none}; // The target's open description, or none: `result` says why.
+    u16 description{none};         // The target's open description, or none: `result` says why.
     OperationState state{OperationState::free};
     bool watched{}; // Registered with the queue's interest set. The driver's.
     bool woken{};   // Announced during its attempt.
@@ -440,8 +440,7 @@ public:
         {
             const auto& item = at(i);
             last = i;
-            output[count++] =
-                {item.request.id, item.request.user_data, item.result, item.result_flags, 0};
+            output[count++] = {item.request.id, item.request.user_data, item.result, item.result_flags, 0};
         }
         return count;
     }

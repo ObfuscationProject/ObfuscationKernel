@@ -8,7 +8,7 @@
 namespace ok
 {
 class Kernel;
-}
+} // namespace ok
 
 namespace ok::sched
 {

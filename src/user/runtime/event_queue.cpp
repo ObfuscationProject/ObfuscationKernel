@@ -219,15 +219,9 @@ struct Turn
         }
         if (!item.watched)
         {
-            const auto linked = kernel.scheduler().epoll_control(
-                queue.interest,
-                1,
-                pin.id(),
-                item.index,
-                events,
-                item.request.id,
-                channel
-            );
+            const auto linked =
+                kernel.scheduler()
+                    .epoll_control(queue.interest, 1, pin.id(), item.index, events, item.request.id, channel);
             if (!linked)
             {
                 return settle(item, -OK_ENOMEM);
@@ -423,8 +417,8 @@ void attempt_watch(Turn& turn, Operation& item, const sched::PinnedDescription& 
         service.emplace();
     }
     const auto wanted = item.request.aux;
-    const auto events = (wanted & EQ_IN ? epoll_in : 0) | (wanted & EQ_OUT ? epoll_out : 0)
-                        | (wanted & EQ_RDHUP ? epoll_rdhup : 0);
+    const auto events =
+        (wanted & EQ_IN ? epoll_in : 0) | (wanted & EQ_OUT ? epoll_out : 0) | (wanted & EQ_RDHUP ? epoll_rdhup : 0);
     const auto ready =
         watched_description_readiness(turn.kernel, turn.process.pid(), pin.id(), static_cast<Events>(events));
     if (!ready)
@@ -457,8 +451,8 @@ void attempt_watch(Turn& turn, Operation& item, const sched::PinnedDescription& 
 std::optional<sched::PinnedDescription> target_of(Turn& turn, Operation& item)
 {
     u64 installation{};
-    auto pin = turn.kernel.scheduler()
-                   .pin_descriptor(turn.process.resources(), item.request.fd, true, {}, &installation);
+    auto pin =
+        turn.kernel.scheduler().pin_descriptor(turn.process.resources(), item.request.fd, true, {}, &installation);
     if (!pin || pin.id() != item.description || installation != item.installation)
     {
         turn.settle(item, -OK_EBADF);
@@ -522,8 +516,7 @@ Delivery attempt_accept(Turn& turn, Operation& item, uptr output)
         turn.settle(item, error(status));
         return Delivery::none;
     }
-    auto begun =
-        turn.kernel.native_tcp_operations().begin_accept(turn.process.pid(), item.request.fd, true, true);
+    auto begun = turn.kernel.native_tcp_operations().begin_accept(turn.process.pid(), item.request.fd, true, true);
     if (!begun)
     {
         turn.settle(item, error(begun.status()));
@@ -754,7 +747,8 @@ u64 collect(Queue& queue)
     u64 timer = never;
     if (queue.timers)
     {
-        if (const auto next = sample_epoll_timers(scheduler, queue.interest, queue.set.generation); next && next.value())
+        if (const auto next = sample_epoll_timers(scheduler, queue.interest, queue.set.generation);
+            next && next.value())
         {
             timer = next.value();
         }
@@ -862,7 +856,7 @@ i64 setup(const Request& request)
     {
         return -OK_EINVAL;
     }
-    if (resources.event_queues_disabled.load(std::memory_order_relaxed))
+    if (__atomic_load_n(&resources.event_queues_disabled, __ATOMIC_RELAXED))
     {
         return -OK_EPERM;
     }
@@ -1157,7 +1151,8 @@ i64 control(
     {
         return -OK_EOPNOTSUPP;
     }
-    const Request request{kernel, process, *static_cast<const hw::AddressSpace*>(call.space), file, handle, fd, argument};
+    const Request
+        request{kernel, process, *static_cast<const hw::AddressSpace*>(call.space), file, handle, fd, argument};
     auto* queue = queue_of(file);
     if (queue && queue->owner != &process.resources())
     {
@@ -1185,7 +1180,7 @@ i64 control(
     }
     if (ordinal == EQ_DISABLE)
     {
-        process.resources().event_queues_disabled.store(true, std::memory_order_relaxed);
+        __atomic_store_n(&process.resources().event_queues_disabled, true, __ATOMIC_RELAXED);
         return 0;
     }
     if (!queue)

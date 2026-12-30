@@ -44,7 +44,7 @@ struct DesktopHandle
     bool operator==(const DesktopHandle&) const = default;
 };
 
-inline constexpr usize max_epoll_objects = 16;
+inline constexpr usize max_epoll_objects = 32;              // Event queues use up to 24 (user/runtime/event_queue.cpp).
 inline constexpr usize max_epoll_entries = max_process_fds; // max_process_fds: one registration per descriptor.
 inline constexpr usize max_eventfd_objects = 32;
 inline constexpr usize max_flock_entries = 64;

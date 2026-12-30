@@ -21,6 +21,7 @@
     "display_input_uapi": 1,
     "display_seat": 54,
     "e820_memory": 2,
+    "event_queue": 6,
     "ext4_attributes": 21,
     "ext4_bounds": 26,
     "ext4_directory_mode": 197,

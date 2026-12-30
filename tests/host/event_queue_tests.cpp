@@ -13,14 +13,14 @@
 using namespace ok;
 using namespace ok::event;
 
-#define CHECK(value)                                                                  \
-    do                                                                                \
-    {                                                                                 \
-        if (!(value))                                                                 \
-        {                                                                             \
-            std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #value);               \
-            std::exit(1);                                                             \
-        }                                                                             \
+#define CHECK(value)                                                                                                   \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(value))                                                                                                  \
+        {                                                                                                              \
+            std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #value);                                                \
+            std::exit(1);                                                                                              \
+        }                                                                                                              \
     } while (false)
 
 namespace
@@ -230,10 +230,10 @@ void schedules(u32 seed)
     OperationQueue queue;
     const u32 depth = 1 + random() % 70;
     CHECK(queue.open(nullptr, depth));
-    std::map<u64, i64> expected;  // Decided, not taken.
+    std::map<u64, i64> expected; // Decided, not taken.
     std::deque<u64> order;
     std::vector<Operation*> active;
-    std::map<u64, bool> stopped;  // Active ids and whether a stop is latched.
+    std::map<u64, bool> stopped; // Active ids and whether a stop is latched.
     std::vector<u64> open_ids;
     u64 id = 0, now = 1;
     const auto decide = [&](u64 which, i64 result)

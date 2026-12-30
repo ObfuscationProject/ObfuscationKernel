@@ -1026,7 +1026,7 @@ struct ProcessResources
     ExecVectors vectors{};
     uptr next_mapping_address{0x2000'0000};
     u32 file_mode_mask{0022};
-    std::atomic<bool> event_queues_disabled{}; // EQ_DISABLE: for good, and for every child.
+    bool event_queues_disabled{}; // EQ_DISABLE: for good, and for every child. Relaxed atomic access.
     ResourceLimits limits{};
     bool nproc_exceeded{};
     AddressSpaceGate mm{};

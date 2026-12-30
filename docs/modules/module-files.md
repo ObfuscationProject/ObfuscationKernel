@@ -43,7 +43,9 @@ service opens can reach the reserve. The node checks authorization
 again before taking a reserved file. Poll and epoll pass the waiting
 process's identity to the window node even on a rescan from another task.
 
-The table reserves misc 10:244 and the top-level name `audio0` for kernel
+The table reserves misc 10:245 and the name `events` for [event
+queues](event-queue.md), whose requests go to the runtime rather than to
+`ioctl`: they may park the calling thread. It reserves misc 10:244 and the top-level name `audio0` for kernel
 playback. Root may use checked chown and chmod on that node to assign a
 dedicated mixer account. The table holds the credentials with the node,
 so withdrawal clears them. Other module nodes retain their fixed access.

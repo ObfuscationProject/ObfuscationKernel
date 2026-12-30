@@ -37,7 +37,7 @@ write-back in `scripts/test_mapped_files.py`.
 
 An epoll instance or eventfd counter is an open description whose `desktop`
 handle (`ok/sched/desktop_objects.hpp`) names a slot of the scheduler's
-`DesktopObjects`. The table holds 16 epoll instances of up to 1024 registrations each
+`DesktopObjects`. The table holds 32 epoll instances of up to 1024 registrations each
 (`max_process_fds`), 32 eventfd counters and 64 flock locks. The table
 is open-description state under `ofd_table` (rank 32): every operation takes
 that lock briefly, and a description's last release, in its locked phase,
