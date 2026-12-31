@@ -17,7 +17,8 @@ selects packages and distribution policy through its matching SDK.
 Never link kernel C++ objects or expose a native function pointer to
 a driver. Keep the driver licence and the runtime licence distinct.
 Drivers that program their own card follow the
-[PCI function design](LIBLINUX_PCI.md).
+[PCI function design](LIBLINUX_PCI.md). The next one is
+[graphics](LIBLINUX_GRAPHICS.md).
 
 ## Bring-up order
 

@@ -151,7 +151,8 @@ object becomes a small table, with one worker per domain, in step 5.
    Then `igb`. Both cards also have a native driver, which gives a
    comparison and a fallback.
 5. **Two domains.** `virtio_net` or `e1000e` beside a second package.
-6. **Graphics service.** Its own design, starting with virtio-gpu.
+6. **Graphics service.** [Its own design](LIBLINUX_GRAPHICS.md), starting
+   with virtio-gpu.
 
 QEMU proves the exchange and the driver's logic. It does not prove timing,
 cache attributes, resets or interrupt routing of a real machine. Those need
