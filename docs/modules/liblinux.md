@@ -397,15 +397,21 @@ found its descriptor closed is released at once.
 A thread may exit between an answer and its collection. The number or the
 mapping in that answer goes back to the driver as a release.
 
-**Long calls.** An `ioctl` waits in place for two milliseconds. Then the
+**Long calls.** An `ioctl` or `mmap` waits in place for two milliseconds. Then the
 thread sleeps on a wait key of its place and the same call is dispatched
 again when there is news, or after 20 ms. So a fence that never comes
 holds no CPU. A signal does not end this sleep by itself. The call comes
 back, tells the driver with `LL_CANCEL` and returns what the driver
 answers, since the driver may be past the point where it can stop. A
-thread that comes back with another call gives up the old one. `open`,
-`read` and `mmap` wait in place, for ten seconds at most. A `read` never
-blocks in the driver: `EAGAIN` puts the reader to sleep on the file.
+thread that comes back with another call gives up the old one.
+
+A wait in place keeps its processor. The driver may need another thread of
+the program meanwhile, to copy memory for it, and that thread needs a
+processor too. This is why `mmap` sleeps. `open` and `read` wait in place,
+for ten seconds at most, because the driver answers them quickly. If they
+hold every processor, the copy is given up after half a second and its call
+ends with `EINTR`. A `read` never blocks in the driver: `EAGAIN` puts the
+reader to sleep on the file.
 
 **Readiness.** `poll` never waits for the driver. It answers with the last
 state and asks the driver when that may be old. An answer other than

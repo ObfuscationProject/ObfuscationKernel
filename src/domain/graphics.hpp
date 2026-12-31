@@ -228,7 +228,7 @@ public:
                  .flags = request.protection},
                 call,
                 record,
-                false,
+                true,
                 mapping);
         if (result <= 0 || !mapping)
         {
@@ -642,7 +642,8 @@ private:
     {
         return request.caller && !request.deserted && request.call.tid == call.tid && request.call.pid == call.pid
                && request.record.kind == record.kind && request.record.command == record.command
-               && request.record.argument == record.argument;
+               && request.record.argument == record.argument && request.record.offset == record.offset
+               && request.record.length == record.length;
     }
 
     // The request that this thread sleeps on, or a new one. LL_REQUESTS without a place.
@@ -765,6 +766,11 @@ private:
                 }
                 static_cast<void>(host_.await(place, [] { return false; }, false));
                 continue;
+            }
+            if (auto* spare = std::exchange(mapping, nullptr))
+            {
+                // The call has come back to its request, which has an object already.
+                host_.drop(spare);
             }
             host_.wake_worker();
             auto& request = requests_[place];

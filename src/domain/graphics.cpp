@@ -549,9 +549,13 @@ bool check_graphics()
     map.handle = create.handle;
     good = good && !ask(0xc01064b3, map);
     ModuleMapping mapping{};
-    if (good
-        && !service
-                ->map(card, call, {.offset = map.offset, .length = create.size, .protection = 3, .flags = 1}, mapping))
+    const ModuleMapRequest request{.offset = map.offset, .length = create.size, .protection = 3, .flags = 1};
+    i64 mapped = ModuleCallParking::parks;
+    for (u32 turns = 0; good && mapped <= ModuleCallParking::parks && turns < 1000; ++turns)
+    {
+        mapped = service->map(card, call, request, mapping);
+    }
+    if (good && !mapped)
     {
         uptr first{}, last{};
         u32 kind{};

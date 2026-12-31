@@ -429,6 +429,19 @@ i64 ioctl(Screens& service, ModuleFile& file, const ModuleCall& call, u32 comman
         std::this_thread::yield();
     }
 }
+
+i64 map(Screens& service, ModuleFile& file, const ModuleCall& call, const ModuleMapRequest& request, ModuleMapping& out)
+{
+    for (;;)
+    {
+        const auto result = service.map(file, call, request, out);
+        if (result > call_parks)
+        {
+            return result;
+        }
+        std::this_thread::yield();
+    }
+}
 } // namespace
 
 void graphics_tests()
@@ -535,7 +548,7 @@ void graphics_tests()
     ModuleMapping lost{};
     const ModuleMapRequest page{.offset = 0x2000, .length = LL_PAGE, .protection = 3, .flags = 1};
     TestHost::answered = exits([&] { return domain->maps == 0; });
-    assert(service->map(a, one, page, lost) == -4 && service->sets().total() == 4);
+    assert(map(*service, a, one, page, lost) == -4 && service->sets().total() == 4);
     host.gone_thread = 0;
     eventually([&] { return !host.objects; });
 
@@ -570,18 +583,25 @@ void graphics_tests()
     // Mappings show pages of a set and keep them.
     ModuleMapping mapping{};
     const ModuleMapRequest wish{.offset = 0x2000, .length = 2 * LL_PAGE, .protection = 3, .flags = 1};
-    assert(!service->map(a, one, wish, mapping) && !mapping.read_only);
+    const u32 before = host.objects;
+    domain->pause = true;
+    // A long mmap sleeps like an ioctl. It comes back to its one object, and another one starts anew.
+    assert(service->map(a, one, page, mapping) <= call_parks && host.objects == before + 1);
+    assert(service->map(a, one, wish, mapping) <= call_parks && service->map(a, one, wish, mapping) <= call_parks);
+    domain->pause = false;
+    assert(!map(*service, a, one, wish, mapping) && !mapping.read_only);
+    eventually([&] { return host.objects == before + 1; });
     uptr address{};
     u32 memory{};
     assert(!service->fault(mapping.object, 1, address, memory) && address && memory == LL_CACHED);
     assert(service->fault(mapping.object, 2, address, memory) == -14);
-    assert(service->map(a, one, {.offset = 0x100000, .length = LL_PAGE, .protection = 1, .flags = 1}, mapping) == -19);
+    assert(map(*service, a, one, {.offset = 0x100000, .length = LL_PAGE, .protection = 1, .flags = 1}, mapping) == -19);
     eventually([&] { return domain->maps == 1; });
     service->map_open(mapping.object);
     service->map_close(mapping.object);
     assert(domain->maps == 1);
     ModuleMapping second{};
-    assert(!service->map(a, one, wish, second));
+    assert(!map(*service, a, one, wish, second));
     service->map_close(second.object);
     eventually([&] { return domain->maps == 1; });
 
@@ -643,7 +663,7 @@ void graphics_tests()
     };
     ModuleMapping lost_too{};
     const u32 objects = host.objects;
-    assert(service->map(a, one, page, lost_too) == -5 && host.objects == objects);
+    assert(map(*service, a, one, page, lost_too) == -5 && host.objects == objects);
 
     // The end of the driver: sleepers get an error, files stay errors, mapped memory stays.
     assert(service->ioctl(b, many[0], stuck, 0) == -5 && service->ioctl(b, many.back(), stuck, many.size() - 1) == -19);
@@ -653,7 +673,7 @@ void graphics_tests()
     }
     service->retire(false);
     assert(!service->hold_picture().set && service->poll(a) == (module_poll_err | module_poll_hup));
-    assert(ioctl(*service, a, one, quick) == -19 && service->map(a, one, wish, second) == -19);
+    assert(ioctl(*service, a, one, quick) == -19 && map(*service, a, one, wish, second) == -19);
     assert(!service->fault(mapping.object, 0, address, memory) && service->sets().total() == 4);
     service->map_close(mapping.object);
     assert(!service->sets().total() && !host.objects);
@@ -669,7 +689,7 @@ void graphics_tests()
     const u32 zapped = host.zapped;
     ModuleMapping third{};
     domain->run();
-    assert(!service->open(a, one, 0) && !service->map(a, one, wish, third));
+    assert(!service->open(a, one, 0) && !map(*service, a, one, wish, third));
     domain->join();
     domain->call(LL_FILE_UNMAP, LL_NOBODY, 0, 0x2000);
     assert(host.zapped == zapped);

@@ -79,7 +79,7 @@ enum ModuleCallFlags : u32
 // interpreted.
 inline constexpr i64 module_restart_syscall = -512;
 
-// For services of the kernel itself: an ioctl that needs longer sleeps and is dispatched again. It
+// For services of the kernel itself: an ioctl or mmap that needs longer sleeps and is dispatched again. It
 // returns module_call_parks minus the number of its wait, and takes up its work when it comes back.
 // A signal does not end such a sleep. The service learns of it from its next short wait.
 struct ModuleCallParking
