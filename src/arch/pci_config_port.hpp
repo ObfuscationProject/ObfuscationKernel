@@ -90,14 +90,14 @@ public:
         }
     }
 
-    void update(PciFunction function, u16 offset, u32 clear, u32 set)
+    void update(PciFunction function, u16 offset, u32 clear, u32 set, bool managed = false)
     {
         if (!valid(function, offset))
         {
             return;
         }
         const smp::RankedSpinGuard guard(lock_);
-        if (owned(function))
+        if (!managed && owned(function))
         {
             return;
         }

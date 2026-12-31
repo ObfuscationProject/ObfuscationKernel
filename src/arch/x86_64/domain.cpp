@@ -70,7 +70,7 @@ extern "C"
     alignas(16) Context ok_domain_context{};
     void ok_domain_enter(Frame*, uptr, const Pointer*, Context*);
     extern u8 ok_domain_code_end[], ok_domain_park[], ok_domain_park_end[];
-    extern uptr ok_domain_vectors[69];
+    extern uptr ok_domain_vectors[101];
     [[noreturn]] void ok_x86_fatal_trap(uptr, uptr, uptr);
 }
 
@@ -106,14 +106,14 @@ void install_tables()
     for (usize i = 0; i < 256; ++i)
     {
         const uptr p = ok_domain_vectors
-            [i < 64     ? i
-             : i == 129 ? 64
-             : i == 239 ? 65
-             : i == 240 ? 66
-             : i == 255 ? 67
-                        : 68];
+            [i < 96     ? i
+             : i == 129 ? 96
+             : i == 239 ? 97
+             : i == 240 ? 98
+             : i == 255 ? 99
+                        : 100];
         const u8 stack =
-            i == 2 || i == 8 || i == 18 || (i >= 64 && i != 129 && i != 239 && i != 240 && i != 255) ? 2 : 1;
+            i == 2 || i == 8 || i == 18 || (i >= 96 && i != 129 && i != 239 && i != 240 && i != 255) ? 2 : 1;
         gates[i] = {static_cast<u16>(p), 8, stack, 0x8e, static_cast<u16>(p >> 16), static_cast<u32>(p >> 32), 0};
     }
     const Pointer gdtr{sizeof(tables.gdt) - 1, reinterpret_cast<uptr>(&tables.gdt)};
@@ -128,6 +128,30 @@ void restore_tables()
     asm volatile("lgdt %0; mov $0x28,%%ax; ltr %%ax" ::"m"(gdtr) : "rax", "memory");
 }
 
+template <class Backing>
+bool publish_tables(Backing& s)
+{
+    const auto code = reinterpret_cast<uptr>(ok_domain_enter);
+    if (reinterpret_cast<uptr>(ok_domain_code_end) != code + LL_PAGE || !translation.initialize(ok_domain_root[0], s)
+        || !translation.identity(code, rx) || !translation.identity(reinterpret_cast<uptr>(ok_domain_root), ro)
+        || !translation.identity(reinterpret_cast<uptr>(&tables), ro)
+        || !translation.identity(reinterpret_cast<uptr>(gates), ro)
+        || !translation.identity(reinterpret_cast<uptr>(&traps), rw)
+        || !translation.identity(reinterpret_cast<uptr>(&emergency), rw))
+    {
+        return false;
+    }
+    if constexpr (std::same_as<Backing, Storage>)
+    {
+        if (s.wire.header.scenario == 2)
+        {
+            prime_guard(s);
+        }
+    }
+    flush();
+    return true;
+}
+
 class Board
 {
 public:
@@ -136,29 +160,9 @@ public:
     {
     }
 
-    template <class Backing>
-    bool publish(Backing& s)
+    bool publish(Storage& s)
     {
-        const auto code = reinterpret_cast<uptr>(ok_domain_enter);
-        if (reinterpret_cast<uptr>(ok_domain_code_end) != code + LL_PAGE
-            || !translation.initialize(ok_domain_root[0], s) || !translation.identity(code, rx)
-            || !translation.identity(reinterpret_cast<uptr>(ok_domain_root), ro)
-            || !translation.identity(reinterpret_cast<uptr>(&tables), ro)
-            || !translation.identity(reinterpret_cast<uptr>(gates), ro)
-            || !translation.identity(reinterpret_cast<uptr>(&traps), rw)
-            || !translation.identity(reinterpret_cast<uptr>(&emergency), rw))
-        {
-            return false;
-        }
-        if constexpr (std::same_as<Backing, Storage>)
-        {
-            if (s.wire.header.scenario == 2)
-            {
-                prime_guard(s);
-            }
-        }
-        flush();
-        return true;
+        return publish_tables(s);
     }
 
     void permissions(u32 pages, bool pinned, bool writing)
@@ -519,16 +523,16 @@ public:
     }
 };
 
-class Machine final : public NetBus
+// Enters a worker on this CPU and says why it came back.
+class Cpu
 {
 public:
-    Route<Machine> route{*this};
-
-    bool publish(NetStorage& s)
+    template <class Backing>
+    bool publish(Backing& s)
     {
         uptr cr4;
         asm volatile("mov %%cr3,%0; mov %%cr4,%1" : "=r"(ok_domain_root[0]), "=r"(cr4));
-        if ((cr4 & (1u << 18)) || !Board::publish(s))
+        if ((cr4 & (1u << 18)) || !publish_tables(s))
         {
             return false;
         }
@@ -547,6 +551,80 @@ public:
         state.fp[24] = 0x80;
         state.fp[25] = 0x1f;
         return true;
+    }
+
+    static auto& driver()
+    {
+        return translation.driver();
+    }
+
+    bool retire()
+    {
+        traps = {};
+        ok_domain_context = {};
+        return translation.retire();
+    }
+
+    [[noreturn]] void fail_stop()
+    {
+        uncertain();
+    }
+
+    Exit enter()
+    {
+        auto& f = traps.frame;
+        auto& timer = arch::x86::pc_timer();
+        const Pointer idtr{sizeof(gates) - 1, reinterpret_cast<uptr>(gates)};
+        timer.arm({arch::x86::Shot::never, LL_TICK_NS}, false);
+        install_tables();
+        // No global kernel window translations may survive the switch.
+        flush();
+        ok_domain_enter(&f, translation.root(), &idtr, &ok_domain_context);
+        uptr fault;
+        asm volatile("mov %%cr2,%0" : "=r"(fault));
+        restore_tables();
+        smp::rcu_resume();
+        if (ok_domain_context.root != translation.root() || ok_domain_context.frame != reinterpret_cast<uptr>(&f)
+            || f.cs != 8 || !(f.flags & 0x200) || f.vector == 2 || f.vector == 8 || f.vector == 18)
+        {
+            uncertain();
+        }
+        const auto vector = f.vector;
+        const bool interrupt = (vector >= 32 && vector < 96) || vector == 239 || vector == 240 || vector == 255;
+        const bool expired = interrupt && arch::execution::domain_interrupt(vector);
+        timer.cancel();
+        // A jump through a bad pointer ends the domain, like any other fault of the driver.
+        if (vector != 14 && (f.pc < LL_IMAGE_BASE || f.pc >= limit_))
+        {
+            return Exit::fault;
+        }
+        if (interrupt)
+        {
+            return expired ? Exit::timer : Exit::interrupt;
+        }
+        if (vector == 129 && f.sp >= LL_STACK_BASE && f.sp < LL_STACK_TOP)
+        {
+            return Exit::call;
+        }
+        return vector == 14 && fault == LL_STACK_BASE - 8 && (f.error & 3) == 2 ? Exit::guard : Exit::fault;
+    }
+
+private:
+    uptr limit_{};
+};
+
+class Machine final
+    : public NetBus
+    , public Cpu
+{
+public:
+    using Cpu::publish;
+    using Cpu::retire;
+    Route<Machine> route{*this};
+
+    u64 take()
+    {
+        return route.take();
     }
 
     bool claim(u64 generation)
@@ -651,60 +729,8 @@ public:
         return closed ? result : Fence::unsafe;
     }
 
-    bool retire()
-    {
-        traps = {};
-        ok_domain_context = {};
-        return translation.retire();
-    }
-
-    [[noreturn]] void fail_stop()
-    {
-        uncertain();
-    }
-
-    Exit enter()
-    {
-        auto& f = traps.frame;
-        auto& timer = arch::x86::pc_timer();
-        const Pointer idtr{sizeof(gates) - 1, reinterpret_cast<uptr>(gates)};
-        timer.arm({arch::x86::Shot::never, LL_TICK_NS}, false);
-        install_tables();
-        // No global kernel window translations may survive the switch.
-        flush();
-        ok_domain_enter(&f, translation.root(), &idtr, &ok_domain_context);
-        uptr fault;
-        asm volatile("mov %%cr2,%0" : "=r"(fault));
-        restore_tables();
-        smp::rcu_resume();
-        if (ok_domain_context.root != translation.root() || ok_domain_context.frame != reinterpret_cast<uptr>(&f)
-            || f.cs != 8 || !(f.flags & 0x200) || f.vector == 2 || f.vector == 8 || f.vector == 18)
-        {
-            uncertain();
-        }
-        const auto vector = f.vector;
-        const bool interrupt = (vector >= 32 && vector < 64) || vector == 239 || vector == 240 || vector == 255;
-        const bool expired = interrupt && arch::execution::domain_interrupt(vector);
-        timer.cancel();
-        // A jump through a bad pointer ends the domain, like any other fault of the driver.
-        if (vector != 14 && (f.pc < LL_IMAGE_BASE || f.pc >= limit_))
-        {
-            return Exit::fault;
-        }
-        if (interrupt)
-        {
-            return expired ? Exit::timer : Exit::interrupt;
-        }
-        if (vector == 129 && f.sp >= LL_STACK_BASE && f.sp < LL_STACK_TOP)
-        {
-            return Exit::call;
-        }
-        return vector == 14 && fault == LL_STACK_BASE - 8 && (f.error & 3) == 2 ? Exit::guard : Exit::fault;
-    }
-
 private:
     BlockLease<NetBus, LL_NET_PCI_ID> lease_{*this};
-    uptr limit_{};
 };
 } // namespace
 } // namespace ok::domain::x86
@@ -713,7 +739,7 @@ namespace ok::domain
 {
 int worker(void*)
 {
-    const int code = run_network<x86::Machine, LL_X86_64>();
+    const int code = run_domain<x86::Machine, x86::Cpu, LL_X86_64>();
     progress.ended = true;
     return code;
 }

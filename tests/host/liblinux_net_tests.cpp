@@ -158,20 +158,23 @@ enum class Test
 };
 
 // Static, because the PC translation accepts only memory below the domain's window.
-alignas(LL_PAGE) u8 file_backing[Program::capacity];
+alignas(LL_PAGE) u8 file_backing[(1 + LL_IMAGE_PAGES) * LL_PAGE];
 // Two runs swap places: nothing may depend on their order in memory.
+constexpr usize heap_runs = LL_HEAP_PAGES / heap_run_pages;
 alignas(LL_PAGE) u8 heap_backing[heap_runs][heap_run];
 
 void back(NetStorage& s)
 {
-    s.program.file = file_backing;
+    s.program = {.file = file_backing, .capacity = sizeof(file_backing)};
+    s.runs = heap_runs;
+    s.heap_base = LL_HEAP_BASE;
     for (usize i = 0; i < heap_runs; ++i)
     {
         s.heap[i] = heap_backing[i ^ 1];
     }
 }
 
-struct Session
+struct Trial
 {
     Supervisor owner{};
     std::unique_ptr<NetStorage> storage = std::make_unique<NetStorage>();
@@ -187,7 +190,7 @@ struct Session
     Policy policy{.authority = Authority::exact};
     u32 target;
 
-    explicit Session(u32 machine)
+    explicit Trial(u32 machine)
         : target(machine)
     {
         std::memset(file_backing, 0, sizeof(file_backing));
@@ -467,7 +470,7 @@ struct Session
     void run(Test mode, End expected);
 };
 
-Session* current;
+Trial* current;
 std::jmp_buf continuation;
 extern "C" void ll_net_entry();
 
@@ -505,7 +508,7 @@ void execute()
     }
 }
 
-void Session::run(Test mode, End expected)
+void Trial::run(Test mode, End expected)
 {
     current = this;
     test = mode;
@@ -553,7 +556,8 @@ void Session::run(Test mode, End expected)
             const auto* bytes = static_cast<const u8*>(base);
             return std::all_of(bytes, bytes + size, [](u8 b) { return !b; });
         };
-        assert(clean(&s, offsetof(NetStorage, program)) && clean(file_backing, sizeof(file_backing)));
+        assert(clean(&s, 12 * LL_PAGE) && clean(s.queues, sizeof(s.queues) + sizeof(s.buffers)));
+        assert(clean(file_backing, sizeof(file_backing)));
         assert(clean(heap_backing, sizeof(heap_backing)));
         assert(s.program.file == file_backing && !s.program.code && s.heap[1] == heap_backing[0]);
     }
@@ -574,6 +578,7 @@ void programs()
     const auto program = std::make_unique<Program>();
     assert(!admit(*program, fixture, manifest, {Authority::exact, sha256(fixture), sha256(manifest)}, LL_X86_64));
     program->file = file_backing;
+    program->capacity = sizeof(file_backing);
     std::array<u8, 64> description = std::to_array(manifest);
     std::vector<u8> file(4 * LL_PAGE + 59, 0xcc);
     const auto put = [&](usize at, u64 value, usize width)
@@ -605,7 +610,7 @@ void programs()
         put(ph + 48, LL_PAGE, 8);
     }
     const auto valid = file;
-    std::memset(program->file, 0xee, Program::capacity);
+    std::memset(program->file, 0xee, sizeof(file_backing));
     // The last byte of the data load is missing.
     assert(!admitted());
     file.resize(5 * LL_PAGE, 0xcc);
@@ -650,7 +655,7 @@ void programs()
         refuse(ph + 48, 2 * LL_PAGE, 8);
     }
     file = good;
-    file.resize(Program::capacity + 1);
+    file.resize(sizeof(file_backing) + 1);
     assert(!admitted());
     file.assign(LL_PAGE, 0);
     assert(!admitted());
@@ -706,18 +711,30 @@ void provision()
             memory::FrameAllocator frames;
             assert(frames.initialize({&region, 1}, LL_PAGE, metadata));
             {
-                NetMemory memory(frames);
+                domain::Memory<NetStorage> memory(frames, LL_HEAP_PAGES);
                 auto* s = memory.storage();
                 assert((s != nullptr) == (pages >= enough));
                 if (s)
                 {
                     assert(frames.used_frames() == NetStorage::pages && !s->program.file[LL_PAGE]);
-                    s->program.file[7] = s->heap.back()[heap_run - 1] = s->stack[5] = 1;
+                    auto* const last = s->heap[heap_runs - 1];
+                    s->program.file[7] = last[heap_run - 1] = s->stack[5] = 1;
                     s->program.code = 9;
                     auto* const file = s->program.file;
                     s->clear();
                     assert(!file[7] && s->program.file == file && !s->program.code && !s->stack[5]);
-                    assert(!s->heap.back()[heap_run - 1]);
+                    assert(!last[heap_run - 1] && s->heap_pages() == LL_HEAP_PAGES && s->heap[heap_runs - 1] == last);
+                    // What a generation takes for itself goes back alone.
+                    if (pages > enough)
+                    {
+                        assert(!memory.take(2) && !memory.take(1, reinterpret_cast<uptr>(ram)));
+                        assert(memory.take(1) && !memory.take(1));
+                        memory.trim();
+                        auto* extra = memory.take(1);
+                        assert(extra && !extra[0]);
+                        memory.give(extra);
+                        assert(frames.used_frames() == NetStorage::pages && !file[LL_PAGE]);
+                    }
                     if (leave)
                     {
                         memory.abandon();
@@ -779,7 +796,7 @@ void mappings()
     assert(!entries[(LL_NET_DMA - LL_CODE_BASE) / LL_PAGE + 1]);
     assert(!table.map(LL_IMAGE_BASE, LL_PAGE, 0));
     static x86::Translation<+[] {}> root;
-    static x86::Table boot, level, low, high;
+    static Table boot, level, low, high;
     boot.entries[0] = reinterpret_cast<uptr>(&level) | 3;
     level.entries[0] = reinterpret_cast<uptr>(&low) | 3;
     level.entries[3] = reinterpret_cast<uptr>(&high) | 3;
@@ -803,7 +820,7 @@ void mappings()
     root.permissions(0);
     assert(!walk(LL_NET_DMA + LL_PAGE) && root.retire());
     // Memory inside the domain's own window has no place in the PC's identity map.
-    s.heap.back() = reinterpret_cast<u8*>(uptr{LL_CODE_BASE});
+    s.heap[heap_runs - 1] = reinterpret_cast<u8*>(uptr{LL_CODE_BASE});
     assert(!root.initialize(reinterpret_cast<uptr>(&boot), s));
 }
 } // namespace
@@ -826,21 +843,21 @@ void network_tests()
               Test::sequence,
               Test::rx_generation})
         {
-            Session(target).run(test, End::protocol);
+            Trial(target).run(test, End::protocol);
         }
-        Session(target).run(Test::arp, End::stopped);
-        Session(target).run(Test::stop_busy, End::stopped);
-        Session(target).run(Test::late, End::fault);
-        Session(target).run(Test::features, End::fault);
-        Session(target).run(Test::rollback, End::refused);
-        Session(target).run(Test::reset, End::unsafe);
-        Session(target).run(Test::confined, End::quarantined);
-        Session(target).run(Test::retire, End::unsafe);
-        Session(target).run(Test::timeout, End::timeout);
-        Session(target).run(Test::flood, End::timeout);
-        Session(target).run(Test::header, End::fault);
-        Session(target).run(Test::wrong_irq, End::stopped);
-        Session reboot(target);
+        Trial(target).run(Test::arp, End::stopped);
+        Trial(target).run(Test::stop_busy, End::stopped);
+        Trial(target).run(Test::late, End::fault);
+        Trial(target).run(Test::features, End::fault);
+        Trial(target).run(Test::rollback, End::refused);
+        Trial(target).run(Test::reset, End::unsafe);
+        Trial(target).run(Test::confined, End::quarantined);
+        Trial(target).run(Test::retire, End::unsafe);
+        Trial(target).run(Test::timeout, End::timeout);
+        Trial(target).run(Test::flood, End::timeout);
+        Trial(target).run(Test::header, End::fault);
+        Trial(target).run(Test::wrong_irq, End::stopped);
+        Trial reboot(target);
         assert(!admit(
             reboot.s.program,
             reboot.image,
@@ -853,7 +870,7 @@ void network_tests()
         reboot.run(Test::crash, End::fault);
         assert(reboot.port.cancelled() == LL_NET_COUNT);
         reboot.run(Test::traffic, End::stopped);
-        Session stale(target);
+        Trial stale(target);
         stale.run(Test::crash, End::fault);
         stale.run(Test::stale, End::protocol);
         stale.run(Test::rebound, End::protocol);

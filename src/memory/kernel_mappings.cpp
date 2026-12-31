@@ -23,7 +23,7 @@ Status KernelMappings::bind(ModuleMemory& memory)
 
 Status KernelMappings::valid_slot(usize slot) const
 {
-    if (slot >= module_memory_slots)
+    if (slot > kernel_memory_slot)
     {
         return Status::invalid_argument("module slot is out of range");
     }
@@ -49,7 +49,7 @@ Status KernelMappings::open(usize slot)
 
 bool KernelMappings::clean(usize slot) const
 {
-    if (slot >= module_memory_slots)
+    if (slot > kernel_memory_slot)
     {
         return false;
     }

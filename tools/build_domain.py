@@ -17,6 +17,10 @@ def manifest(arch: str, name: str) -> bytes:
     if name == "block":
         return struct.pack("<16I", 0x58454c4c, 1, 0, 62, 4096, 1, 6, 0x10421af4, 4, 8, 10000000, 4, 2, 1, 0, 0)
     arm = arch == "aarch64"
+    if name == "pci":
+        # QEMU's teaching device, any subsystem, any class. Two heap runs.
+        return struct.pack("<16I", 0x58454c4c, 1, 4, 183 if arm else 62, 4096, 4, 1, 65536, 32, 0, 10000000, 4, 256,
+                           1, 0, 0) + struct.pack("<4I", 0x11e81234, 0xffffffff, 0, 0)
     return struct.pack("<16I", 0x58454c4c, 1, 3, 183 if arm else 62, 4096, 2, 0 if arm else 8,
                        1 if arm else 0x10411af4, 256, 8, 10000000, 4, 64, 1, 0, 0)
 
@@ -50,7 +54,7 @@ def build(directory: Path, cc: str, ld: str, arch: str, name: str) -> None:
                     "-o", str(obj)], check=True)
     subprocess.run([ld, "-s", "--no-undefined", "--build-id=none", "-z", "max-page-size=4096", *link,
                     "-o", str(elf), str(obj)], check=True)
-    emit(directory / ("net.inc" if name == "net" else "fixture.inc"), elf.read_bytes(), manifest(arch, name))
+    emit(directory / ("fixture.inc" if block else f"{name}.inc"), elf.read_bytes(), manifest(arch, name))
 
 
 if __name__ == "__main__":
@@ -65,5 +69,6 @@ if __name__ == "__main__":
     if args.arch == "x86_64":
         build(args.directory, args.cc, args.ld, args.arch, "block")
     build(args.directory, args.cc, args.ld, args.arch, "net")
+    build(args.directory, args.cc, args.ld, args.arch, "pci")
     if args.driver:
         emit(args.directory / "driver.inc", args.driver.read_bytes(), manifest(args.arch, "net"))

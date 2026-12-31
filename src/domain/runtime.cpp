@@ -13,6 +13,7 @@ namespace ok::domain
 constinit Port port{};
 constinit Progress progress{};
 constinit Package loaded{};
+constinit bool trials{};
 
 namespace
 {
@@ -120,11 +121,13 @@ void log(std::string_view text)
     }
 }
 
-void report(End end, u64 calls, std::string_view text)
+void report(std::string_view kind, End end, u64 calls, std::string_view text)
 {
     constexpr std::array<std::string_view, 9>
         names{"none", "stopped", "refused", "protocol", "fault", "timeout", "device", "unsafe", "quarantined"};
-    log("OK_LIBLINUX net_end=");
+    log("OK_LIBLINUX ");
+    log(kind);
+    log("_end=");
     log(names[static_cast<usize>(end)]);
     log(" calls=");
     std::array<char, 20> digits{};
@@ -142,6 +145,61 @@ void report(End end, u64 calls, std::string_view text)
         log("\"");
     }
     log("\n");
+}
+
+Result<PciDevice> find_function(Bytes manifest, u32 matches)
+{
+    for (usize i = 0;; ++i)
+    {
+        const auto device = native_module_pci_device(i);
+        if (!device)
+        {
+            if (device.status().code() == StatusCode::no_device)
+            {
+                continue;
+            }
+            return device;
+        }
+        const auto& d = device.value();
+        if (d.header)
+        {
+            continue;
+        }
+        const u32 id = u32{d.device} << 16 | d.vendor, subsystem = arch::pci_config_read(d.address, 0x2c);
+        for (u32 j = 0; j < matches; ++j)
+        {
+            const auto match = pci_match(manifest, j);
+            if (match.id == id && (match.subsystem == ~0u || match.subsystem == subsystem)
+                && !((d.class_code ^ match.class_code) & match.class_mask))
+            {
+                return device;
+            }
+        }
+    }
+}
+
+void announce(const PciDevice& device)
+{
+    constexpr char digits[] = "0123456789abcdef";
+    const auto hex = [&](u32 value, unsigned width)
+    {
+        while (width)
+        {
+            const char digit = digits[(value >> (4 * --width)) & 15];
+            log({&digit, 1});
+        }
+    };
+    log("OK_LIBLINUX pci=");
+    hex(device.address.bus, 2);
+    log(":");
+    hex(device.address.slot, 2);
+    log(".");
+    hex(device.address.function, 1);
+    log(" id=");
+    hex(device.vendor, 4);
+    log(":");
+    hex(device.device, 4);
+    log(" dma=unprotected\n");
 }
 
 namespace
@@ -181,21 +239,29 @@ Status load_network_driver(Kernel& kernel, std::string_view path)
     }
     const Bytes bytes{reinterpret_cast<const u8*>(file.value().bytes.data()), file.value().bytes.size()};
     Status status = Status::exec_format("driver package is too short");
-    if (bytes.size() > 64)
+    usize head = 64;
+    if (bytes.size() > head && (bytes[20] & LL_PCI))
+    {
+        // The matches follow, at most 256 of 16 bytes. Admission checks the rest of the word.
+        head += (bytes[24] | (usize{bytes[25]} << 8)) * sizeof(ll_pci_match);
+    }
+    if (bytes.size() > head)
     {
         // Whoever may load kernel code vouches for the file. A restart accepts only the same bytes.
-        loaded = {bytes.subspan(64), bytes.first(64), {.authority = Authority::exact}};
+        loaded = {bytes.subspan(head), bytes.first(head), {.authority = Authority::exact}};
         loaded.policy.image = sha256(loaded.file);
         loaded.policy.manifest = sha256(loaded.manifest);
         status = start_worker(kernel);
     }
     if (status)
     {
+        // A real card needs much longer to come up than a virtual queue.
+        const u64 patience = loaded.pci() ? 10'000'000'000 : 2'000'000'000;
         const auto started = arch::monotonic_nanoseconds();
         while (started && !progress.attached && !progress.ended)
         {
             const auto now = arch::monotonic_nanoseconds();
-            if (!now || now.value() - started.value() > 2'000'000'000)
+            if (!now || now.value() - started.value() > patience)
             {
                 break;
             }
@@ -229,6 +295,34 @@ void load_boot_driver(Kernel& kernel)
     }
 }
 
+#if defined(OK_ENABLE_TEST_POINTS)
+namespace
+{
+// The PCI fixture against QEMU's teaching device, before any network driver runs.
+void run_trials(Kernel& kernel)
+{
+    trials = true;
+    if (start_worker(kernel))
+    {
+        const auto started = arch::monotonic_nanoseconds();
+        while (started && !progress.ended)
+        {
+            const auto now = arch::monotonic_nanoseconds();
+            if (!now || now.value() - started.value() > 20'000'000'000)
+            {
+                log("OK_LIBLINUX pci=late\n");
+                break;
+            }
+            interrupt::service_slice_interrupts();
+            static_cast<void>(sched::run_kernel_tasks());
+        }
+        static_cast<void>(stop_network());
+    }
+    trials = false;
+}
+} // namespace
+#endif
+
 void start_network(Kernel& kernel)
 {
 #if !defined(OK_LIBLINUX_DRIVER)
@@ -237,6 +331,9 @@ void start_network(Kernel& kernel)
     {
         return;
     }
+#endif
+#if defined(OK_ENABLE_TEST_POINTS)
+    run_trials(kernel);
 #endif
     if (!start_worker(kernel))
     {

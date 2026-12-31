@@ -70,8 +70,11 @@ def main():
                         "-o", out / "model.o"], check=True, cwd=root)
         subprocess.run([cc, "-std=c11", "-DLL_HOST", *flags, "-c", "tests/fixtures/liblinux/net.c",
                         "-o", out / "net_model.o"], check=True, cwd=root)
+        subprocess.run([cc, "-std=c11", "-DLL_HOST", *flags, "-c", "tests/fixtures/liblinux/pci.c",
+                        "-o", out / "pci_model.o"], check=True, cwd=root)
         subprocess.run([args.cxx, "-std=c++23", *flags, "-pthread", "-no-pie", "-fno-exceptions",
-                        "tests/host/liblinux_tests.cpp", "tests/host/liblinux_net_tests.cpp", out / "net_model.o",
+                        "tests/host/liblinux_tests.cpp", "tests/host/liblinux_net_tests.cpp",
+                        "tests/host/liblinux_pci_tests.cpp", out / "net_model.o", out / "pci_model.o",
                         "src/domain/image.cpp", "src/domain/boot.cpp", "src/memory/memory.cpp", out / "model.o",
                         "-o", out / "model"], check=True, cwd=root)
         subprocess.run([out / "model"], check=True, cwd=root)

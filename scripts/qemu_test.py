@@ -151,6 +151,8 @@ def domain_network(arch: str, command: list[str], peer: int) -> None:
     # go to the EchoPeer behind that UDP port.
     link = f"dgram,id=domain,local.type=inet,local.host=127.0.0.1,local.port=0,remote.type=inet,remote.host=127.0.0.1,remote.port={peer}"
     command += ["-netdev", link, "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
+    # The PCI fixture's device. It reaches only 256 MiB unless told otherwise.
+    command += ["-device", "edu,addr=0x9,dma_mask=0xffffffff"]
 
 
 def domain_passed(arch: str, stdout: str) -> bool:
@@ -162,6 +164,13 @@ def domain_passed(arch: str, stdout: str) -> bool:
         "OK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0",
     ] if arch == "x86_64" else []
     if arch in ("x86_64", "aarch64"):
+        # Three trials, then registers, interrupts and transfers of a PCI function.
+        expected += ["OK_LIBLINUX pci=00:09.0 id=1234:11e8 dma=unprotected", "OK_LIBLINUX pci_end=timeout",
+                     "OK_LIBLINUX pci_spin=retired", "OK_LIBLINUX pci_end=fault", "OK_LIBLINUX pci_guard=retired",
+                     "OK_LIBLINUX pci_end=fault", "OK_LIBLINUX pci_dma=retired", "OK_LIBLINUX pci_end=stopped",
+                     "OK_LIBLINUX pci=pass charged=0"]
+        if 'text="line=2 transfers=3 messages=1"' not in stdout:
+            return False
         # Both trials end for the reason they provoke, and the domain after them stays up.
         expected += ["OK_LIBLINUX net_end=timeout", "OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_end=fault",
                      "OK_LIBLINUX net_guard=retired", "OK_LIBLINUX net=attached",

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "network.hpp"
 #include "ok/memory/frames.hpp"
+#include "storage.hpp"
 
 #include <new>
 
@@ -9,45 +9,52 @@ namespace ok::domain
 {
 // The memory of one domain, taken when its worker starts and given back when the worker ends.
 // Every run lies in the kernel's identity map, so its address is also its bus address.
-class NetMemory final
+template <class Backing>
+class Memory final
 {
 public:
-    explicit NetMemory(memory::FrameAllocator& frames)
+    Memory(memory::FrameAllocator& frames, usize heap_pages)
         : frames_(frames)
     {
-        auto* shared = take(NetStorage::shared_pages);
-        auto* file = shared ? take(Program::pages) : nullptr;
+        auto* shared = heap_pages <= Backing::heap_pages_limit ? take(Backing::shared_pages) : nullptr;
+        auto* file = shared ? take(Backing::file_pages) : nullptr;
         if (!file)
         {
             return;
         }
-        auto* storage = ::new (static_cast<void*>(shared)) NetStorage{};
-        storage->program.file = file;
-        for (u8*& run : storage->heap)
+        auto* storage = ::new (static_cast<void*>(shared)) Backing{};
+        storage->program = {.file = file, .capacity = Backing::file_pages * LL_PAGE};
+        storage->heap_base = Backing::heap_address;
+        for (; storage->heap_pages() < heap_pages; ++storage->runs)
         {
-            run = take(heap_run_pages);
+            auto* run = take(heap_run_pages);
             if (!run)
             {
                 return;
             }
+            storage->heap[storage->runs] = run;
+            if constexpr (requires { storage->bus; })
+            {
+                storage->bus[storage->runs] = reinterpret_cast<uptr>(run);
+            }
         }
         storage_ = storage;
+        fixed_ = 2 + storage->runs;
     }
 
-    NetMemory(const NetMemory&) = delete;
-    NetMemory& operator=(const NetMemory&) = delete;
+    Memory(const Memory&) = delete;
+    Memory& operator=(const Memory&) = delete;
 
-    ~NetMemory()
+    ~Memory()
     {
-        while (count_)
+        for (auto& run : runs_)
         {
-            const auto& run = runs_[--count_];
-            static_cast<void>(frames_.release_contiguous(run.first, run.pages, charges_));
+            drop(run);
         }
     }
 
     // Null when there was not enough memory.
-    [[nodiscard]] NetStorage* storage() const
+    [[nodiscard]] Backing* storage() const
     {
         return storage_;
     }
@@ -55,7 +62,58 @@ public:
     // A device may still write here. Nobody gets these pages for the rest of the boot.
     void abandon()
     {
-        count_ = 0;
+        for (auto& run : runs_)
+        {
+            run = {};
+        }
+    }
+
+    // More contiguous pages, zeroed, that end at or below the last address, or null.
+    u8* take(usize pages, u64 last = ~u64{0})
+    {
+        const u64 size = pages * LL_PAGE;
+        Run* slot{};
+        for (auto& run : runs_)
+        {
+            if (!run.pages)
+            {
+                slot = &run;
+                break;
+            }
+        }
+        if (!slot || !pages || size - 1 > last)
+        {
+            return nullptr;
+        }
+        auto first = frames_.allocate_contiguous(pages, charges_, 0, reserve, static_cast<uptr>(last - (size - 1)));
+        if (!first)
+        {
+            return nullptr;
+        }
+        *slot = {first.value(), pages};
+        auto* bytes = reinterpret_cast<u8*>(first.value().address);
+        __builtin_memset(bytes, 0, pages * LL_PAGE);
+        return bytes;
+    }
+
+    // Gives back what a generation took for itself.
+    void trim()
+    {
+        for (usize i = fixed_; i < runs_.size(); ++i)
+        {
+            drop(runs_[i]);
+        }
+    }
+
+    void give(const u8* bytes)
+    {
+        for (auto& run : runs_)
+        {
+            if (run.first.address == reinterpret_cast<uptr>(bytes))
+            {
+                drop(run);
+            }
+        }
     }
 
 private:
@@ -65,26 +123,23 @@ private:
         usize pages{};
     };
 
+    void drop(Run& run)
+    {
+        if (run.pages)
+        {
+            static_cast<void>(frames_.release_contiguous(run.first, run.pages, charges_));
+        }
+        run = {};
+    }
+
     // Leaves the last megabyte of a small machine to the kernel.
     static constexpr usize reserve = 256;
 
-    u8* take(usize pages)
-    {
-        auto first = frames_.allocate_contiguous(pages, charges_, 0, reserve);
-        if (!first)
-        {
-            return nullptr;
-        }
-        runs_[count_++] = {first.value(), pages};
-        auto* bytes = reinterpret_cast<u8*>(first.value().address);
-        __builtin_memset(bytes, 0, pages * LL_PAGE);
-        return bytes;
-    }
-
     memory::FrameAllocator& frames_;
     memory::ChargeAccount charges_{};
-    std::array<Run, 2 + heap_runs> runs_{};
-    usize count_{};
-    NetStorage* storage_{};
+    // The two fixed runs, the heap and up to 128 pieces of coherent memory.
+    std::array<Run, 2 + 128 + 128> runs_{};
+    usize fixed_{};
+    Backing* storage_{};
 };
 } // namespace ok::domain
