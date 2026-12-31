@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,9 @@ import time
 
 import domain_peer
 import qemu_test
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import build_domain  # noqa: E402
 
 
 def peer_checks():
@@ -90,10 +94,18 @@ def main():
         passed = ("OK_LIBLINUX admission=checked\nOK_LIBLINUX spin=retired\nOK_LIBLINUX guard=retired\n"
                   "OK_LIBLINUX dma_timeout=reset\nOK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0\n")
         assert not qemu_test.domain_passed("x86_64", passed)
+        pci = ("OK_LIBLINUX pci=00:07.0 id=1234:11e8 dma=unprotected\nOK_LIBLINUX pci_end=timeout calls=10\n"
+               "OK_LIBLINUX pci_spin=retired\nOK_LIBLINUX pci_end=fault calls=10\nOK_LIBLINUX pci_guard=retired\n"
+               "OK_LIBLINUX pci_end=fault calls=21 text=\"failed: stopped during a transfer\"\n"
+               "OK_LIBLINUX pci_dma=retired\n"
+               "OK_LIBLINUX pci_end=stopped calls=39 text=\"line=2 transfers=3 messages=1\"\n"
+               "OK_LIBLINUX pci=pass charged=0\n")
         network = ("OK_LIBLINUX net_end=timeout calls=12\nOK_LIBLINUX net_spin=retired\n"
                    "OK_LIBLINUX net_end=fault calls=12\nOK_LIBLINUX net_guard=retired\n"
                    "OK_LIBLINUX net=attached\n"
                    "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128\n")
+        live = network[network.index("OK_LIBLINUX net=attached"):]
+        network = pci + network
         qemu_test.domain_network("x86_64", command, 9)
         assert any("virtio-net-pci,disable-legacy=on,addr=0x8,romfile=" in arg for arg in command)
         arm = qemu_test.qemu_command("aarch64", Path("unused"), Path("kernel"), "none", False, disk)
@@ -103,6 +115,20 @@ def main():
         assert not qemu_test.domain_passed("aarch64", network.replace("irq=1", "irq=0"))
         assert not qemu_test.domain_passed("aarch64", network.replace("net_end=fault", "net_end=timeout"))
         assert not qemu_test.domain_passed("aarch64", network + "OK_LIBLINUX net_end=device calls=90\n")
+        # A package brings its own manifest, and the runner plugs in the card that it names.
+        match = struct.pack("<8I", 0x10d28086, 0xffffffff, 0, 0, 0x10d38086, 0xffffffff, 0, 0)
+        head = struct.pack("<16I", 0x58454c4c, 1, 4, 183, 4096, 12, 2, 65536, 1024, 0, 10000000, 4, 256, 1, 0, 0) + match
+        package = out / "card.okdrv"
+        package.write_bytes(head + b"\x7fELF image")
+        assert build_domain.package(package.read_bytes()) == (b"\x7fELF image", head)
+        card = qemu_test.domain_card(package)
+        assert card == ("8086:10d3", "e1000e") and qemu_test.domain_card(None) is None
+        qemu_test.domain_network("aarch64", arm, 9, card)
+        assert arm[-3].startswith("e1000e,addr=0x8,romfile=,netdev=domain")
+        live = "OK_LIBLINUX pci=00:08.0 id=8086:10d3 dma=unprotected\n" + live
+        assert qemu_test.domain_passed("aarch64", pci + live, card)
+        assert not qemu_test.domain_passed("aarch64", network, card)
+        assert not qemu_test.domain_passed("aarch64", pci + live)
         passed += network
         assert qemu_test.domain_passed("x86_64", passed)
         assert not qemu_test.domain_passed("x86_64", passed.replace("irq=2", "irq=1"))
