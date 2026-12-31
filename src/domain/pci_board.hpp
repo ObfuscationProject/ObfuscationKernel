@@ -10,6 +10,34 @@ namespace ok::domain
 {
 void wake();
 
+// Another CPU may be inside the PCI service. Its operations are short.
+template <class Operation>
+auto settle(Operation operation) -> decltype(operation())
+{
+    const auto begin = arch::monotonic_nanoseconds();
+    for (;;)
+    {
+        auto result = operation();
+        const auto now = arch::monotonic_nanoseconds();
+        if (result || !begin || !now || now.value() - begin.value() > 200'000'000)
+        {
+            return result;
+        }
+        if constexpr (requires { result.status(); })
+        {
+            if (result.status().code() != StatusCode::busy)
+            {
+                return result;
+            }
+        }
+        else if (result.code() != StatusCode::busy)
+        {
+            return result;
+        }
+        arch::ArchOperations::spin_pause();
+    }
+}
+
 // The first function that a package matches and nobody has claimed.
 [[nodiscard]] Result<PciDevice> find_function(Bytes manifest, u32 matches);
 
@@ -22,6 +50,7 @@ public:
         : memory_(memory)
         , address_(address)
     {
+        signals.pending.store(0, std::memory_order_relaxed);
     }
 
     FunctionBoard(const FunctionBoard&) = delete;
@@ -49,10 +78,14 @@ public:
         arch::managed_pci_write(address_, offset, value);
     }
 
-    [[nodiscard]] u16 capability(u16 id, bool extended)
+    [[nodiscard]] Result<u16> capability(u16 id, bool extended)
     {
-        const auto found = settle([&] { return native_module_pci_capability(address_, id, extended); });
-        return found ? found.value() : u16{0};
+        auto found = settle([&] { return native_module_pci_capability(address_, id, extended); });
+        if (!found && found.status().code() == StatusCode::not_found)
+        {
+            return u16{0};
+        }
+        return found;
     }
 
     bool map(uptr va, u64 address, usize pages, Access access)
@@ -89,10 +122,12 @@ public:
             --bound_;
         }
         kind_ = kind;
+        signals.address = address_;
+        signals.line = kind == PciInterrupt::intx;
         while (bound_ < count)
         {
-            auto& line = lines_[bound_];
-            line = {this, u32{1} << bound_};
+            auto& line = signals.bits[bound_];
+            line = u32{1} << bound_;
             const auto bound = settle(
                 [&]
                 { return native_module_pci_irq(owner_, address_, kind, static_cast<u16>(bound_), 0, handle, &line); }
@@ -120,12 +155,18 @@ public:
     Status master(bool enabled)
     {
         arch::managed_pci_update(address_, 4, 4, enabled ? 4 : 0);
+        mastering_ = enabled;
+        used_ |= enabled;
         return {};
     }
 
     Status reset()
     {
-        return settle([&] { return native_module_pci_reset(owner_, address_); });
+        auto status = settle([&] { return native_module_pci_reset(owner_, address_); });
+        // The reset has forgotten every address, and it clears the bit in the command register.
+        used_ &= !status;
+        mastering_ &= !status;
+        return status;
     }
 
     [[nodiscard]] u64 clock() const
@@ -141,84 +182,64 @@ public:
 
     [[nodiscard]] u32 take()
     {
-        return pending_.exchange(0, std::memory_order_acquire);
+        return signals.pending.exchange(0, std::memory_order_acquire);
     }
 
-    // Vectors go first, so nothing may wake the worker. The service then turns bus
-    // mastering off and waits for transactions that are still under way.
-    Fence fence()
+    // Bus mastering goes first, which also ends message interrupts, whatever fails later.
+    // The service then waits for transactions that are still under way.
+    Fence fence(bool orderly)
     {
         if (!held_)
         {
             return Fence::drained;
         }
         held_ = false;
+        // A driver that stopped in order has told its card to forget its buffers.
+        const bool clean = !used_ || (orderly && !mastering_);
+        arch::managed_pci_update(address_, 4, 4, 0);
         const bool quiet = vectors(kind_, 0).ok();
         const auto status = quiet ? reset() : Status::busy("vectors remain");
-        const bool stopped = status || status.code() == StatusCode::unsupported;
         const bool released = settle([&] { return native_module_pci_release(owner_, address_); }).ok();
-        return stopped && released ? Fence::drained : Fence::confined;
+        if (!released || (!status && status.code() != StatusCode::unsupported))
+        {
+            return Fence::confined;
+        }
+        return status || clean ? Fence::drained : Fence::lingering;
     }
 
 private:
-    struct Line
+    // What a handler needs. It outlives the worker, because a broken card may keep its vectors.
+    struct Signals
     {
-        FunctionBoard* board{};
-        u32 bit{};
+        arch::PciFunction address{};
+        bool line{};
+        std::array<u32, LL_PCI_VECTORS_MAX> bits{};
+        std::atomic<u32> pending{};
     };
+
+    static inline constinit Signals signals{};
 
     static void handle(void* opaque, interrupt::IrqLine)
     {
-        const auto& line = *static_cast<Line*>(opaque);
-        auto& board = *line.board;
-        if (board.kind_ == PciInterrupt::intx)
+        if (signals.line)
         {
             // Another function may share the line. Bit 19 says that this one asserts it.
-            if (!(arch::pci_config_read(board.address_, 4) & (1u << 19)))
+            if (!(arch::pci_config_read(signals.address, 4) & (1u << 19)))
             {
                 return;
             }
-            arch::managed_pci_update(board.address_, 4, 0, 0x400);
+            arch::managed_pci_update(signals.address, 4, 0, 0x400);
         }
-        board.pending_.fetch_or(line.bit, std::memory_order_release);
+        signals.pending.fetch_or(*static_cast<const u32*>(opaque), std::memory_order_release);
         wake();
-    }
-
-    // Another CPU may be inside the PCI service. Its operations are short.
-    template <class Operation>
-    static auto settle(Operation operation) -> decltype(operation())
-    {
-        const auto begin = arch::monotonic_nanoseconds();
-        for (;;)
-        {
-            auto result = operation();
-            const auto now = arch::monotonic_nanoseconds();
-            if (result || !begin || !now || now.value() - begin.value() > 200'000'000)
-            {
-                return result;
-            }
-            if constexpr (requires { result.status(); })
-            {
-                if (result.status().code() != StatusCode::busy)
-                {
-                    return result;
-                }
-            }
-            else if (result.code() != StatusCode::busy)
-            {
-                return result;
-            }
-            arch::ArchOperations::spin_pause();
-        }
     }
 
     Memory<PciStorage>& memory_;
     arch::PciFunction address_;
     NativeModuleContext owner_{};
-    std::array<Line, LL_PCI_VECTORS_MAX> lines_{};
-    std::atomic<u32> pending_{};
     u32 bound_{};
     PciInterrupt kind_{};
-    bool held_{};
+    // Bus mastering is on, and it was on since the last reset.
+    bool held_{}, mastering_{}, used_{};
 };
 } // namespace ok::domain

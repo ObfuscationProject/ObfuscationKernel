@@ -23,6 +23,8 @@ static_assert(sizeof(Queue) == LL_PAGE && offsetof(Queue, flags) == 128 && offse
 enum class Fence
 {
     drained,
+    // Silent, but it may go on with its old addresses once somebody enables bus mastering again.
+    lingering,
     confined,
     unsafe
 };

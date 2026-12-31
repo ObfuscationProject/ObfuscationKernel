@@ -39,7 +39,12 @@ public:
 
     Result<usize> network_receive(Kernel&, std::span<std::byte> bytes) override
     {
-        return port.receive(bytes);
+        auto result = port.receive(bytes);
+        if (port.emptied())
+        {
+            wake();
+        }
+        return result;
     }
 
     Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel&, usize budget) override
@@ -151,7 +156,7 @@ Result<PciDevice> find_function(Bytes manifest, u32 matches)
 {
     for (usize i = 0;; ++i)
     {
-        const auto device = native_module_pci_device(i);
+        const auto device = settle([&] { return native_module_pci_device(i); });
         if (!device)
         {
             if (device.status().code() == StatusCode::no_device)

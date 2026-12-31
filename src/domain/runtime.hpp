@@ -36,8 +36,8 @@ public:
     bool bind(interrupt::PlatformLine line, u64 generation)
     {
         generation_ = generation;
-        return !interrupt::platform_irq_bound(line.line)
-               && interrupt::bind_device_irq(binding_, line.line, line.trigger).ok();
+        // Others may use the line too. Every handler asks its own device first.
+        return interrupt::bind_device_irq(binding_, line.line, line.trigger).ok();
     }
 
     bool close()
@@ -218,6 +218,7 @@ int supervise(Memory<Backing>& memory, std::string_view kind, u32 failures, Make
         return -1;
     }
     Supervisor owner{};
+    u32 lingering{};
     for (;;)
     {
         auto board = make();
@@ -245,6 +246,9 @@ int supervise(Memory<Backing>& memory, std::string_view kind, u32 failures, Make
             memory.abandon();
         }
         memory.trim();
+        // The next driver enables bus mastering before it resets its card. Until then the
+        // card may write to the old buffers, so they are lost. That happens only a few times.
+        const bool renewed = !service.lingering() || (++lingering < 4 && memory.renew());
         if (end == End::stopped)
         {
             log(trials ? "OK_LIBLINUX pci=pass charged=0\n" : "OK_LIBLINUX net=stopped charged=0\n");
@@ -254,7 +258,7 @@ int supervise(Memory<Backing>& memory, std::string_view kind, u32 failures, Make
                               : scenario == 2 ? service.guard_fault()
                               : scenario == 3 ? end == End::fault
                                               : true;
-        if (owner.blocked || stopping() || end == End::refused || owner.attempts >= 4 || !as_asked)
+        if (owner.blocked || !renewed || stopping() || end == End::refused || owner.attempts >= 4 || !as_asked)
         {
             progress.failed = true;
             return !progress.attached && end == End::refused ? 0 : -1;

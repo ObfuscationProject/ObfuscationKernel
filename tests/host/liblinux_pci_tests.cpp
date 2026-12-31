@@ -38,7 +38,7 @@ struct Model
     u64 source{}, target{}, count{}, now{1}, claimed{};
     u32 live{}, reasons{}, lines{}, pending{}, writes{}, resets{}, fences{};
     PciInterrupt kind{};
-    bool messages{true}, mastering{}, masked{}, reject{}, edu{true};
+    bool messages{true}, mastering{}, masked{}, reject{}, edu{true}, orderly{}, unknown{};
     Fence result{Fence::drained};
 
     Model()
@@ -101,13 +101,27 @@ struct Model
         space[offset / 4] = value;
     }
 
-    u16 capability(u16 id, bool extended) const
+    Result<u16> capability(u16 id, bool extended) const
     {
-        if (extended)
+        if (unknown)
         {
-            return id == 0x10 ? 0x140 : 0;
+            return Status::busy("somebody else uses the service");
         }
-        return edu ? 0 : id == 1 ? 0x60 : id == 5 ? 0x40 : id == 0x11 ? 0x70 : id == 0x10 ? 0x80 : 0;
+        const auto place = [&]() -> u32
+        {
+            if (extended)
+            {
+                return id == 0x10 ? 0x140 : 0;
+            }
+            return edu          ? 0
+                   : id == 1    ? 0x60
+                   : id == 5    ? 0x40
+                   : id == 0x11 ? 0x70
+                   : id == 0x10 ? 0x80
+                   : id == 0x13 ? 0xe0
+                                : 0;
+        };
+        return static_cast<u16>(place());
     }
 
     bool map(uptr va, u64 address, usize count, Access access)
@@ -171,9 +185,10 @@ struct Model
         return now;
     }
 
-    Fence fence()
+    Fence fence(bool stopped)
     {
         ++fences;
+        orderly = stopped;
         lines = 0;
         mastering = false;
         return result;
@@ -415,7 +430,7 @@ void teaching_device()
         b.model.messages = messages;
         auto& worker = b.start();
         execute();
-        assert(worker.end() == End::stopped && !worker.attached() && b.model.fences == 1);
+        assert(worker.end() == End::stopped && !worker.attached() && b.model.fences == 1 && b.model.orderly);
         assert(worker.text() == (messages ? "line=2 transfers=3 messages=1" : "line=2 transfers=3 messages=0"));
         assert(b.model.writes == 0 && b.frames.used_frames() == before);
     }
@@ -430,6 +445,22 @@ void teaching_device()
     const auto& s = *b.memory->storage();
     assert(std::all_of(s.heap[1], s.heap[1] + heap_run, [](u8 byte) { return !byte; }));
     assert(!s.wire.header.generation && s.bus[1] == reinterpret_cast<uptr>(s.heap[1]) && s.runs == 2);
+    // A card that keeps its old addresses: the next generation gets another heap, and nobody gets the old one.
+    b.owner.attempts = 0;
+    b.model = {};
+    b.model.result = Fence::lingering;
+    const auto* old = s.heap[0];
+    b.start().finish(End::fault);
+    assert(b.service->end() == End::fault && b.service->lingering() && !b.model.orderly && !b.owner.blocked);
+    b.memory->trim();
+    assert(b.memory->renew() && s.runs == 2 && s.heap_pages() == 32 && s.heap[0] != old);
+    assert(s.bus[0] == reinterpret_cast<uptr>(s.heap[0]) && b.frames.used_frames() == before + 32);
+    b.model = {};
+    b.start();
+    assert(!b.status({.operation = LL_HELLO}));
+    b.service->finish(End::fault);
+    assert(!b.service->lingering());
+    b.owner.attempts = 3;
     // A function that is taken, then one whose transfers do not end.
     b.model = {};
     b.model.reject = true;
@@ -441,7 +472,7 @@ void teaching_device()
     assert(b.service->end() == End::quarantined && b.owner.blocked);
     b.memory->abandon();
     b.memory.reset();
-    assert(b.frames.used_frames() == before);
+    assert(b.frames.used_frames() == before + 32);
     bench = nullptr;
 }
 
@@ -486,6 +517,7 @@ void configuration()
           write(0x72, 2, 0x8000),
           write(0x88, 2, 0xa810),
           write(0x90 + 0x04, 4, 1),
+          write(0xe4, 1, 1),
           write(0x148, 2, 1)})
     {
         assert(b.status(kept) == LL_DENIED && !b.model.writes);
@@ -497,6 +529,9 @@ void configuration()
     b.model.space[0x22] = 0x00012830;
     assert(!b.status(write(0x8a, 2, 1)) && b.model.space[0x22] == 0x00012830);
     assert(!b.status(write(0x200, 4, 7)) && b.model.space[0x80] == 7);
+    // Without an answer about the capabilities no register is safe.
+    b.model.unknown = true;
+    assert(b.status(write(0xc1, 1, 0x66)) == LL_DENIED && b.model.space[0x30] == 0x5a00);
     assert(b.service->live());
 }
 
@@ -517,6 +552,12 @@ void addresses()
     assert(leaf(0) == (registers | x86::rw | 0x18) && leaf(2) == (registers + 0x2000) + (x86::rw | 0x18));
     assert(leaf(3) == hidden && leaf(5) == hidden && leaf(4) == (registers + 0x4000) + (x86::rw | 0x18));
     assert(leaf(255) && !leaf(256));
+    // The table stays hidden when it is not the BAR that brings the page.
+    b.model.space[0x74 / 4] = 0x2;
+    const auto shared = map(2, 0, 0x20);
+    assert(!shared.status && pages.lookup(static_cast<uptr>(shared.value - 0x800)) == hidden);
+    assert(!b.status({.operation = LL_PCI_UNMAP, .value = shared.value}));
+    b.model.space[0x74 / 4] = 0x3000;
     // The next one leaves a gap. A small BAR keeps its place within the page.
     const auto small = map(2, 0x10, 0x20, LL_PCI_WRITE_COMBINING);
     assert(!small.status && small.value == all.value + 257 * LL_PAGE + 0x810);
@@ -595,6 +636,20 @@ void ethernet()
     ll_frame_release(&net.tx);
     // One frame left the card, the other is still on its way.
     assert(b.wait(1) && b.port.pending() == 1 && b.port.reap(8).value().completed == 1);
+    // Received frames that fill their ring. The driver hears of the room once all are taken.
+    for (usize i = 0; i < LL_NET_COUNT; ++i)
+    {
+        assert(ll_frame_put(&net.rx, worker.generation(), reinterpret_cast<const u8*>(frame.data()), 60) == 1);
+    }
+    worker.resume(b.now += 5 * LL_TICK_NS, false);
+    assert(b.event().operation == LL_TIMER && b.wait(1));
+    for (usize i = 0; i < LL_NET_COUNT; ++i)
+    {
+        assert(!b.port.emptied() && b.port.receive(frame).value() == 60);
+    }
+    assert(b.port.emptied());
+    worker.resume(b.now, false);
+    assert(b.event().operation == LL_NET_WAKE && b.wait(1) && !b.port.emptied());
     net.link.up = 0;
     worker.resume(b.now += 5 * LL_TICK_NS, false);
     assert(b.event().operation == LL_TIMER && b.wait(2) && !b.port.pending() && !b.port.up());
@@ -694,6 +749,17 @@ void limits()
         assert(b.call({.operation = LL_CLOCK}));
     }
     assert(b.service->live() && !b.call({.operation = LL_CLOCK}) && b.service->end() == End::timeout);
+
+    Bench quiet;
+    quiet.start();
+    assert(!quiet.status({.operation = LL_HELLO}));
+    for (usize i = 0; i < 9; ++i)
+    {
+        quiet.service->trap(Exit::timer);
+        assert(quiet.service->live());
+    }
+    quiet.service->trap(Exit::timer);
+    assert(quiet.service->end() == End::timeout && quiet.service->watchdog_fired());
 }
 } // namespace
 

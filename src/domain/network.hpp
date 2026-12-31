@@ -48,6 +48,7 @@ class Network final : public Session<Network<Board>, Board, NetStorage>
     using Base = Session<Network<Board>, Board, NetStorage>;
     friend Base;
     static constexpr u32 slice_limit = 64;
+    static constexpr u32 stall_limit = 2;
     static constexpr u64 stop_grace = 0;
     using Base::arm;
     using Base::attached_;
@@ -99,6 +100,11 @@ private:
     bool stalled()
     {
         return overdue() && (!waiting() || !poll(1) || overdue());
+    }
+
+    Fence fence(End)
+    {
+        return board_.fence();
     }
 
     void delivered(ll_message& event)

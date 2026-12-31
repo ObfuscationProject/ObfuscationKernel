@@ -323,6 +323,7 @@ the matches.
 | `LL_PCI_VECTORS` | MSI-X vectors, one MSI vector or the INTx line, in this order of preference among the kinds asked for. Zero returns them. |
 | `LL_PCI_MASK`, `LL_PCI_MASTER`, `LL_PCI_RESET` | Mask a vector, switch bus mastering, reset the function. A reset needs the vectors returned first. |
 | `LL_IRQ` | The event carries one bit for each vector. It needs no acknowledgement. An INTx line stays masked until `LL_PCI_MASK` opens it. |
+| `LL_NET_WAKE` | A frame to send, or the ring of received frames was full at the last wait and is empty now. A driver leaves further frames in the card until then. |
 | `LL_WAIT` | `value` counts the frames that the device has sent since the start, so the kernel can return their credit. |
 
 The heap at `LL_PCI_HEAP_BASE` consists of runs of 64 KiB, each contiguous
@@ -335,14 +336,20 @@ transfers.
 A driver that offers Ethernet gets its link when it first waits with
 `ll_net_link.generation` filled in, so a probe may sleep as long as it
 needs before that. Loading waits up to ten seconds for it. A slice may
-contain 1024 calls. After `LL_SHUTDOWN` the driver has three seconds for
+contain 1024 calls, and ten ticks may pass without one. After `LL_SHUTDOWN` the driver has three seconds for
 its removal.
 
-The end of a domain needs nothing from the driver. The kernel removes the
-vectors, turns bus mastering off, waits for pending transactions and
+The end of a domain needs nothing from the driver. The kernel turns bus
+mastering off, removes the vectors, waits for pending transactions and
 resets the function if it can. Only then it clears the memory. If the
 vectors or the transactions do not end, the memory stays out of use and
 the domain does not start again.
+
+Many cards, the 82574L among them, have no function level reset. Such a
+card keeps the addresses of its buffers, and the next driver enables bus
+mastering before it resets the card. After an abnormal end their heap and
+coherent memory are therefore lost until the next boot. The next
+generation gets another heap, at most three times.
 
 `tests/fixtures/liblinux/pci.c` drives QEMU's `edu` device in a debug boot
 before any network driver runs: refused configuration writes, registers,
@@ -355,7 +362,8 @@ The kernel task scheduler runs the native continuation on CPU 0.
 The worker runs in short interruptible slices between calls. Each
 transition restores native state before dispatch. A blocking wait uses
 the scheduler's timed wait queue, with a pending bit rechecked after
-enqueuing. The interrupt service binds one dedicated device line. Its
+enqueuing. The interrupt service binds the device line. Other drivers
+may use it too, since the supervisor asks its own device first. Its
 bottom half acknowledges the hardware, coalesces notifications tagged
 with the current generation and wakes the task. The worker sees a
 logical IRQ and acknowledges its sequence. No driver callback runs
@@ -367,7 +375,7 @@ four. The Arm virt profile discovers exactly one modern MMIO NIC
 among 32 transports. Reserve the device exclusively for this experiment
 in the guest configuration. Do not load a distribution driver for it.
 
-Two watchdog timer returns without a call, more than 64 exits without
+In the virtio profile, two watchdog timer returns without a call, more than 64 exits without
 parking or a TX head outstanding for 50 ticks end a generation. The
 supervisor polls the TX queue before it decides that a head is late.
 On x86_64 a jump out of the driver's code ends the generation like any

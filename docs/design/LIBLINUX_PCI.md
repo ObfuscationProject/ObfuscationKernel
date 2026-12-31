@@ -106,16 +106,23 @@ The kernel does the following without the driver's help, in this order.
 A failure of a step keeps the memory out of use for the rest of the boot.
 
 1. Stop the worker and detach the service.
-2. Mask and remove all vectors, wait for running handlers.
-3. Turn bus mastering off and wait until the function reports no pending
-   transactions, 100 ms at most.
+2. Turn bus mastering off. This also ends message interrupts. Then mask and
+   remove all vectors and wait for running handlers.
+3. Wait until the function reports no pending transactions, 100 ms at most.
 4. Reset the function when it supports that.
 5. Only now remove the BAR mappings, zero the domain's memory and give it
    back.
 
-If the function cannot be reset, a restart still happens when step 3
-succeeded: Linux drivers reset their card themselves while probing. If step
-3 fails, the pages are quarantined and the domain does not restart.
+If step 2 or 3 fails, the pages are quarantined and the domain does not
+restart.
+
+A function that cannot be reset is silent after step 3, but it still has
+the addresses of its old buffers. Linux drivers enable bus mastering
+before they reset their card, and in between it may write there. So after
+an abnormal end nobody gets that memory again. The next generation takes
+another heap. This happens at most three times in a boot, then the domain
+stays off. A driver that stopped in order has told its card to forget its
+buffers, so its memory comes back.
 
 ## Limits to raise
 

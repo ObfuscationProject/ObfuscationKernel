@@ -20,7 +20,9 @@ enum class Exit
 //   dispatch(message)      one request, false for a broken protocol
 //   stalled()              the device owes a completion for too long
 //   delivered(event)       completes an interrupt event
-//   stop_grace             nanoseconds it may take to stop, slice_limit requests between two waits
+//   fence(end)             silences the device and says what it may still do
+//   stop_grace             nanoseconds it may take to stop, slice_limit requests between two waits,
+//                          stall_limit ticks without any request
 // The network gate serializes every method, with the worker stopped on a trap.
 template <class Self, class Board, class Backing>
 class Session
@@ -90,7 +92,13 @@ public:
 
     [[nodiscard]] bool watchdog_fired() const
     {
-        return stalls_ == 2;
+        return stalls_ == Self::stall_limit;
+    }
+
+    // The device was not reset. Nobody may ever use the memory again whose bus addresses it knows.
+    [[nodiscard]] bool lingering() const
+    {
+        return lingering_;
     }
 
     [[nodiscard]] bool guard_fault() const
@@ -162,7 +170,7 @@ public:
             event.operation = LL_TIMER;
             ++timers_;
         }
-        else if (attached_ && s_.net.tx.head != s_.net.tx.tail)
+        else if (attached_ && (s_.net.tx.head != s_.net.tx.tail || port_.emptied()))
         {
             event.operation = LL_NET_WAKE;
         }
@@ -195,7 +203,7 @@ public:
             return;
         }
         // Also bound a loop of valid calls that never parks.
-        if (++slice_ > Self::slice_limit || (reason == Exit::timer && ++stalls_ >= 2))
+        if (++slice_ > Self::slice_limit || (reason == Exit::timer && ++stalls_ >= Self::stall_limit))
         {
             finish(End::timeout);
             return;
@@ -231,14 +239,15 @@ public:
         end_ = reason;
         deadline_ = 0;
         port_.detach();
-        const auto fence = board_.fence();
+        const auto fence = self().fence(reason);
         if (!board_.retire() || fence == Fence::unsafe)
         {
             owner_.blocked = true;
             end_ = End::unsafe;
             return;
         }
-        if (fence != Fence::drained)
+        lingering_ = fence == Fence::lingering;
+        if (fence != Fence::drained && !lingering_)
         {
             owner_.blocked = true;
             end_ = End::quarantined;
@@ -385,6 +394,6 @@ private:
     std::array<char, LL_TEXT_MAX> text_{};
     usize text_size_{};
     u32 stalls_{}, slice_{};
-    bool ready_{}, irq_{}, stopping_{}, told_{}, guard_{};
+    bool ready_{}, irq_{}, stopping_{}, told_{}, guard_{}, lingering_{};
 };
 } // namespace ok::domain

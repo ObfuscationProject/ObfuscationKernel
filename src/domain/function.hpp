@@ -31,8 +31,8 @@ concept PciBoard =
         { p.bar(u8{}) } -> std::same_as<Result<PciBar>>;
         { p.read(offset) } -> std::same_as<u32>;
         p.write(offset, u32{});
-        // Zero when the function has no such capability.
-        { p.capability(offset, on) } -> std::same_as<u16>;
+        // Zero when the function has no such capability, an error when nobody can tell.
+        { p.capability(offset, on) } -> std::same_as<Result<u16>>;
         { p.map(va, address, n, Access::device) } -> std::same_as<bool>;
         p.unmap(va, n);
         // Contiguous zeroed pages that end below an address, or null.
@@ -44,7 +44,7 @@ concept PciBoard =
         { p.reset() } -> std::same_as<Status>;
         { p.frequency() } -> std::same_as<u64>;
         { p.clock() } -> std::same_as<u64>;
-        { p.fence() } -> std::same_as<Fence>;
+        { p.fence(on) } -> std::same_as<Fence>;
         { p.retire() } -> std::same_as<bool>;
     };
 
@@ -75,14 +75,15 @@ public:
         }
         if (word < 0x100)
         {
-            if (within(word, board_.capability(0x01, false), 8) || within(word, board_.capability(0x05, false), 24)
-                || within(word, board_.capability(0x11, false), 12))
+            // Power management, MSI, MSI-X, and the reset of conventional functions.
+            if (covers(word, 0x01, 8) || covers(word, 0x05, 24) || covers(word, 0x11, 12) || covers(word, 0x13, 8))
             {
                 return {};
             }
-            if (const u16 express = board_.capability(0x10, false); within(word, express, 60))
+            if (covers(word, 0x10, 60))
             {
-                switch (word - express)
+                const auto express = board_.capability(0x10, false);
+                switch (express ? word - express.value() : 0)
                 {
                     case 8: // Device control and status. Bit 15 would reset the function.
                         return {0xffff7fff, 0xffff0000};
@@ -99,7 +100,7 @@ public:
         // Address services, virtual functions, resizable BARs, page requests and address spaces.
         for (const u16 id : {0x0f, 0x10, 0x13, 0x15, 0x1b})
         {
-            if (within(word, board_.capability(id, true), 64))
+            if (covers(word, id, 64, true))
             {
                 return {};
             }
@@ -108,9 +109,12 @@ public:
     }
 
 private:
-    static bool within(u16 word, u16 capability, u16 size)
+    // Also true when the list could not be read, so that a doubt denies the write.
+    bool covers(u16 word, u16 id, u16 size, bool extended = false)
     {
-        return capability && word >= capability && word < capability + size;
+        const auto found = board_.capability(id, extended);
+        const u16 at = found ? found.value() : u16{0};
+        return !found || (at && word + 4 > at && word < at + size);
     }
 
     Board& board_;
@@ -125,6 +129,8 @@ class PciFunction final : public Session<PciFunction<Board>, Board, PciStorage>
     friend Base;
     // A probe reads much of the configuration space without a pause.
     static constexpr u32 slice_limit = 1024;
+    // A driver waits for its card in delays, and a loaded host takes the CPU away meanwhile.
+    static constexpr u32 stall_limit = 10;
     // Taking a card down has its pauses.
     static constexpr u64 stop_grace = 3'000'000'000;
     using Base::arm;
@@ -170,6 +176,11 @@ private:
     [[nodiscard]] bool stalled() const
     {
         return false;
+    }
+
+    Fence fence(End reason)
+    {
+        return board_.fence(reason == End::stopped);
     }
 
     void delivered(ll_message& event)
@@ -244,19 +255,27 @@ private:
         r.value = 0;
     }
 
-    // True for a page of a BAR that holds interrupt vectors or their pending bits.
-    bool vector_page(u32 index, u64 page)
+    // True for a page of device memory that holds interrupt vectors or their pending bits, also
+    // when another BAR of the function shares that page.
+    bool vector_page(u64 page)
     {
-        const u16 cap = board_.capability(0x11, false);
-        if (!cap)
+        const auto found = board_.capability(0x11, false);
+        if (!found || !found.value())
         {
-            return false;
+            return !found;
         }
+        const u16 cap = found.value();
         const usize entries = 1 + ((board_.read(cap) >> 16) & 2047);
         const auto inside = [&](u32 where, usize bytes)
         {
-            const u64 first = where & ~7u, last = first + bytes - 1;
-            return (where & 7) == index && page + LL_PAGE > first && page <= last;
+            const auto bar =
+                (where & 7) < 6 ? board_.bar(static_cast<u8>(where & 7)) : Status::not_found("no such BAR");
+            if (!bar)
+            {
+                return true;
+            }
+            const u64 first = bar.value().physical + (where & ~7u), last = first + bytes - 1;
+            return page + LL_PAGE > first && page <= last;
         };
         return inside(board_.read(cap + 4), 16 * entries) || inside(board_.read(cap + 8), (entries + 63) / 64 * 8);
     }
@@ -289,7 +308,7 @@ private:
         for (usize i = 0; i < pages; ++i)
         {
             const u64 page = physical - inside + i * LL_PAGE;
-            const bool hidden = vector_page(r.offset, page - b.physical);
+            const bool hidden = vector_page(page);
             if (!board_.map(
                     piece->address + i * LL_PAGE,
                     hidden ? reinterpret_cast<uptr>(s_.zeros) : page,

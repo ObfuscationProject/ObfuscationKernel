@@ -25,21 +25,10 @@ public:
         auto* storage = ::new (static_cast<void*>(shared)) Backing{};
         storage->program = {.file = file, .capacity = Backing::file_pages * LL_PAGE};
         storage->heap_base = Backing::heap_address;
-        for (; storage->heap_pages() < heap_pages; ++storage->runs)
+        if (fill(*storage, heap_pages))
         {
-            auto* run = take(heap_run_pages);
-            if (!run)
-            {
-                return;
-            }
-            storage->heap[storage->runs] = run;
-            if constexpr (requires { storage->bus; })
-            {
-                storage->bus[storage->runs] = reinterpret_cast<uptr>(run);
-            }
+            storage_ = storage;
         }
-        storage_ = storage;
-        fixed_ = 2 + storage->runs;
     }
 
     Memory(const Memory&) = delete;
@@ -66,6 +55,18 @@ public:
         {
             run = {};
         }
+    }
+
+    // Leaves everything whose bus address the device knew and takes another heap.
+    bool renew()
+    {
+        const usize pages = storage_->heap_pages();
+        for (usize i = 2; i < runs_.size(); ++i)
+        {
+            runs_[i] = {};
+        }
+        storage_->runs = 0;
+        return fill(*storage_, pages);
     }
 
     // More contiguous pages, zeroed, that end at or below the last address, or null.
@@ -122,6 +123,26 @@ private:
         memory::PhysicalFrame first;
         usize pages{};
     };
+
+    bool fill(Backing& storage, usize heap_pages)
+    {
+        while (storage.heap_pages() < heap_pages)
+        {
+            auto* run = take(heap_run_pages);
+            if (!run)
+            {
+                return false;
+            }
+            storage.heap[storage.runs] = run;
+            if constexpr (requires { storage.bus; })
+            {
+                storage.bus[storage.runs] = reinterpret_cast<uptr>(run);
+            }
+            ++storage.runs;
+        }
+        fixed_ = 2 + storage.runs;
+        return true;
+    }
 
     void drop(Run& run)
     {

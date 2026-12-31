@@ -44,6 +44,9 @@ public:
             }
         }
         up_ = link.up;
+        // Called when the worker parks. Its driver may have more frames than fit.
+        full_ = net_->rx.tail - net_->rx.head >= LL_NET_COUNT;
+        emptied_ = false;
         return true;
     }
 
@@ -74,7 +77,7 @@ public:
         worker_ = nullptr;
         reap_tx_ = nullptr;
         generation_ = 0;
-        up_ = corrupt_ = false;
+        up_ = corrupt_ = full_ = emptied_ = false;
     }
 
     [[nodiscard]] net::InterfaceConfig config() const
@@ -95,6 +98,12 @@ public:
     [[nodiscard]] u64 cancelled() const
     {
         return cancelled_;
+    }
+
+    // The ring of received frames was full when the worker parked and has room now.
+    [[nodiscard]] bool emptied() const
+    {
+        return emptied_;
     }
 
     [[nodiscard]] bool up() const
@@ -160,6 +169,11 @@ public:
         }
         __builtin_memcpy(frame.data(), item->data, size);
         ll_frame_release(&net_->rx);
+        if (full_ && net_->rx.head == net_->rx.tail)
+        {
+            full_ = false;
+            emptied_ = true;
+        }
         return size;
     }
 
@@ -170,7 +184,7 @@ private:
     net::wire::Mac mac_{};
     u64 generation_{}, cancelled_{};
     usize outstanding_{}, done_{};
-    bool up_{}, corrupt_{}, configured_{};
+    bool up_{}, corrupt_{}, configured_{}, full_{}, emptied_{};
 };
 
 static_assert(net::NativeUdpTransport<Port>);
