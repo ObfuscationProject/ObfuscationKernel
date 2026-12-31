@@ -1607,6 +1607,15 @@ Status Kernel::load_external_kernel_module(std::string_view path)
     {
         return Status::not_initialized("kernel architecture is not selected");
     }
+    // The first word of a driver package's manifest. Its code runs in a domain of its own.
+    if (auto magic = native_module_loader().file_magic(path); magic && magic.value() == 0x58454c4c)
+    {
+#if defined(OK_LIBLINUX_NET)
+        return domain::load_network_driver(*this, path);
+#else
+        return Status::unsupported("this kernel has no driver domain");
+#endif
+    }
     // Native ELF modules are placed, relocated and initialized by the kernel
     // loader; Linux .ko images (no .ok_module descriptor) remain unsupported.
     if (auto elf = native_module_loader().file_is_elf(path); elf && elf.value())

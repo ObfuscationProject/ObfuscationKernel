@@ -162,11 +162,14 @@ def domain_passed(arch: str, stdout: str) -> bool:
         "OK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0",
     ] if arch == "x86_64" else []
     if arch in ("x86_64", "aarch64"):
-        expected += ["OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_guard=retired", "OK_LIBLINUX net=attached",
+        # Both trials end for the reason they provoke, and the domain after them stays up.
+        expected += ["OK_LIBLINUX net_end=timeout", "OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_end=fault",
+                     "OK_LIBLINUX net_guard=retired", "OK_LIBLINUX net=attached",
                      "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128"]
     else:
         expected = ["OK_LIBLINUX refused=unsupported-architecture"]
-    return [line for line in stdout.splitlines() if line.startswith("OK_LIBLINUX ")] == expected
+    lines = [line for line in stdout.splitlines() if line.startswith("OK_LIBLINUX ")]
+    return [line.partition(" calls=")[0] for line in lines] == expected
 
 
 def ramfb_args() -> list[str]:

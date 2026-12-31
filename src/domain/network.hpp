@@ -241,6 +241,9 @@ concept NetBoard = requires(T& p, NetStorage& s, u32 index, u64 id) {
 template <NetBoard Board>
 class Network final
 {
+    // After this long without an end a new series of attempts begins.
+    static constexpr u64 healthy_ns = 60'000'000'000;
+
 public:
     Network(Supervisor& owner, NetStorage& storage, Board& board, Port& port)
         : owner_(owner)
@@ -255,7 +258,7 @@ public:
 
     Status start(Bytes file, Bytes manifest, const Policy& policy, u32 target, u32 scenario = 0)
     {
-        if (owner_.occupied || owner_.blocked || owner_.generation >= 4 || id_ || scenario > 2)
+        if (owner_.occupied || owner_.blocked || owner_.attempts >= 4 || id_ || scenario > 2)
         {
             return Status::busy("network domain unavailable");
         }
@@ -266,6 +269,7 @@ public:
         }
         owner_.occupied = true;
         id_ = ++owner_.generation;
+        ++owner_.attempts;
         header_ = {
             LL_MAGIC,
             LL_MAJOR,
@@ -305,6 +309,17 @@ public:
     [[nodiscard]] End end() const
     {
         return end_;
+    }
+
+    [[nodiscard]] u64 calls() const
+    {
+        return calls_;
+    }
+
+    // Untrusted text from a domain that has ended: printable ASCII, or empty.
+    [[nodiscard]] std::string_view text() const
+    {
+        return {text_.data(), text_size_};
     }
 
     [[nodiscard]] u64 generation() const
@@ -368,13 +383,16 @@ public:
         }
         now_ = now;
         stopping_ |= stop;
-        for (u32 i = 0; i < LL_NET_COUNT; ++i)
+        // A worker that did not run for a while has completions that nobody has read yet.
+        if (!stopping_ && overdue() && (!waiting_ || !poll(1) || overdue()))
         {
-            if (!stopping_ && (busy_[1] & (1u << i)) && now - submitted_[i] >= 50ull * LL_TICK_NS)
-            {
-                finish(End::timeout);
-                return;
-            }
+            finish(End::timeout);
+            return;
+        }
+        // Four quick failures in a row are final. One failure a day is not.
+        if (attached_ && now - attached_at_ >= healthy_ns)
+        {
+            owner_.attempts = 0;
         }
         if (!waiting_)
         {
@@ -480,6 +498,15 @@ public:
             end_ = End::quarantined;
             return;
         }
+        for (; text_size_ < text_.size(); ++text_size_)
+        {
+            const char c = s_.net.text[text_size_];
+            if (c < ' ' || c > '~')
+            {
+                break;
+            }
+            text_[text_size_] = c;
+        }
         __builtin_memset(static_cast<void*>(&s_), 0, sizeof(s_));
         owner_.occupied = false;
     }
@@ -499,6 +526,18 @@ private:
     {
         const u32 mask = ((leased_ & 1) ? 255u : 0u) | ((leased_ & 2) ? 0xff00u : 0u);
         board_.permissions(mask & ~(busy_[0] | (busy_[1] << LL_NET_COUNT)));
+    }
+
+    [[nodiscard]] bool overdue() const
+    {
+        for (u32 i = 0; i < LL_NET_COUNT; ++i)
+        {
+            if ((busy_[1] & (1u << i)) && now_ - submitted_[i] >= 50ull * LL_TICK_NS)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] usize in_flight() const
@@ -661,6 +700,10 @@ private:
                     return false;
                 }
                 port_.set_reaper(*this);
+                if (!attached_)
+                {
+                    attached_at_ = now_;
+                }
                 attached_ = waiting_ = true;
                 slice_ = 0;
                 return true;
@@ -685,7 +728,10 @@ private:
     Port& port_;
     ll_header header_{};
     End end_{};
-    u64 id_{}, calls_{}, events_{}, features_{}, config_{}, now_{}, deadline_{}, ack_{}, interrupts_{}, timers_{};
+    u64 id_{}, calls_{}, events_{}, features_{}, config_{}, now_{}, deadline_{}, ack_{}, interrupts_{}, timers_{},
+        attached_at_{};
+    std::array<char, LL_TEXT_MAX> text_{};
+    usize text_size_{};
     u64 submitted_[LL_NET_COUNT]{};
     u32 leased_{}, bound_{}, busy_[2]{}, stalls_{}, slice_{};
     u16 consumed_[2]{};

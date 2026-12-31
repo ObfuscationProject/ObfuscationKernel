@@ -152,7 +152,8 @@ enum class Test
     sequence,
     flood,
     arp,
-    stop_busy
+    stop_busy,
+    late
 };
 
 struct Session
@@ -365,8 +366,24 @@ struct Session
                 worker.resume(now + 50ull * LL_TICK_NS, false);
                 return;
             }
+            if (test == Test::late)
+            {
+                // The worker slept for longer than the watchdog allows, but the device did not.
+                assert(owner.attempts == 1);
+                for (u32 i = 0; i < LL_NET_COUNT; ++i)
+                {
+                    model.complete(1, i, 0);
+                }
+                worker.resume(now += 61'000'000'000, false);
+                assert(worker.live() && worker.timers() == 1 && !port.pending() && !owner.attempts);
+                std::memcpy(s.net.text, "the last line\n", 14);
+                worker.finish(End::fault);
+                assert(worker.text() == "the last line");
+                return;
+            }
             if (test != Test::traffic)
             {
+                assert(worker.text().empty());
                 worker.finish(End::fault);
                 return;
             }
@@ -506,7 +523,7 @@ void Session::run(Test mode, End expected)
         usize remaining = 1;
         assert(port.shutdown_transmit_idle(remaining) && !remaining);
     }
-    if (blocked || owner.generation == 4)
+    if (blocked || owner.attempts == 4)
     {
         Network next(owner, s, model, port);
         assert(!next.start(image, description, policy, target));
@@ -743,6 +760,7 @@ void network_tests()
         }
         Session(target).run(Test::arp, End::stopped);
         Session(target).run(Test::stop_busy, End::stopped);
+        Session(target).run(Test::late, End::fault);
         Session(target).run(Test::features, End::fault);
         Session(target).run(Test::rollback, End::refused);
         Session(target).run(Test::reset, End::unsafe);

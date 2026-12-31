@@ -26,7 +26,7 @@ Result<fs::PathReference> open_module(fs::VirtualFileSystem& vfs, std::string_vi
 }
 } // namespace
 
-Result<bool> NativeModuleLoader::file_is_elf(std::string_view path)
+Result<u32> NativeModuleLoader::file_magic(std::string_view path)
 {
     if (vfs_ == nullptr)
     {
@@ -47,16 +47,31 @@ Result<bool> NativeModuleLoader::file_is_elf(std::string_view path)
     {
         return released;
     }
-    const auto& bytes = head.value();
-    return bytes.size == 4 && bytes.data[0] == std::byte{0x7f} && bytes.data[1] == std::byte{'E'}
-           && bytes.data[2] == std::byte{'L'} && bytes.data[3] == std::byte{'F'};
+    u32 magic = 0;
+    if (head.value().size == 4)
+    {
+        for (usize i = 0; i < 4; ++i)
+        {
+            magic |= std::to_integer<u32>(head.value().data[i]) << (8 * i);
+        }
+    }
+    return magic;
 }
 
-Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
+Result<bool> NativeModuleLoader::file_is_elf(std::string_view path)
+{
+    auto magic = file_magic(path);
+    return magic ? Result<bool>(magic.value() == 0x464c457f) : Result<bool>(magic.status());
+}
+
+Result<NativeModuleLoader::StagedFile> NativeModuleLoader::stage_file(
+    std::string_view path,
+    memory::ChargeAccount& charges
+)
 {
     // Under the big kernel lock like every loader entry (docs/modules/locking.md);
     // the VFS gates it takes here (vfs_namespace, fs_provider) rank after it.
-    smp::check_bkl("module.load_file");
+    smp::check_bkl("module.stage_file");
     if (vfs_ == nullptr || frames_ == nullptr)
     {
         return Status::not_initialized("native module loader has no filesystem or frame allocator");
@@ -80,27 +95,27 @@ Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
         static_cast<void>(reference.value().release());
         return Status::invalid_argument("native module file is empty or above the loader bound");
     }
-    memory::ChargeAccount staging_charges;
     const usize pages = (size + frames.page_size() - 1) / frames.page_size();
-    auto staging = frames.allocate_contiguous(pages, staging_charges);
+    auto staging = frames.allocate_contiguous(pages, charges);
     if (!staging)
     {
         static_cast<void>(reference.value().release());
         return staging.status();
     }
     auto* bytes = reinterpret_cast<std::byte*>(staging.value().address);
-    Status read_status{};
+    const StagedFile file{staging.value(), pages, {bytes, size}};
+    Status status{};
     for (usize offset = 0; offset < size;)
     {
         auto chunk = node->read(offset, size - offset);
         if (!chunk)
         {
-            read_status = chunk.status();
+            status = chunk.status();
             break;
         }
         if (chunk.value().size == 0 || chunk.value().size > size - offset)
         {
-            read_status = Status::io_error("native module file read was short");
+            status = Status::io_error("native module file read was short");
             break;
         }
         for (usize i = 0; i < chunk.value().size; ++i)
@@ -109,11 +124,33 @@ Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
         }
         offset += chunk.value().size;
     }
-    const auto released = reference.value().release();
-    Result<NativeModuleContext> loaded = read_status
-                                             ? (released ? load({bytes, size}) : Result<NativeModuleContext>(released))
-                                             : Result<NativeModuleContext>(read_status);
-    static_cast<void>(frames.release_contiguous(staging.value(), pages, staging_charges));
+    if (auto released = reference.value().release(); status)
+    {
+        status = released;
+    }
+    if (!status)
+    {
+        static_cast<void>(release_staged(file, charges));
+        return status;
+    }
+    return file;
+}
+
+Status NativeModuleLoader::release_staged(const StagedFile& file, memory::ChargeAccount& charges)
+{
+    return frames_->release_contiguous(file.first, file.pages, charges);
+}
+
+Result<NativeModuleContext> NativeModuleLoader::load_file(std::string_view path)
+{
+    memory::ChargeAccount charges;
+    auto file = stage_file(path, charges);
+    if (!file)
+    {
+        return file.status();
+    }
+    auto loaded = load(file.value().bytes);
+    static_cast<void>(release_staged(file.value(), charges));
     return loaded;
 }
 

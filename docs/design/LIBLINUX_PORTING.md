@@ -16,6 +16,8 @@ driver objects and their licences outside this repository. ObfuscationOS
 selects packages and distribution policy through its matching SDK.
 Never link kernel C++ objects or expose a native function pointer to
 a driver. Keep the driver licence and the runtime licence distinct.
+Drivers that program their own card follow the
+[PCI function design](LIBLINUX_PCI.md).
 
 ## Bring-up order
 
@@ -26,7 +28,7 @@ operation can be offered to an external driver.
 
 | Stage | Facilities the MIT layer must supply | Exchange mapping and exit check |
 | --- | --- | --- |
-| 1. Build and admission | Compiler annotations, fixed-width and endian types, configuration, constants, error pointers, module tables, strings and diagnostics | **Local** declarations and an audited link map. Match machine, digest pair and layout before `LL_HELLO`. An image has code, constants, data and zeroed memory at a fixed place, at most 256 KiB, without relocations. **Gap** for a package trust policy. Reject unexpected imports. |
+| 1. Build and admission | Compiler annotations, fixed-width and endian types, configuration, constants, error pointers, module tables, strings and diagnostics | **Local** declarations and an audited link map. Match machine, digest pair and layout before `LL_HELLO`. An image has code, constants, data and zeroed memory at a fixed place, at most 256 KiB, without relocations. A package file is trusted like a native module. **Gap** for signatures. Reject unexpected imports. |
 | 2. Execution | One logical CPU, lists, atomics, barriers, reference counts, spin/IRQ-save pairs, mutexes, completions, per-CPU state and RCU | **Local** serialization and deferred callbacks on the single worker. Use acquire/release on shared indices. A logical interrupt disable defers a callback. It must leave physical watchdog interrupts enabled. Test nested masks, no sleeping in atomic sections and a suspended reader. |
 | 3. Memory | Checked allocation, zeroing, pages, page fragments, scatterlists, DMA direction, mapping errors, coherent allocation and sync | **Local** allocator with accounting over the 1 MiB at `LL_HEAP_BASE`. `LL_DMA` grants eight page buffers per direction. Map or bounce a fragment into the correct lease, withhold CPU access after submission and unwind pins only after completion or a verified fence. |
 | 4. Time and interrupts | Monotonic ticks, jiffies conversion, timer lists, delayed work, queue flush/cancel, IRQ registration, synchronization and affinity | Multiplex the earliest deadline onto `LL_ARM` and `LL_WAIT`. Dispatch `LL_TIMER`, `LL_NET_WAKE` or a generation-checked `LL_IRQ`. Match `LL_IRQ_ACK` before another call. **Local** pending bits survive disabled callbacks. Recheck both queues after enabling callbacks. Test coalescing, early wake, cancellation and peer silence. |

@@ -15,7 +15,7 @@ extern Port port;
 
 struct Progress
 {
-    bool attached{}, timer{}, irq{}, transmitted{}, failed{};
+    bool attached{}, timer{}, irq{}, transmitted{}, failed{}, ended{};
 };
 
 extern Progress progress;
@@ -97,9 +97,19 @@ constexpr Package approve(
     return result;
 }
 
+// Why a domain ended and the last thing its driver said.
+void report(End end, u64 calls, std::string_view text);
+
+// The driver that was loaded from a file, if any. Its bytes stay for a restart.
+extern Package loaded;
+
 // Only the fixture knows how to misbehave for the two trials.
 inline Package select(u32 scenario)
 {
+    if (!loaded.file.empty())
+    {
+        return loaded;
+    }
 #if defined(OK_LIBLINUX_DRIVER)
     if (!scenario)
     {
@@ -121,7 +131,7 @@ int run_network()
         Network service(owner, storage, board, port);
         u32 scenario = 0;
 #if defined(OK_ENABLE_TEST_POINTS)
-        if (owner.generation < 2)
+        if (loaded.file.empty() && owner.generation < 2)
         {
             scenario = owner.generation + 1;
         }
@@ -185,6 +195,10 @@ int run_network()
                 service.finish(End::fault);
             }
         }
+        if (service.end() != End::stopped)
+        {
+            report(service.end(), service.calls(), service.text());
+        }
         if (service.end() == End::unsafe)
         {
             board.fail_stop();
@@ -194,7 +208,7 @@ int run_network()
             log("OK_LIBLINUX net=stopped charged=0\n");
             return 0;
         }
-        if (owner.blocked || stopping() || service.end() == End::refused || owner.generation >= 4
+        if (owner.blocked || stopping() || service.end() == End::refused || owner.attempts >= 4
             || (scenario == 1 && !service.watchdog_fired()) || (scenario == 2 && !service.guard_fault()))
         {
             progress.failed = true;

@@ -17,7 +17,7 @@ def manifest(arch: str, name: str) -> bytes:
     if name == "block":
         return struct.pack("<16I", 0x58454c4c, 1, 0, 62, 4096, 1, 6, 0x10421af4, 4, 8, 10000000, 4, 2, 1, 0, 0)
     arm = arch == "aarch64"
-    return struct.pack("<16I", 0x58454c4c, 1, 2, 183 if arm else 62, 4096, 2, 0 if arm else 8,
+    return struct.pack("<16I", 0x58454c4c, 1, 3, 183 if arm else 62, 4096, 2, 0 if arm else 8,
                        1 if arm else 0x10411af4, 256, 8, 10000000, 4, 64, 1, 0, 0)
 
 

@@ -1,4 +1,5 @@
 // Native start/step loop, user entry and syscall dispatch.
+#include "../../domain/boot.hpp"
 #include "../../fs/path_metrics.hpp"
 #include "../../interrupt/housekeeping.hpp"
 #include "../futex_word.hpp"
@@ -2127,6 +2128,10 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     // The distribution's root provider may cache file pages in kernel frames.
     fs::set_storage_page_memory(&kernel.memory());
     kernel_procfs.attach(kernel_proc_source(kernel));
+#if defined(OK_LIBLINUX_NET)
+    // Before the distribution's own drivers look for a card, and before a disk covers the archive.
+    domain::load_boot_driver(kernel);
+#endif
     if (ok_boot_filesystem != nullptr)
     {
         if (auto status = ok_boot_filesystem(kernel.vfs()); !status.ok())
