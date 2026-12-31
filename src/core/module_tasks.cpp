@@ -1,3 +1,7 @@
+#if defined(OK_LIBLINUX_NET)
+#include "../domain/boot.hpp"
+#endif
+
 // Blocking kernel contexts for native modules (ok/sched/kernel_tasks.hpp,
 // GPU plan K1 rows 8 to 11): the kernel's BasicKernelTasks instance, the
 // glue that charges task records, stacks and work queues to the calling
@@ -615,6 +619,80 @@ u64 kernel_grace_periods()
     return rcu.grace_periods();
 }
 } // namespace sched
+
+#if defined(OK_LIBLINUX_NET)
+namespace domain
+{
+namespace
+{
+constinit KernelTask task{};
+constinit TaskWaitQueue waiters{};
+constinit std::atomic<bool> pending{};
+alignas(16) u8 supervisor_stack[64 * 1024]{};
+} // namespace
+
+Status create_worker()
+{
+    if (auto status = tasks_instance.create(
+            task,
+            reinterpret_cast<uptr>(supervisor_stack),
+            sizeof(supervisor_stack),
+            worker,
+            nullptr,
+            "liblinux-net",
+            0xff,
+            nullptr
+        );
+        !status)
+    {
+        return status;
+    }
+    if (!tasks_instance.wake(task))
+    {
+        static_cast<void>(tasks_instance.rollback_created(task));
+        return Status::busy("driver task could not start");
+    }
+    return {};
+}
+
+void wake()
+{
+    pending.store(true, std::memory_order_release);
+    tasks_instance.wake_up(waiters, 1);
+}
+
+Status park(u64 timeout)
+{
+    return tasks_instance.wait(
+        waiters,
+        [](void*) { return pending.exchange(false, std::memory_order_acquire); },
+        nullptr,
+        WaitMode::interruptible,
+        timeout
+    );
+}
+
+bool stopping()
+{
+    return tasks_instance.should_stop();
+}
+
+Status join_worker()
+{
+    const auto code = tasks_instance.stop(task);
+    if (!code)
+    {
+        return code.status();
+    }
+    if (auto status = tasks_instance.release(task); !status)
+    {
+        return status;
+    }
+    __builtin_memset(supervisor_stack, 0, sizeof(supervisor_stack));
+    return code.value() ? Status::io_error("domain stopped after failure") : Status{};
+}
+} // namespace domain
+#endif
 
 // ---- Row 8: kernel tasks --------------------------------------------------------
 

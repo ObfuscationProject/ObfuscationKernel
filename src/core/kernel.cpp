@@ -1,5 +1,8 @@
 #include "ok/core/kernel.hpp"
 
+#if defined(OK_LIBLINUX_NET)
+#include "../domain/boot.hpp"
+#endif
 #include "../arch/shutdown_input.hpp"
 #include "../interrupt/shutdown.hpp"
 #include "../user/native_lifecycle.hpp"
@@ -31,6 +34,15 @@ namespace ok
 {
 namespace
 {
+// Who carries Ethernet frames: the driver domain once it has attached, else the distribution.
+KernelExtension* network_device(Kernel& kernel)
+{
+#if defined(OK_LIBLINUX_NET)
+    return domain::network_device(kernel);
+#else
+    return kernel.extension();
+#endif
+}
 
 #ifndef OK_KERNEL_FREESTANDING
 // Hosted model builds only: bookkeeping over addresses that are never touched.
@@ -790,7 +802,7 @@ Status Kernel::handle_gui_taskbar_launcher(gui::TaskbarApp app)
 bool Kernel::flush_transmit_backlog_locked()
 {
     smp::check_held(net_stack_, "Kernel::flush_transmit_backlog_locked");
-    auto* owner = extension();
+    auto* owner = network_device(*this);
     if (!owner)
     {
         return transmit_backlog_.empty();
@@ -812,7 +824,7 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
     {
         return Status::denied("transmit admission is closed");
     }
-    auto* owner = extension();
+    auto* owner = network_device(*this);
     if (!owner)
     {
         return Status::not_initialized("native UDP transmitter is unavailable");
@@ -1002,7 +1014,7 @@ Status Kernel::poll_network()
 
         Result<net::NativeUdpTransmitState> reap(usize budget)
         {
-            auto* extension = kernel.extension();
+            auto* extension = network_device(kernel);
             return extension
                        ? extension->network_poll_transmit(kernel, budget)
                        : Result<net::NativeUdpTransmitState>{Status::unsupported("native UDP extension is absent")};
@@ -1010,7 +1022,7 @@ Status Kernel::poll_network()
 
         Result<usize> receive(std::span<std::byte> frame)
         {
-            auto received = kernel.extension()->network_receive(kernel, frame);
+            auto received = network_device(kernel)->network_receive(kernel, frame);
             if (received && received.value() && received.value() <= frame.size())
             {
                 received_frame(frame.first(received.value()));
@@ -1020,7 +1032,7 @@ Status Kernel::poll_network()
 
         Status try_transmit(std::span<const std::byte> frame)
         {
-            return sent_frame(kernel.extension()->network_try_transmit(kernel, frame), frame.size());
+            return sent_frame(network_device(kernel)->network_try_transmit(kernel, frame), frame.size());
         }
     } transport{*this};
 
@@ -2567,7 +2579,7 @@ Status Kernel::shutdown_drain_transmit(usize& abandoned)
     net::check_service_gate("shutdown transmit drain");
     // The poller has stopped. Packets handed to Ethernet already left these caches.
     const usize held = network_interface_.arp().pending() + network_interface_.neighbours().pending();
-    auto* active = extension();
+    auto* active = network_device(*this);
     u64 dropped{};
     bool empty{};
     {
@@ -2673,7 +2685,7 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
     }
     {
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        if (!transmit_backlog_.empty() && (revalidating || !native_udp_.configured() || !extension()))
+        if (!transmit_backlog_.empty() && (revalidating || !native_udp_.configured() || !network_device(*this)))
         {
             return Status::busy("accepted datagrams still wait for the NIC");
         }
@@ -2753,6 +2765,12 @@ Status Kernel::shutdown_close_admission()
         {
             return Status::busy("shutdown found an unparked secondary CPU");
         }
+    }
+#endif
+#if defined(OK_LIBLINUX_NET)
+    if (auto status = domain::stop_network(); !status)
+    {
+        return status;
     }
 #endif
     if (auto status = arch::close_shutdown_interrupt_admission(); !status)

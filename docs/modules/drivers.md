@@ -252,6 +252,14 @@ ObfuscationOS owns Linux driver adaptation. The fake PCI driver in
 This registry is an in-kernel, fixed-capacity model. Loadable drivers use
 the [native module loader](native-module-loader.md) and the PCI service above.
 
+The experimental [liblinux supervisor](liblinux.md) owns a separate early
+lease on one dedicated x86_64 Virtio block function when explicitly enabled.
+The MIT C fixture tests a read-only split queue before native probe.
+A second fixture uses a dedicated network function on x86_64 or a modern
+virtio-mmio transport on aarch64. It runs as a scheduled domain after
+platform IRQ startup. The Linux-facing runtime belongs in the separate
+liblinux repository.
+
 After boot creates the scheduler idle process, `DriverManager` registers every
 built-in driver as a background kernel daemon process named
 `drv:<driver-name>`. The driver logic still runs in kernel space, but `ps aux`

@@ -23,6 +23,17 @@ It cannot establish that a hardware line fired.
 
 ## Platform interrupt lines
 
+The optional x86_64 [liblinux boot worker](liblinux.md) temporarily borrows
+the PIC and PIT before this service starts. Its dedicated INTx line stays
+masked until the worker acknowledges the matching event. The supervisor
+resets the device and restores the controller before native handoff.
+
+The persistent network worker uses this service on x86_64 and aarch64.
+A transmit binding under the network gate reads the PCI ISR or acknowledges
+the MMIO interrupt, records the generation and wakes the CPU 0 task. The
+task coalesces notifications and validates the event sequence on ACK.
+Unbind joins the last handler before reset and memory retirement.
+
 `ok/interrupt/platform.hpp` is the platform interrupt service over the
 profile's `PlatformIrqChip`, selected at compile time: the 8259A pair (i386),
 the I/O APIC with the 8259A pair as fallback (x86_64), GICv2 (arm32, aarch64), the PLIC (rv64, rv32), EIOINTC with PCH-PIC

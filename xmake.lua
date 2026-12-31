@@ -4,6 +4,12 @@ set_version("0.1.0")
 add_rules("mode.debug", "mode.release")
 set_languages("c++23")
 
+option("liblinux")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Run the experimental liblinux fixtures (x86_64 and aarch64)")
+option_end()
+
 option("private_futex_peer_fixture")
     set_default(false)
     set_showmenu(true)
@@ -224,6 +230,9 @@ local function qemu_test_argv(target)
     if get_config("x86_tsc_skew_test") then
         table.insert(argv, "--tsc-skew-test")
     end
+    if get_config("liblinux") then
+        table.insert(argv, "--liblinux")
+    end
     return argv
 end
 
@@ -319,6 +328,14 @@ end
 local module_fixture_dir = path.join(os.projectdir(), "build", "module-fixtures", ok_current_arch(), configured_mode)
 local module_fixture_flags = ok_module_cxxflags(ok_current_arch())
 local module_fixture_ldflags = ok_module_ldflags(ok_current_arch())
+local domain_dir = path.join(os.projectdir(), "build", "liblinux", ok_current_arch(), configured_mode)
+
+local function build_domain(target)
+    local cxx = assert(target:tool("cxx"))
+    local prefix = path.join(path.directory(cxx), configured_arch_spec.triple)
+    os.vrunv("python3", {"-B", path.join(os.projectdir(), "tools", "build_domain.py"),
+                         domain_dir, prefix .. "-gcc", prefix .. "-ld", target:values("ok.arch")})
+end
 
 local function build_module_fixtures(target)
     local arch = target:values("ok.arch")
@@ -370,6 +387,15 @@ target("okernel")
     add_ok_freestanding_toolchain()
     add_ok_freestanding_arch_flags()
     add_ok_kernel_sources(false)
+    if has_config("liblinux") then
+        add_files("src/domain/*.cpp")
+        if ok_current_arch() == "x86_64" or ok_current_arch() == "aarch64" then
+            add_defines("OK_LIBLINUX_NET")
+            local backend = "src/arch/" .. ok_current_arch() .. "/domain"
+            add_files(backend .. ".cpp", backend .. ".S")
+            add_includedirs(domain_dir)
+        end
+    end
     if has_config("ram_directory_index") then
         add_defines("OK_RAM_DIRECTORY_INDEX")
     end
@@ -427,6 +453,13 @@ target("okernel")
         add_files("tests/kernel/modules/fixtures.S")
         add_asflags('-DOK_MODULE_FIXTURE_INCLUDE="' .. path.join(module_fixture_dir, "fixtures.inc") .. '"',
                     {force = true})
+    end
+    if has_config("liblinux") and (ok_current_arch() == "x86_64" or ok_current_arch() == "aarch64") then
+        before_build(function (target)
+            if configured_mode == "debug" then build_module_fixtures(target) end
+            build_domain(target)
+        end)
+    elseif is_mode("debug") then
         before_build(build_module_fixtures)
     end
     add_tests("profile")
@@ -452,6 +485,9 @@ target("okernel_image")
     add_ok_freestanding_toolchain()
     add_ok_freestanding_arch_flags()
     add_files("src/core/kernel_main.cpp")
+    if has_config("liblinux") then
+        add_defines("OK_LIBLINUX")
+    end
     add_ok_boot_files()
     add_includedirs("include")
     add_cxxflags(
