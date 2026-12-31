@@ -384,6 +384,16 @@ void failures()
         s.ended(End::stopped);
     }
     {
+        // Firmware ended its tenure without a device reset.
+        Session s;
+        s.board.firmware = true;
+        s.board.bar[20] = 11;
+        s.open();
+        assert(s.board.resets == 1);
+        s.issue(LL_STOP);
+        s.ended(End::stopped);
+    }
+    {
         Session s;
         s.open();
         Service<Model> duplicate(s.owner, s.storage, s.board);

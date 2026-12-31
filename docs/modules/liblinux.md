@@ -148,7 +148,8 @@ one dedicated level INTx line (9–11), no enabled MSI/MSI-X and a 16 KiB
 checks the capability chain, other functions and interrupt assignments.
 It uses the kernel's serialized PCI service and borrows the PIC and PIT before
 the platform router starts. No runtime rebind is possible. If firmware
-left this dedicated function mastering, reset it before sizing. Keep
+left this dedicated function mastering, reset it before sizing. Reset a
+device whose status register still holds a firmware driver's bits. Keep
 mastering off after that handoff. Save and restore both BAR halves with
 decode disabled. Map only the existing placement uncached in the native
 root. Discard old controller state before returning the route.

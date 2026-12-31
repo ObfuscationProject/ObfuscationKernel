@@ -117,7 +117,7 @@ public:
         }
         // Firmware can leave its driver status behind without mastering. Such a
         // device cannot transfer, so a reset needs no lease of its memory.
-        if (bus_.read(20, 1) != 0 && !reset())
+        if (bus_.read(20, 1) != 0 && (!bus_.firmware_owner() || !reset()))
         {
             rollback();
             return Status::denied("domain active device");
