@@ -306,7 +306,7 @@ void window_vmap()
     const PhysicalFrame outside[1] = {{static_cast<uptr>(fixture.ram_end() + page), 0, nullptr, 0}};
     CHECK(mappings.map_pages<WindowModel>(0, outside, MappingAttribute::cached).status().code() == StatusCode::fault);
     CHECK(
-        mappings.map_pages<WindowModel>(module_memory_slots, array, MappingAttribute::cached).status().code()
+        mappings.map_pages<WindowModel>(kernel_memory_slot + 1, one, MappingAttribute::cached).status().code()
         == StatusCode::invalid_argument
     );
     CHECK(mappings.state().live == 2);
@@ -327,6 +327,10 @@ void window_vmap()
     CHECK(mappings.clean(0) && mappings.state().retiring == 0 && mappings.state().shootdowns == 1);
     CHECK(mappings.unmap<WindowModel>(1, next.value()));
     CHECK(mappings.state().used_pages == 0 && mappings.state().live == 0);
+    // The kernel has a slot of its own behind those of the modules.
+    auto own = mappings.map_pages<WindowModel>(kernel_memory_slot, one, MappingAttribute::cached);
+    CHECK(own && mappings.usage(kernel_memory_slot).mappings == 1 && !mappings.clean(kernel_memory_slot));
+    CHECK(mappings.unmap<WindowModel>(kernel_memory_slot, own.value()) && mappings.clean(kernel_memory_slot));
     for (auto& run : runs)
     {
         CHECK(fixture.memory.put_pages(run));
