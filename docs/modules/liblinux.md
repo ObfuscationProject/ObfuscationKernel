@@ -363,6 +363,60 @@ before any network driver runs: refused configuration writes, registers,
 both kinds of interrupt and transfers in both directions. Its first three
 generations loop, leave their stack and end during a transfer.
 
+## Graphics
+
+A package with the services `LL_PCI | LL_GRAPHICS` (minor 5) runs in the
+second place, so it lives beside a network driver. Its manifest and its
+session are those of a PCI function. The region holds `ll_graphics`, the
+requests and a window of 64 KiB for copies. Why it is built this way is in
+[the design](../design/LIBLINUX_GRAPHICS.md), the calls are in
+`include/liblinux/graphics.h`.
+
+`src/domain/graphics.hpp` is the service. It knows neither the scheduler
+nor the descriptor table, so a hosted test drives it with a model of the
+driver. `src/domain/graphics.cpp` connects it to the kernel.
+
+**Files.** The driver names its nodes in the region. They appear below
+`/dev/dri` with major 226 and stay over a restart. Open files of the old
+driver then answer `ENODEV` and `POLLHUP`. Render nodes are open to
+everyone, the others to root. A descriptor that the driver makes, a fence
+or a shared buffer, is a file of the same service.
+
+**Requests.** There are 64 places. One process gets 24, and eight are left
+to the kernel itself: readiness, releases and the picture. User copies and
+changes of the descriptor table are done by the calling thread, never by
+the worker. The driver stands still until then. A thread that exits or is
+stopped makes the copy fail.
+
+**Long calls.** An `ioctl` waits in place for two milliseconds. Then the
+thread sleeps on a wait key of its place and the same call is dispatched
+again when there is news, or after 20 ms. So a fence that never comes
+holds no CPU. A signal does not end this sleep by itself. The call comes
+back, tells the driver with `LL_CANCEL` and returns what the driver
+answers, since the driver may be past the point where it can stop. A
+thread that comes back with another call gives up the old one. `open`,
+`read` and `mmap` wait in place, for ten seconds at most. A `read` never
+blocks in the driver: `EAGAIN` puts the reader to sleep on the file.
+
+**Readiness.** `poll` never waits for the driver. It answers with the last
+state and asks the driver when that may be old. The answer wakes the file.
+
+**Buffers.** A page set holds up to 1 GiB of single zeroed pages. All sets
+together may take half of the memory, those of one user a third. The
+driver, each mapping and the picture hold a reference, so memory that a
+program still maps outlives the driver. A mapping of the card's own memory
+is refused with `ENODEV` for now. If the card may still write after an
+abnormal end, its sets are lost until the next boot.
+
+**The picture.** The native desktop draws into memory of the kernel. Each
+part that changed is copied into the buffer that the driver shows, and one
+`LL_SCREEN_SHOW` at a time carries the damage. After a restart the whole
+picture goes to the new buffer. If its size differs, the common part shows.
+
+The debug boot of a kernel with an embedded graphics package asks the
+driver for its version, makes, maps and frees a buffer and shows two
+pictures: `OK_LIBLINUX graphics=live driver=virtio_gpu`.
+
 ## Scheduling and recovery
 
 The kernel task scheduler runs the native continuation on CPU 0.
