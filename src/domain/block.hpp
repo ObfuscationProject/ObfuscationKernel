@@ -110,10 +110,17 @@ public:
         bus_.configure(0x20, base_);
         bus_.configure(4, (command_ & ~7u) | 0x402);
         if (!sized || bus_.config(0x20) != base_ || bus_.config(0x24) != high_ || (bus_.config(4) & 0x407) != 0x402
-            || (!mapped && !bus_.map(address)) || bus_.read(20, 1) != 0)
+            || (!mapped && !bus_.map(address)))
         {
             rollback();
-            return Status::denied("domain BAR or active device");
+            return Status::denied("domain BAR");
+        }
+        // Firmware can leave its driver status behind without mastering. Such a
+        // device cannot transfer, so a reset needs no lease of its memory.
+        if (bus_.read(20, 1) != 0 && !reset())
+        {
+            rollback();
+            return Status::denied("domain active device");
         }
         return Status::success();
     }

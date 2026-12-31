@@ -129,9 +129,16 @@ void start_network(Kernel& kernel)
     registered = true;
     static_cast<void>(sched::run_kernel_tasks());
 #if defined(OK_ENABLE_TEST_POINTS)
-    // Run the normal Ethernet pass (IPv6 DAD) before standalone debug exit.
-    for (usize i = 0; i < 4096 && progress.attached && !progress.failed; ++i)
+    // Run the normal Ethernet pass before standalone debug exit. Address
+    // detection waits up to a second before it sends the first frame.
+    const auto started = arch::monotonic_nanoseconds();
+    while (started && progress.attached && !progress.failed)
     {
+        const auto now = arch::monotonic_nanoseconds();
+        if (!now || now.value() - started.value() > 5'000'000'000)
+        {
+            break;
+        }
         static_cast<void>(kernel.poll_network());
         interrupt::service_slice_interrupts();
         static_cast<void>(sched::run_kernel_tasks());
