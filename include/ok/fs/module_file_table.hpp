@@ -50,6 +50,8 @@ namespace ok::fs
 inline constexpr usize module_slot_capacity = 16; // The native module loader's table.
 // The owner of the kernel's own regions and files.
 inline constexpr u16 kernel_file_slot = module_slot_capacity;
+// The files that a driver domain serves. They count as files of modules.
+inline constexpr u16 domain_file_slot = kernel_file_slot + 1;
 inline constexpr u32 audio_major = 10, audio_minor = 244;
 inline constexpr u32 events_major = 10, events_minor = 245;
 inline constexpr usize module_name_capacity = 32;
@@ -289,7 +291,7 @@ private:
     std::array<NodeRecord, node_capacity> nodes_{};
     std::array<DirectoryRecord, directory_capacity> directories_{};
     std::array<FileRecord, file_capacity> files_{};
-    std::array<SlotRecord, module_slot_capacity + 1> slots_{};
+    std::array<SlotRecord, module_slot_capacity + 2> slots_{};
     Statistics statistics_{};
 };
 
@@ -1244,6 +1246,8 @@ struct ModuleFileBinding
 };
 
 OK_KERNEL_STATE ModuleFileBinding module_file_binding OK_KERNEL_STATE_INIT({});
+// Set by the one service that lets calls sleep.
+OK_KERNEL_STATE ModuleCallParking module_call_parking OK_KERNEL_STATE_INIT({});
 
 inline void bind_module_files(posix::PosixService& posix, sched::SchedulerState& scheduler)
 {

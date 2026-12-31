@@ -575,6 +575,11 @@ public:
         return room_.translation.driver();
     }
 
+    [[nodiscard]] auto& views()
+    {
+        return room_.translation.views();
+    }
+
     bool retire()
     {
         room_.traps = {};

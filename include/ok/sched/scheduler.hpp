@@ -2502,6 +2502,8 @@ public:
     // threads by tid).
     [[nodiscard]] ThreadControlBlock* find_record(ThreadId tid);
     [[nodiscard]] ThreadControlBlock* find_thread_by_tid(ThreadId tid);
+    // A hint for services outside the kernel lock: false once the thread or its process is on its way out.
+    [[nodiscard]] bool thread_runs(ThreadId tid) const;
     // The thread record (live or exited) a handle names; null once its slot
     // was freed or holds another tid. Kernel lock held: the TCB fields are
     // read without the task lock, so a lock-free caller pins first.

@@ -101,6 +101,12 @@ public:
         this->driver().unmap(va, pages);
     }
 
+    // Where a graphics driver sees its buffers.
+    [[nodiscard]] auto& views()
+    {
+        return Cpu::views();
+    }
+
     u8* allocate(usize pages, u64 last)
     {
         return memory_.take(pages, last);

@@ -201,6 +201,43 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
     complete = false; // The resume decides; a completed retry re-dispatches the call.
     return eagain;
 }
+
+// The service of the file is not done with the call. The thread sleeps until the service wakes it,
+// and looks again after a while in case of a signal.
+i64 park_module_call(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ModuleFileHandle file,
+    i32 fd,
+    u32 wait,
+    bool& complete
+)
+{
+    constexpr u64 patience = 20'000'000;
+    auto& scheduler = kernel.scheduler();
+    auto* thread = scheduler.current_thread();
+    const auto now = arch::monotonic_nanoseconds();
+    const u64 key = ModuleCallParking::key | wait;
+    auto ticket = thread && now ? scheduler.register_current_wait(sched::ThreadWaitReason::device_read, key)
+                                : Status::fault("no thread to park");
+    if (!ticket)
+    {
+        return eintr;
+    }
+    bind_module_wait(process, *thread, file, fd, ticket.value(), key);
+    if (!scheduler.arm_wait_deadline(ticket.value(), now.value() + patience, sched::DeadlineAction::retry)
+        && scheduler.wait_pending(ticket.value()))
+    {
+        scheduler.cancel_current_wait(ticket.value());
+        return eintr;
+    }
+    if (module_call_parking.due(wait))
+    {
+        scheduler.wake_waiters(sched::ThreadWaitReason::device_read, key);
+    }
+    complete = false;
+    return eagain;
+}
 } // namespace
 
 // ---- Row 15: driver-backed user mappings ----------------------------------
@@ -480,7 +517,12 @@ bool module_file_ioctl(
                      : file.value()->operations->ioctl(*file.value(), call, command, a[2]);
     }
     static_cast<void>(fs::kernel_module_files.put(file.value()));
-    if (result == module_restart_syscall)
+    if (result <= ModuleCallParking::parks && result > ModuleCallParking::parks - i64{ModuleCallParking::waits})
+    {
+        const auto wait = static_cast<u32>(ModuleCallParking::parks - result);
+        result = park_module_call(kernel, process, target->module_file, static_cast<i32>(a[0]), wait, complete);
+    }
+    else if (result == module_restart_syscall)
     {
         result = restart_module_call(
             kernel,

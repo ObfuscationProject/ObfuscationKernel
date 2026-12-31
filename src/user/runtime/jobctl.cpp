@@ -1824,6 +1824,11 @@ struct ModuleCallAccess
 
     static bool ready_now(Kernel&, const sched::ProcessControlBlock&, const Selection& selection)
     {
+        // A call that a service let sleep comes back for its result and takes the signal itself.
+        if (selection.binding.key >> 56 == ModuleCallParking::key >> 56)
+        {
+            return true;
+        }
         // A completed IPC vector or receive has already consumed its input.
         return ipc::sysv::wait_key(selection.binding.key) && sysv_completed(selection.binding.ticket);
     }
