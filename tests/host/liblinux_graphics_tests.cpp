@@ -211,6 +211,10 @@ struct Domain
     std::atomic<u32> files{}, open{}, waiting{}, cancels{}, polls{}, shown{}, maps{}, ready{module_poll_out};
     std::atomic<u64> area{};
     std::vector<ll_message> held{};
+    // Keeps the answer to one question about readiness back.
+    std::atomic<bool> late{}, late_asked{};
+    ll_message late_poll{};
+    u32 late_mask{};
     u32 set{};
     i64 pending_fd{-1};
 
@@ -330,8 +334,19 @@ struct Domain
                 assert(record.flags & 0x800);
                 return reply(event.offset, ready & module_poll_in ? 5 : -11);
             case LL_FILE_POLL:
+            {
+                const u32 mask = ready;
+                if (late)
+                {
+                    late_poll = event;
+                    late_mask = mask;
+                    late_asked = true;
+                    ++polls;
+                    return;
+                }
                 ++polls;
-                return reply(event.offset, ready);
+                return reply(event.offset, mask);
+            }
             case LL_FILE_MAP:
                 ++maps;
                 if (record.offset == 0x100000)
@@ -374,6 +389,10 @@ struct Domain
                         {
                             reply(old.offset, 42);
                         }
+                    }
+                    if (!late && late_poll.operation)
+                    {
+                        reply(std::exchange(late_poll, {}).offset, late_mask);
                     }
                     std::this_thread::yield();
                 }
@@ -486,12 +505,15 @@ void graphics_tests()
     host.signal = false;
 
     // The thread comes back with another call. The old one is cancelled and its answer lost.
-    const u32 cancels = domain->cancels;
+    const u32 cancels = domain->cancels, waiting = domain->waiting;
     assert(service->ioctl(a, one, blocking, 1) <= call_parks);
+    // One that the driver has not seen yet would need no cancel.
+    eventually([&] { return domain->waiting == waiting + 1; });
     assert(ioctl(*service, a, one, quick) == 1);
     eventually([&] { return domain->cancels == cancels + 1; });
     // The thread is gone, with nobody left to come back.
     assert(service->ioctl(a, one, blocking, 1) <= call_parks);
+    eventually([&] { return domain->waiting == waiting + 2; });
     host.gone_thread = one.tid;
     eventually([&] { return domain->cancels == cancels + 2; });
     host.gone_thread = 0;
@@ -579,6 +601,30 @@ void graphics_tests()
     assert(service->read(a, one, 0x10000, 64) == -11);
     eventually([&] { return domain->polls > polls; });
     assert(ioctl(*service, a, one, quick) == 1 && !host.file_wakes);
+
+    // An answer from before a read counts no more, even if it comes after it.
+    domain->ready = module_poll_in;
+    assert(ioctl(*service, a, one, quick) == 1);
+    domain->late = true;
+    eventually(
+        [&]
+        {
+            service->poll(a);
+            return domain->late_asked.load();
+        }
+    );
+    assert(service->read(a, one, 0x10000, 64) == 5);
+    domain->ready = 0;
+    const u32 asked = domain->polls;
+    domain->late = false;
+    eventually(
+        [&]
+        {
+            assert(!service->poll(a));
+            return domain->polls > asked;
+        }
+    );
+    assert(!service->poll(a));
 
     // Mappings show pages of a set and keep them.
     ModuleMapping mapping{};

@@ -636,6 +636,8 @@ private:
     {
         const Guard guard(lock_);
         file.known = false;
+        // An answer on its way may be older than the call that ended.
+        file.wanted |= file.asking;
     }
 
     static bool same(const Request& request, const Wish& record, const ModuleCall& call)
