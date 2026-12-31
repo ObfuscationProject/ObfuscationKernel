@@ -116,7 +116,8 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         CHECK(read(fs::ProcDetail::environ) == std::string_view("A=B", 4));
         v.auxiliary_bytes = 1;
         v.auxiliary[0] = 42;
-        CHECK(read(fs::ProcDetail::auxv) == "*");
+        const auto auxv = read(fs::ProcDetail::auxv);
+        CHECK(auxv.size() == 1 + 12 * sizeof(uptr) && auxv[0] == '*' && auxv.back() == 0);
         v = saved;
     }
     CHECK(call(O::munmap, {start, size}) == 0);

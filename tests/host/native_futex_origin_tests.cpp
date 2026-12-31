@@ -143,6 +143,13 @@ hw::UserFrame frame(u64 number, u32 operation, bool timed)
         slots = {3, 4, 5, 6};
         observed = {hw::TrapKind::syscall, 8};
     }
+    if constexpr (P != Profile::mips)
+    {
+        constexpr usize mask_slot = P == Profile::i386     ? 2
+                                    : P == Profile::x86_64 ? 6
+                                                           : lu::Codec<P>::profile.argument_registers[5];
+        f.registers[mask_slot] = 0xffffffffU;
+    }
     f.registers[nr] = number;
     const std::array<u64, 4> args{word, operation, 7, timed ? word + 16 : 0};
     for (usize i = 0; i < 4; ++i)
@@ -231,7 +238,7 @@ void run()
 {
     using F = Fixture<P>;
     using Origin = typename F::Origin;
-    for (auto operation : {u32{0}, u32{128}})
+    for (auto operation : {0U, 128U, 9U, 137U, 265U, 393U})
     {
         for (bool timed : {false, true})
         {
@@ -269,7 +276,7 @@ void run()
                 CHECK(f->origins.bind(id, t.native_frame, binding));
                 CHECK(f->origins.validate_bound(id, t.native_frame, binding));
                 CHECK(!f->origins.validate_bound(id, t.native_frame, typename Origin::PipeBinding{}));
-                for (unsigned field = 0; field < 10; ++field)
+                for (unsigned field = 0; field < 11; ++field)
                 {
                     changed = binding;
                     switch (field)
@@ -300,6 +307,9 @@ void run()
                             break;
                         case 8:
                             ++changed.object.generation;
+                            break;
+                        case 9:
+                            changed.mask ^= 1;
                             break;
                         default:
                             changed.object.pool = nullptr;
@@ -378,7 +388,7 @@ void run()
         CHECK(!f->origins.validate_bound(id, t.native_frame, binding));
         CHECK(!f->origins.prepare_restart(id, t.native_frame, binding));
     }
-    for (u32 unsupported : {1u, 129u, 3u, 9u, 137u, 256u})
+    for (u32 unsupported : {1u, 129u, 3u, 10u, 138u, 256u, 394u})
     {
         auto f = std::make_unique<F>();
         CHECK(!f->capture(*lu::Codec<P>::syscall_number(lu::Operation::futex), unsupported, false).capture);

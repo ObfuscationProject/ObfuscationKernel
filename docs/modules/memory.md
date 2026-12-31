@@ -570,3 +570,16 @@ An unmapped page returns ENOMEM. Anonymous pages, private snapshots,
 memfds and named memory have no disk work. Driver mapping areas are
 outside this interface. See [locking](locking.md#ordinary-file-mappings)
 and `scripts/test_mapped_files.py` for the hosted integration checks.
+
+## Linux anonymous guard pages
+
+MADV_GUARD_INSTALL (102) discards private anonymous pages through
+the existing range replacement and retirement path. A guarded
+reservation has no frame or translation. Faults and user copies
+cannot populate it, even from an adjacent demand-zero batch.
+Protection changes update the permissions to use after removal.
+Fork copies the reservation. Discard and repeated installation
+preserve guards. MADV_GUARD_REMOVE (103) changes guarded pages back
+to demand-zero reservations and leaves other pages alone.
+Both operations require mapped private anonymous ranges. Locked
+ranges and file or shared mappings are outside this implementation.

@@ -5,6 +5,7 @@
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_termios.hpp"
 #include "ok/abi/linux_udp_call.hpp"
+#include "ok/user/native_futex.hpp"
 
 namespace ok::user::native
 {
@@ -59,8 +60,7 @@ struct RestartAdapter
         Family family{Family::none}; // As admitted.
     };
 
-    // Only operation-specific inputs are decoded. Supported FUTEX_WAIT uses
-    // four register arguments even on O32; unused stack words are not inputs.
+    // Classification needs only registers. Dispatch copies any O32 tail.
     [[nodiscard]] static Family family(const Frame& capture)
     {
         const auto call = Bridge::decode_call(capture, 4);
@@ -103,7 +103,7 @@ struct RestartAdapter
         if (ioctl && call.value().number == *ioctl)
         {
             using Tty = abi::linux_user::TerminalIoctl;
-            switch (abi::linux_user::TtyIoctlCodec<Selected>::operation(call.value().arguments[1]).value_or(Tty::count))
+            switch (abi::linux_user::terminal_operation<Selected>(call.value().arguments[1]).value_or(Tty::count))
             {
                 case Tty::set_now:
                 case Tty::set_drain:
@@ -158,7 +158,7 @@ struct RestartAdapter
             return Family::none;
         }
         const auto operation = static_cast<u32>(call.value().arguments[1]);
-        return operation == 0 || operation == 128 ? Family::futex_wait : Family::none;
+        return operation == 0 || operation == 128 || futex_wait_bitset(operation) ? Family::futex_wait : Family::none;
     }
 
     [[nodiscard]] static bool syscall_trap(const Trap& trap)

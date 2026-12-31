@@ -467,8 +467,8 @@ int main(int argc, char** argv)
     }
     CHECK(word(loaded.space, cursor) == 0);
     cursor += sizeof(uptr);
-    const uptr keys[]{3, 4, 5, 6, 9, 11, 12, 13, 14, 23, 31, 25, 0};
-    std::array<u8, sizeof(keys) * 2> auxiliary{};
+    const uptr keys[]{3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 23, 31, 25, 15, 8, 16, 17, 26, 51, 0};
+    std::array<u8, 28 * sizeof(uptr)> auxiliary{};
     CHECK(loaded.vectors.auxiliary_bytes == auxiliary.size());
     CHECK(hw::copy_from_user(loaded.space, auxiliary.data(), cursor, auxiliary.size()));
     CHECK(!std::memcmp(loaded.vectors.auxiliary.data(), auxiliary.data(), auxiliary.size()));
@@ -495,6 +495,12 @@ int main(int argc, char** argv)
         if (key == 9)
         {
             CHECK(value == loaded.frame.pc);
+        }
+        if (key == 15)
+        {
+            char text[7]{};
+            CHECK(hw::copy_from_user(loaded.space, text, value, sizeof(text)));
+            CHECK(std::strcmp(text, "x86_64") == 0);
         }
         if (key == 31)
         {

@@ -22,6 +22,11 @@ enum class FutexKeyDomain : u8
     anonymous_shared_operation
 };
 
+constexpr bool futex_wait_bitset(u32 operation)
+{
+    return (operation & ~(128U | 256U)) == 9;
+}
+
 struct FutexRequest
 {
     FutexOperation operation{FutexOperation::wait};
@@ -61,6 +66,14 @@ struct FutexRequeueRequest
 // woke (a waiter that already timed out or was interrupted is skipped). The
 // waiter's own resume produces its result.
 i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, bool& complete);
+i64 futex_bitset(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    const FutexRequest& request,
+    bool& complete,
+    u32 mask,
+    bool realtime
+);
 // One atomic read-modify-write of the second word, then conditional wakes,
 // holding the caller's address-space lock and both buckets. This operation
 // registers no wait.

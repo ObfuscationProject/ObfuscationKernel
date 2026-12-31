@@ -7,10 +7,8 @@
 #include <optional>
 #include <span>
 
-// Linux termios and terminal ioctl codecs for one profile, driven only by the
-// generated tables in linux_profile_data.hpp. Both copy exactly the bytes the
-// Linux kernel copies (struct termios: 36, 40 or 44 bytes; winsize 8; int 4) and
-// never follow a user pointer.
+// Linux termios and terminal ioctl codecs operate on exact wire records.
+// termios2 appends two speed words to the profile's legacy record.
 namespace ok::abi::linux_user
 {
 
@@ -101,12 +99,22 @@ struct TerminalIoctlRequest
     u64 argument{};
 };
 
-template <Profile Target>
+template <Profile Target, bool Extended = false>
 requires SupportedProfile<Target>
 struct TermiosCodec final
 {
     static constexpr const ProfileData& profile = Codec<Target>::profile;
-    static constexpr TermiosLayout layout = profile.termios;
+    static constexpr TermiosLayout layout = []
+    {
+        auto record = profile.termios;
+        if constexpr (Extended)
+        {
+            static_assert(Target != Profile::ppc);
+            record.speed_offset = record.bytes;
+            record.bytes += 8;
+        }
+        return record;
+    }();
     static constexpr usize termios_bytes = layout.bytes;
     static constexpr bool big_endian = profile.big_endian;
     // A copy of this profile's rows only, so other profiles' tables stay out of the image.
@@ -194,7 +202,7 @@ struct TermiosCodec final
             foreign.cc[index] = in[layout.cc_offset + unnamed.slots[index]];
         }
         foreign.cc_count = static_cast<u8>(unnamed.count);
-        // PPC speed words: Linux set_termios recomputes them from CBAUD/CIBAUD
+        // Linux recomputes speed words from CBAUD/CIBAUD
         // and keeps the copied word only for a BOTHER rate.
         if constexpr (layout.speed_offset != 0)
         {
@@ -277,11 +285,11 @@ private:
     }
 };
 
-template <Profile Target>
+template <Profile Target, bool Extended = false>
 requires SupportedProfile<Target>
 struct TtyIoctlCodec final
 {
-    using Termios = TermiosCodec<Target>;
+    using Termios = TermiosCodec<Target, Extended>;
     using Window = tty::WindowWire<Codec<Target>::profile.big_endian>;
     static constexpr usize termios_bytes = Termios::termios_bytes;
     static constexpr usize window_bytes = Window::bytes;
@@ -289,6 +297,27 @@ struct TtyIoctlCodec final
 
     [[nodiscard]] static constexpr std::optional<u32> number(TerminalIoctl operation)
     {
+        if constexpr (Extended)
+        {
+            // MIPS uses three direction bits and a 23-byte c_cc array.
+            constexpr bool mips = Target == Profile::mips || Target == Profile::mips64;
+            constexpr u32 read = mips ? 0x40000000 : 0x80000000;
+            constexpr u32 write = mips ? 0x80000000 : 0x40000000;
+            constexpr u32 base = (termios_bytes << 16) | 0x542a;
+            switch (operation)
+            {
+                case TerminalIoctl::get_attributes:
+                    return read | base;
+                case TerminalIoctl::set_now:
+                    return write | (base + 1);
+                case TerminalIoctl::set_drain:
+                    return write | (base + 2);
+                case TerminalIoctl::set_flush:
+                    return write | (base + 3);
+                default:
+                    return std::nullopt;
+            }
+        }
         const auto index = static_cast<usize>(operation);
         const auto& profile = Codec<Target>::profile;
         if (index < console_terminal_ioctls)
@@ -412,6 +441,10 @@ struct TtyIoctlCodec final
         for (usize index = 0; index < static_cast<usize>(TerminalIoctl::count); ++index)
         {
             const auto selected = static_cast<TerminalIoctl>(index);
+            if (!number(selected))
+            {
+                continue;
+            }
             const u32 request = *number(selected), direction = request >> shift;
             const u32 size = (request >> 16) & size_mask;
             const auto kind = terminal_argument(selected);
@@ -435,6 +468,19 @@ struct TtyIoctlCodec final
     static_assert(encoded_sizes_match());
     static_assert(window_bytes == 8);
 };
+
+template <Profile Target>
+[[nodiscard]] constexpr std::optional<TerminalIoctl> terminal_operation(u64 command)
+{
+    if constexpr (Target != Profile::ppc)
+    {
+        if (const auto extended = TtyIoctlCodec<Target, true>::operation(command))
+        {
+            return extended;
+        }
+    }
+    return TtyIoctlCodec<Target>::operation(command);
+}
 
 namespace detail
 {

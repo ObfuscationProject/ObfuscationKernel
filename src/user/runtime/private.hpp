@@ -1155,7 +1155,7 @@ struct FutexWait
     u64 queue_sequence{};
     sched::WaitTicket ticket{};
     sched::DeadlineWait timeout{};
-    u32 expected{};
+    u32 expected{}, operation{}, mask{~u32{0}};
     u64 syscall{}, origin{};
     uptr timeout_address{};
 };
@@ -1224,7 +1224,9 @@ extern FutexBucketTable futex_buckets;
 }
 
 [[nodiscard]] u32 futex_bucket_of(const FutexWait::Key& key);
-[[nodiscard]] usize wake_futex_key(Kernel& kernel, const FutexWait::Key& key, u32 value);
+[[nodiscard]] usize wake_futex_key(Kernel& kernel, const FutexWait::Key& key, u32 value, u32 mask = ~u32{0});
+Result<u64> futex_clock(bool realtime);
+void review_futex_clock(Kernel& kernel, const sched::ThreadControlBlock& thread, u64 now);
 
 // One per thread slot. A ready wake retries the saved request, never the guest registers.
 struct LockWait

@@ -134,7 +134,7 @@ Status record_peer_trap(Kernel& kernel, sched::ProcessId pid, sched::ThreadId ti
     auto* process = kernel.scheduler().find(pid);
     auto call = Bridge::decode_call_copying_stack(
         frame,
-        4,
+        6,
         [&](uptr address, std::span<u8> output)
         { return hw::copy_from_user(process->resources().native_space, output.data(), address, output.size()); }
     );
@@ -143,11 +143,13 @@ Status record_peer_trap(Kernel& kernel, sched::ProcessId pid, sched::ThreadId ti
         return peer_failure("unexpected-user-syscall");
     }
     const auto& a = call.value().arguments;
-    if (a[0] == peer_word && a[1] == 128 && role < 3 && a[2] == 7)
+    if (a[0] == peer_word && a[1] == (peer_fixture.round ? 393U : 128U) && role < 3 && a[2] == 7
+        && a[5] == (1U << role))
     {
         ++peer_fixture.waits;
     }
-    else if (a[0] == peer_word && a[1] == 129 && role == 3 && peer_fixture.admitted)
+    else if (a[0] == peer_word && a[1] == (peer_fixture.round ? 138U : 129U) && role == 3 && peer_fixture.admitted
+             && a[5] == (4U >> (peer_fixture.wakes % 3)))
     {
         constexpr u32 counts[] = {0, 1, 0xffffffffU};
         if (static_cast<u32>(a[2]) != counts[peer_fixture.wakes % 3])

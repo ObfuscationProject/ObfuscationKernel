@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ok/abi/linux_user.hpp"
+#include "ok/abi/linux_auxv.hpp"
 #include "ok/sched/signal_altstack.hpp"
 
 namespace ok::user::native
@@ -19,9 +19,7 @@ struct SignalAltstackCodec
     static constexpr usize base_offset = 0;
     static constexpr usize flags_offset = mips ? 2 * word_bytes : word_bytes;
     static constexpr usize size_offset = mips ? word_bytes : 2 * word_bytes;
-    static constexpr u64 minimum = Profile == abi::linux_user::Profile::aarch64       ? 5120
-                                   : Profile == abi::linux_user::Profile::loongarch64 ? 4096
-                                                                                      : 2048;
+    static constexpr u64 minimum = abi::linux_user::AuxvProfile<Profile>::minimum_stack;
 
     [[nodiscard]] static constexpr Stack decode(const std::array<std::byte, bytes>& input)
     {

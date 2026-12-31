@@ -330,7 +330,21 @@ void shared(Kernel& kernel)
     put(destination, 7);
     put(alias, 7);
     const auto a = wait(kernel, group, 1, source, Domain::anonymous_shared_operation);
-    const auto b = wait(kernel, peer, 1, alias, Domain::anonymous_shared_operation);
+    activate(kernel, peer, 1);
+    kernel.scheduler().current_thread()->syscall_pending = true;
+    bool complete = true;
+    CHECK(
+        native::futex_bitset(
+            kernel,
+            peer.pid,
+            {native::FutexOperation::wait, alias, 7, {}, false, false, Domain::anonymous_shared_operation},
+            complete,
+            0x80000002,
+            true
+        ) == 0
+        && !complete
+    );
+    const auto b = native::futex_object(peer.pid, peer.tids[1]);
     const auto binding = native::futex_origin_binding(b, *native::futex_objects.resolve(b).value());
     CHECK(requeue(kernel, group, 0, 0, source, alias, true, 8, Domain::anonymous_shared_operation) == -14);
     mock::write_forbidden = destination;
@@ -352,7 +366,12 @@ void shared(Kernel& kernel)
     CHECK(pages.clear());
     pages = std::move(replacement);
     CHECK(!native::page_pool.valid(old));
-    CHECK(wake(kernel, group, destination, 9, Domain::anonymous_shared_operation) == 2);
+    complete = true;
+    const native::FutexRequest
+        masked{native::FutexOperation::wake, destination, 9, {}, false, false, Domain::anonymous_shared_operation};
+    CHECK(native::futex_bitset(kernel, group.pid, masked, complete, 1, false) == 1);
+    CHECK(native::futex_bitset(kernel, group.pid, masked, complete, 4, false) == 0);
+    CHECK(native::futex_bitset(kernel, group.pid, masked, complete, 0x80000000, false) == 1);
     // The pins go with the records, at each owner's resume.
     CHECK(native::page_pool.pin_count(next).value() == 2);
     CHECK(woke(kernel, group, 1, a) && woke(kernel, peer, 1, b));

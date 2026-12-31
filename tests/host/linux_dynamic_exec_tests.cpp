@@ -245,7 +245,17 @@ void check_profile(std::string_view name)
 
     const B loader{Shape{.interp = false, .phdr = false, .osabi = 0}};
     require(accepts(loader, DynamicRole::interpreter), name, "ET_DYN interpreter without PT_INTERP is admitted");
-    require(!accepts(loader, DynamicRole::main), name, "a main program requires PT_INTERP and PT_PHDR");
+    const auto standalone = loader.inspect(DynamicRole::main);
+    require(
+        standalone && !standalone.value().interpreter_size && standalone.value().metadata.program_headers == B::ehdr,
+        name,
+        "standalone ET_DYN uses its mapped table"
+    );
+    require(accepts(B{Shape{.interp = false}}, DynamicRole::main), name, "static PIE with PT_PHDR");
+    require(accepts(B{Shape{.osabi = 0}}, DynamicRole::main), name, "System V PIE with PT_INTERP");
+    require(accepts(B{Shape{.type = 2, .osabi = 0}}, DynamicRole::main), name, "System V dynamic ET_EXEC");
+    require(!accepts(B{Shape{.type = 2, .interp = false}}, DynamicRole::main), name, "no loader for ET_EXEC");
+    require(!accepts(B{Shape{.interp = false, .dynamic = false}}, DynamicRole::main), name, "bare ET_DYN");
 
     const B fixed{Shape{.type = 2}};
     const auto fixed_parsed = fixed.inspect(DynamicRole::main);
@@ -411,16 +421,16 @@ int check_files(const char* main_path, const char* loader_path)
     const auto main = read_file(main_path, main_size);
     const auto loader = read_file(loader_path, loader_size);
     const auto parsed = Exec::inspect(main, main_size, DynamicRole::main);
-    require(parsed.ok(), "fixture", "actual musl PIE is admitted");
+    require(parsed.ok(), "fixture", "actual main is admitted");
     require(
         Exec::inspect(loader, loader_size, DynamicRole::interpreter).ok(),
         "fixture",
-        "actual musl libc.so is admitted as interpreter"
+        "actual loader is admitted as interpreter"
     );
     require(
-        !Exec::inspect(loader, loader_size, DynamicRole::main).ok(),
+        Exec::inspect(loader, loader_size, DynamicRole::main).ok(),
         "fixture",
-        "libc.so is not admitted as a main program"
+        "loader is admitted as a standalone main program"
     );
     if (parsed.ok())
     {

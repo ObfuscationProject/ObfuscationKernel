@@ -1193,6 +1193,32 @@ i64 dispatch(
         auto status = native::native_msync(process->resources(), args[0], args[1], args[2]);
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
+    if (Profile != lu::Profile::rv32 && number == lu::LinuxNumbers<Profile>::gettimeofday)
+    {
+        const auto tv = static_cast<uptr>(Bridge::template argument<0>(frame));
+        const auto tz = static_cast<uptr>(Bridge::template argument<1>(frame));
+        if (tv)
+        {
+            const auto now = time::public_clock(0);
+            if (!now)
+            {
+                return -5;
+            }
+            using Word = std::conditional_t<Codec::profile.word_bytes == 4, u32, u64>;
+            Word fields[]{static_cast<Word>(now.value().seconds), now.value().nanoseconds / 1000};
+            if constexpr (Codec::profile.big_endian != (std::endian::native == std::endian::big))
+            {
+                fields[0] = std::byteswap(fields[0]);
+                fields[1] = std::byteswap(fields[1]);
+            }
+            if (!uaccess::copy_to_user(space, tv, fields, sizeof(fields)))
+            {
+                return -14;
+            }
+        }
+        const u32 utc[2]{};
+        return !tz || uaccess::copy_to_user(space, tz, utc, sizeof(utc)) ? 0 : -14;
+    }
     using Usage = lu::UsageCodec<Profile>;
     if (number == Usage::getrusage || number == Usage::times)
     {
@@ -2238,35 +2264,50 @@ i64 dispatch(
                 return result;
             }
         }
-        std::optional<TerminalOperation> selected;
-        if (const auto operation = Ioctl::operation(a[1]))
-        {
-            selected = static_cast<TerminalOperation>(*operation);
-        }
         const auto fd = Ioctl::scalar_argument(a[0]);
         bool parked = false;
-        const auto result = console_control::dispatch<Ioctl>(
-            fd,
-            selected,
-            a[2] & Codec::word_mask,
-            [&](i32 descriptor) { return kernel.posix().terminal_descriptor(descriptor); },
-            [&](const sched::TerminalSubject& subject, TerminalOperation operation)
+        const auto control = [&]<typename Wire>(std::optional<lu::TerminalIoctl> operation)
+        {
+            std::optional<TerminalOperation> selected;
+            if (operation)
             {
-                if (auto status = kernel.posix().terminal_check(subject, operation); !status)
+                selected = static_cast<TerminalOperation>(*operation);
+            }
+            return console_control::dispatch<Wire>(
+                fd,
+                selected,
+                a[2] & Codec::word_mask,
+                [&](i32 descriptor) { return kernel.posix().terminal_descriptor(descriptor); },
+                [&](const sched::TerminalSubject& subject, TerminalOperation operation)
                 {
-                    return status;
+                    if (auto status = kernel.posix().terminal_check(subject, operation); !status)
+                    {
+                        return status;
+                    }
+                    return native::terminal_request_gate(kernel, pid, subject, operation, fd, parked);
+                },
+                [&](u64 address, std::span<u8> bytes)
+                { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+                [&](const sched::TerminalSubject& subject, const sched::TerminalRequest& request)
+                { return kernel.posix().terminal_control(subject, request); },
+                [&](u64 address, usize bytes)
+                { return uaccess::user_range(space, static_cast<uptr>(address), bytes, true); },
+                [&](u64 address, std::span<const u8> bytes)
+                { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+            );
+        };
+        const auto result = [&]
+        {
+            if constexpr (Profile != lu::Profile::ppc)
+            {
+                using Extended = lu::TtyIoctlCodec<Profile, true>;
+                if (const auto op = Extended::operation(a[1]))
+                {
+                    return control.template operator()<Extended>(op);
                 }
-                return native::terminal_request_gate(kernel, pid, subject, operation, fd, parked);
-            },
-            [&](u64 address, std::span<u8> bytes)
-            { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
-            [&](const sched::TerminalSubject& subject, const sched::TerminalRequest& request)
-            { return kernel.posix().terminal_control(subject, request); },
-            [&](u64 address, usize bytes)
-            { return uaccess::user_range(space, static_cast<uptr>(address), bytes, true); },
-            [&](u64 address, std::span<const u8> bytes)
-            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
-        );
+            }
+            return control.template operator()<Ioctl>(Ioctl::operation(a[1]));
+        }();
         native::terminal_request_done(kernel);
         // A job-control park re-dispatches this call; nothing is published.
         if (parked)
@@ -2562,10 +2603,12 @@ i64 dispatch(
                                  : native::FutexKeyDomain::anonymous_shared_operation}
             );
         }
-        if (operation == 5 || operation == 133)
+        const bool wait_bitset = native::futex_wait_bitset(operation);
+        const bool wake_bitset = (operation & ~128U) == 10;
+        u32 mask = ~u32{0};
+        if (operation == 5 || operation == 133 || wait_bitset || wake_bitset)
         {
-            // Only WAKE_OP consumes the tail. O32 must copy its stacked words;
-            // existing four-input WAIT/WAKE never inspect that unused stack.
+            // O32 stacks the mask. Ordinary WAIT/WAKE must not touch that stack.
             const auto tail = Bridge::decode_call_copying_stack(
                 frame,
                 6,
@@ -2577,25 +2620,33 @@ i64 dispatch(
                 return -14;
             }
             const auto& arguments = tail.value().arguments;
-            return native::futex_wake_operation(
-                kernel,
-                pid,
-                {static_cast<uptr>(arguments[0]),
-                 static_cast<uptr>(arguments[4]),
-                 static_cast<u32>(arguments[2]),
-                 static_cast<u32>(arguments[3]),
-                 static_cast<u32>(arguments[5]),
-                 Codec::profile.big_endian,
-                 operation & 128 ? native::FutexKeyDomain::private_address_space
-                                 : native::FutexKeyDomain::anonymous_shared_operation}
-            );
+            if (wait_bitset || wake_bitset)
+            {
+                mask = static_cast<u32>(arguments[5]);
+            }
+            else
+            {
+                return native::futex_wake_operation(
+                    kernel,
+                    pid,
+                    {static_cast<uptr>(arguments[0]),
+                     static_cast<uptr>(arguments[4]),
+                     static_cast<u32>(arguments[2]),
+                     static_cast<u32>(arguments[3]),
+                     static_cast<u32>(arguments[5]),
+                     Codec::profile.big_endian,
+                     operation & 128 ? native::FutexKeyDomain::private_address_space
+                                     : native::FutexKeyDomain::anonymous_shared_operation}
+                );
+            }
         }
-        if (operation != 0 && operation != 1 && operation != 128 && operation != 129)
+        else if (operation != 0 && operation != 1 && operation != 128 && operation != 129)
         {
             return -38;
         }
         native::FutexRequest request;
-        request.operation = (operation & 1) == 0 ? native::FutexOperation::wait : native::FutexOperation::wake;
+        request.operation =
+            wait_bitset || (operation & ~128U) == 0 ? native::FutexOperation::wait : native::FutexOperation::wake;
         request.domain = operation & 128 ? native::FutexKeyDomain::private_address_space
                                          : native::FutexKeyDomain::anonymous_shared_operation;
         request.address = static_cast<uptr>(a[0]);
@@ -2620,6 +2671,10 @@ i64 dispatch(
             }
             request.timeout = {timeout.value().seconds, timeout.value().nanoseconds};
             request.timed = true;
+        }
+        if (wait_bitset || wake_bitset)
+        {
+            return native::futex_bitset(kernel, pid, request, complete, mask, operation & 256);
         }
         return native::futex(kernel, pid, request, complete);
     }

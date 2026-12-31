@@ -15,7 +15,7 @@ def check_clock_text(prefix, arch, obj, undefined, elf_class):
     offsets = {fields[-1]: int(fields[0], 16) for line in names.splitlines()
                if len(fields := line.split()) == 3 and fields[-1].startswith('ok_clock')}
     first, end = offsets['ok_clock64'], offsets['ok_clock_end']
-    if not 0 < end - first <= 4096 - 768 or (elf_class == 1 and not first < offsets['ok_clock32'] < end):
+    if not 0 < end - first <= 4096 - 768 or (elf_class == 1 and arch != 'rv32' and not first < offsets['ok_clock32'] < end):
         raise RuntimeError(f'{arch}: clock text out of order or too large: {offsets}')
     # Local branches survive copying. A reference to the original text,
     # a literal table or a GOT does not.

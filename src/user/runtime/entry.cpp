@@ -2344,6 +2344,10 @@ InterruptedWait resume_interrupted_wait(
         scheduler.begin_probe(cpu);
         const auto& owner = scheduler.cpu_slot(cpu);
         auto& thread = *owner.thread;
+        if (thread.wait_reason == sched::ThreadWaitReason::futex)
+        {
+            review_futex_clock(kernel, thread, now);
+        }
         if (thread.native_deadline.armed() && thread.syscall_pending
             && owner.process->resources().personality == Personality::linux)
         {
@@ -4732,6 +4736,7 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
     i32 fd{};
     usize size{};
     bool wide{}, mismatch{};
+    u32 wake_mask = ~u32{0};
     lu::TcpCall socket{};
     bool signal_frame{};
 #if defined(OK_STEP_SIGNALS) && defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
@@ -4830,8 +4835,17 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
             {
                 return false;
             }
-            if (command == 129)
+            if (command == 129 || command == 138)
             {
+                if (command == 138)
+                {
+                    // O32 needs a checked stack copy in ordinary dispatch.
+                    const auto call = Bridge::decode_call(frame, 6);
+                    if (!call || !(wake_mask = static_cast<u32>(call.value().arguments[5])))
+                    {
+                        return false;
+                    }
+                }
                 output = address;
             }
             else if (command == 128)
@@ -5101,7 +5115,8 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
             // Private keys need only the pinned pid and the checked address.
             spill();
             const FutexWait::Key key{.pid = pid, .address = output};
-            value = wake_futex_key(kernel, key, static_cast<u32>(lu::NativeBridge<profile>::argument<2>(frame)));
+            value =
+                wake_futex_key(kernel, key, static_cast<u32>(lu::NativeBridge<profile>::argument<2>(frame)), wake_mask);
             const bool reply =
                 futex_handoffs[cpu].give_way(kernel.scheduler(), *direct_budget, pid, tid, output, value);
             if (smp::return_work[cpu].pending() || reply)

@@ -3347,6 +3347,18 @@ void check_linux_arena()
     CHECK(native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
     CHECK(mock::page(r.native_space, middle));
     CHECK(native::native_madvise(r, base, length, 4) && !mock::page(r.native_space, middle));
+    // A guard on a sparse PROT_NONE page must survive a surrounding mprotect
+    // and stop a demand-zero batch started on the preceding page.
+    const auto guard = middle + 2 * page;
+    CHECK(native::native_madvise(r, guard, page, 102));
+    CHECK(native::native_mprotect(r, guard - page, 3 * page, 3));
+    trap.fault_address = guard - page;
+    CHECK(native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
+    CHECK(!mock::page(r.native_space, guard));
+    trap.fault_address = guard;
+    CHECK(!native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
+    CHECK(native::native_madvise(r, guard, page, 103));
+    CHECK(native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
     const auto before_unmap = native::process_cost.map_rebuilds;
     CHECK(native::native_munmap(r, base + page, page));
     CHECK(native::process_cost.map_rebuilds == before_unmap);
@@ -3390,6 +3402,19 @@ void check_madvise()
     CHECK(native::native_madvise(resources, address, 1, 4) && native::page_pool.allocations() == allocations);
     hw::Trap trap{hw::TrapKind::page_fault, 0, 0, address};
     CHECK(native::resolve_user_fault(resources, trap, resources.mm.translation_sequence.load()) && !byte());
+    byte() = 42;
+    CHECK(native::native_madvise(resources, address, 1, 103) && byte() == 42);
+    CHECK(native::native_madvise(resources, address, 1, 102));
+    CHECK(!mock::page(resources.native_space, address));
+    CHECK(native::native_madvise(resources, address, 1, 102));
+    CHECK(native::native_mprotect(resources, address, hw::page_size, posix::prot_READ));
+    CHECK(native::native_madvise(resources, address, 1, 4));
+    auto fault = native::resolve_user_fault(resources, trap, resources.mm.translation_sequence.load());
+    CHECK(!fault);
+    CHECK(!native::populate_access(resources, address, 1, false));
+    CHECK(native::native_madvise(resources, address, 1, 103));
+    CHECK(native::resolve_user_fault(resources, trap, resources.mm.translation_sequence.load()) && !byte());
+    CHECK(mock::page(resources.native_space, address)->flags == hw::page_read);
 }
 
 // mremap (desktop ABI): grow in place, move with the same frames, shrink,
