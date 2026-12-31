@@ -863,7 +863,7 @@ void completion_wait(Kernel& kernel, bool restart, bool slept = false)
     const u32 waits = device.waits, interrupted = device.interrupted, successes = device.successes;
     if (slept)
     {
-        fs::module_call_parking.due = [](u32) { return false; };
+        module_call_parking.due = [](u32) { return false; };
         device.sleep_first = true;
         enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_completion, 0);
         expect(thread.syscall_pending && thread.wait_key == (ModuleCallParking::key | 3) && bound(kernel, pid));
