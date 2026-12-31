@@ -345,15 +345,19 @@ void start_network(Kernel& kernel)
     // Run the normal Ethernet pass before standalone debug exit. Address
     // detection waits up to a second before it sends the first frame. The
     // peer in the test runner then asks for echoes.
+    // A real card may need seconds before its driver attaches.
     const auto started = arch::monotonic_nanoseconds();
-    while (started && progress.attached && !progress.failed)
+    while (started && !progress.failed && !progress.ended)
     {
         const auto now = arch::monotonic_nanoseconds();
         if (!now || now.value() - started.value() > 20'000'000'000)
         {
             break;
         }
-        static_cast<void>(kernel.poll_network());
+        if (progress.attached)
+        {
+            static_cast<void>(kernel.poll_network());
+        }
         interrupt::service_slice_interrupts();
         static_cast<void>(sched::run_kernel_tasks());
         if (progress.timer && progress.irq && progress.transmitted
