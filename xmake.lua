@@ -330,12 +330,15 @@ local module_fixture_flags = ok_module_cxxflags(ok_current_arch())
 local module_fixture_ldflags = ok_module_ldflags(ok_current_arch())
 local domain_dir = path.join(os.projectdir(), "build", "liblinux", ok_current_arch(), configured_mode)
 
-local function build_domain(target)
-    local cxx = assert(target:tool("cxx"))
-    local prefix = path.join(path.directory(cxx), configured_arch_spec.triple)
-    os.vrunv("python3", {"-B", path.join(os.projectdir(), "tools", "build_domain.py"),
-                         domain_dir, prefix .. "-gcc", prefix .. "-ld", target:values("ok.arch")})
-end
+-- A rule, since a function called from another script lacks the script scope's functions.
+rule("ok.liblinux.fixtures")
+    before_build(function (target)
+        local cxx = assert(target:tool("cxx"), "systoolchain C++ compiler is unavailable")
+        local prefix = path.join(path.directory(cxx), configured_arch_spec.triple)
+        os.vrunv("python3", {"-B", path.join(os.projectdir(), "tools", "build_domain.py"),
+                             domain_dir, prefix .. "-gcc", prefix .. "-ld", target:values("ok.arch")})
+    end)
+rule_end()
 
 local function build_module_fixtures(target)
     local arch = target:values("ok.arch")
@@ -394,6 +397,7 @@ target("okernel")
             local backend = "src/arch/" .. ok_current_arch() .. "/domain"
             add_files(backend .. ".cpp", backend .. ".S")
             add_includedirs(domain_dir)
+            add_rules("ok.liblinux.fixtures")
         end
     end
     if has_config("ram_directory_index") then
@@ -453,13 +457,6 @@ target("okernel")
         add_files("tests/kernel/modules/fixtures.S")
         add_asflags('-DOK_MODULE_FIXTURE_INCLUDE="' .. path.join(module_fixture_dir, "fixtures.inc") .. '"',
                     {force = true})
-    end
-    if has_config("liblinux") and (ok_current_arch() == "x86_64" or ok_current_arch() == "aarch64") then
-        before_build(function (target)
-            if configured_mode == "debug" then build_module_fixtures(target) end
-            build_domain(target)
-        end)
-    elseif is_mode("debug") then
         before_build(build_module_fixtures)
     end
     add_tests("profile")

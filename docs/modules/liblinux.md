@@ -1,6 +1,6 @@
 # liblinux driver domain
 
-Experimental and disabled by default. Integration follows alpha 2.
+Experimental and disabled by default.
 Without `--liblinux=y` the kernel builds no domain supervisor, private
 entry, embedded fixture or reserved pool. The option enables two paths.
 
@@ -186,7 +186,7 @@ never reach the supervisor.
 
 The only new SDK file is `include/liblinux/split_net.h`. The existing
 control records and block profile keep their layouts. No native, module
-or UAPI layout or module symbol changes. The module ABI stays at 107.
+or UAPI layout or module symbol changes. The module ABI does not change.
 The new operation numbers start at 32. Network manifests require
 feature 2, machine 62 or 183 and zero general arena pages. The text-only
 ELF bounds and exact pair policy are the same as for block.

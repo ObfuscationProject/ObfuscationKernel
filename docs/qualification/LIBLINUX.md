@@ -1,10 +1,10 @@
 # liblinux block and network qualification
 
-Experimental, disabled by default. No merge before alpha 2. Keep
+Experimental, disabled by default. Keep
 qualification receipts in ObfuscationEvidence. The
 [implementation contract](../modules/liblinux.md) lists every new SDK
-layout. Keep the native module ABI at 107 on this branch. Coordinate
-SDK consumption and the merge-time ABI decision with ObfuscationOS.
+layout. The headers in `include/liblinux/` are new files beside the module
+interface, so the native module ABI does not change with them.
 
 ## Hosted gate
 
