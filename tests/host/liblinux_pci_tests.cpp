@@ -766,10 +766,30 @@ void limits()
     quiet.service->trap(Exit::timer);
     assert(quiet.service->end() == End::timeout && quiet.service->watchdog_fired());
 }
+
+// A graphics domain's view of its buffers takes tables only when it needs them.
+void views()
+{
+    static std::array<Table, 4> tables;
+    Window<x86::leaf, 3, LL_VIEW_BASE> window;
+    window.initialize({tables.data(), 1});
+    const uptr edge = LL_VIEW_BASE + 0x200000 - LL_PAGE;
+    assert(window.missing(edge, 2) == 2 && window.missing(edge, 1) == 1 && !window.map(edge, 0x5000, 2, Access::data));
+    assert(!window.lookup(edge));
+    window.add(tables[1]);
+    window.add(tables[2]);
+    assert(window.map(edge, 0x5000, 2, Access::data) && !window.missing(edge, 2));
+    assert(window.lookup(edge + LL_PAGE) == x86::leaf(0x6000, Access::data) && !window.lookup(edge + 2 * LL_PAGE));
+    assert(!window.map(edge, 0x9000, 1, Access::data));
+    window.unmap(edge, 2);
+    assert(!window.lookup(edge) && !window.missing(edge, 2));
+    assert(!window.map(LL_VIEW_BASE + window.size - LL_PAGE, 0x5000, 2, Access::data));
+}
 } // namespace
 
 void pci_tests()
 {
+    views();
     manifests();
     teaching_device();
     configuration();
