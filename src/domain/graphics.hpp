@@ -341,6 +341,12 @@ public:
         host_.wake_worker();
     }
 
+    [[nodiscard]] bool has_picture()
+    {
+        const Guard guard(lock_);
+        return live_ && picture_.set;
+    }
+
     // How many pictures the card was told of.
     [[nodiscard]] u32 shown()
     {
