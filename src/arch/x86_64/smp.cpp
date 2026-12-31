@@ -5,6 +5,7 @@
 #include "ioapic.hpp"
 #include "lapic.hpp"
 #include "ok/arch/clock.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/boot/acpi.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
@@ -33,7 +34,6 @@ namespace tsc = x86::tsc;
 // The boot loader's dead bounce buffer: the first MiB is never allocated, and
 // the E820 table at 0x5000 ends below it.
 constexpr uptr trampoline_base = 0x8000;
-constexpr u64 identity_limit = 0x40000000;
 constexpr u32 delivery_init_assert = 0xc500;
 constexpr u32 delivery_init_deassert = 0x8500;
 constexpr u32 delivery_startup = 0x0600;
@@ -50,6 +50,7 @@ struct TrampolineParameters
     u64 apic_id; // The started CPU's initial APIC id + 1, checked before stack and cpu are used.
     u64 stack;
     u64 cpu;
+    u64 kernel_root;
 };
 
 u64 read_msr(u32 index)
@@ -92,16 +93,6 @@ void delay_ns(u64 nanoseconds)
     {
         ArchOperations::spin_pause();
     }
-}
-
-// Firmware tables are read through the boot identity map, which ends at 1 GiB.
-std::span<const std::byte> identity_window(void*, u64 physical, usize size)
-{
-    if (physical == 0 || physical >= identity_limit || size > identity_limit - physical)
-    {
-        return {};
-    }
-    return {reinterpret_cast<const std::byte*>(static_cast<uptr>(physical)), size};
 }
 
 // QEMU's FW_CFG_NB_CPUS, or 0 without fw_cfg.
@@ -523,7 +514,7 @@ Status discover(boot::CpuTopologyMap& map)
         map.up_reason = reason;
         return Status::success();
     };
-    const boot::PhysicalReader reader{&identity_window, nullptr};
+    const boot::PhysicalReader reader{&x86::firmware_window, nullptr};
     u64 rsdp = 0;
     if (!boot::find_acpi_rsdp(reader, rsdp))
     {
@@ -601,9 +592,9 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
     {
         return Status::unsupported("the boot PML4 lies above the trampoline's 4 GiB reach");
     }
-    if (stack_top > identity_limit || (stack_top & 15) != 0)
+    if (stack_top - 1 - ram_base >= x86::ram_size || (stack_top & 15) != 0)
     {
-        return Status::invalid_argument("x86 secondary stack lies outside the boot identity map");
+        return Status::invalid_argument("x86 secondary stack lies outside the direct map");
     }
     // A halted CPU can still take an NMI on its old TSS until INIT.
     send_icr(hardware_id, delivery_init_assert);
@@ -612,17 +603,26 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
     execution::x86::prepare_cpu(cpu, static_cast<u32>(hardware_id));
 
     const usize size = static_cast<usize>(ok_x86_smp_trampoline_end - ok_x86_smp_trampoline);
-    auto* page = reinterpret_cast<volatile u8*>(trampoline_base);
+    auto* page = direct_pointer<volatile u8>(trampoline_base);
     for (usize i = 0; i < size; ++i)
     {
         page[i] = ok_x86_smp_trampoline[i];
     }
-    auto& parameters = *reinterpret_cast<volatile TrampolineParameters*>(
+    auto& parameters = *direct_pointer<volatile TrampolineParameters>(
         trampoline_base + static_cast<uptr>(ok_x86_smp_trampoline_parameters - ok_x86_smp_trampoline)
     );
     parameters.arrived = 0;
     parameters.cr0 = cr0;
-    parameters.cr3 = cr3;
+    // The only root with a low mapping, and only a CPU inside the trampoline
+    // loads it. The mapping stays: a CPU that arrives after bring-up gave up on
+    // it needs the trampoline to reach the halt loop.
+    alignas(4096) static u64 startup[512]{}, pdpt[512]{}, directory[512]{};
+    directory[0] = 0x83;
+    pdpt[0] = physical_address(directory) | 3;
+    startup[511] = direct_pointer<const u64>(cr3)[511];
+    startup[0] = physical_address(pdpt) | 3;
+    parameters.cr3 = physical_address(startup);
+    parameters.kernel_root = cr3;
     // CR4.PCIDE faults outside long mode; load_cpu sets it on the new CPU.
     parameters.cr4 = cr4 & ~(uptr{1} << 17);
     parameters.entry = reinterpret_cast<uptr>(&ok_x86_smp_secondary_entry);

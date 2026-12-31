@@ -2,7 +2,8 @@
 
 Archived from the isolated native runner on 2026-09-21; mips and mips64 were
 re-archived on 2026-12-15 (host QEMU 8.2), after Malta PROM discovery made
-their maps qualifiable. These fixtures exercise its acceptance parser only;
+their maps qualifiable, and x86_64 on 2026-12-31, after its image moved to
+high addresses. These fixtures exercise its acceptance parser only;
 replaying text does not prove a fresh native run. The loongarch64 and legacy
 arm32 samples have no qualified map and perform no page writes.
 Complete per-run receipts, ELF images and sources are retained separately.
@@ -16,8 +17,8 @@ Complete per-run receipts, ELF images and sources are retained separately.
   },
   {
     "architecture": "x86_64",
-    "sha256": "d490f1b8fe14f425329464f60fbf59106fecd4ec0b190e2ccd0501459844d165",
-    "result_sha256": "acf41a13c98cdbef035d76e18abc7fe35cc83ea24a50b93ae543d099b6a26012"
+    "sha256": "8f9dfe8d92e36c6bf0b593b9c8c529c259240c0b2ab4083e45504a099fac53bf",
+    "result_sha256": "47c75924f88abd056342c651521ad50fd29a070d859b617f4a4ee7105baaee33"
   },
   {
     "architecture": "aarch64",

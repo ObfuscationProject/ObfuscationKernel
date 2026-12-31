@@ -748,9 +748,9 @@ void mappings()
     static Translation<mock_flush> root;
     static Storage pool;
     static Table boot, level, low, high;
-    boot.entries[0] = reinterpret_cast<uptr>(&level) | 3;
-    level.entries[0] = reinterpret_cast<uptr>(&low) | 3;
-    level.entries[3] = reinterpret_cast<uptr>(&high) | 3;
+    boot.entries[511] = reinterpret_cast<uptr>(&level) | 3;
+    level.entries[510] = reinterpret_cast<uptr>(&low) | 3;
+    level.entries[511] = reinterpret_cast<uptr>(&high) | 3;
     for (usize i = 0; i < 512; ++i)
     {
         low.entries[i] = (i << 21) | 0xe3;
@@ -773,6 +773,10 @@ void mappings()
         }
         return page->entries[(va >> 12) & 511];
     };
+    constexpr auto high_base = arch::direct_offset<arch::Architecture::x86_64>;
+    assert(root.share(native, ro) && !root.share(native, rw));
+    assert(walk(high_base + native) == (native | ro));
+    assert(!walk(high_base + image) && !walk(high_base) && !walk(0));
     assert(walk(LL_CODE_BASE) == (image | rx));
     assert(table(low.entries[image >> 21])->entries[(image >> 12) & 511] == (image | rx));
     assert(!walk(image) && !walk(native) && !walk(root.root()) && !walk(LL_STACK_BASE - 1) && !walk(LL_STACK_TOP));

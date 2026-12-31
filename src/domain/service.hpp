@@ -2,6 +2,7 @@
 
 #include "block.hpp"
 #include "image.hpp"
+#include "ok/arch/direct.hpp"
 
 namespace ok::domain
 {
@@ -319,7 +320,7 @@ private:
                 }
                 pinned_ = true;
                 r.handle = token(3);
-                r.value = reinterpret_cast<uptr>(&s_.dma);
+                r.value = arch::physical_address(&s_.dma);
                 return true;
             case LL_PCI_READ:
             case LL_MMIO_READ:
@@ -329,7 +330,7 @@ private:
                 return pinned_ && r.handle == token(3) && plain && device_.bind(s_.queue);
             case LL_NOTIFY:
                 if (!pinned_ || r.handle != token(3) || !plain
-                    || !device_.notify(s_.queue, s_.dma, reinterpret_cast<uptr>(&s_.dma)))
+                    || !device_.notify(s_.queue, s_.dma, arch::physical_address(&s_.dma)))
                 {
                     return false;
                 }

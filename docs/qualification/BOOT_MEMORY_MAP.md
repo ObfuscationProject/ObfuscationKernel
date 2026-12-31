@@ -15,7 +15,7 @@ kernel-lifetime plan and qualifies the result.
 
 | Profile | Protocol | Source | Managed window |
 | --- | --- | --- | --- |
-| i386, x86_64 | `bios-e820` | BIOS E820 table at `0x5000` | identity first GiB |
+| i386, x86_64 | `bios-e820` | BIOS E820 table at `0x5000` | first GiB: i386 identity, x86_64 direct map at `0xffffffff80000000` |
 | aarch64 | `aarch64-linux-image` | FDT `/memory`, `/reserved-memory`, reservation block | 1 GiB at `0x40000000` |
 | arm32 | `arm32-linux-image` | FDT (r2) | 256 MiB at `0x40000000` |
 | rv64, rv32 | `riscv-fdt` | FDT (a1) | M-mode physical (Sv39 PPN / 32-bit) |
@@ -33,17 +33,20 @@ stays unused.
 So a machine may have more RAM than the kernel uses: x86 and aarch64 use 1 GiB,
 arm32 and ppc 256 MiB, both MIPS profiles the 256 MiB below the I/O hole.
 rv64 and loongarch64 use what the board gives, rv32 the 2 GiB up to the end of
-its 32-bit address space, less the last page. On x86 the limit is the
+its 32-bit address space, less the last page. On i386 the limit is the
 layout itself: supervisor RAM is the identity-mapped first GiB and the user
-window begins there. Raising it needs a kernel half with its own direct map.
+window begins there. The x86_64 [direct map](../design/LOW_USER_ADDRESSES.md)
+ends where its device window begins, and modules need every kernel address
+within signed 32-bit reach. Raising the limit there needs a second, larger map.
 
 The RISC-V device tree lies at the end of RAM, or of the first 3 GiB. The entry
 reader reaches all of it (`qemu_entry_window`); while it stopped at 512 MiB, a
 RISC-V machine with more did not boot.
 
 PCI drivers place BARs in the window of `ok/arch/pci_window.hpp`. On x86 it is
-`0xe0000000..0xe2000000`, mapped uncached by the boot tables (x86_64) or the
-execution backend (i386) and reserved against a firmware RAM claim, because the
+`0xe0000000..0xe2000000`, mapped uncached by the boot tables (x86_64, at
+`0xffffffff00000000` above the physical address) or the execution backend
+(i386) and reserved against a firmware RAM claim, because the
 PC boards put no RAM there at any memory size. A second window of the same size
 at `0xf8000000` is mapped and reserved in the same way
 (`pci_driver_spare_window`), for a slot whose first place is taken.

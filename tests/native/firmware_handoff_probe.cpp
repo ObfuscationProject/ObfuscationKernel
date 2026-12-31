@@ -1,3 +1,4 @@
+#include "ok/arch/direct.hpp"
 #include "ok/boot/firmware_handoff.hpp"
 #include "ok/boot/raw_handoff.hpp"
 using word = __UINTPTR_TYPE__;
@@ -145,12 +146,7 @@ struct ProbeReader
             return ok::Status::fault("injected shortened firmware mapping");
         }
 #endif
-        // Malta reaches physical RAM through its KSEG0 alias; elsewhere identity.
-#if defined(OK_ARCH_TARGET_MIPS) || defined(OK_ARCH_TARGET_MIPS64)
-        constexpr ok::uptr offset = static_cast<ok::uptr>(static_cast<__INTPTR_TYPE__>(-2147483648LL));
-#else
-        constexpr ok::uptr offset = 0;
-#endif
+        constexpr ok::uptr offset = ok::arch::direct_offset<ok::arch::Architecture::OK_PROBE_ARCH>;
         return std::span<const std::byte>{
             reinterpret_cast<const std::byte*>(static_cast<ok::uptr>(address) + offset),
             count

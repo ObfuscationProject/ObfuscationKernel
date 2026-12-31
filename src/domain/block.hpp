@@ -1,6 +1,7 @@
 #pragma once
 
 #include "liblinux/split_block.h"
+#include "ok/arch/direct.hpp"
 #include "ok/core/types.hpp"
 
 #include <atomic>
@@ -193,7 +194,7 @@ public:
 
     [[nodiscard]] bool bind(Queue& queue)
     {
-        const auto base = reinterpret_cast<uptr>(&queue);
+        const auto base = arch::physical_address(&queue);
         if (!held_ || bound_ || status_ != 11 || bus_.read(20, 1) != 11 || bus_.read(22, 2) != 0
             || bus_.read(24, 2) < LL_QUEUE_SIZE || bus_.read(28, 2) || bus_.read(30, 2) != 0)
         {

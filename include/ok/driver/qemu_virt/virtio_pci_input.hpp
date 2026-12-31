@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/direct.hpp"
 #include "ok/arch/pci_config.hpp"
 #include "ok/core/types.hpp"
 #include "virtio_input.hpp"
@@ -361,7 +362,7 @@ private:
                 const auto base = assigned_bar_base(slot, bar);
                 if (base != 0)
                 {
-                    const auto address = base + offset;
+                    const auto address = arch::pc_device_offset + base + offset;
                     if (cfg_type == virtio_pci_cap_common_cfg)
                     {
                         common_cfg_ = address;
@@ -427,7 +428,7 @@ private:
         {
             events_[i] = {};
             descriptors_[i] = Descriptor{
-                .address = static_cast<u64>(reinterpret_cast<uptr>(&events_[i])),
+                .address = static_cast<u64>(arch::physical_address(&events_[i])),
                 .length = sizeof(VirtioInputEvent),
                 .flags = descriptor_flag_write,
                 .next = 0,
@@ -471,9 +472,9 @@ private:
         mmio16(common_cfg_ + common_queue_size) = queue_size;
         queue_notify_offset_ = mmio16(common_cfg_ + common_queue_notify_off);
         reset_queue();
-        mmio64(common_cfg_ + common_queue_desc) = reinterpret_cast<uptr>(descriptors_);
-        mmio64(common_cfg_ + common_queue_driver) = reinterpret_cast<uptr>(available_);
-        mmio64(common_cfg_ + common_queue_device) = reinterpret_cast<uptr>(used_);
+        mmio64(common_cfg_ + common_queue_desc) = arch::physical_address(descriptors_);
+        mmio64(common_cfg_ + common_queue_driver) = arch::physical_address(available_);
+        mmio64(common_cfg_ + common_queue_device) = arch::physical_address(used_);
         mmio16(common_cfg_ + common_queue_enable) = 1;
 
         for (u16 i = 0; i < queue_size; ++i)

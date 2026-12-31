@@ -1,9 +1,10 @@
 #pragma once
 
+#include "ok/arch/direct.hpp"
 #include "ok/core/types.hpp"
 
-// The xAPIC register page. boot.S maps its 2 MiB uncached at the same virtual
-// address, and user spaces inherit that supervisor mapping, so the trap path
+// The xAPIC register page. boot.S maps its 2 MiB uncached in the device
+// window, and user spaces inherit that supervisor mapping, so the trap path
 // acknowledges on any translation. Local timers also work with an 8259
 // routing external interrupts through LINT0.
 namespace ok::arch::x86::lapic
@@ -41,7 +42,7 @@ inline constexpr u32 delivery_pending = 1u << 12;
 
 inline volatile u32& reg(Register offset) noexcept
 {
-    return *reinterpret_cast<volatile u32*>(base + offset);
+    return *reinterpret_cast<volatile u32*>(pc_device_offset + base + offset);
 }
 
 // Not for spurious interrupts, which set no in-service bit.

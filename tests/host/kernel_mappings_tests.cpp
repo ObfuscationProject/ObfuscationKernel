@@ -518,7 +518,7 @@ void profiles()
 {
     using arch::Architecture;
     constexpr auto c = MappingAttribute::cached, w = MappingAttribute::write_combining, u = MappingAttribute::uncached;
-    profile<Architecture::x86_64>(true, 0xd0000000, w, w, u, c, true);
+    profile<Architecture::x86_64>(true, 0xffffffffd0000000ULL, w, w, u, c, true);
     profile<Architecture::aarch64>(true, 0x80000000, w, w, u, c, false);
     profile<Architecture::ppc>(true, 0x80000000, w, w, u, c, false);
     profile<Architecture::i386>(false, 0, c, u, c, c, false);

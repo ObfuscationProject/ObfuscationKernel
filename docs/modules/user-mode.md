@@ -29,6 +29,13 @@ The [program checklist](../qualification/LINUX_PROGRAMS.md) separates
 source support from guest execution. The loader rejects writable executable
 segments. Hardware permission checks depend on the backend.
 
+The [x86_64 layout](../design/LOW_USER_ADDRESSES.md) admits fixed ELF
+segments from 0x10000 up to 0x80000000 exclusive, including a non-PIE
+executable at 0x400000. Native links, PIE biases and automatic mmap
+placement retain their bases. The same process CR3 reaches the high kernel
+through a supervisor branch. Copies validate user bounds and permissions
+and access the backing through its direct alias.
+
 ## ELF personality
 
 The OS linker script `lib/okcrt/user.ld` links static System V ET_EXEC
@@ -49,8 +56,8 @@ resource checks are unchanged, and both paths enforce the same user
 window and prohibit writable executable loads.
 
 Linux ET_EXEC with PT_DYNAMIC requires PT_INTERP. ET_DYN uses a bias
-of user_begin + 32 MiB. With PT_INTERP the loader runs first at its
-own bias of user_begin + 512 MiB. Without it, a static PIE or the
+of layout_base + 32 MiB. With PT_INTERP the loader runs first at its
+own bias of layout_base + 512 MiB. Without it, a static PIE or the
 loader itself starts at the relocated main entry. Both require a
 mapped program table, PT_DYNAMIC, non-executable PT_GNU_STACK and
 an executable entry. Only an interpreted PIE requires explicit

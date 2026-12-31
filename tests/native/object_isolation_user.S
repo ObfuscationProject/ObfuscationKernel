@@ -2,7 +2,7 @@
 .global ok_object_user_begin, ok_object_user_end, ok_object_user_load
 ok_object_user_begin:
 #if defined(OK_ARCH_TARGET_X86_64)
-    mov $0x40001000, %edi
+    mov $0x11000, %edi
     mov (%rdi), %rsi
 ok_object_user_load:
     mov (%rsi), %eax

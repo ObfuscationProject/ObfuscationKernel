@@ -11,14 +11,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 109`;
+- `abi_version`, currently `kernel_module_abi_version == 110`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 109 with public UAPI 0.25.0 and SDK manifest
+The current contract is module ABI 110 with public UAPI 0.25.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer must check the generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -244,6 +244,15 @@ layouts. The [window service](window-service.md) uses version 3 and
 
 The entries below describe changes at each generation. Version checks
 and capacity values in older entries belong to that generation.
+
+ABI 110 changes no exported layout or virtual function. The x86_64 kernel and
+its modules now lie [in the top 2 GiB](../design/LOW_USER_ADDRESSES.md), so an
+x86_64 module must be compiled with `-mcmodel=kernel` (part of the SDK's
+`cxxflags`): older modules can hold unsigned 32-bit references that no longer
+reach the kernel. There, a kernel pointer is no longer a physical address
+either. Drivers take bus addresses from `native_module_physical_address`, the
+DMA calls or `ok/arch/direct.hpp`, and reach the PCI placement windows at
+`pc_device_offset`.
 
 ABI 109 adds [event queues](event-queue.md): `/dev/events` and
 `ok/uapi/event_queue.h`. `OpenFileDescription`, `ProcessResources`, the epoll

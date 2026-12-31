@@ -6,6 +6,7 @@
 
 #include "ok/arch/arch.hpp"
 #include "ok/arch/clock.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/arch/pci_window.hpp"
 #include "ok/smp/bringup.hpp"
 
@@ -34,9 +35,9 @@ constinit u64 fallback_ns = 0;
 
 #if defined(__x86_64__)
 // 64 MiB of 4 KiB entries: 32 page tables under boot_pd_high entries
-// 128..159 (0xd0000000..0xd3ffffff). Kernel image memory, identity-mapped.
+// 128..159 in the high device directory.
 constexpr usize window_tables = Traits::window_pages / 512;
-constexpr usize directory_first = (Traits::window_base - 0xc0000000u) >> 21;
+constexpr usize directory_first = (Traits::window_base >> 21) & 511;
 alignas(4096) constinit u64 window_storage[window_tables][512]{};
 constexpr u64 present = 1, writable = 2, write_through = 8, cache_disable = 0x10, large = 0x80, pat_bit = 0x80,
               global = 0x100;
@@ -106,20 +107,20 @@ Result<KernelWindow> Ops::prepare()
     prepare_cpu_kernel_mappings();
     uptr cr3;
     asm volatile("mov %%cr3, %0" : "=r"(cr3));
-    auto* pml4 = reinterpret_cast<u64*>(cr3 & address_mask);
-    if ((pml4[0] & present) == 0)
+    auto* pml4 = direct_pointer<u64>(cr3 & address_mask);
+    if ((pml4[x86::kernel_slot] & present) == 0)
     {
-        return Status::unsupported("the kernel translation has no low PML4 entry");
+        return Status::unsupported("the kernel translation has no supervisor PML4 entry");
     }
-    auto* pdpt = reinterpret_cast<u64*>(pml4[0] & address_mask);
-    if ((pdpt[3] & present) == 0 || (pdpt[3] & large) != 0)
+    auto* pdpt = direct_pointer<u64>(pml4[x86::kernel_slot] & address_mask);
+    if ((pdpt[x86::device_slot] & present) == 0 || (pdpt[x86::device_slot] & large) != 0)
     {
-        return Status::unsupported("the kernel translation has no 3..4 GiB directory");
+        return Status::unsupported("the kernel translation has no device directory");
     }
-    auto* directory = reinterpret_cast<u64*>(pdpt[3] & address_mask);
+    auto* directory = direct_pointer<u64>(pdpt[x86::device_slot] & address_mask);
     for (usize i = 0; i < window_tables; ++i)
     {
-        const u64 table = reinterpret_cast<uptr>(&window_storage[i][0]) | present | writable;
+        const u64 table = physical_address(&window_storage[i][0]) | present | writable;
         // The walker sets the accessed bit in an entry it used: compare the table.
         const u64 current = directory[directory_first + i];
         if (current == 0)

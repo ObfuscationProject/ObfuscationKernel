@@ -1,4 +1,5 @@
 #include "execution_table_pages.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/boot/qemu_runtime_frames.hpp"
 #include "ok/boot/raw_handoff.hpp"
@@ -144,7 +145,10 @@ struct ProbeReader
             return ok::Status::fault("injected shortened firmware mapping");
         }
 #endif
-        return std::span<const std::byte>{reinterpret_cast<const std::byte*>(static_cast<ok::uptr>(address)), count};
+        return std::span<const std::byte>{
+            ok::arch::direct_pointer<const std::byte>(static_cast<ok::uptr>(address)),
+            count
+        };
     }
 };
 
@@ -219,8 +223,13 @@ static Status activate_pages()
     const auto begin = reinterpret_cast<uptr>(_kernel_start), end = reinterpret_cast<uptr>(_kernel_end);
     if (status)
     {
-        status =
-            qemu_runtime_memory_plan<arch::Architecture::OK_PROBE_ARCH>(firmware, {begin, end - begin}, {}, 1024, plan);
+        status = qemu_runtime_memory_plan<arch::Architecture::OK_PROBE_ARCH>(
+            firmware,
+            {begin - arch::ram_base, end - begin},
+            {},
+            1024,
+            plan
+        );
     }
     if (status)
     {
@@ -238,7 +247,7 @@ static Status activate_pages()
     }
     if (status)
     {
-        status = initialize_qualified_frames(qualified, frames, frame_metadata.bytes);
+        status = initialize_qualified_frames(qualified, frames, frame_metadata.bytes, arch::ram_base);
     }
     source = user::native::NativePagePool::Source::qualified_firmware;
     text("OBJECT_BACKING source=firmware");
@@ -248,7 +257,7 @@ static Status activate_pages()
     for (const auto range : qualified.managed())
     {
         text("OBJECT_RANGE");
-        field("base", range.address);
+        field("base", range.address + arch::ram_base);
         field("size", range.size);
         put('\n');
     }

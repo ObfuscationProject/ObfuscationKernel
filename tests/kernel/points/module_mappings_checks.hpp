@@ -3,6 +3,7 @@
 #include "../modules/mappings_fixture.hpp"
 #include "module_loader_checks.hpp"
 #include "ok/arch/arch.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/arch/kernel_mappings.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/core/module_loader.hpp"
@@ -36,7 +37,7 @@ struct BoardRegister
     constexpr auto a = arch::configured_architecture();
     if constexpr (a == Architecture::x86_64 || a == Architecture::i386)
     {
-        return {{0xfee00030, 4, false, 0}, 0xfee00030}; // Local APIC version.
+        return {{0xfee00030, 4, false, 0}, arch::pc_device_offset + 0xfee00030}; // Local APIC version.
     }
     else if constexpr (a == Architecture::aarch64 || a == Architecture::arm32)
     {

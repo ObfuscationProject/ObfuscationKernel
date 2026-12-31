@@ -19,7 +19,7 @@ from bios_image import assemble
 
 PROFILES = {
     "i386": ("i386-elf", ["-mno-sse", "-mno-sse2"]),
-    "x86_64": ("x86_64-elf", ["-mno-red-zone"]),
+    "x86_64": ("x86_64-elf", ["-mno-red-zone", "-mcmodel=kernel"]),
     "aarch64": ("aarch64-elf", ["-mno-outline-atomics", "-mgeneral-regs-only", "-mstrict-align"]),
     "arm32": ("arm-none-eabi", ["-march=armv7-a", "-marm", "-mno-unaligned-access"]),
     "rv64": ("riscv64-elf", ["-mcmodel=medany"]),

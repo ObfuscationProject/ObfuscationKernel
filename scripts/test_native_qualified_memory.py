@@ -17,7 +17,7 @@ def kseg0_physical(address):
     if physical is None:raise ValueError('MIPS load segment outside KSEG0')
     return physical
 
-def loaded_elf_extents(data,alias=None):
+def loaded_elf_extents(data,alias=None,direct_offset=0):
     """Loaded virtual/physical extents. identity: every load segment's virtual
     and load addresses name the same physical bytes, compared through alias
     (Malta's KSEG0 mapping, where a mips64 image links at the sign-extended
@@ -42,7 +42,7 @@ def loaded_elf_extents(data,alias=None):
     def extent(ranges):
         first=min(a for a,b in ranges);last=max(b for a,b in ranges)
         return first,last-first
-    return {'virtual':extent(virtual_ranges),'physical':extent(physical_ranges),'identity':same(virtual_ranges)==same(physical_ranges)}
+    return {'virtual':extent(virtual_ranges),'physical':extent(physical_ranges),'identity':same([(a-direct_offset,b-direct_offset) for a,b in virtual_ranges])==same(physical_ranges)}
 
 def union(ranges):
     result=[]
@@ -104,7 +104,8 @@ def acceptance(arch,data,header_only=False,high=False,legacy_arm32=False):
     if sum(n for a,n in managed)!=pages*4096:raise ValueError('managed byte count mismatch')
     if arch in ('i386','x86_64'):
         expected_policy=(0,0x40000000 if arch=='x86_64' else 0x100000000,0x100000000)
-        expected_loaded=[(0,0x100000,0),(image[0],max(image[0]+image[1],0x500000)-image[0],1)]
+        physical=image[0]-(0xffffffff80000000 if arch=='x86_64' else 0)
+        expected_loaded=[(0,0x100000,0),(physical,max(physical+image[1],0x500000)-physical,1)]
         raw=union([(a,a+n) for a,n,t,f in facts['e820_records'] if n and t==1 and f&1])
         reserved=[(a,a+n) for a,n,t,f in facts['e820_records'] if n and (t!=1 or not f&1)]
     elif arch in ('mips','mips64'):
@@ -187,8 +188,7 @@ def main():
                 if arch in ('i386','x86_64'):
                     boot=freeze(root/'src/arch/x86_64/boot16.S','src/arch/x86_64/boot16.S');run([tools['gcc'],'-m32','-c',boot,'-o',out/'boot16.o'],log);run([tools['ld'],'-m','elf_i386','-Ttext','0x7c00','--oformat','binary',out/'boot16.o','-o',out/'boot16.bin'],log)
                     sector=(out/'boot16.bin').read_bytes()
-                    if len(sector)!=512 or sector[-2:]!=b'\x55\xaa' or len(data)>16*1024*1024:raise ValueError('invalid BIOS image size')
-                    data=sector+data+bytes(16*1024*1024-len(data))
+                    data=firmware.bios_image(sector,data)
             (out/'kernel.bin').write_bytes(data)
         qemu=(a.qemu_dir.resolve() if a.qemu_dir else Path('/usr/bin'))/('qemu-system-'+{'rv64':'riscv64','rv32':'riscv32','arm32':'arm'}.get(arch,arch));command=qemu_command(qemu,arch,out/'kernel.bin')
         if a.x86_high:command+=['-m','5G']
@@ -208,10 +208,10 @@ def main():
         row={'arch':arch,'status':'pass','scope':'actual-QEMU entry firmware normalization and reversible page writes; allocator disabled','commands':commands,'qemu':command,'source_sha256':hashes,'tools_sha256':{str(path):digest(path) for path in tools.values()},'qemu_sha256':digest(qemu),'qemu_version':subprocess.check_output([str(qemu),'--version'],text=True).splitlines()[0],'artifact_sha256':{name:digest(out/name) for name in ['probe.elf','kernel.bin','serial.log','build.log']}}
         try:
             row['facts']=acceptance(arch,data,a.header_only,a.x86_high)
-            row['elf_load_extents']=loaded_elf_extents((out/'probe.elf').read_bytes(),kseg0_physical if arch in ('mips','mips64') else None)
+            row['elf_load_extents']=loaded_elf_extents((out/'probe.elf').read_bytes(),kseg0_physical if arch in ('mips','mips64') else None,0xffffffff80000000 if arch=='x86_64' else 0)
             match=re.search(rb'MEMORY_IMAGE base=(0x[0-9a-f]{16}) size=(0x[0-9a-f]{16})\n',data)
             if not match or tuple(int(value,16) for value in match.groups())!=row['elf_load_extents']['virtual']:raise ValueError('linker image omits ELF loaded/NOLOAD extent')
-            if arch in supported and not row['elf_load_extents']['identity']:raise ValueError('qualified entry image is not identity-linked')
+            if arch in supported and not row['elf_load_extents']['identity']:raise ValueError('qualified entry load address does not match the direct map')
         except ValueError as error:row.update(status='fail',failure=str(error))
         (out/'result.json').write_text(json.dumps(row,indent=2)+'\n');rows.append(row);(output/'results.json').write_text(json.dumps(rows,indent=2)+'\n');print(arch,row['status'],row.get('facts',row.get('failure')),flush=True)
     return int(any(row['status']!='pass' for row in rows))

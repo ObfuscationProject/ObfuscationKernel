@@ -835,7 +835,7 @@ void check_stack_growth()
     CHECK(native::native_munmap(r, guarded - hw::page_size, hw::page_size));
     // Mappings without an address stay out of the room it may grow into.
     r.limits.stack.current = 0x1000000;
-    const uptr room = native::stack_floor(r) - native::stack_gap, lowest = hw::user_begin + 0x1000000;
+    const uptr room = native::stack_floor(r) - native::stack_gap, lowest = hw::layout_base + 0x1000000;
     CHECK(native::first_fit(r, room - lowest) == lowest && !native::first_fit(r, room - lowest + hw::page_size));
     CHECK(fixture.map(hw::page_size, room - hw::page_size));
 }
@@ -3126,7 +3126,7 @@ void check_areas_follow_the_records()
     Fixture fixture;
     auto& r = fixture.resources;
     // First fit finds places inside the window, so moves go up and down.
-    const uptr window = hw::user_begin + 16 * 1024 * 1024;
+    const uptr window = hw::layout_base + 16 * 1024 * 1024;
     constexpr usize pages = 48;
     u32 state = 2463534242u;
     auto random = [&](usize limit)
@@ -3226,6 +3226,13 @@ void check_linux_map_flags()
         );
     };
     auto page = [&]() -> const auto& { return r.native_pages[native::record_at(r.native_pages, at)]; };
+    for (const uptr invalid : {uptr{0}, hw::user_begin - step, hw::user_end, ~uptr{step - 1}})
+    {
+        CHECK(!map(invalid, step, 0x10) && !map(invalid, step, 0x100000));
+        CHECK(!native::native_madvise(r, invalid, step, 4));
+        CHECK(!native::native_mlock(r, invalid, step, true));
+        CHECK(!native::native_munmap(r, invalid, step));
+    }
     CHECK(map(at + 1, step, 0x100000).status().code() == StatusCode::invalid_argument);
     CHECK(map(at, step, 0x100000 | 0x39800).value() == at && page().deferred && !page().locked);
     CHECK(map(at - step, 2 * step, 0x100010).status().code() == StatusCode::already_exists);

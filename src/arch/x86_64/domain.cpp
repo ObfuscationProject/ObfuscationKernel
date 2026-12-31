@@ -92,15 +92,16 @@ constinit std::array<Room, places> rooms{};
 
 void prime_guard(Storage& s)
 {
-    static constinit Table dir{}, leaf{};
-    auto* pdpt = table(table(ok_domain_root[0])->entries[0]);
+    static constinit Table pdpt{}, dir{}, leaf{};
+    auto* root = table(ok_domain_root[0]);
     const uptr guard = LL_STACK_BASE - 8;
-    leaf.entries[(guard >> 12) & 511] = reinterpret_cast<uptr>(&s.arena[0]) | rw | 0x100;
-    dir.entries[0] = reinterpret_cast<uptr>(&leaf) | 3;
-    pdpt->entries[1] = reinterpret_cast<uptr>(&dir) | 3;
+    leaf.entries[(guard >> 12) & 511] = arch::physical_address(&s.arena[0]) | rw | 0x100;
+    dir.entries[0] = arch::physical_address(&leaf) | 3;
+    pdpt.entries[1] = arch::physical_address(&dir) | 3;
+    root->entries[0] = arch::physical_address(&pdpt) | 3;
     // The guarded-stack trial must displace a global writable translation.
     asm volatile("mov (%0),%%rax" ::"r"(guard) : "rax", "memory");
-    pdpt->entries[1] = 0;
+    root->entries[0] = 0;
 }
 
 void install_tables(const TrapStack& traps)
@@ -144,11 +145,11 @@ bool publish_tables(Room& room, Backing& s)
     auto& translation = room.translation;
     const auto code = reinterpret_cast<uptr>(ok_domain_enter);
     if (reinterpret_cast<uptr>(ok_domain_code_end) != code + LL_PAGE || !translation.initialize(ok_domain_root[0], s)
-        || !translation.identity(code, rx) || !translation.identity(reinterpret_cast<uptr>(ok_domain_root), ro)
-        || !translation.identity(reinterpret_cast<uptr>(&tables), ro)
-        || !translation.identity(reinterpret_cast<uptr>(gates), ro)
-        || !translation.identity(reinterpret_cast<uptr>(&room.traps), rw)
-        || !translation.identity(reinterpret_cast<uptr>(&emergency), rw))
+        || !translation.share(code, rx) || !translation.share(reinterpret_cast<uptr>(ok_domain_root), ro)
+        || !translation.share(reinterpret_cast<uptr>(&tables), ro)
+        || !translation.share(reinterpret_cast<uptr>(gates), ro)
+        || !translation.share(reinterpret_cast<uptr>(&room.traps), rw)
+        || !translation.share(reinterpret_cast<uptr>(&emergency), rw))
     {
         return false;
     }
@@ -712,7 +713,7 @@ public:
         write(24, 2, LL_NET_COUNT);
         const auto set = [&](u32 reg, const void* field)
         {
-            const auto address = reinterpret_cast<uptr>(field);
+            const auto address = arch::physical_address(field);
             write(reg, 4, static_cast<u32>(address));
             write(reg + 4, 4, static_cast<u32>(address >> 32));
         };

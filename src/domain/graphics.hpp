@@ -1200,7 +1200,7 @@ private:
         }
         for (u32 i = 0; i < r.length; ++i)
         {
-            const u64 bus = PageSets::at(*set, static_cast<usize>(r.auxiliary) + i);
+            const u64 bus = PageSets::at(*set, static_cast<usize>(r.auxiliary) + i) - arch::ram_base;
             __builtin_memcpy(region_->window + 8 * i, &bus, sizeof(bus));
         }
         return true;
@@ -1506,7 +1506,7 @@ public:
         for (usize i = 0; i < set.pages && complete; ++i)
         {
             // The caches are shared with the device, so every kind of memory is mapped alike.
-            complete = window.map(address + i * LL_PAGE, PageSets::at(set, i), 1, Access::data);
+            complete = window.map(address + i * LL_PAGE, PageSets::at(set, i) - arch::ram_base, 1, Access::data);
         }
         if (!complete)
         {

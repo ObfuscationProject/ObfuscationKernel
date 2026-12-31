@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ethernet.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/driver/pci.hpp"
 #include "session.hpp"
 #include "window.hpp"
@@ -316,7 +317,7 @@ protected:
             const bool hidden = vector_page(page);
             if (!board_.map(
                     piece->address + i * LL_PAGE,
-                    hidden ? reinterpret_cast<uptr>(s_.zeros) : page,
+                    hidden ? arch::physical_address(s_.zeros) : page,
                     1,
                     hidden      ? Access::constant
                     : combining ? Access::combining
@@ -357,7 +358,7 @@ protected:
             return;
         }
         piece->memory = board_.allocate(pages, limit);
-        const auto address = reinterpret_cast<uptr>(piece->memory);
+        const auto address = piece->memory ? arch::physical_address(piece->memory) : 0;
         if (!address || !board_.map(piece->address, address, pages, Access::data))
         {
             if (address)

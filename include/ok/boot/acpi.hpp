@@ -16,7 +16,7 @@ inline constexpr usize max_acpi_table_bytes = 256 * 1024;
 // size readable bytes at physical, or an empty span when that range cannot be
 // read; nothing outside a returned window is ever touched. Windows must stay
 // valid until the parse call returns. Hosted tests supply synthetic memory, the
-// kernel its boot identity map.
+// kernel its direct map.
 struct PhysicalReader
 {
     using Window = std::span<const std::byte> (*)(void* context, u64 physical, usize size);

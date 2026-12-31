@@ -187,7 +187,9 @@ private root maps text RX, data NX, allocated arena pages only, the
 granted DMA page during CPU ownership and the minimal transition pages.
 Page tables, native stacks, the real submission queue, ungranted RAM and
 the MMIO window have no private mapping. The supervisor splits affected
-boot identity leaves and removes writable aliases before entry. It flushes
+high direct-map leaves and removes writable aliases before entry. The
+x86_64 worker has a separate high branch for the transition pages alone.
+Queue addresses and PCI grants carry physical addresses. It flushes
 global translations by toggling PGE and uses flushing CR3 loads on each
 switch. Only the boot CPU can have cached these translations. The
 synchronous retirement flush precedes zeroing and reuse.

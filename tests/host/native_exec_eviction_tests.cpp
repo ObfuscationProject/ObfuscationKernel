@@ -1262,7 +1262,7 @@ void dynamic_files(Kernel& kernel)
     EXPECT(dynamic.value().retire());
     auto standalone = native::load(kernel, "/ld", args);
     EXPECT(standalone && standalone.value().personality == native::Personality::linux);
-    EXPECT(standalone.value().frame.pc == hw::user_begin + 0x02000000 + 448);
+    EXPECT(standalone.value().frame.pc == hw::layout_base + 0x02000000 + 448);
     EXPECT(standalone.value().retire());
     native::linked_archive = {};
 }

@@ -1,5 +1,6 @@
 #include "../boot/pci.hpp"
 #include "../driver/pci_internal.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/arch/dma.hpp"
 #include "pci_config_port.hpp"
 
@@ -163,12 +164,12 @@ struct Config
             if (cr0 & (1u << 31))
             {
 #if defined(__x86_64__)
-                cr3 = reinterpret_cast<const u64*>(cr3 & ~uptr{4095})[0] & 0x000ffffffffff000ULL;
+                cr3 = direct_pointer<const u64>(cr3 & ~uptr{4095})[x86::kernel_slot] & 0x000ffffffffff000ULL;
 #endif
-                auto* pdpt = reinterpret_cast<const u64*>(cr3 & ~uptr{31});
-                auto* directory = reinterpret_cast<volatile u64*>(static_cast<uptr>(pdpt[3]) & ~uptr{4095});
+                auto* pdpt = direct_pointer<const u64>(cr3 & ~uptr{31});
+                auto* directory = direct_pointer<volatile u64>(static_cast<uptr>(pdpt[x86::device_slot]) & ~uptr{4095});
                 directory[0] = (pa & ~u64{0x1fffff}) | 0x9b;
-                va = 0xc0000000 | (va & 0x1fffff);
+                va = pc_device_offset | 0xc0000000 | (va & 0x1fffff);
                 asm volatile("invlpg (%0)" ::"r"(va) : "memory");
             }
             else if (pa > ~uptr{0})

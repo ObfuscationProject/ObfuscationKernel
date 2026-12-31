@@ -2,7 +2,7 @@
 .global ok_frame_user_begin, ok_frame_user_end
 ok_frame_user_begin:
 #if defined(OK_ARCH_TARGET_X86_64)
-    mov $0x40001000, %edi
+    mov $0x11000, %edi
     movl $0x12345678, (%rdi)
     mov $65, %eax
     syscall

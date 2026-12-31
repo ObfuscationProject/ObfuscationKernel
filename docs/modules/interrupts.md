@@ -250,7 +250,7 @@ entry, no address, a duplicate I/O APIC, an override of a bus other than
 ISA, with reserved flags, of one IRQ twice or of two IRQs onto one GSI)
 marks the description `rejected` and empty: the CPU map still parses, and the
 chip keeps the 8259 pair. `initialize()` then picks the
-I/O APIC whose GSIs start at 0, inside the uncached 2 MiB at 0xfec00000 that
+I/O APIC whose GSIs start at 0, inside the uncached 2 MiB at physical 0xfec00000 that
 `boot.S` maps, and masks every redirection entry. It masks both 8259s and the
 boot CPU's LINT0 (no ExtINT any more), enables the boot CPU's local APIC and
 delivers the PIT on the GSI the MADT moves ISA IRQ 0 to (GSI 2 on QEMU),

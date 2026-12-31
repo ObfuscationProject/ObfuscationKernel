@@ -536,7 +536,7 @@ inline bool admit_mappings(MappingView mappings, auto admissible)
 }
 
 // The 512-entry backends preallocate even for deferred mappings.
-template <bool Checkpoint = true>
+template <bool Checkpoint = true, usize Slots = 512>
 inline Status build_leaves(MappingView mappings, auto open, auto encode)
 {
     uptr current = ~uptr{};
@@ -556,7 +556,7 @@ inline Status build_leaves(MappingView mappings, auto open, auto encode)
         if (current != number / 512)
         {
             current = number / 512;
-            auto table = open(current % 512);
+            auto table = open(current % Slots);
             if (!table)
             {
                 return table.status();

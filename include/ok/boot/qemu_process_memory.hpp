@@ -1,4 +1,5 @@
 #pragma once
+#include "ok/arch/direct.hpp"
 #include "ok/boot/qemu_runtime_frames.hpp"
 
 namespace ok::boot
@@ -7,12 +8,8 @@ namespace ok::boot
 template <arch::Architecture A>
 inline constexpr bool qemu_firmware_process_pool = true;
 
-// Supervisor address of a physical byte while entry translations are live:
-// identity, except the MIPS KSEG0 window.
 template <arch::Architecture A>
-inline constexpr uptr qemu_entry_direct_offset = A == arch::Architecture::mips || A == arch::Architecture::mips64
-                                                     ? static_cast<uptr>(static_cast<__INTPTR_TYPE__>(-2147483648LL))
-                                                     : 0;
+inline constexpr uptr qemu_entry_direct_offset = arch::direct_offset<A>;
 
 // Physical bytes the entry state reaches: [first, last).
 struct EntryWindow

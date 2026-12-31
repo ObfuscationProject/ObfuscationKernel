@@ -20,11 +20,13 @@ FALLBACK = {'mips', 'mips64', 'loongarch64'}
 # Units every profile links beside the probe. Interrupt routing and every
 # backend's entry path read the per-CPU block through NativeInstructions
 # (ops.cpp), and their trap paths report timer latency against
-# clock_frequency() (clock.cpp); the probe never starts the clock.
+# clock_frequency() (clock.cpp); the probe never starts the clock. The PC
+# interrupt service programs messages through PCI configuration space.
 def kernel_units(arch):
     return ['src/boot/raw_handoff.cpp', 'src/boot/fdt.cpp', 'src/memory/memory.cpp', f'src/arch/{arch}/boot.S',
             f'src/arch/{arch}/execution.cpp', 'src/interrupt/platform_irq.cpp', f'src/arch/{arch}/execution.S',
-            f'src/arch/{arch}/ops.cpp', 'src/arch/clock.cpp']
+            f'src/arch/{arch}/ops.cpp', 'src/arch/clock.cpp',
+            *(['src/arch/pci_config.cpp'] if arch in ('i386', 'x86_64') else [])]
 DONE = b' scope=actual-user-load-supervisor-object\n'
 
 def digest(path):
@@ -54,7 +56,7 @@ def acceptance(arch, data, layout):
         if line.startswith(b'OBJECT_') and not line.endswith(b'\n'):
             raise ValueError('truncated object evidence')
     lines = data.decode('ascii', errors='strict').splitlines()
-    user_begin = 0x10000000 if arch in ('arm32', 'aarch64') else 0x40000000
+    user_begin = 0x10000 if arch == 'x86_64' else 0x10000000 if arch in ('arm32', 'aarch64') else 0x40000000
     user_end = 0x40000000 if arch in ('arm32', 'aarch64') else 0x80000000
     word_limit = 1 << (32 if arch in ('i386', 'arm32', 'rv32', 'mips', 'ppc') else 64)
     range_lines = [line for line in lines if line.startswith('OBJECT_RANGE')]
@@ -214,8 +216,7 @@ def main():
             artifacts=snap/'artifacts'
             if arch in ('i386','x86_64'):
                 boot=(artifacts/'boot16.bin').read_bytes();payload=(artifacts/'payload.bin').read_bytes()
-                if len(boot)!=512 or boot[-2:]!=b'\x55\xaa' or len(payload)>16*1024*1024:raise ValueError('BIOS image extent invalid')
-                (artifacts/'kernel.bin').write_bytes(boot+payload+bytes(16*1024*1024-len(payload)))
+                (artifacts/'kernel.bin').write_bytes(firmware.bios_image(boot,payload))
             qemu=args.qemu_dir.resolve()/('qemu-system-'+{'arm32':'arm','rv64':'riscv64','rv32':'riscv32'}.get(arch,arch))
             command=firmware.qemu_command(qemu,arch,artifacts/'kernel.bin');row['qemu']=command;row['qemu_sha256']=digest(qemu)
             child=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)

@@ -2,6 +2,7 @@
 
 #include "font.hpp"
 #include "fw_cfg_write.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/driver.hpp"
 
@@ -345,14 +346,14 @@ private:
             return;
         }
         ramfb_config_ = RamFbConfig{
-            .address = bswap64(reinterpret_cast<uptr>(pixels_)),
+            .address = bswap64(arch::physical_address(pixels_)),
             .fourcc = bswap32(fourcc('X', 'R', '2', '4')),
             .flags = 0,
             .width = bswap32(framebuffer_width),
             .height = bswap32(framebuffer_height),
             .stride = bswap32(framebuffer_stride),
         };
-        scanout_.describe(ramfb_selector, reinterpret_cast<uptr>(&ramfb_config_), ramfb_config_size);
+        scanout_.describe(ramfb_selector, arch::physical_address(&ramfb_config_), ramfb_config_size);
         ready_ = scanout_.restore(submit).ok();
         if (!ready_)
         {
@@ -589,7 +590,7 @@ private:
 
     static void submit(const FwCfgWrite::Access* access)
     {
-        const auto address = reinterpret_cast<uptr>(access);
+        const auto address = arch::physical_address(access);
         if constexpr (IoPort)
         {
             const auto wide_address = static_cast<u64>(address);

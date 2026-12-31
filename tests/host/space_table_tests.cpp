@@ -98,6 +98,7 @@ using ok::Status;
 using ok::u8;
 using ok::uptr;
 using ok::usize;
+using ok::arch::execution::layout_base;
 using ok::arch::execution::MappingView;
 using ok::arch::execution::page_size;
 using ok::arch::execution::PageMapping;
@@ -775,7 +776,7 @@ int fresh_directory()
     std::array<PageMapping, 18> pages;
     for (usize i = 0; i < pages.size(); ++i)
     {
-        pages[i] = {user_begin + (496 + i) * page_size, (i + 1) * page_size, 3};
+        pages[i] = {layout_base + (496 + i) * page_size, (i + 1) * page_size, 3};
     }
     pages[16] = {pages[16].virtual_address, 0, 0};
     pages[16].deferred = PageMapping::demand_zero | hw::page_read;
@@ -907,9 +908,9 @@ int roots()
         }
     };
     Status result{};
-    CHECK(root.acquire(get, ~uptr{}) && root.contiguous && live_pages == 3 && acquired == 1 && !singles);
+    CHECK(root.acquire(get, ~uptr{}) && root.contiguous && live_pages == 4 && acquired == 1 && !singles);
     CHECK(reinterpret_cast<uptr>(root.pdpt) == reinterpret_cast<uptr>(root.pml4) + page_size);
-    CHECK(reinterpret_cast<uptr>(root.directory) == reinterpret_cast<uptr>(root.pdpt) + page_size);
+    CHECK(reinterpret_cast<uptr>(root.directories[0]) == reinterpret_cast<uptr>(root.pdpt) + page_size);
     root.release(result, put);
     CHECK(result && !live_pages && released == 1 && !root.pml4);
     // Return an out-of-window run before trying the independent pages.
@@ -918,9 +919,9 @@ int roots()
     CHECK(result && !live_pages && released == 4);
     fragmented = true;
     const auto previous = acquired;
-    CHECK(root.acquire(get) && !root.contiguous && live_pages == 3 && acquired == previous + 3);
+    CHECK(root.acquire(get) && !root.contiguous && live_pages == 4 && acquired == previous + 4);
     root.release(result, put);
-    CHECK(result && !live_pages && released == 7);
+    CHECK(result && !live_pages && released == 8);
     fragmented = false;
     return 0;
 }

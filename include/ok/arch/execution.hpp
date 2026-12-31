@@ -15,9 +15,16 @@ inline constexpr usize page_size = 4096;
 // the platform's MMIO aperture. Each native backend owns its virtual layout.
 inline constexpr uptr user_begin = 0x10000000;
 inline constexpr uptr user_end = 0x40000000;
+inline constexpr uptr layout_base = user_begin;
+#elif defined(__x86_64__)
+inline constexpr uptr user_begin = 0x10000;
+inline constexpr uptr user_end = 0x80000000;
+// Keep automatic placements independent of the lowest fixed load address.
+inline constexpr uptr layout_base = 0x40000000;
 #else
 inline constexpr uptr user_begin = 0x40000000;
 inline constexpr uptr user_end = 0x80000000;
+inline constexpr uptr layout_base = user_begin;
 #endif
 // Every page of the user window can carry one mapping record.
 inline constexpr usize user_window_pages = (user_end - user_begin) / page_size;
@@ -29,6 +36,7 @@ enum PageFlags : u8
     page_execute = 4,
 };
 
+// Backing addresses are supervisor direct pointers, like PhysicalFrame::address.
 // Physical pages must belong to the caller's reserved, page-aligned backing
 // storage. The backend allocates page tables, never application data pages.
 struct PageMapping

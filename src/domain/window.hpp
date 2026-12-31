@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/direct.hpp"
 #include "storage.hpp"
 
 #include <span>
@@ -53,7 +54,7 @@ public:
     // The entry for the level above.
     [[nodiscard]] u64 link() const
     {
-        return reinterpret_cast<uptr>(directory_) | Branch;
+        return arch::physical_address(directory_) | Branch;
     }
 
     bool map(uptr va, u64 address, usize pages, Access access)
@@ -114,11 +115,11 @@ private:
                 table->entries[0] = 0;
                 --spares_;
             }
-            branch = reinterpret_cast<uptr>(table) | Branch;
+            branch = arch::physical_address(table) | Branch;
         }
         // The CPU may have marked the entry as accessed.
         const auto leaves = static_cast<uptr>(branch & ~u64{LL_PAGE - 1});
-        return &reinterpret_cast<Table*>(leaves)->entries[(va >> 12) & 511];
+        return &arch::direct_pointer<Table>(leaves)->entries[(va >> 12) & 511];
     }
 
     Table* directory_{};

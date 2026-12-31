@@ -1,61 +1,64 @@
+// Match KERNEL_BASE in linker.ld. The loader and pre-paging code use LMAs.
+.set KBASE, -0x80000000
+#define PHYS(symbol) (symbol - KBASE)
 .section .multiboot, "a"
 .align 4
 multiboot_header:
     .long 0x1badb002
     .long 0x00010003
     .long -(0x1badb002 + 0x00010003)
-    .long multiboot_header
+    .long PHYS(multiboot_header)
     .long 0x00100000
-    .long _kernel_file_end
-    .long _kernel_end
+    .long PHYS(_kernel_file_end)
+    .long PHYS(_kernel_end)
     .long _start
 
 .section .text.boot, "ax"
 .code32
-.global _start
-.type _start, @function
-_start:
+.global boot_entry
+.type boot_entry, @function
+boot_entry:
     cli
     mov %eax, %esi
-    mov $boot_stack_top, %esp
-
+    mov $PHYS(boot_stack_top), %esp
+    cld
     // These NOLOAD tables can lie beyond the BIOS payload's padded extent.
     // Clear every entry before paging; physical RAM need not start at zero.
-    cld
-    mov $boot_pml4, %edi
+    mov $PHYS(boot_pml4), %edi
     xor %eax, %eax
-    mov $4096, %ecx
+    mov $(8 * 1024), %ecx
     rep stosl
 
-    mov $boot_pd, %edi
-    xor %eax, %eax
-    mov $512, %ecx
+    // The bootstrap branch has just the non-global 2 MiB entry.
+    movl $(PHYS(low_pdpt) + 3), PHYS(boot_pml4)
+    movl $(PHYS(low_pd) + 3), PHYS(low_pdpt)
+    movl $0x83, PHYS(low_pd)
+    movl $(PHYS(boot_pdpt) + 3), PHYS(boot_pml4) + 511 * 8
+    movl $(PHYS(boot_pd) + 3), PHYS(boot_pdpt) + 510 * 8
+    movl $(PHYS(firmware_pd) + 3), PHYS(boot_pdpt) + 508 * 8
+    movl $(PHYS(firmware_pd) + 4096 + 3), PHYS(boot_pdpt) + 509 * 8
+
+    // boot_pd and the two pages of firmware_pd, which follow it: the first GiB
+    // for managed memory, the next two for firmware discovery.
+    mov $PHYS(boot_pd), %edi
+    mov $0x83, %eax
+    mov $1536, %ecx
 1:
     mov %eax, (%edi)
-    orl $0x83, (%edi)
-    movl $0, 4(%edi)
     add $0x200000, %eax
     add $8, %edi
     loop 1b
 
-    mov $boot_pdpt, %eax
-    or $0x03, %eax
-    mov %eax, boot_pml4
-
-    mov $boot_pd, %eax
-    or $0x03, %eax
-    mov %eax, boot_pdpt
-
     // The 2 MiB holding the I/O APIC (0xfec00000) and the 2 MiB holding the
-    // xAPIC registers (0xfee00000), uncached (PCD|PWT). User spaces copy these
-    // supervisor entries, so traps on a user CR3 reach both.
-    movl $0xfec0009b, boot_pd_high + 502 * 8
-    movl $0xfee0009b, boot_pd_high + 503 * 8
+    // xAPIC registers (0xfee00000), uncached (PCD|PWT). User spaces share this
+    // supervisor branch, so traps on a user CR3 reach both.
+    movl $0xfec0009b, PHYS(boot_pd_high) + 502 * 8
+    movl $0xfee0009b, PHYS(boot_pd_high) + 503 * 8
     // The two times 32 MiB where drivers place PCI BARs (0xe0000000, entries
     // 256..271, and 0xf8000000, entries 448..463; ok/arch/pci_window.hpp,
     // checked by execution::initialize), uncached too.
     mov $0xe000009b, %eax
-    mov $boot_pd_high + 256 * 8, %edi
+    mov $PHYS(boot_pd_high) + 256 * 8, %edi
     mov $16, %ecx
 3:
     mov %eax, (%edi)
@@ -63,16 +66,16 @@ _start:
     add $8, %edi
     loop 3b
     mov $0xf800009b, %eax
-    mov $boot_pd_high + 448 * 8, %edi
+    mov $PHYS(boot_pd_high) + 448 * 8, %edi
     mov $16, %ecx
 4:
     mov %eax, (%edi)
     add $0x200000, %eax
     add $8, %edi
     loop 4b
-    mov $boot_pd_high, %eax
+    mov $PHYS(boot_pd_high), %eax
     or $0x03, %eax
-    mov %eax, boot_pdpt + 3 * 8
+    mov %eax, PHYS(boot_pdpt) + 511 * 8
 
     mov %cr4, %eax
     or $0x620, %eax
@@ -83,7 +86,7 @@ _start:
     or $0x00000002, %eax
     mov %eax, %cr0
 
-    mov $boot_pml4, %eax
+    mov $PHYS(boot_pml4), %eax
     mov %eax, %cr3
 
     mov $0xc0000080, %ecx
@@ -91,16 +94,23 @@ _start:
     or $0x100, %eax
     wrmsr
 
-    lgdt boot_gdt_descriptor
+    lgdt PHYS(boot_gdt_descriptor)
 
     mov %cr0, %eax
     or $0x80000001, %eax
     mov %eax, %cr0
 
-    ljmp $0x08, $long_mode_entry
+    ljmp $0x08, $PHYS(long_mode_entry)
 
 .code64
 long_mode_entry:
+    movabs $high_entry, %rax
+    jmp *%rax
+high_entry:
+    lgdt high_gdt_descriptor(%rip)
+    movq $0, boot_pml4(%rip)
+    mov %cr3, %rax
+    mov %rax, %cr3
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
@@ -137,13 +147,16 @@ long_mode_entry:
     hlt
     jmp 2b
 
-.section .rodata.boot, "a"
+// The far jump fetches this GDT with paging enabled and a low GDTR.
 .align 8
 boot_gdt:
     .quad 0
     .quad 0x00af9a000000ffff
     .quad 0x00af92000000ffff
 boot_gdt_descriptor:
+    .word boot_gdt_descriptor - boot_gdt - 1
+    .long PHYS(boot_gdt)
+high_gdt_descriptor:
     .word boot_gdt_descriptor - boot_gdt - 1
     .quad boot_gdt
 
@@ -155,7 +168,13 @@ boot_pdpt:
     .skip 4096
 boot_pd:
     .skip 4096
+firmware_pd:
+    .skip 8192
 boot_pd_high:
+    .skip 4096
+low_pdpt:
+    .skip 4096
+low_pd:
     .skip 4096
 .align 16
 .global ok_service_stack_lower

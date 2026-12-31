@@ -47,7 +47,7 @@ OK_ARCH_SPECS = {
         linker_script = "src/arch/x86_64/linker.ld",
         qemu_system = "qemu-system-x86_64",
         platform_source = "src/arch/x86_common/platform.cpp",
-        freestanding_cxxflags = {"-mno-red-zone"},
+        freestanding_cxxflags = {"-mno-red-zone", "-mcmodel=kernel"},
         capabilities = OK_BOOTABLE_QEMU_CAPABILITIES
     },
     aarch64 = {

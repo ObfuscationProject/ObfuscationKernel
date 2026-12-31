@@ -14,23 +14,28 @@ ok_native_user_begin:
     mov $42, %esi
     mov $0x1234, %eax
     syscall
-    movabs $0x40002000, %rdx
+    movabs $0x00402000, %rdx
     mov %rax, (%rdx)
     movdqu %xmm0, 16(%rdx)
     mov $0x2345, %eax
     syscall
 1:
     jmp 1b
+.global ok_native_user_guard
+ok_native_user_guard:
+    mov $0xffff, %eax
+    movb (%rax), %al
+    ud2
 ok_native_user_kernel_read:
-    movabs $0x00100000, %rax
+    movabs $0xffffffff80100000, %rax
     mov (%rax), %rbx
     ud2
 ok_native_user_readonly_write:
-    movabs $0x40000000, %rax
+    movabs $0x00400000, %rax
     movb $1, (%rax)
     ud2
 ok_native_user_nx:
-    movabs $0x40002000, %rax
+    movabs $0x00402000, %rax
     jmp *%rax
 ok_native_user_unmapped:
     movabs $0x60000000, %rax

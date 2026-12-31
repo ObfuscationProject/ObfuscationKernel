@@ -203,9 +203,10 @@ and `quiesce_root` never send to or wait for a CPU outside the online mask.
 
 ## x86_64 secondary CPUs
 
-Discovery reads the ACPI MADT through the identity map (fw_cfg's CPU count
+Discovery reads the ACPI MADT through the direct map (fw_cfg's CPU count
 only bounds it) and marks the boot CPU by its own APIC id. A 16-bit trampoline
-copied to 0x8000 takes each AP to long mode on the boot PML4 (INIT, 10 ms,
+copied to physical 0x8000 takes each AP to long mode on a startup root, the
+only one with a low mapping, and from there to the kernel root (INIT, 10 ms,
 SIPI, a second SIPI only if it has not arrived). Every CPU has a per-CPU block
 reached through `GS_BASE` with its own GDT, TSS, default rsp0 stack and IST
 stacks for double fault, NMI and machine check. Ordinary CPL3 transitions
