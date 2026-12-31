@@ -46,10 +46,10 @@ def main():
         assert not qemu_test.domain_passed("x86_64", passed)
         network = ("OK_LIBLINUX net_spin=retired\nOK_LIBLINUX net_guard=retired\n"
                    "OK_LIBLINUX net=live tx=1 irq=1 timer=1\n")
-        qemu_test.domain_network("x86_64", command)
+        qemu_test.domain_network("x86_64", command, 9)
         assert any("virtio-net-pci,disable-legacy=on,addr=0x8,romfile=" in arg for arg in command)
         arm = qemu_test.qemu_command("aarch64", Path("unused"), Path("kernel"), "none", False, disk)
-        qemu_test.domain_network("aarch64", arm)
+        qemu_test.domain_network("aarch64", arm, 9)
         assert "virtio-mmio.force-legacy=false" in arm and any("virtio-net-device," in arg for arg in arm)
         assert qemu_test.domain_passed("aarch64", network)
         assert not qemu_test.domain_passed("aarch64", network.replace("irq=1", "irq=0"))

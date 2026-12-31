@@ -20,6 +20,7 @@ def build(directory: Path, cc: str, ld: str, arch: str, name: str) -> None:
                     *machine, "-fPIC", "-I", str(root / "include"), "-c", str(fixture / f"{name}.c"),
                     "-o", str(obj)], check=True)
     subprocess.run([ld, "-shared", "-s", "--no-undefined", "--build-id=none", "-z", "max-page-size=4096",
+                    f"--defsym=LL_TABLE_RESERVED={32 if arm else 0}",
                     "-T", str(fixture / "image.ld"), "-o", str(elf), str(obj)], check=True)
     manifest = struct.pack("<16I", 0x58454c4c, 1, 0, 62, 4096, 1, 6, 0x10421af4, 4, 8, 10000000, 4, 2, 1, 0, 0)
     if name == "net":

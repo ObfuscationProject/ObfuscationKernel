@@ -7,6 +7,7 @@ import argparse
 import os
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -138,14 +139,16 @@ def domain_disk(command: list[str], disk: Path) -> None:
     ]
 
 
-def domain_network(arch: str, command: list[str]) -> None:
+def domain_network(arch: str, command: list[str], peer: int) -> None:
     if arch == "aarch64":
         command += ["-global", "virtio-mmio.force-legacy=false", "-nic", "none"]
         device = "virtio-net-device"
     else:
         device = "virtio-net-pci,disable-legacy=on,addr=0x8,romfile="
-    # A hub without a peer takes every frame. Every QEMU build has it, unlike user networking.
-    command += ["-netdev", "hubport,id=domain,hubid=0", "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
+    # Frames go to a UDP port that nobody reads. Every QEMU build has this
+    # backend, unlike user networking, and it completes each transmission.
+    link = f"dgram,id=domain,local.type=inet,local.host=127.0.0.1,local.port=0,remote.type=inet,remote.host=127.0.0.1,remote.port={peer}"
+    command += ["-netdev", link, "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
 
 
 def domain_passed(arch: str, stdout: str) -> bool:
@@ -338,7 +341,8 @@ def run_kernel(
     cpus: int = 1,
     liblinux: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    with tempfile.TemporaryDirectory(prefix="okernel-qemu-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="okernel-qemu-") as tmp, \
+         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
         runnable_kernel = Path(tmp) / "kernel.bin"
         scratch_disk = Path(tmp) / "fs.img"
         shutil.copyfile(kernel, runnable_kernel)
@@ -347,7 +351,8 @@ def run_kernel(
         if liblinux and arch == "x86_64":
             domain_disk(command, scratch_disk)
         if liblinux and arch in ("x86_64", "aarch64"):
-            domain_network(arch, command)
+            peer.bind(("127.0.0.1", 0))
+            domain_network(arch, command, peer.getsockname()[1])
         if not debug_exit:
             return run_until_marker(command, timeout)
         return subprocess.run(command, text=True, capture_output=True, check=False, timeout=timeout)
