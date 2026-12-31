@@ -127,7 +127,7 @@ template <bool Wide>
 template <bool Narrow, bool Wide = sizeof(uptr) == 8, typename Word, typename Counter>
 [[gnu::always_inline]] inline int read(const Data& data, unsigned id, Word* result, Counter counter)
 {
-    // musl retries via the ordinary call on errors other than EINVAL.
+    // Leave the output untouched for the syscall fallback.
     constexpr int fallback = -38;
     const auto seq = __atomic_load_n(&data.sequence, __ATOMIC_ACQUIRE);
     if ((seq & 1) || id > 1 || !result || __atomic_load_n(&data.disabled, __ATOMIC_ACQUIRE))

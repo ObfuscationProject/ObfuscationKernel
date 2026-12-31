@@ -219,7 +219,7 @@ void lifetimes(Kernel& kernel)
 }
 
 template <lu::Profile P>
-void adapter(Kernel& kernel, Owner a, usize number_slot, std::array<usize, 4> slots)
+void adapter(Kernel& kernel, Owner a, usize number_slot, std::array<usize, 6> slots)
 {
     using C = lu::Codec<P>;
     constexpr bool big = C::profile.big_endian;
@@ -239,15 +239,23 @@ void adapter(Kernel& kernel, Owner a, usize number_slot, std::array<usize, 4> sl
             put(1024 + width, width, ns, big);
         };
         bool done = true;
-        auto invoke = [&](u64 operation, u64 value = 7, uptr ptr = word, uptr timeout = 0)
+        auto invoke = [&](u64 operation, u64 value = 7, uptr ptr = word, uptr timeout = 0, u32 mask = 0xffffffffU)
         {
             activate(kernel, a, 0);
             hw::UserFrame frame{};
             frame.registers[number_slot] = *number;
             // MIPS O32 four-argument calls must not inspect an invalid stack.
             frame.sp = 0;
-            const std::array<u64, 4> arguments{ptr, operation, value, timeout};
-            for (usize i = 0; i < 4; ++i)
+            const std::array<u64, 6> arguments{ptr, operation, value, timeout, 0, mask};
+            if constexpr (P == lu::Profile::mips)
+            {
+                if ((operation & 127) == 9 || (operation & 127) == 10)
+                {
+                    frame.sp = hw::user_begin + 256;
+                    put(276, 4, mask, big);
+                }
+            }
+            for (usize i = 0; i < (P == lu::Profile::mips ? 4U : 6U); ++i)
             {
                 frame.registers[slots[i]] = arguments[i];
             }
@@ -286,10 +294,39 @@ void adapter(Kernel& kernel, Owner a, usize number_slot, std::array<usize, 4> sl
         CHECK(invoke(129, 1, hw::user_end) == -14);
         CHECK(invoke(129, 1, word + 1) == -22);
         // REQUEUE is covered by the dedicated SDK67 runtime and signal models.
-        for (u64 unsupported : {2, 6, 9, 10, 128 + 9, 128 + 256})
+        for (u64 unsupported : {2, 6, 266, 394, 128 + 256})
         {
             CHECK(invoke(unsupported, 7, 0, 1) == -38);
         }
+        for (u32 op : {137U, 393U})
+        {
+            stamp(0, 0);
+            CHECK(invoke(op, 8, word, time_address) == -11 && done);
+            CHECK(invoke(op, 7, word, time_address) == -110 && done);
+            CHECK(invoke(op, 8, word, 0, 0) == -22);
+            CHECK(invoke(op, 8, word, 1, 0) == -14);
+            stamp(-1, 0);
+            CHECK(invoke(op, 8, word, time_address) == -22);
+            stamp(1800000000, 17);
+            CHECK(invoke(op, 7, word, time_address, 4) == 0 && !done);
+            const auto object = native::futex_object(a.pid, thread->tid);
+            auto& wait = *native::futex_objects.resolve(object).value();
+            CHECK(wait.mask == 4 && wait.timeout.deadline() == 1800000000000000017ULL);
+            if (op == 393)
+            {
+                const auto saved = mock::epoch;
+                mock::epoch = {1, 0};
+                native::review_futex_clock(kernel, *thread, mock::now);
+                CHECK(thread->wait_registration.active());
+                mock::epoch = {1800000000, 17};
+                native::review_futex_clock(kernel, *thread, mock::now);
+                CHECK(thread->wait_registration.completion() == sched::WaitCompletion::timeout);
+                mock::epoch = saved;
+            }
+            retire();
+        }
+        CHECK(invoke(138, 1, word, 1, 0) == -22);
+        CHECK(invoke(138, 1, word, 1, 1) == 0);
         // Ordinary operations require canonical backing; this hosted fixture has none.
         CHECK(invoke(0, 8) == -14 && done);
         CHECK(invoke(1, 1, 0) == -14 && done);
@@ -464,17 +501,18 @@ int main()
     static Kernel kernel;
     CHECK(kernel.boot({}));
     lifetimes(kernel);
+    mock::realtime_fail = false;
     auto a = owner(kernel, 1);
-    adapter<lu::Profile::i386>(kernel, a, 7, {4, 6, 5, 1});
-    adapter<lu::Profile::x86_64>(kernel, a, 14, {9, 10, 11, 5});
-    adapter<lu::Profile::aarch64>(kernel, a, 8, {0, 1, 2, 3});
-    adapter<lu::Profile::arm32>(kernel, a, 7, {0, 1, 2, 3});
-    adapter<lu::Profile::rv64>(kernel, a, 17, {10, 11, 12, 13});
-    adapter<lu::Profile::rv32>(kernel, a, 17, {10, 11, 12, 13});
-    adapter<lu::Profile::loongarch64>(kernel, a, 11, {4, 5, 6, 7});
-    adapter<lu::Profile::mips>(kernel, a, 2, {4, 5, 6, 7});
-    adapter<lu::Profile::mips64>(kernel, a, 2, {4, 5, 6, 7});
-    adapter<lu::Profile::ppc>(kernel, a, 0, {3, 4, 5, 6});
+    adapter<lu::Profile::i386>(kernel, a, 7, {4, 6, 5, 1, 0, 2});
+    adapter<lu::Profile::x86_64>(kernel, a, 14, {9, 10, 11, 5, 7, 6});
+    adapter<lu::Profile::aarch64>(kernel, a, 8, {0, 1, 2, 3, 4, 5});
+    adapter<lu::Profile::arm32>(kernel, a, 7, {0, 1, 2, 3, 4, 5});
+    adapter<lu::Profile::rv64>(kernel, a, 17, {10, 11, 12, 13, 14, 15});
+    adapter<lu::Profile::rv32>(kernel, a, 17, {10, 11, 12, 13, 14, 15});
+    adapter<lu::Profile::loongarch64>(kernel, a, 11, {4, 5, 6, 7, 8, 9});
+    adapter<lu::Profile::mips>(kernel, a, 2, {4, 5, 6, 7, 0, 0});
+    adapter<lu::Profile::mips64>(kernel, a, 2, {4, 5, 6, 7, 8, 9});
+    adapter<lu::Profile::ppc>(kernel, a, 0, {3, 4, 5, 6, 7, 8});
     CHECK(kernel.scheduler().exit_process(a.pid, 0));
     pressure(kernel);
     CHECK(native::runtime_status());

@@ -94,6 +94,29 @@ real-time queue gives EAGAIN. Standard signals coalesce.
   The older socketcall number is 102 on i386 and ppc and 4102 on mips.
   Its selectors have separate coverage.
 
+## Linux futex waits and clocks
+
+WAIT_BITSET and WAKE_BITSET share the ordinary futex buckets, frame
+pins, handover and result arbitration. Both accept shared and private
+keys. The sixth argument is a nonzero 32-bit mask. A wake counts
+waiters whose masks intersect its own. Ordinary operations use all
+bits and requeue preserves the waiting mask.
+
+WAIT uses a relative monotonic duration. WAIT_BITSET uses an absolute
+monotonic deadline or, with CLOCK_REALTIME, an absolute wall deadline.
+Wall waits recheck the clock at bounded scheduler intervals so setting
+the clock can move expiry in either direction. The profile syscall
+selects the timespec width. A caught signal can restart an untimed
+wait with SA_RESTART. A timed wait returns EINTR. A completed wake
+or timeout keeps its result across signal delivery.
+
+The user clock ELF exports clock_gettime in the profile's supported
+time widths. On any miss, including process and thread CPU clocks, it
+issues the corresponding syscall and returns its result. clock_getres
+and gettimeofday use syscall paths directly. The latter returns a
+target-word timeval and a zero timezone on profiles with that number.
+RV32 uses time64 clock calls.
+
 ## Other Linux paths
 
 The Linux getrandom adapter accepts NONBLOCK, RANDOM and INSECURE.

@@ -140,8 +140,8 @@ int main()
         "ET_EXEC interpreter rejected"
     );
     check(
-        admit(image(0, 3, 0x8000, 3, 6), linux_user, L::dynamic_executable) == A::Error::unsupported_osabi,
-        "dynamic executable keeps the Linux OSABI"
+        admit(image(0, 3, 0, 3, 6), linux_user, L::dynamic_executable) == A::Error::none,
+        "System V PIE is a Linux dynamic executable"
     );
     check(
         admit(image(3, 3, 0x8000, 3, 6), linux_user, L::dynamic_executable) == A::Error::unsupported_flags,

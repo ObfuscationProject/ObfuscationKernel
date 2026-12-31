@@ -60,6 +60,12 @@ struct PageMapping
     u8 sampled_access{};
     bool locked{}, aged{}, recent{};
     static constexpr u8 demand_zero = 8, demand_shared = 16, demand_image = 32, demand_packed = 64;
+    static constexpr u8 demand_guard = 128;
+
+    [[nodiscard]] constexpr bool guarded() const
+    {
+        return (deferred & ~7) == demand_guard;
+    }
 
     [[nodiscard]] constexpr bool packed() const
     {
@@ -70,7 +76,7 @@ struct PageMapping
     {
         const auto kind = deferred & ~7;
         return (kind == demand_zero || kind == demand_shared || kind == demand_image
-                || (packed() && private_anonymous && !locked && !attribute))
+                || ((packed() || guarded()) && private_anonymous && !locked && !attribute))
                && (kind == demand_image) == (image != nullptr)
                && (!image || (image_size && usize(image_start) + image_size <= page_size)) && !physical_address
                && !flags && !copy_on_write && !shm && (deferred & 6) != 6 && virtual_address >= user_begin

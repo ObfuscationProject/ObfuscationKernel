@@ -327,8 +327,8 @@ namespace detail
         return {Error::unsupported_personality};
     }
     const u8 osabi = byte(prefix, 7);
-    if ((linkage == Linkage::interpreter ? osabi != 0 && osabi != 3
-                                         : osabi != (personality == Personality::native_os ? 0 : 3))
+    if ((linkage != Linkage::static_executable ? osabi != 0 && osabi != 3
+                                               : osabi != (personality == Personality::native_os ? 0 : 3))
         || byte(prefix, 8) != 0)
     {
         return {Error::unsupported_osabi};

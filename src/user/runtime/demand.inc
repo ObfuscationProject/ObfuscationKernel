@@ -424,6 +424,10 @@ Result<usize> populate_batch(sched::ProcessResources& resources, usize first, us
     }
 #endif
     auto& pages = resources.native_pages;
+    if (pages[first].guarded())
+    {
+        return Status::fault("guarded anonymous page");
+    }
     if (cold_segment(pages[first]))
     {
         const auto saved = pages[first];

@@ -268,8 +268,8 @@ usize admission_prefix(
             ppc32_elf_admission::admit(
                 bytes,
                 file_bytes,
-                std::to_integer<u8>(bytes[7]) == 3 ? ppc32_elf_admission::Personality::linux_user
-                                                   : ppc32_elf_admission::Personality::native_os,
+                dynamic || std::to_integer<u8>(bytes[7]) == 3 ? ppc32_elf_admission::Personality::linux_user
+                                                              : ppc32_elf_admission::Personality::native_os,
                 ppc32_elf_admission::RuntimeProfile::e500v2_scalar_soft_float,
                 dynamic ? ppc32_elf_admission::Linkage::dynamic_executable
                         : ppc32_elf_admission::Linkage::static_executable
@@ -1019,7 +1019,6 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     // the stack and of the first-fit mmap area's start (no ASLR claim).
     constexpr uptr dynamic_main_bias = hw::user_begin + 0x02000000;
     constexpr uptr dynamic_interpreter_bias = hw::user_begin + 0x20000000;
-    bool dynamic = false;
     uptr interpreter_entry = 0;
     uptr main_bias = 0;
     PathString interpreter_path;
@@ -1027,11 +1026,13 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     // Both Linux inspectors already run the architecture's ELF loader.
     auto elf = [&]() -> Result<sched::LoadedElf>
     {
-        if (osabi == 0)
+        // The native ABI reserves static System V ET_EXEC. Never retry a
+        // failed dynamic admission as native, even for a malformed PT_INTERP.
+        if (osabi == 0 && !dynamic_linkage)
         {
             return sched::ElfLoader{}.load_prefix(prefix.bytes(), metadata.size, kernel.arch().architecture());
         }
-        if (osabi != 3 || LinuxExec::architecture != kernel.arch().architecture())
+        if ((osabi != 0 && osabi != 3) || LinuxExec::architecture != kernel.arch().architecture())
         {
             return Status::unsupported("unsupported ELF syscall personality");
         }
@@ -1039,7 +1040,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             LinuxExec::architecture == arch::Architecture::mips || LinuxExec::architecture == arch::Architecture::mips64
                 ? 1
                 : 0;
-        if (std::to_integer<u8>(image_bytes[8]) != abi_version)
+        if (std::to_integer<u8>(image_bytes[8]) != (osabi == 0 ? 0 : abi_version))
         {
             return Status::unsupported("Linux ELF ABI version differs from configured profile");
         }
@@ -1068,7 +1069,6 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return status;
         }
-        dynamic = true;
         main_bias = inspected.value().position_independent ? dynamic_main_bias : 0;
         linux_metadata = inspected.value().metadata;
         if (linux_metadata.program_headers > ~uptr{0} - main_bias || linux_metadata.entry > ~uptr{0} - main_bias)
@@ -1083,7 +1083,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     {
         return elf.status();
     }
-    if (osabi == 0 && !elf.value().static_executable)
+    if (image.personality == Personality::native && !elf.value().static_executable)
     {
         return Status::unsupported("native dynamic ELF images are unsupported");
     }
@@ -1207,7 +1207,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     {
         return fail(status);
     }
-    if (dynamic)
+    if (!interpreter_path.empty())
     {
         Executable interpreter;
         if (auto status = interpreter.open(kernel, interpreter_path.view()); !status)
@@ -1232,7 +1232,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return fail(
                 status.code() == StatusCode::invalid_argument
-                    ? Status::invalid_argument("truncated musl interpreter prefix")
+                    ? Status::invalid_argument("truncated ELF interpreter prefix")
                     : status
             );
         }
@@ -1296,8 +1296,9 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         return fail(status);
     }
     // Keep the first call's working space above the lazy part of the stack.
-    constexpr usize auxv_capacity = LinuxExec::max_auxv_bytes + 2 * sizeof(uptr);
-    const usize needed = argument_bytes + path.size() + 1 + 16 + auxv_capacity + 15;
+    constexpr usize auxv_capacity = LinuxExec::max_auxv_bytes;
+    constexpr auto platform = LinuxExec::Aux::platform;
+    const usize needed = argument_bytes + path.size() + 1 + platform.size() + 1 + 16 + auxv_capacity + 15;
     const usize hot = (needed + hw::page_size / 2 + hw::page_size - 1) / hw::page_size;
     const usize cold = hot < stack_size / hw::page_size ? stack_size / hw::page_size - hot : 0;
     if (cold)
@@ -1401,6 +1402,13 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return fail(status);
         }
+        const uptr execfn = sp;
+        sp -= platform.size() + 1;
+        if (auto status = stack_store(sp, platform.data(), platform.size() + 1); !status.ok())
+        {
+            return fail(status);
+        }
+        const uptr platform_address = sp;
         std::array<std::byte, 16> random{};
         auto acquired = kernel.posix().getrandom(random);
         if (!acquired)
@@ -1417,6 +1425,17 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             return fail(status);
         }
         const uptr random_address = sp;
+        std::optional<u64> sysinfo;
+#ifdef OK_KERNEL_FREESTANDING
+        if (clock_pages_ready())
+        {
+            if (auto status = map_clock_pages(image.pages, image.memory); !status)
+            {
+                return fail(status);
+            }
+            sysinfo = arch::vclock::code_address;
+        }
+#endif
         auto encoded = LinuxExec::encode_auxv(
             auxv,
             linux_metadata,
@@ -1426,28 +1445,16 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
              .gid = kernel.posix().gid(),
              .egid = kernel.posix().egid(),
              .secure = kernel.posix().uid() != kernel.posix().euid() || kernel.posix().gid() != kernel.posix().egid(),
-             .execfn = sp + random.size(),
-             .random = random_address}
+             .execfn = execfn,
+             .random = random_address},
+            platform_address,
+            sysinfo
         );
         if (!encoded)
         {
             return fail(encoded.status());
         }
         auxv_bytes = encoded.value();
-#ifdef OK_KERNEL_FREESTANDING
-        if (clock_pages_ready())
-        {
-            if (auto status = map_clock_pages(image.pages, image.memory); !status)
-            {
-                return fail(status);
-            }
-            auxv_bytes = arch::vclock::append_aux(auxv, auxv_bytes);
-            if (!auxv_bytes)
-            {
-                return fail(Status::overflow("clock auxiliary vector exceeds capacity"));
-            }
-        }
-#endif
     }
     else
     {
@@ -1493,9 +1500,10 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             return fail(status);
         }
         image.vectors.environment_bytes = string - image.vectors.environment;
-        static_assert(auxv_capacity <= std::tuple_size_v<decltype(image.vectors.auxiliary)>);
-        image.vectors.auxiliary_bytes = auxv_bytes;
-        copy_bytes(image.vectors.auxiliary.data(), auxv.data(), auxv_bytes);
+        static_assert(auxv_capacity - LinuxExec::suffix_bytes <= std::tuple_size_v<decltype(image.vectors.auxiliary)>);
+        image.vectors.auxiliary_bytes =
+            auxv_bytes - (image.personality == Personality::linux ? LinuxExec::suffix_bytes : 0);
+        copy_bytes(image.vectors.auxiliary.data(), auxv.data(), image.vectors.auxiliary_bytes);
         if (auto status = stack_store(cursor, auxv.data(), auxv_bytes); !status.ok())
         {
             return fail(status);
@@ -1543,7 +1551,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         return fail(space.status());
     }
     image.space = space.value();
-    image.frame = hw::initial_frame(dynamic ? interpreter_entry : elf.value().entry, sp);
+    image.frame = hw::initial_frame(interpreter_entry ? interpreter_entry : main_bias + elf.value().entry, sp);
     return image;
 }
 

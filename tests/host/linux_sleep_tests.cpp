@@ -25,12 +25,10 @@ void sleeps(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<
         }
     };
     bool done = true;
-    auto call = [&](lu::Operation op, std::array<u64, 4> args)
+    auto raw = [&](u32 nr, std::array<u64, 4> args)
     {
-        auto nr = lu::Codec<P>::syscall_number(op);
-        CHECK(nr);
         hw::UserFrame frame{};
-        frame.registers[number_slot] = *nr;
+        frame.registers[number_slot] = nr;
         for (usize i = 0; i < 4; ++i)
         {
             frame.registers[slots[i]] = static_cast<uptr>(args[i]);
@@ -44,6 +42,27 @@ void sleeps(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<
             [&](hw::Syscall c, bool& complete) { return native::dispatch(kernel, pid, c, complete); }
         );
     };
+    auto call = [&](lu::Operation op, std::array<u64, 4> args)
+    {
+        const auto nr = lu::Codec<P>::syscall_number(op);
+        CHECK(nr);
+        return raw(*nr, args);
+    };
+    if constexpr (P != lu::Profile::rv32)
+    {
+        constexpr auto nr = lu::LinuxNumbers<P>::gettimeofday;
+        constexpr usize width = lu::Codec<P>::profile.word_bytes;
+        mock::memory.fill(std::byte{0x55});
+        mock::realtime_fail = false;
+        mock::epoch = {42, 123456789};
+        CHECK(raw(nr, {request, remainder}) == 0);
+        const auto* bytes = reinterpret_cast<const u8*>(mock::memory.data());
+        auto result = lu::SelectCodec<P>::timeval({bytes + 128, 2 * width});
+        CHECK(result && result.value().seconds == 42 && result.value().nanoseconds == 123456000);
+        CHECK(bytes[128 + 2 * width] == 0x55 && bytes[256] == 0 && bytes[263] == 0 && bytes[264] == 0x55);
+        CHECK(raw(nr, {0, 0}) == 0 && raw(nr, {0, 1}) == -14 && raw(nr, {1, 0}) == -14);
+        mock::realtime_fail = true;
+    }
     auto retire = [&]
     {
         thread.native_deadline.cancel();

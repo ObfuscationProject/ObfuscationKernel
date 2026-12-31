@@ -265,6 +265,10 @@ for everything except TCGETS and TIOCGWINSZ.
 | TCSETS | 0x5402 | 0x5402 | 0x540e | 0x802c7414 | in termios | yes |
 | TCSETSW | 0x5403 | 0x5403 | 0x540f | 0x802c7415 | in termios | yes |
 | TCSETSF | 0x5404 | 0x5404 | 0x5410 | 0x802c7416 | in termios; flush input first | yes |
+| TCGETS2 | — | 0x802c542a | 0x4030542a | — | out termios2 | no |
+| TCSETS2 | — | 0x402c542b | 0x8030542b | — | in termios2 | yes |
+| TCSETSW2 | — | 0x402c542c | 0x8030542c | — | in termios2 after drain | yes |
+| TCSETSF2 | — | 0x402c542d | 0x8030542d | — | in termios2 with input flush | yes |
 | TCSBRK | 0x5409 | 0x5409 | 0x5405 | 0x2000741d | scalar; completes at once | yes |
 | TCXONC | — | 0x540a | 0x5406 | 0x2000741e | PTY scalar 0..3, else EINVAL | yes |
 | TCFLSH | 0x540b | 0x540b | 0x5407 | 0x2000741f | scalar 0..2 over the whole word, else EINVAL | yes |
@@ -280,8 +284,8 @@ for everything except TCGETS and TIOCGWINSZ.
 | TIOCSPTLCK | 0x40045431 | 0x40045431 | 0x80045431 | 0x80045431 | in int; ptmx master only, else ENOTTY | no |
 
 ¹ Generic covers i386, x86_64, aarch64, arm32, rv64, rv32 and loongarch64. The
-Linux columns are generated from Linux 6.13.4 and musl 1.2.5; the generated
-`linux_profile_data.hpp` is authoritative. The gate checks TCSETS, TCSETSW, TCSETSF and
+legacy Linux columns come from the generated Linux 6.13.4 and musl 1.2.5
+tables. `linux_termios.hpp` supplies the extended requests. The gate checks TCSETS, TCSETSW, TCSETSF and
 TIOCSPGRP on a master against the slave it names (Linux `real_tty`); TCSBRK, TCXONC
 and TCFLSH on a master are not checked (Linux checks the master itself, never
 a controlling terminal). On a PTY master,
@@ -296,7 +300,7 @@ stop. TCIOFF and TCION send VSTOP and VSTART directly, even while stopped.
 A disabled character sends nothing. A full queue gives EAGAIN. The console
 has no flow-controlled transport and gives ENOTTY.
 
-Every other request gives ENOTTY, including TCGETS2, TIOCPKT, TIOCSTI,
+Every other request gives ENOTTY, including TIOCPKT, TIOCSTI,
 TIOCGPTPEER and TIOCOUTQ. On a hung-up ptmx slave every request in the table
 gives EIO except TIOCSPGRP, which gives ENOTTY; an unknown request still gives
 ENOTTY at step 2 (§14 row 19).
@@ -317,12 +321,16 @@ musl's larger struct.
 |---|---|---|---|---|---|
 | Generic | 36 | 19 | 16 | 17 | — |
 | MIPS/MIPS64 | 40 | 23 | 16 | 17 | — |
+| Generic termios2 | 44 | 19 | 16 | 17 | at 36 and 40 |
+| MIPS/MIPS64 termios2 | 48 | 23 | 16 | 17 | at 40 and 44 |
 | PPC | 44 | 19 | 35 | 16 | at 36 and 40 (as Linux `set_termios` stores them, see below) |
 
 Flag values are mapped through generated tables. Bits and slots without a
 generic name (MIPS VDSUSP and slots 18-22, unknown bits) round-trip through
-Linux TCGETS/TCSETS only, via the residue. PPC has no TCSETS2, so its speed
-words follow `tty_termios_baud_rate`/`tty_termios_input_baud_rate`: the rate
+Linux termios and termios2 via the residue. The extended operations use
+the same console and PTY actions and job-control checks as the corresponding
+legacy requests. PPC has speed words in the legacy record and no separate
+termios2 commands. All records with speed words follow `tty_termios_baud_rate`/`tty_termios_input_baud_rate`: the rate
 of CBAUD and CIBAUD (CIBAUD B0 is the output rate), the copied word for
 BOTHER (kept in the residue, so custom rates round-trip), and 0 for an
 encoding without a name.

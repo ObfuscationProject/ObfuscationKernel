@@ -1,11 +1,12 @@
+// The sixth C argument already occupies Linux argument six except on i386 and ARM.
 .section .text
-.global _start, ok_peer_syscall4
+.global _start, ok_peer_futex
 #if defined(OK_ARCH_TARGET_X86_64)
 _start:
     mov (%rsp), %rdi
     and $-16, %rsp
     call ok_peer_main
-ok_peer_syscall4:
+ok_peer_futex:
     mov %rdi, %rax
     mov %rsi, %rdi
     mov %rdx, %rsi
@@ -20,23 +21,26 @@ _start:
     sub $12, %esp
     push %eax
     call ok_peer_main
-ok_peer_syscall4:
+ok_peer_futex:
+    push %ebp
     push %ebx
     push %esi
-    mov 12(%esp), %eax
-    mov 16(%esp), %ebx
-    mov 20(%esp), %ecx
-    mov 24(%esp), %edx
-    mov 28(%esp), %esi
+    mov 16(%esp), %eax
+    mov 20(%esp), %ebx
+    mov 24(%esp), %ecx
+    mov 28(%esp), %edx
+    mov 32(%esp), %esi
+    mov 36(%esp), %ebp
     int $0x80
     pop %esi
     pop %ebx
+    pop %ebp
     ret
 #elif defined(OK_ARCH_TARGET_AARCH64)
 _start:
     ldr x0, [sp]
     bl ok_peer_main
-ok_peer_syscall4:
+ok_peer_futex:
     mov x8, x0
     mov x0, x1
     mov x1, x2
@@ -49,15 +53,16 @@ ok_peer_syscall4:
 _start:
     ldr r0, [sp]
     bl ok_peer_main
-ok_peer_syscall4:
-    push {r7, lr}
+ok_peer_futex:
+    push {r4, r5, r7, lr}
     mov r7, r0
     mov r0, r1
     mov r1, r2
     mov r2, r3
-    ldr r3, [sp, #8]
+    ldr r3, [sp, #16]
+    ldr r5, [sp, #20]
     svc #0
-    pop {r7, pc}
+    pop {r4, r5, r7, pc}
 #elif defined(OK_ARCH_TARGET_RV32) || defined(OK_ARCH_TARGET_RV64)
 .option norelax
 _start:
@@ -68,7 +73,7 @@ _start:
     ld a0, 0(sp)
 #endif
     call ok_peer_main
-ok_peer_syscall4:
+ok_peer_futex:
     mv a7, a0
     mv a0, a1
     mv a1, a2
@@ -80,7 +85,7 @@ ok_peer_syscall4:
 _start:
     ld.d $a0, $sp, 0
     bl ok_peer_main
-ok_peer_syscall4:
+ok_peer_futex:
     move $a7, $a0
     move $a0, $a1
     move $a1, $a2
@@ -98,7 +103,7 @@ _start:
 #endif
     jal ok_peer_main
     nop
-ok_peer_syscall4:
+ok_peer_futex:
     move $2, $4
     move $4, $5
     move $5, $6
@@ -123,7 +128,7 @@ _start:
     lwz 3, 0(1)
     stwu 1, -16(1)
     bl ok_peer_main
-ok_peer_syscall4:
+ok_peer_futex:
     mr 0, 3
     mr 3, 4
     mr 4, 5

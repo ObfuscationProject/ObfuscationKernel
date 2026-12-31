@@ -204,8 +204,37 @@ bool profile(std::set<std::array<u8, 5>>& layouts)
     {
         CHECK(Tty::number(static_cast<T>(index)) == Codec<P>::profile.console_ioctls[index]);
     }
-    // Requests outside the table (TCGETS2, TIOCPKT, TIOCSTI, TIOCGPTPEER, TIOCOUTQ ...) are not terminal
-    // requests.
+    if constexpr (!ppc)
+    {
+        using Extended = TtyIoctlCodec<P, true>;
+        constexpr std::array<u32, 4> codes = mips ? std::array{0x4030542aU, 0x8030542bU, 0x8030542cU, 0x8030542dU}
+                                                  : std::array{0x802c542aU, 0x402c542bU, 0x402c542cU, 0x402c542dU};
+        for (usize i = 0; i < codes.size(); ++i)
+        {
+            const auto op = static_cast<T>(static_cast<usize>(T::get_attributes) + i);
+            CHECK(Extended::number(op) == codes[i] && terminal_operation<P>(codes[i]) == op);
+            CHECK(Extended::argument_bytes(op) == (mips ? 48 : 44));
+            CHECK(!terminal_operation<P>(codes[i] ^ (1U << 16)));
+        }
+        std::array<u8, Extended::termios_bytes> bytes{};
+        tty::Termios settings = tty::linux_pty_termios();
+        tty::ForeignResidue speeds{};
+        settings.cflag = tty::cflag::bother | (tty::cflag::bother << tty::cflag::ibshift);
+        speeds.speeds = {12345, 67890};
+        CHECK(Extended::encode_termios(settings, speeds, bytes));
+        CHECK(!Extended::decode_termios(std::span{bytes}.first(layout.bytes), settings, speeds));
+        speeds = {};
+        CHECK(Extended::decode_termios(bytes, settings, speeds));
+        CHECK(speeds.speeds[0] == 12345 && speeds.speeds[1] == 67890);
+        CHECK(Extended::encode_termios(tty::linux_pty_termios(), {}, bytes));
+        CHECK((tty::wire::load<Wire::big_endian, 4>(bytes, layout.bytes) == 38400));
+        CHECK((tty::wire::load<Wire::big_endian, 4>(bytes, layout.bytes + 4) == 38400));
+    }
+    else
+    {
+        CHECK(!terminal_operation<P>(0x802c542a) && !terminal_operation<P>(0x4030542a));
+    }
+    // The legacy codec only handles legacy requests.
     for (const u32 unknown :
          {0x540aU,
           0x802c542aU,

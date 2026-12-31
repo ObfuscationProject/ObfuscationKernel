@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ok/abi/linux_user.hpp"
+#include "ok/abi/linux_auxv.hpp"
 #include "ok/sched/process.hpp"
 
 namespace ok::abi::linux_user
@@ -55,7 +55,9 @@ public:
     static constexpr const ProfileData& profile = Codec<Selected>::profile;
     static constexpr u64 word_mask = Codec<Selected>::word_mask;
     static constexpr usize max_prefix_bytes = 64 * 1024;
-    static constexpr usize max_auxv_bytes = 14 * 2 * profile.word_bytes;
+    using Aux = AuxvProfile<Selected>;
+    static constexpr usize suffix_bytes = Aux::suffix.size() * profile.word_bytes;
+    static constexpr usize max_auxv_bytes = 15 * 2 * profile.word_bytes + suffix_bytes;
     static constexpr usize elf_header_bytes = profile.word_bytes == 8 ? 64 : 52;
     static constexpr usize program_header_bytes = profile.word_bytes == 8 ? 56 : 32;
     static constexpr arch::Architecture architecture = []
@@ -243,12 +245,14 @@ public:
     [[nodiscard]] static Result<usize> encode_auxv(
         std::span<u8> destination,
         const ExecMetadata& metadata,
-        const AuxvParameters& parameters
+        const AuxvParameters& parameters,
+        std::optional<u64> platform = {},
+        std::optional<u64> sysinfo = {}
     )
     {
         const usize pairs =
-            11 + (parameters.execfn ? 1 : 0) + (parameters.random ? 1 : 0) + (metadata.interpreter_base ? 1 : 0);
-        const usize bytes = pairs * 2 * profile.word_bytes;
+            11 + (parameters.execfn ? 1 : 0) + (parameters.random ? 1 : 0) + (platform ? 1 : 0) + (sysinfo ? 1 : 0);
+        const usize bytes = pairs * 2 * profile.word_bytes + suffix_bytes;
         if (destination.size() < bytes)
         {
             return Status::no_memory("Linux auxiliary vector output capacity");
@@ -283,7 +287,9 @@ public:
             return Status::invalid_argument("Linux interpreter base is not a mapped page address");
         }
         if ((parameters.execfn && !user_pointer(*parameters.execfn, 1))
-            || (parameters.random && !user_pointer(*parameters.random, 16)))
+            || (parameters.random && !user_pointer(*parameters.random, 16))
+            || (platform && !user_pointer(*platform, Aux::platform.size() + 1))
+            || (sysinfo && (!user_pointer(*sysinfo, parameters.page_size) || *sysinfo % parameters.page_size)))
         {
             return Status::invalid_argument("Linux auxiliary vector optional pointer range");
         }
@@ -299,10 +305,7 @@ public:
         append(4, metadata.program_header_size);
         append(5, metadata.program_header_count);
         append(6, parameters.page_size);
-        if (metadata.interpreter_base)
-        {
-            append(7, *metadata.interpreter_base);
-        }
+        append(7, metadata.interpreter_base.value_or(0));
         append(9, metadata.entry);
         append(11, parameters.uid);
         append(12, parameters.euid);
@@ -317,7 +320,18 @@ public:
         {
             append(25, *parameters.random);
         }
-        append(0, 0);
+        if (platform)
+        {
+            append(15, *platform);
+        }
+        if (sysinfo)
+        {
+            append(33, *sysinfo);
+        }
+        for (usize i = 0; i < Aux::suffix.size(); i += 2)
+        {
+            append(Aux::suffix[i], Aux::suffix[i + 1]);
+        }
         for (usize index = 0; index < cursor; ++index)
         {
             destination[index] = staged[index];

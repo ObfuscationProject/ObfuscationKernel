@@ -1243,6 +1243,7 @@ void dynamic_files(Kernel& kernel)
     header(5, 3, 4, 400, 4);
     std::memcpy(elf.data() + 400, "/ld", 4);
     put(56, 6, 2);
+    put(7, 0, 1);
     main_file = elf;
     elf = {};
     make_elf();
@@ -1253,11 +1254,16 @@ void dynamic_files(Kernel& kernel)
     auto dynamic = native::load(kernel, "/pie", args);
     EXPECT(dynamic);
     const auto& image = dynamic.value();
+    EXPECT(image.personality == native::Personality::linux);
     const auto* entry = image.pages.view().find(image.frame.pc);
     const auto* stack = image.pages.view().find(image.frame.sp);
     EXPECT(entry && entry->image == interpreter.data() && entry->flags == 5 && entry->physical_address);
     EXPECT(stack && stack->physical_address && stack->flags == 3);
     EXPECT(dynamic.value().retire());
+    auto standalone = native::load(kernel, "/ld", args);
+    EXPECT(standalone && standalone.value().personality == native::Personality::linux);
+    EXPECT(standalone.value().frame.pc == hw::user_begin + 0x02000000 + 448);
+    EXPECT(standalone.value().retire());
     native::linked_archive = {};
 }
 #endif

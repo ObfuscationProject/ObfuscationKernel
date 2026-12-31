@@ -6,8 +6,8 @@
 namespace ok::abi::linux_user
 {
 
-// Bounded admission of a Linux dynamic image (a PT_INTERP main program or the
-// ET_DYN interpreter it names) for one architecture profile, selected at
+// Bounded admission of a Linux dynamic image (a main program, with or without
+// a PT_INTERP loader, or that loader) for one architecture profile, selected at
 // compile time. It owns metadata only: the runtime resolves the interpreter,
 // retains both file identities and maps their segments before it publishes an
 // address space. Symbol relocation, TLS and dlopen stay in user space.
@@ -25,7 +25,7 @@ struct DynamicImage
 
 enum class DynamicRole : u8
 {
-    main,        // ET_EXEC or ET_DYN with exactly one PT_INTERP; ET_DYN also needs a PT_PHDR
+    main,        // ET_EXEC with PT_INTERP or ET_DYN
     interpreter, // ET_DYN without PT_INTERP
 };
 
@@ -260,12 +260,12 @@ public:
                 image.metadata.tls = TlsTemplate{offset, address, files, memory, alignment ? alignment : 1};
             }
         }
-        // musl derives an ET_DYN main program's load bias from PT_PHDR; an
-        // ET_EXEC needs none (linkers omit it for non-PIE images).
-        if (!saw_dynamic || !saw_stack
-            || (role == DynamicRole::main && (!saw_interp || (image.position_independent && !saw_phdr))))
+        // An external loader can use PT_PHDR to find the PIE bias. A
+        // self-relocating image needs only the mapped table for AT_PHDR.
+        if (!saw_dynamic || !saw_stack || (!image.position_independent && !saw_interp)
+            || (saw_interp && image.position_independent && !saw_phdr))
         {
-            return Status::unsupported("dynamic ELF lacks required musl program metadata");
+            return Status::unsupported("dynamic ELF lacks required program metadata");
         }
         return image;
     }

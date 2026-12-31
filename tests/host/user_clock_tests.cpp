@@ -79,12 +79,6 @@ static void layout()
     assert(vc::overlaps(vc::code_address - size, size + 1));
     assert(vc::overlaps(vc::data_address + size - 1, 2));
     assert(!vc::overlaps(vc::data_address + size, size));
-    uptr aux[6]{6, size};
-    std::span<u8> bytes{reinterpret_cast<u8*>(aux), sizeof(aux)};
-    assert(vc::append_aux(bytes, sizeof(aux)) == 0);
-    assert(vc::append_aux(bytes, 4 * sizeof(uptr)) == sizeof(aux));
-    assert(aux[0] == 6 && aux[1] == size && aux[2] == 33 && aux[3] == vc::code_address && !aux[4] && !aux[5]);
-
     using A = arch::Architecture;
     alignas(16) u8 page[size]{};
     constexpr u8 code[]{1, 2, 3, 4};
@@ -191,7 +185,13 @@ static void execute_image()
     assert(std::strcmp(strings + sym.st_name, "__vdso_clock_gettime") == 0 && sym.st_info == 0x12 && sym.st_shndx);
     auto clock = reinterpret_cast<int (*)(unsigned, u64*)>(base + sym.st_value);
     u64 a[2]{}, b[2]{};
-    assert(clock(0, a) == -38 && clock(2, a) == -38);
+    // The data page has no wall offset. Execute the fallback from the
+    // copied RX mapping, including negative clock IDs and raw errors.
+    for (unsigned id : {0U, 2U, 3U, 4U, 7U, ~1U})
+    {
+        assert(clock(id, a) == 0 && a[1] < 1000000000);
+    }
+    assert(clock(123456U, a) == -22 && clock(2, nullptr) == -14);
     assert(clock(1, a) == 0 && clock(1, b) == 0);
     assert(a[0] < b[0] || (a[0] == b[0] && a[1] <= b[1]));
     std::printf("PASS copied x86_64 clock (%lu text bytes), RX/R mappings and symbol lookup\n", sym.st_size);

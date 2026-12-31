@@ -570,6 +570,21 @@ bool pty_terminal(Kernel& kernel, const Session& s, PtySession& p, std::array<i3
     tty::ForeignResidue residue{};
     expect(Wire::decode({reinterpret_cast<const u8*>(user(argument_at)), 36}, termios, residue).ok());
     expect(termios == tty::raw_pair_termios());
+    expect(fd_ioctl(kernel, p.shell, fds[0], 0x802c542a, argument_at) == -25);
+    expect(linux_ioctl(kernel, p.shell, fds[1], 0x802c542a, 1) == -14);
+    expect(linux_ioctl(kernel, p.shell, fds[0], 0x802c542a, argument_at) == 0);
+    expect(int_at(argument_at + 36) == 38400 && int_at(argument_at + 40) == 38400);
+    for (u32 operation : {0x402c542bU, 0x402c542cU, 0x402c542dU})
+    {
+        const u32 custom = 0x10001000 | tty::cflag::cs8;
+        const u32 rates[] = {12345, operation};
+        std::memcpy(user(argument_at + 8), &custom, 4);
+        std::memcpy(user(argument_at + 36), rates, 8);
+        expect(linux_ioctl(kernel, p.shell, fds[0], operation, argument_at) == 0);
+        std::memset(user(argument_at), 0, 44);
+        expect(linux_ioctl(kernel, p.shell, fds[1], 0x802c542a, argument_at) == 0);
+        expect(!std::memcmp(user(argument_at + 36), rates, 8));
+    }
     std::array<u8, 36> bytes{};
     expect(Wire::encode(tty::linux_pty_termios(), {}, bytes).ok());
     std::memcpy(user(argument_at), bytes.data(), bytes.size());

@@ -782,7 +782,7 @@ Result<bool> fault_once(
         return true;
     }
 #endif
-    else if (page->deferred && (intended_access(*page) & hw::page_read))
+    else if (page->deferred && !page->guarded() && (intended_access(*page) & hw::page_read))
     {
         auto populated = populate_batch(resources, index, pages.size());
 #ifdef OK_MEMORY_PRESSURE
@@ -2062,7 +2062,7 @@ public:
         );
     }
 
-    Status discard_private(const Pages& pages, usize first, usize count)
+    Status discard_private(const Pages& pages, usize first, usize count, bool guard)
     {
         if (auto status = defer(count * hw::page_size, 0, false); !status)
         {
@@ -2070,7 +2070,10 @@ public:
         }
         for (usize i = 0; i < count; ++i)
         {
-            pages_[i].deferred |= intended_access(pages[first + i]);
+            const auto& old = pages[first + i];
+            // Discarding adjacent pages must not remove an existing guard.
+            pages_[i].deferred =
+                (guard || old.guarded() ? Mapping::demand_guard : Mapping::demand_zero) | intended_access(old);
         }
         return {};
     }
@@ -2900,7 +2903,7 @@ bool executable_address(sched::ProcessResources& caller, uptr address)
     const auto& page = pages[index];
     if (page.deferred)
     {
-        return intended_access(page) & hw::page_execute;
+        return !page.guarded() && (intended_access(page) & hw::page_execute);
     }
     return ((page.shm & shm_revoked) ? page.shm & shm_access : page.flags) & hw::page_execute;
 }
@@ -2928,7 +2931,7 @@ std::optional<uptr> revoked_page(const sched::ProcessResources& resources, uptr 
             {
                 return page;
             }
-            if (!(intended_access(record) & hw::page_read))
+            if (record.guarded() || !(intended_access(record) & hw::page_read))
             {
                 break;
             }
@@ -3784,6 +3787,35 @@ Status protect_native_pages(
 
 namespace
 {
+// Give PROT_NONE arenas records without granting access.
+Status record_unbacked(sched::ProcessResources& resources, uptr base, uptr end)
+{
+    auto& pages = resources.native_pages;
+    for (usize i = 0; const auto* area = resources.memory.area(i);)
+    {
+        const auto limit = area->base + area->length;
+        if (area->base >= end)
+        {
+            break;
+        }
+        if (!(area->permissions & memory::page_unbacked) || limit <= base)
+        {
+            ++i;
+            continue;
+        }
+        const auto from = area->base < base ? base : area->base;
+        const auto bytes = (limit > end ? end : limit) - from;
+        const auto at = record_at(pages, from);
+        if (auto status = protect_native_pages(resources, from, bytes, at, at, 0, bytes / hw::page_size); !status)
+        {
+            return status;
+        }
+        // Rebuilding the area list can coalesce adjacent ranges.
+        i = 0;
+    }
+    return {};
+}
+
 // Charging and publication share the mm gate. A failed population may
 // leave pages resident but never publishes part of the requested lock.
 Status lock_range(
@@ -3817,34 +3849,19 @@ Status lock_range(
     {
         return Status::no_memory("locked memory limit exceeded");
     }
-    // Give PROT_NONE arenas records without granting access.
     if (holes)
     {
-        for (usize i = 0; const auto* area = resources.memory.area(i);)
+        if (auto status = record_unbacked(resources, base, end); !status)
         {
-            const auto limit = area->base + area->length;
-            if (area->base >= end)
-            {
-                break;
-            }
-            if (!(area->permissions & memory::page_unbacked) || limit <= base)
-            {
-                ++i;
-                continue;
-            }
-            const auto from = area->base < base ? base : area->base;
-            const auto bytes = (limit > end ? end : limit) - from;
-            const auto at = record_at(pages, from);
-            if (auto status = protect_native_pages(resources, from, bytes, at, at, 0, bytes / hw::page_size); !status)
-            {
-                return status;
-            }
-            // Rebuilding the area list can coalesce adjacent ranges.
-            i = 0;
+            return status;
         }
     }
     for (usize i = first; i < first + count; ++i)
     {
+        if (pages[i].guarded())
+        {
+            return Status::invalid_argument("guarded mapping cannot be locked");
+        }
         if (pages[i].shm & shm_revoked)
         {
             return Status::no_memory("cannot lock a page past EOF");
@@ -3936,8 +3953,9 @@ Status native_madvise(sched::ProcessResources& caller, uptr address, usize lengt
     auto& resources = caller.vm();
     // THP, dump and reclaim preferences do not require a change to the PTEs.
     const bool hint = advice <= 3 || (advice >= 14 && advice <= 17) || advice == 20 || advice == 21;
-    if (address % hw::page_size || (!hint && advice != 4 && advice != 8) || length > ~usize{0} - (hw::page_size - 1)
-        || address + length < address)
+    const bool install_guard = advice == 102, remove_guard = advice == 103;
+    if (address % hw::page_size || (!hint && advice != 4 && advice != 8 && !install_guard && !remove_guard)
+        || length > ~usize{0} - (hw::page_size - 1) || address + length < address)
     {
         return Status::invalid_argument("invalid memory advice");
     }
@@ -3955,8 +3973,9 @@ Status native_madvise(sched::ProcessResources& caller, uptr address, usize lengt
     {
         return Status::no_process("address space retired");
     }
-    const auto& pages = resources.native_pages;
-    const usize first = record_at(pages, address), last = record_at(pages, address + size);
+    auto& pages = resources.native_pages;
+    const usize first = record_at(pages, address);
+    usize last = record_at(pages, address + size);
     if ((last - first) * hw::page_size + resources.memory.unbacked_bytes(address, address + size) != size)
     {
         return Status::no_memory("unmapped advice range");
@@ -3973,9 +3992,29 @@ Status native_madvise(sched::ProcessResources& caller, uptr address, usize lengt
         }
         if (!pages[i].private_anonymous)
         {
-            return advice == 8 ? Status::invalid_argument("MADV_FREE requires private anonymous memory")
-                               : Status::unsupported("mapping cannot be discarded");
+            return advice == 8 || install_guard || remove_guard
+                       ? Status::invalid_argument("advice requires private anonymous memory")
+                       : Status::unsupported("mapping cannot be discarded");
         }
+    }
+    if (remove_guard)
+    {
+        for (usize i = first; i < last; ++i)
+        {
+            if (pages[i].guarded())
+            {
+                pages[i].deferred = Mapping::demand_zero | intended_access(pages[i]);
+            }
+        }
+        return {};
+    }
+    if (install_guard && last - first < size / hw::page_size)
+    {
+        if (auto status = record_unbacked(resources, address, address + size); !status)
+        {
+            return status;
+        }
+        last = first + size / hw::page_size;
     }
     // FREE permits immediate reclaim. Leave uncommitted parts of an arena sparse.
     for (usize start = first; start < last;)
@@ -3996,7 +4035,7 @@ Status native_madvise(sched::ProcessResources& caller, uptr address, usize lengt
                 return retirement.status();
             }
             StagedRange fresh;
-            if (auto status = fresh.discard_private(pages, start, end - start); !status)
+            if (auto status = fresh.discard_private(pages, start, end - start, install_guard); !status)
             {
                 return status;
             }
@@ -4012,6 +4051,13 @@ Status native_madvise(sched::ProcessResources& caller, uptr address, usize lengt
                 !status)
             {
                 return status;
+            }
+        }
+        else if (install_guard)
+        {
+            for (usize i = start; i < end; ++i)
+            {
+                pages[i].deferred = Mapping::demand_guard | intended_access(pages[i]);
             }
         }
         start = end;

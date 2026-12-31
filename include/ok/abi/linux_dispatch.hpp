@@ -19,6 +19,13 @@ struct LinuxNumbers
                                   : P == Profile::mips   ? 4304
                                   : P == Profile::mips64 ? 5263
                                                          : 76;
+    // rv32 only exposes time64 clocks.
+    static constexpr u32 gettimeofday =
+        P == Profile::rv32                                                                     ? unavailable_number
+        : P == Profile::x86_64                                                                 ? 96
+        : P == Profile::mips64                                                                 ? 5094
+        : P == Profile::mips || P == Profile::i386 || P == Profile::arm32 || P == Profile::ppc ? base + 78
+                                                                                               : 169;
     static constexpr u32 clone3 = base + 435;
     static constexpr u32 epoll_pwait2 = base + 441;
     static constexpr auto operations = []() consteval

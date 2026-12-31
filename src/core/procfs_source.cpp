@@ -4,6 +4,7 @@
 #include "../ipc/mqueue.hpp"
 #include "../smp/cpu_time.hpp"
 #include "network_accounting.hpp"
+#include "ok/abi/linux_auxv.hpp"
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_open.hpp"
 #include "ok/arch/clock.hpp"
@@ -581,6 +582,17 @@ Status process_detail(void* context, u64 pid, fs::ProcDetail what, fs::ProcText&
         for (usize i = 0; i < vectors.auxiliary_bytes; ++i)
         {
             text.put(static_cast<char>(vectors.auxiliary[i]));
+        }
+        if (resources.personality == sched::UserPersonality::linux && vectors.auxiliary_bytes)
+        {
+            using Aux = abi::linux_user::AuxvProfile<abi::linux_user::configured_native_profile()>;
+            for (const uptr word : Aux::suffix)
+            {
+                for (usize i = 0; i < sizeof(word); ++i)
+                {
+                    text.put(reinterpret_cast<const char*>(&word)[i]);
+                }
+            }
         }
         return {};
     }

@@ -94,8 +94,9 @@ void arm(Kernel& kernel, Group group, bool timed, u32 operation = 128)
     f.registers[10] = operation;
     f.registers[11] = 7;
     f.registers[5] = timed ? timeout : 0;
+    f.registers[6] = 0x80000001;
     put(word, 7, 4);
-    put(timeout, 3);
+    put(timeout, native::futex_wait_bitset(operation) ? 1800000000 : 3);
     put(timeout + 8, 19);
     mock::memory[site - hw::user_begin] = std::byte{0x0f};
     mock::memory[site - hw::user_begin + 1] = std::byte{0x05};
@@ -159,7 +160,7 @@ void publication(Kernel& kernel, bool timed, bool sa_restart, u32 operation)
     expect(thread->wait_registration.completion() == sched::WaitCompletion::interrupted);
     expect(thread->native_frame.pc == (restart ? site : site + 2));
     expect(thread->native_frame.registers[14] == (restart ? futex_number : static_cast<u64>(-4)));
-    for (usize i : {9, 10, 11, 5})
+    for (usize i : {9, 10, 11, 5, 6})
     {
         expect(thread->native_frame.registers[i] == frame.registers[i]);
     }
@@ -350,12 +351,13 @@ int main()
     static_assert(lu::configured_native_profile() == lu::Profile::x86_64);
     static Kernel kernel;
     CHECK(kernel.boot({}));
+    mock::realtime_fail = false;
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     for (bool timed : {false, true})
     {
         for (bool restart : {false, true})
         {
-            for (u32 op : {0U, 128U})
+            for (u32 op : {0U, 128U, 9U, 137U, 265U, 393U})
             {
                 publication(kernel, timed, restart, op);
             }

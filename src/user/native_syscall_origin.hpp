@@ -531,6 +531,7 @@ public:
         u64 syscall{};
         uptr timeout_address{};
         u64 deadline{}, deadline_generation{};
+        u32 mask{~u32{0}};
         [[nodiscard]] constexpr bool operator==(const FutexBinding&) const = default;
     };
 
@@ -1421,6 +1422,16 @@ public:
                 || call.value().arguments[3] != binding.timeout_address)
             {
                 return false;
+            }
+            // O32's stacked mask was copied at dispatch. Never fetch it
+            // again during binding, handover or signal delivery.
+            if constexpr (Selected != abi::linux_user::Profile::mips)
+            {
+                if (futex_wait_bitset(binding.operation)
+                    && static_cast<u32>(Adapter::Bridge::template argument<5>(record->frame)) != binding.mask)
+                {
+                    return false;
+                }
             }
         }
         else if constexpr (std::same_as<Binding, TcpBinding>)
@@ -3072,7 +3083,9 @@ private:
         if (!binding.object.pool || !binding.ticket.generation || binding.ticket.owner != identity.pid
             || binding.ticket.thread != identity.tid || binding.address < hw::user_begin
             || binding.address > hw::user_end - sizeof(u32) || binding.address % sizeof(u32)
-            || (binding.operation != 0 && binding.operation != 128))
+            || (futex_wait_bitset(binding.operation)
+                    ? !binding.mask
+                    : (binding.operation != 0 && binding.operation != 128) || binding.mask != ~u32{0}))
         {
             return false;
         }

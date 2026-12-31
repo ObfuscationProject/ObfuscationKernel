@@ -45,12 +45,13 @@ SyscallOrigins::FutexBinding futex_origin_binding(memory::ObjectHandle object, c
         object,
         wait.ticket,
         wait.address,
-        wait.domain == FutexKeyDomain::private_address_space ? 128U : 0U,
+        wait.operation,
         wait.expected,
         wait.syscall,
         wait.timeout_address,
         wait.timeout.deadline(),
-        wait.timeout.generation()
+        wait.timeout.generation(),
+        wait.mask
     };
 }
 
@@ -119,7 +120,7 @@ void emit_futex_arm(const FutexWait& wait, uptr pc)
     emit(" address=");
     emit_number(wait.address);
     emit(" operation=");
-    emit_number(wait.domain == FutexKeyDomain::private_address_space ? 128 : 0);
+    emit_number(wait.operation);
     emit(" expected=");
     emit_number(wait.expected);
     emit(" timeout=");
@@ -229,13 +230,13 @@ bool wake_listed(Kernel& kernel, u32 index, FutexWait& wait, u32& kicks)
 }
 
 // Wakes the waits of `key` in queue order until `limit` of them woke.
-usize wake_queued(Kernel& kernel, u32 index, const FutexWait::Key& key, usize limit, u32& kicks)
+usize wake_queued(Kernel& kernel, u32 index, const FutexWait::Key& key, usize limit, u32& kicks, u32 mask = ~u32{0})
 {
     usize woken = 0;
     for (auto* wait = futex_buckets[index].head; wait != nullptr && woken < limit;)
     {
         auto* next = wait->bucket_next;
-        if (same_futex_key(wait->key, key) && wake_listed(kernel, index, *wait, kicks))
+        if ((wait->mask & mask) && same_futex_key(wait->key, key) && wake_listed(kernel, index, *wait, kicks))
         {
             ++woken;
         }
@@ -459,7 +460,14 @@ Result<FutexWait::Key> resolve_futex_key(
     return Status::fault("ordinary futex word has no native mapping record");
 }
 
-i64 wake_futex(Kernel& kernel, sched::ProcessId pid, uptr address, FutexKeyDomain domain, u32 limit);
+i64 wake_futex(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    uptr address,
+    FutexKeyDomain domain,
+    u32 limit,
+    u32 mask = ~u32{0}
+);
 
 // Resolves futex words of one address space to their backing frames.
 struct FutexUserWords
@@ -750,7 +758,7 @@ bool wake_futex_object(Kernel& kernel, memory::ObjectHandle object)
 
 namespace
 {
-i64 wake_futex(Kernel& kernel, sched::ProcessId pid, uptr address, FutexKeyDomain domain, u32 limit)
+i64 wake_futex(Kernel& kernel, sched::ProcessId pid, uptr address, FutexKeyDomain domain, u32 limit, u32 mask)
 {
     if (!runtime_failure)
     {
@@ -766,11 +774,11 @@ i64 wake_futex(Kernel& kernel, sched::ProcessId pid, uptr address, FutexKeyDomai
     {
         return error(key.status());
     }
-    return static_cast<i64>(wake_futex_key(kernel, key.value(), limit));
+    return static_cast<i64>(wake_futex_key(kernel, key.value(), limit, mask));
 }
 } // namespace
 
-usize wake_futex_key(Kernel& kernel, const FutexWait::Key& key, u32 value)
+usize wake_futex_key(Kernel& kernel, const FutexWait::Key& key, u32 value, u32 mask)
 {
     // Legacy WAKE counts the first match before comparing the signed limit.
     const u32 limit = static_cast<i32>(value) <= 0 ? 1 : value;
@@ -779,7 +787,7 @@ usize wake_futex_key(Kernel& kernel, const FutexWait::Key& key, u32 value)
     usize count = 0;
     {
         const FutexBucketTable::Guard guard{futex_buckets, index};
-        count = wake_queued(kernel, index, key, limit, kicks);
+        count = wake_queued(kernel, index, key, limit, kicks, mask);
     }
     kernel.scheduler().notify_cpus(kicks);
     emit_shared_futex_wake(key, count);
@@ -1186,8 +1194,69 @@ enum class FutexQueueAttempt : u8
 };
 } // namespace
 
-i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, bool& complete)
+namespace runtime_detail
 {
+Result<u64> futex_clock(bool realtime)
+{
+    if (!realtime)
+    {
+        return arch::monotonic_nanoseconds();
+    }
+    auto wall = arch::realtime();
+    if (!wall)
+    {
+        return wall.status();
+    }
+    const auto [sec, ns] = wall.value();
+    return sec < 0 ? u64{0} : lu::linux_sleep_deadline(0, {sec, ns}, true);
+}
+
+// Keep the original wall deadline through clock changes and requeue.
+// A monotonic probe never takes the wait away from a competing wake.
+void review_futex_clock(Kernel& kernel, const sched::ThreadControlBlock& thread, u64 now)
+{
+    const auto object = thread_wait_object(futex_waits, thread);
+    if (!object.pool)
+    {
+        return;
+    }
+    auto resolved = futex_objects.resolve(object);
+    if (!resolved || !(resolved.value()->operation & 256) || !resolved.value()->timeout.armed())
+    {
+        return;
+    }
+    const auto& wait = *resolved.value();
+    auto wall = futex_clock(true);
+    if (wall && wall.value() >= wait.timeout.deadline())
+    {
+        static_cast<void>(
+            kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::timeout, sched::WakeSource::timer)
+        );
+        return;
+    }
+    const u64 remaining = wall ? wait.timeout.deadline() - wall.value() : 10000000;
+    static_cast<void>(kernel.scheduler().arm_wait_deadline(
+        wait.ticket,
+        linux_bootstrap::clock_review(now, remaining),
+        sched::DeadlineAction::probe
+    ));
+}
+} // namespace runtime_detail
+
+static i64 futex_call(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    const FutexRequest& request,
+    bool& complete,
+    u32 mask,
+    bool absolute,
+    bool realtime
+)
+{
+    if (!mask)
+    {
+        return -22;
+    }
     if (!runtime_failure)
     {
         return -5;
@@ -1223,7 +1292,7 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
             return error(now.status());
         }
         const auto end =
-            lu::linux_sleep_deadline(now.value(), {request.timeout.seconds, request.timeout.nanoseconds}, false);
+            lu::linux_sleep_deadline(now.value(), {request.timeout.seconds, request.timeout.nanoseconds}, absolute);
         auto armed =
             deadline.arm(now.value(), static_cast<i64>(end / 1000000000), static_cast<i64>(end % 1000000000), true);
         if (!armed)
@@ -1241,7 +1310,7 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     }
     if (request.operation == FutexOperation::wake)
     {
-        return wake_futex(kernel, pid, request.address, request.domain, request.value);
+        return wake_futex(kernel, pid, request.address, request.domain, request.value, mask);
     }
     auto key = resolve_futex_key(*process, request.address, request.domain);
     if (!key)
@@ -1363,6 +1432,9 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     wait.pin_owned = pinned;
     wait.timeout = deadline;
     wait.expected = request.value;
+    wait.mask = mask;
+    wait.operation = (request.domain == FutexKeyDomain::private_address_space ? 128U : 0U) | (absolute ? 9U : 0U)
+                     | (realtime ? 256U : 0U);
     if (request.domain == FutexKeyDomain::private_address_space
         && !uaccess::user_range(space, request.address, sizeof(u32)))
     {
@@ -1398,9 +1470,10 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
             result = -11;
             return FutexQueueAttempt::failed;
         }
+        u64 due = deadline.deadline();
         if (request.timed)
         {
-            auto now = arch::monotonic_nanoseconds();
+            auto now = futex_clock(realtime);
             if (!now)
             {
                 result = error(now.status());
@@ -1410,6 +1483,16 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
             {
                 result = -110;
                 return FutexQueueAttempt::failed;
+            }
+            if (realtime)
+            {
+                auto mono = arch::monotonic_nanoseconds();
+                if (!mono)
+                {
+                    result = error(mono.status());
+                    return FutexQueueAttempt::failed;
+                }
+                due = linux_bootstrap::clock_review(mono.value(), due - now.value());
             }
         }
         if (!futex_buckets.sequences_left(index, 1))
@@ -1426,7 +1509,11 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
         wait.ticket = registration.value();
         if (request.timed)
         {
-            static_cast<void>(kernel.scheduler().arm_wait_deadline(wait.ticket, deadline.deadline()));
+            static_cast<void>(kernel.scheduler().arm_wait_deadline(
+                wait.ticket,
+                due,
+                realtime ? sched::DeadlineAction::probe : sched::DeadlineAction::timeout
+            ));
         }
         futex_buckets.link_tail(index, wait);
         return FutexQueueAttempt::queued;
@@ -1464,8 +1551,7 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     const auto origin = syscall_origins.identity(*process, *current);
     if (syscall_origins.live(origin))
     {
-        // Only the first four WAIT inputs exist on every profile. In particular,
-        // o32 arguments five/six must not be fetched from an unused user stack.
+        // Any stacked bitset was captured before taking the bucket.
         const auto call = SyscallOrigins::Adapter::Bridge::decode_call(current->native_frame, 4);
         if (call && (call.value().arguments[3] != 0) == request.timed)
         {
@@ -1490,5 +1576,22 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     emit_shared_futex_arm(wait, key.value());
     complete = false;
     return 0;
+}
+
+i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, bool& complete)
+{
+    return futex_call(kernel, pid, request, complete, ~u32{0}, false, false);
+}
+
+i64 futex_bitset(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    const FutexRequest& request,
+    bool& complete,
+    u32 mask,
+    bool realtime
+)
+{
+    return futex_call(kernel, pid, request, complete, mask, true, realtime);
 }
 } // namespace ok::user::native

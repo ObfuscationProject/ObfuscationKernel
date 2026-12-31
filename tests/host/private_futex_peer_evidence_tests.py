@@ -4,10 +4,15 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'scripts'))
 from private_futex_peer_evidence import validate,PASS
 class PeerEvidence(unittest.TestCase):
- def setUp(self):self.serial=(ROOT/'tests/fixtures/private_futex_peers/x86_64.serial').read_text()
+ def setUp(self):
+  trace=(ROOT/'tests/fixtures/private_futex_peers/x86_64.serial').read_text()
+  self.plain=trace
+  first,second=trace.split('phase=round-complete round=0')
+  self.serial=first+'phase=round-complete round=0'+second.replace('op=128 address=0x0000000040010008','op=393 address=0x0000000040010008').replace('op=129','op=138')
  def rejects(self,value):
   with self.assertRaises(ValueError):validate(value)
- def test_real_trace(self):self.assertEqual(validate(self.serial)['actual_user_wakes'],6)
+ def test_synthetic_bitset_round(self):self.assertEqual(validate(self.serial)['actual_user_wakes'],6)
+ def test_plain_second_round(self):self.rejects(self.plain)
  def test_pass_alone(self):self.rejects(PASS+'\n')
  def test_duplicate_pass(self):self.rejects(self.serial+PASS+'\n')
  def test_missing_trap(self):self.rejects('\n'.join(l for i,l in enumerate(self.serial.splitlines()) if i!=1))

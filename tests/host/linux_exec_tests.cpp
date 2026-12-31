@@ -294,6 +294,11 @@ template <Profile P>
 void auxv_tests()
 {
     using B = ExecBootstrap<P>;
+    constexpr std::array<std::string_view, 10>
+        names{"i686", "x86_64", "aarch64", "v7l", "riscv64", "riscv32", "loongarch64", "mips", "mips64", "ppc"};
+    constexpr std::array<u64, 10> caps{0x07800001, 0x07800001, 3, 0x8b044, 0x112d, 0x112d, 8, 0, 0, 0x80800000};
+    static_assert(B::Aux::platform == names[static_cast<usize>(P)]);
+    static_assert(B::Aux::hwcap == caps[static_cast<usize>(P)]);
     const auto metadata = Fixture<P>{}.inspect().value().metadata;
     AuxvParameters parameters{
         .page_size = 4096,
@@ -309,8 +314,8 @@ void auxv_tests()
     output.fill(0xa5);
     const auto result = B::encode_auxv(output, metadata, parameters);
     require(
-        result.ok() && result.value() == B::max_auxv_bytes - 2 * B::profile.word_bytes,
-        "static auxv byte count stays unchanged"
+        result.ok() && result.value() == B::max_auxv_bytes - 4 * B::profile.word_bytes,
+        "static auxv without optional platform or clock page"
     );
     auto word = [&](usize index)
     {
@@ -323,10 +328,11 @@ void auxv_tests()
         }
         return value;
     };
-    const std::array<u64, 26> expected{3,  metadata.program_headers,
+    const std::array<u64, 38> expected{3,  metadata.program_headers,
                                        4,  metadata.program_header_size,
                                        5,  4,
                                        6,  4096,
+                                       7,  0,
                                        9,  metadata.entry,
                                        11, 0x12345678,
                                        12, 2,
@@ -335,6 +341,11 @@ void auxv_tests()
                                        23, 1,
                                        31, 0x70000123,
                                        25, 0x70000200,
+                                       8,  0,
+                                       16, B::Aux::hwcap,
+                                       17, 100,
+                                       26, 0,
+                                       51, B::Aux::minimum_stack,
                                        0,  0};
     for (usize index = 0; index < expected.size(); ++index)
     {
@@ -347,15 +358,18 @@ void auxv_tests()
     auto dynamic_metadata = metadata;
     dynamic_metadata.interpreter_base = 0x60000000;
     output.fill(0xa5);
-    const auto dynamic_result = B::encode_auxv(output, dynamic_metadata, parameters);
+    const auto dynamic_result = B::encode_auxv(output, dynamic_metadata, parameters, 0x70000300, 0x70001000);
     require(
         dynamic_result.ok() && dynamic_result.value() == B::max_auxv_bytes,
         "dynamic auxv includes exactly one AT_BASE pair"
     );
     require(
-        word(8) == 7 && word(9) == 0x60000000 && word(26) == 0 && word(27) == 0,
+        word(8) == 7 && word(9) == 0x60000000 && word(26) == 15 && word(27) == 0x70000300 && word(28) == 33
+            && word(29) == 0x70001000,
         "AT_BASE is encoded in target word order before AT_ENTRY"
     );
+    require(!B::encode_auxv(output, metadata, parameters, B::word_mask), "platform string cannot wrap");
+    require(!B::encode_auxv(output, metadata, parameters, {}, 0x70000001), "clock page must be aligned");
     auto bad = [&](auto mutation, const char* message)
     {
         auto changed_metadata = metadata;
@@ -395,8 +409,8 @@ void auxv_tests()
     parameters.execfn.reset();
     parameters.random.reset();
     auto minimal = B::encode_auxv(output, metadata, parameters);
-    require(minimal.ok() && minimal.value() == 11 * 2 * B::profile.word_bytes, "optional pointers are omitted");
-    require(word(20) == 0 && word(21) == 0, "minimal auxv terminator");
+    require(minimal.ok() && minimal.value() == 17 * 2 * B::profile.word_bytes, "optional pointers are omitted");
+    require(word(32) == 0 && word(33) == 0, "minimal auxv terminator");
     parameters.random = B::word_mask - 15;
     require(B::encode_auxv(output, metadata, parameters).ok(), "last complete RANDOM span is representable");
 }

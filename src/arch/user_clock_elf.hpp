@@ -179,25 +179,10 @@ inline bool build(u8* page, Architecture arch)
     const uptr first = reinterpret_cast<uptr>(ok_clock64);
     const uptr end = reinterpret_cast<uptr>(ok_clock_end);
     uptr legacy = 0;
-#if __SIZEOF_POINTER__ == 4
+#if __SIZEOF_POINTER__ == 4 && !defined(OK_ARCH_TARGET_RV32)
     legacy = reinterpret_cast<uptr>(ok_clock32) - first;
 #endif
     return image(page, arch, reinterpret_cast<const u8*>(first), end - first, legacy);
 }
 
-inline usize append_aux(std::span<u8> aux, usize bytes)
-{
-    constexpr usize pair = 2 * sizeof(uptr);
-    if (bytes < pair || bytes > aux.size() || aux.size() - bytes < pair)
-    {
-        return 0;
-    }
-    const uptr record[] = {33, code_address, 0, 0};
-    const auto* source = reinterpret_cast<const u8*>(record);
-    for (usize i = 0; i < sizeof(record); ++i)
-    {
-        aux[bytes - pair + i] = source[i];
-    }
-    return bytes + pair;
-}
 } // namespace ok::arch::vclock

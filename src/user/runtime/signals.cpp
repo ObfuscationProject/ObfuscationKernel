@@ -2652,7 +2652,7 @@ bool private_futex_signal_select(
     }
     if (out.binding.timeout_address)
     {
-        const auto now = arch::monotonic_nanoseconds();
+        const auto now = futex_clock(out.binding.operation & 256);
         // Expiry and a previously claimed wake complete through the normal path.
         // Never reread or rebase the original relative timeout in user memory.
         if (!now || !out.binding.deadline || now.value() >= out.binding.deadline)
