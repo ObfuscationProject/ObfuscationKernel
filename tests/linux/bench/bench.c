@@ -1,5 +1,7 @@
 // One static Linux-personality ELF serves as PID 1 in both guests.
 #define _GNU_SOURCE
+#include "../../../include/ok/uapi/event_queue.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <net/if.h>
@@ -73,7 +75,15 @@ enum operation
     epoll_one,
     epoll_many,
     udp,
-    tcp
+    tcp,
+    exec_static,
+    exec_dynamic,
+    fault_anon,
+    fault_file,
+    fault_cow,
+    stat_deep,
+    epoll_cycle,
+    queue_cycle
 };
 
 struct test
@@ -126,6 +136,32 @@ static const struct test tests[] = {
     {"tcp64", tcp, 8}
 };
 
+// Kept separate so the default suite still works with a static-only sysroot.
+static const struct test common[] = {
+    {"getpid", pid, 128},
+    {"fork_wait", fork_wait, 1},
+    {"exec_static", exec_static, 1},
+    {"exec_dynamic", exec_dynamic, 1},
+    {"fault_anon", fault_anon, 1},
+    {"fault_file", fault_file, 1},
+    {"fault_cow", fault_cow, 1},
+    {"pread4k", read_file, 16},
+    {"open_close", open_file, 16},
+    {"stat_deep", stat_deep, 24},
+    {"pipe1", pipe_byte, 32},
+    {"pipe4k", pipe_page, 8},
+    {"unix1", unix_byte, 32},
+    {"unix4k", unix_page, 8},
+    {"epoll16", epoll_many, 16},
+    {"epoll_cycle", epoll_cycle, 16},
+    {"queue_cycle", queue_cycle, 16},
+    {"futex_wake_empty", futex_wake, 64},
+    {"thread_join", thread, 2},
+    {"signal_self", deliver, 8},
+    {"tcp64", tcp, 8}
+};
+
+static uint64_t watch_id;
 static unsigned char source[region], target[region];
 static volatile unsigned char* pages;
 static volatile sig_atomic_t signals;
@@ -246,9 +282,10 @@ static int child(enum operation op)
     }
     if (!id)
     {
-        if (op == exec_wait)
+        if (op == exec_wait || op == exec_static || op == exec_dynamic)
         {
-            execl(executable, executable, "--child", (char*)NULL);
+            const char* program = op == exec_wait ? executable : op == exec_static ? "/static" : "/dynamic";
+            execl(program, program, "--child", (char*)NULL);
             _exit(errno > 0 && errno < 126 ? errno : 126);
         }
         if (op == fork_dirty)
@@ -380,16 +417,40 @@ static int setup(const struct test* test)
     {
         return socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0 ? errno : 0;
     }
-    if (op >= poll_one && op <= epoll_many)
+    if (op == fault_file)
     {
-        int count = op == poll_one || op == epoll_one ? 1 : watch_count;
+        pair[0] = open("/init", O_RDONLY);
+        return pair[0] < 0 ? errno : 0;
+    }
+    if (op == fault_cow)
+    {
+        return pipe(pair) < 0 ? errno : 0;
+    }
+    if (op == queue_cycle)
+    {
+        epfd = open("/dev/events", O_RDWR);
+        if (epfd < 0)
+        {
+            return errno == ENOENT ? EOPNOTSUPP : errno;
+        }
+        struct eq_setup config = {{sizeof(config), EQ_VERSION, 0}, 1, 0};
+        if (ioctl(epfd, EQ_COMMAND + EQ_SETUP, &config) < 0)
+        {
+            return errno;
+        }
+        pair[0] = eventfd(0, EFD_NONBLOCK);
+        return pair[0] < 0 ? errno : 0;
+    }
+    if ((op >= poll_one && op <= epoll_many) || op == epoll_cycle)
+    {
+        int count = op == poll_one || op == epoll_one || op == epoll_cycle ? 1 : watch_count;
         if (op >= epoll_one && (epfd = epoll_create1(0)) < 0)
         {
             return errno;
         }
         while (watchers < count)
         {
-            int fd = eventfd(watchers == count - 1, 0);
+            int fd = eventfd(op != epoll_cycle && watchers == count - 1, EFD_NONBLOCK);
             if (fd < 0)
             {
                 return errno;
@@ -477,6 +538,8 @@ static int perform(enum operation op)
         }
         case fork_wait:
         case fork_dirty:
+        case exec_static:
+        case exec_dynamic:
         case exec_wait:
             return child(op);
         case deliver:
@@ -547,6 +610,8 @@ static int perform(enum operation op)
                 return errno;
             }
             return 0;
+        case stat_deep:
+            return stat("/work/src/include/project/header", &info) < 0 ? errno : info.st_size == 1 ? 0 : EIO;
         case attributes:
             return stat(path, &info) < 0 ? errno : 0;
         case negative:
@@ -582,6 +647,42 @@ static int perform(enum operation op)
                 return check_count(recv(pair[0], target, size, 0), size);
             }
             return check_count(read(pair[0], target, size), size);
+        }
+        case fault_anon:
+        case fault_cow:
+            pages[0] = 2;
+            return pages[0] == 2 ? 0 : EIO;
+        case fault_file:
+            return pages[0] == 0x7f ? 0 : EIO;
+        case epoll_cycle:
+        case queue_cycle:
+        {
+            int counter = op == queue_cycle ? pair[0] : watched[0].fd;
+            uint64_t value = 1;
+            if ((result = check_count(write(counter, &value, sizeof(value)), sizeof(value))))
+            {
+                return result;
+            }
+            if (op == queue_cycle)
+            {
+                struct eq_op watch = {.id = ++watch_id, .aux = EQ_IN, .fd = counter, .op = EQ_WATCH};
+                struct eq_result answer;
+                struct eq_batch batch = {sizeof(batch), EQ_VERSION, 0, 1, 1, (uintptr_t)&watch, (uintptr_t)&answer, 0};
+                result = check_count(ioctl(epfd, EQ_COMMAND + EQ_ENTER, &batch), 1);
+                if (!result && (answer.id != watch.id || answer.result != EQ_IN))
+                {
+                    return EIO;
+                }
+            }
+            else
+            {
+                result = perform(epoll_one);
+            }
+            if (!result)
+            {
+                result = check_count(read(counter, &value, sizeof(value)), sizeof(value));
+            }
+            return !result && value != 1 ? EIO : result;
         }
         case poll_one:
         case poll_many:
@@ -624,37 +725,110 @@ static void emit(const char* line)
     }
 }
 
+static int measure(const struct test* test, uint64_t* elapsed)
+{
+    uint64_t start = 0, end = 0;
+    int error = stamp(&start);
+    if (error)
+    {
+        return error;
+    }
+    // A paired batch counts both threads' calls.
+    const unsigned iterations = test->op == pid_pair ? 1 : test->count;
+#ifdef OK_BENCH_TRACE
+    __asm__ volatile(".byte 0x0f,0x1f,0x84,0,0x4f,0x4b,0x42,1" ::: "memory");
+#endif
+    for (unsigned i = 0; !error && i < iterations; i++)
+    {
+        error = perform(test->op);
+    }
+#ifdef OK_BENCH_TRACE
+    __asm__ volatile(".byte 0x0f,0x1f,0x84,0,0x4f,0x4b,0x42,2" ::: "memory");
+#endif
+    if (!error)
+    {
+        error = stamp(&end);
+    }
+    if (!error)
+    {
+        *elapsed = end - start;
+        return end > start ? 0 : ERANGE;
+    }
+    return error;
+}
+
+// Give every sample a new translation. The COW child reports its own interval
+// while the waiting parent keeps the other reference alive.
+static int first_touch(const struct test* test, uint64_t* elapsed)
+{
+    const int image = test->op == fault_file;
+    pages = mmap(
+        NULL,
+        page,
+        image ? PROT_READ : PROT_READ | PROT_WRITE,
+        image ? MAP_PRIVATE : MAP_PRIVATE | MAP_ANONYMOUS,
+        image ? pair[0] : -1,
+        0
+    );
+    if (pages == MAP_FAILED)
+    {
+        return errno;
+    }
+    int error;
+    if (test->op == fault_cow)
+    {
+        pages[0] = 1;
+        pid_t id = fork();
+        if (!id)
+        {
+            error = measure(test, elapsed);
+            if (!error)
+            {
+                error = check_count(write(pair[1], elapsed, sizeof(*elapsed)), sizeof(*elapsed));
+            }
+            _exit(error);
+        }
+        int status;
+        error = id < 0 || waitpid(id, &status, 0) != id ? errno
+                : !WIFEXITED(status) || pages[0] != 1   ? ECHILD
+                                                        : WEXITSTATUS(status);
+        if (!error)
+        {
+            error = check_count(read(pair[0], elapsed, sizeof(*elapsed)), sizeof(*elapsed));
+        }
+    }
+    else
+    {
+        error = measure(test, elapsed);
+    }
+    if (munmap((void*)pages, page) < 0 && !error)
+    {
+        error = errno;
+    }
+    pages = MAP_FAILED;
+    return error;
+}
+
 static void benchmark(const struct test* test)
 {
+#ifdef OK_BENCH_TRACE
+    __asm__ volatile(".byte 0x0f,0x1f,0x84,0,0x4f,0x4b,0x42,3" ::: "memory");
+#endif
     uint64_t samples[runs] = {0};
-    // A paired batch counts both threads' calls in a single elapsed interval.
-    const unsigned iterations = test->op == pid_pair ? 1 : test->count;
     int error = setup(test);
     for (unsigned r = 0; !error && r <= runs; r++)
     {
-        uint64_t start = 0, end = 0;
-        error = stamp(&start);
-        for (unsigned i = 0; !error && i < iterations; i++)
-        {
-            error = perform(test->op);
-        }
-        if (!error)
-        {
-            error = stamp(&end);
-        }
-        if (!error && end <= start)
-        {
-            error = ERANGE;
-        }
+        uint64_t elapsed = 0;
+        error = test->op >= fault_anon && test->op <= fault_cow ? first_touch(test, &elapsed) : measure(test, &elapsed);
         if (r && !error)
         {
             unsigned j = r - 1;
-            while (j && samples[j - 1] > end - start)
+            while (j && samples[j - 1] > elapsed)
             {
                 samples[j] = samples[j - 1];
                 --j;
             }
-            samples[j] = end - start;
+            samples[j] = elapsed;
         }
     }
     cleanup();
@@ -718,6 +892,16 @@ int main(int argc, char** argv)
     signal(SIGPIPE, SIG_IGN);
     memset(source, 0x5a, sizeof(source));
     unsigned found = 0;
+    if (self == 1 && !strcmp(selection, "common"))
+    {
+        // Let deferred boot work drain before tracing child creation.
+        sleep(2);
+        for (size_t i = 0; i < sizeof(common) / sizeof(*common); i++)
+        {
+            benchmark(&common[i]);
+            ++found;
+        }
+    }
     for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); i++)
     {
         if (!strcmp(selection, "all") || !strcmp(selection, tests[i].name))

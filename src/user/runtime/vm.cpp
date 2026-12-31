@@ -723,9 +723,8 @@ Result<bool> fault_once(
     const auto* page = index < pages.size() && pages[index].virtual_address == address ? &pages[index] : nullptr;
     if (pinned)
     {
-        // Only an ordinary private data access can finish in the backend.
         // Leave stack growth, revocation, sampling and providers to dispatch.
-        if (!page || page->attribute || page->shm || page->image || page->aged || page->sampled_access)
+        if (!page || page->attribute || page->shm || page->aged || page->sampled_access)
         {
             return false;
         }
@@ -736,7 +735,19 @@ Result<bool> fault_once(
         const bool missing = page->private_anonymous && (trap.error_code == 4 || trap.error_code == 6)
                              && (page->deferred & ~7) == Mapping::demand_zero && (page->deferred & hw::page_read)
                              && (trap.error_code == 4 || (page->deferred & hw::page_write));
-        if (!write && !missing)
+        // A deferred archive slice has permanent bytes and needs no provider.
+        // Accept only a non-present user read or a fetch from executable text.
+        if (page->image)
+        {
+            constexpr auto read = Mapping::demand_image | hw::page_read;
+            const bool executable = page->deferred == (read | hw::page_execute);
+            if (!page->reservation() || (page->deferred != read && !executable)
+                || (trap.error_code != 4 && !(executable && trap.error_code == 20)))
+            {
+                return false;
+            }
+        }
+        else if (!write && !missing)
         {
             return false;
         }
@@ -4335,7 +4346,7 @@ i64 sysv_detach(sched::ProcessResources& caller, uptr address)
 
 #if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
 // The backend closed the user window and spilled FP. Only the pinned
-// caller can change this directory's membership. File faults, reclaim,
+// caller can change this directory's membership. Provider faults, reclaim,
 // stack expansion and a refused update need the regular fault path.
 bool RepeatContext::repeat_private_fault(const hw::Trap& trap)
 {

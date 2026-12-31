@@ -1,5 +1,9 @@
 // The isolated SDK fixture has no distribution RNG module. Feed AT_RANDOM once per exec.
 #include <ok/core/extension.hpp>
+#ifdef OK_BENCH_DEVFS
+#include <ok/fs/devfs.hpp>
+#include <ok/fs/procfs.hpp>
+#endif
 #include <ok/posix/posix.hpp>
 
 namespace
@@ -84,3 +88,23 @@ extern "C" ok::KernelExtension* ok_boot_extension()
 {
     return &fixture;
 }
+
+#ifdef OK_BENCH_DEVFS
+namespace
+{
+constinit ok::fs::DeviceFileSystem devices;
+} // namespace
+
+extern "C" ok::Status ok_boot_filesystem(ok::fs::VirtualFileSystem& vfs)
+{
+    if (auto status = devices.attach_terminals(vfs); !status)
+    {
+        return status;
+    }
+    if (auto status = vfs.mount("/dev", devices.root()); !status)
+    {
+        return status;
+    }
+    return vfs.mount("/proc", ok::kernel_procfs.root());
+}
+#endif

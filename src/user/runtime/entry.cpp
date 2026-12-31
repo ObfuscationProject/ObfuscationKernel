@@ -4017,6 +4017,8 @@ struct ReturnBudget
     unsigned stalled{};
     std::optional<i64> committed{};
     bool file_pending{};
+    StepLock* step_lock{};
+    bool committed_locked{};
     bool handled_fault{};
     u32 translations{};
     smp::FreeSyscall transfer{smp::FreeSyscall::count};
@@ -4560,6 +4562,52 @@ void runtime_detail::record_return_time(smp::CpuId cpu, u64 now)
 
 namespace
 {
+// The step has the sole live caller. Keep the ordinary desktop lock order
+// and take the counted pin again under the kernel lock. Never register a
+// wait here: a failed attempt leaves the counter untouched for dispatch.
+std::optional<i64> try_counter(RepeatContext& context, i32 fd, u16 description, uptr address, bool writing)
+{
+    auto& scheduler = context.kernel.scheduler();
+    auto& resources = context.slot.process->resources();
+    auto pin = scheduler.pin_descriptor(resources, fd, true, description);
+    if (!pin || !pin->used || pin->desktop.kind != sched::DesktopKind::eventfd)
+    {
+        return {};
+    }
+    const auto& space = resources.native_space;
+    u64 word;
+    // Like desktop_io, validate the entire range before consuming a value.
+    // Leave nonresident ranges to capture before attempting any transfer.
+    if (!smp::check_class_wait("eventfd user range under a spin lock")
+        || !hw::user_range(space, address, sizeof(word), !writing))
+    {
+        return {};
+    }
+    if (writing)
+    {
+        if (!hw::copy_from_user(space, &word, address, sizeof(word))
+            || !scheduler.eventfd_write(description, word, false))
+        {
+            return {};
+        }
+    }
+    else
+    {
+        auto read = scheduler.eventfd_read(description, false);
+        if (!read)
+        {
+            return {};
+        }
+        word = read.value();
+        // A page aged after validation. The read already consumed the value.
+        if (!uaccess::copy_to_user(space, address, &word, sizeof(word)))
+        {
+            return -14;
+        }
+    }
+    return sizeof(word);
+}
+
 [[gnu::always_inline]] inline bool finished_repeat(
     ReturnBudget* direct_budget,
     smp::CpuId cpu,
@@ -4963,7 +5011,17 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         }
         // With no sibling the fd cannot close during the pinned turn.
         auto pin = kernel.scheduler().pin_descriptor(slot.process->resources(), fd, false);
-        if (size <= small && linux && pin && pin->native_tcp_handle)
+        if (linux && size == sizeof(u64) && pin && pin->desktop.kind == sched::DesktopKind::eventfd && pin->readable
+            && pin->writable && !pin->module_file && !pin->node && pin->pipe == sched::invalid_description
+            && !pin->native_tcp_handle && !pin->native_udp_handle && !pin->unix_endpoint && !pin->unix_datagram
+            && !pin->pty_endpoint && !pin->console && !pin->input_console && !pin->native_shared_file
+            && pin->control.kind == fs::ControlNodeKind::none
+            && lu::NativeBridge<profile>::argument<0>(frame) < sched::max_process_fds)
+        {
+            description = pin.id();
+            family = F::fd;
+        }
+        else if (size <= small && linux && pin && pin->native_tcp_handle)
         {
             description = pin.id();
             socket = name == S::write ? lu::TcpCall::write : lu::TcpCall::read;
@@ -5188,6 +5246,48 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
             return false;
         }
         value = static_cast<u64>(*moved);
+    }
+    if (family == F::fd && (name == S::read || name == S::write))
+    {
+        auto* lock = direct_budget->step_lock;
+        if (!lock || lock->held() || !owns_image() || process.departed() || thread.module_read)
+        {
+            --direct_budget->entries;
+            return false;
+        }
+        spill();
+        if (!lock->try_take())
+        {
+            --direct_budget->entries;
+            return false;
+        }
+        std::optional<i64> moved;
+        if (!lock->take_for(pid) && !smp::return_work[cpu].pending())
+        {
+            moved = try_counter(*this, fd, description, output, name == S::write);
+        }
+        lock->release();
+        if (!moved)
+        {
+            --direct_budget->entries;
+            return false;
+        }
+        complete_io(thread, io_call(op), *moved);
+        if (*moved < 0 || smp::return_work[cpu].pending() || !linux_bootstrap::complete<profile>(frame, *moved))
+        {
+            direct_budget->committed = *moved;
+            direct_budget->committed_family = family;
+            direct_budget->committed_locked = true;
+            direct_budget->entries = ReturnBudget::max_entries;
+            return false;
+        }
+        last_trap = direct_budget->sample;
+        smp::detail::owner_add(entry_cpus[cpu].syscalls);
+        smp::count_syscall_family(family, false, true);
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(admitted);
+#endif
+        return true;
     }
     if (family == F::poll || family == F::fd)
     {
@@ -5511,6 +5611,7 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
         return false;
     }
     ReturnBudget budget{now.value(), kernel.scheduler().earliest_deadline(), cpu};
+    budget.step_lock = &lock;
     bool waiting_deadline =
         budget.deadline != sched::DeadlineHeap<sched::deadline_keys>::never || (cpu == 0 && display_service_due());
     constexpr u64 slice = sched::fair_granule_ns;
@@ -6098,7 +6199,7 @@ user_entry:
         }
         if (budget.committed)
         {
-            smp::count_syscall_family(budget.committed_family, true, false);
+            smp::count_syscall_family(budget.committed_family, !budget.committed_locked, budget.committed_locked);
             if (budget.transfer != smp::FreeSyscall::count)
             {
                 smp::count_free_syscall(budget.transfer);

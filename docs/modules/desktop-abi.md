@@ -53,6 +53,15 @@ the check and the link nor go unaudited. The ordinary desktop dispatcher
 holds the kernel lock. This includes `read` and `write` on eventfd and epoll
 descriptors. Immediate readiness returns have a separate admission below.
 
+A sole Linux caller can complete an eight-byte scalar eventfd transfer
+inside a bounded return. The step tries the kernel lock, checks for a frozen
+group and pins the same description under the files and open-description
+locks. A resident buffer and an immediately successful counter operation
+are required. The scheduler still publishes readiness and sends wakes.
+An empty read or overflowing write returns to ordinary dispatch before
+any wait is linked. Once the counter changes, even an output fault or
+pending return work completes the original call exactly once.
+
 ## Timers and signals
 
 A zero initial timerfd expiration disarms the descriptor. The supplied

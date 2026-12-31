@@ -15,7 +15,8 @@ class Archives(unittest.TestCase):
     def test_shared_program(self):
         program = b"\x7fELF\x00\xffabc"
         selection = b"poll16"
-        cpio = run.initramfs(program, selection)
+        files = [("lib", 0o40755, b""), ("lib/loader", 0o100755, b"shared")]
+        cpio = run.initramfs(program, selection, files)
         pos = 0
         linux = {}
         while pos < len(cpio):
@@ -34,11 +35,11 @@ class Archives(unittest.TestCase):
         self.assertEqual(list(linux)[-1], "/TRAILER!!!")
         self.assertIn("/dev/console", linux)
 
-        archive = run.boot_archive(program, selection)
-        self.assertEqual(struct.unpack_from("<4sIII", archive), (b"OKAR", 1, 3, 0))
+        archive = run.boot_archive(program, selection, files)
+        self.assertEqual(struct.unpack_from("<4sIII", archive), (b"OKAR", 1, 5, 0))
         pos = 16
         native = {}
-        for _ in range(3):
+        for _ in range(5):
             namesize, size, mode, reserved = struct.unpack_from("<4I", archive, pos)
             self.assertEqual(reserved, 0)
             pos += 16
@@ -51,7 +52,8 @@ class Archives(unittest.TestCase):
             pos = end
         self.assertEqual(pos, len(archive))
         self.assertEqual(native, {"/init": (0o100755, program), "/selection": (0o100644, selection),
-                                  "/work": (0o40755, b"")})
+                                  "/work": (0o40755, b""), "/lib": (0o40755, b""),
+                                  "/lib/loader": (0o100755, b"shared")})
         self.assertEqual(native, {name: linux[name] for name in native})
 
 
@@ -95,6 +97,18 @@ class Comparison(unittest.TestCase):
         for status in ["unsupported", "error"]:
             failed = run.parse(self.missing.replace("unsupported", status), "getpid")
             self.assertIn(status + " (38) | — |", run.table("icount", first, failed))
+
+    def test_counted(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as scratch:
+            trace = Path(scratch) / "ok.counts"
+            rows = {"getpid": (0, 0, 0), "queue_cycle": "unsupported (95)"}
+            trace.write_text("case\n1\n128\n256\n512\n384\n640\ncase\n")
+            run.counted(trace, rows)
+            self.assertEqual(rows, {"getpid": (3, 1, 5), "queue_cycle": "unsupported (95)"})
+            for bad in ["", "case\n1\ncase\n", trace.read_text().replace("512", "0")]:
+                trace.write_text(bad)
+                with self.assertRaises(ValueError):
+                    run.counted(trace, rows)
 
     def test_reject_bad_results(self):
         for value in ["", self.good + "\n" + self.good, self.good.replace("128 runs", "64 runs"),
