@@ -50,7 +50,8 @@ class Network final : public Session<Network<Board>, Board, NetStorage>
     using Base = Session<Network<Board>, Board, NetStorage>;
     friend Base;
     static constexpr u32 slice_limit = 64;
-    static constexpr u32 stall_limit = 2;
+    // Ticks also pass while a loaded host or another domain has the processor.
+    static constexpr u32 stall_limit = 10;
     static constexpr u64 stop_grace = 0;
     using Base::arm;
     using Base::board_;

@@ -104,7 +104,8 @@ public:
         auto* record = claim(&file, call);
         if (!record)
         {
-            return -23; // ENFILE
+            const Guard guard(lock_);
+            return live_ ? -23 : -19; // ENFILE or ENODEV
         }
         file.private_data = record;
         const i64 number = ask({.argument = device, .kind = LL_FILE_OPEN, .flags = file.flags}, call, record, false);
@@ -157,6 +158,26 @@ public:
     i64 ioctl(ModuleFile& file, const ModuleCall& call, u32 command, uptr argument)
     {
         auto* record = static_cast<File*>(file.private_data);
+#if defined(OK_ENABLE_TEST_POINTS)
+        // A test on the primary node can ask the supervisor to end this generation.
+        if (command == 0x4c47 && file.major == 226 && !file.minor)
+        {
+            {
+                const Guard guard(lock_);
+                if (!live_ || record->generation != generation_)
+                {
+                    return -19;
+                }
+                if (call.euid)
+                {
+                    return -1;
+                }
+                fault_requested_ = true;
+            }
+            host_.wake_worker();
+            return 0;
+        }
+#endif
         const i64 result =
             ask({.argument = argument, .kind = LL_FILE_IOCTL, .command = command, .flags = file.flags}, call, record);
         stale(*record);
@@ -375,6 +396,14 @@ public:
         host_.redraw();
     }
 
+#if defined(OK_ENABLE_TEST_POINTS)
+    bool fault_requested()
+    {
+        const Guard guard(lock_);
+        return fault_requested_;
+    }
+#endif
+
     // Everybody who waits gets an error, and old files stay errors. Memory that programs still map lives on.
     void end()
     {
@@ -382,6 +411,9 @@ public:
         {
             const Guard guard(lock_);
             live_ = false;
+#if defined(OK_ENABLE_TEST_POINTS)
+            fault_requested_ = false;
+#endif
             generation_ = 0;
             region_ = nullptr;
             damage_ = {};
@@ -1422,6 +1454,9 @@ private:
     Mapping* mappings_{};
     Mapping* closed_{};
     Picture picture_{};
+#if defined(OK_ENABLE_TEST_POINTS)
+    bool fault_requested_{};
+#endif
     Damage damage_{};
     GraphicsRegion* region_{};
     u64 generation_{}, generations_{}, last_{};
