@@ -272,8 +272,7 @@ struct Domain
             ++cancels;
             for (usize i = 0; i < held.size(); ++i)
             {
-                if (held[i].offset == event.offset && held[i].auxiliary == event.auxiliary
-                    && record.command != stuck)
+                if (held[i].offset == event.offset && held[i].auxiliary == event.auxiliary && record.command != stuck)
                 {
                     held.erase(held.begin() + static_cast<long>(i));
                     return reply(event.offset, -512);
@@ -488,8 +487,16 @@ void graphics_tests()
     const auto show = [&](u32 serial)
     {
         domain->join();
-        domain->region.screen =
-            {.serial = serial, .width = 32, .height = 16, .pitch = 256, .format = 0, .refresh = 60, .set = domain->set, .reserved = 0};
+        domain->region.screen = {
+            .serial = serial,
+            .width = 32,
+            .height = 16,
+            .pitch = 256,
+            .format = 0,
+            .refresh = 60,
+            .set = domain->set,
+            .reserved = 0
+        };
         domain->call(LL_SCREEN_NEW, LL_NOBODY);
     };
     assert(!service->hold_picture().set);

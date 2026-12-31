@@ -157,12 +157,11 @@ public:
     {
         auto* record = static_cast<File*>(file.private_data);
         constexpr u32 nonblock = 0x800;
-        const i64 result = ask(
-            {.argument = buffer, .length = size, .kind = LL_FILE_READ, .flags = file.flags | nonblock},
-            call,
-            record,
-            false
-        );
+        const i64 result =
+            ask({.argument = buffer, .length = size, .kind = LL_FILE_READ, .flags = file.flags | nonblock},
+                call,
+                record,
+                false);
         stale(*record);
         if (result == -11)
         {
@@ -197,8 +196,9 @@ public:
     i64 map(ModuleFile& file, const ModuleCall& call, const ModuleMapRequest& request, ModuleMapping& out)
     {
         auto* record = static_cast<File*>(file.private_data);
-        auto* mapping = request.length && request.length / LL_PAGE <= PageSets::pages_max ? host_.template make<Mapping>()
-                                                                                           : nullptr;
+        auto* mapping = request.length && request.length / LL_PAGE <= PageSets::pages_max
+                            ? host_.template make<Mapping>()
+                            : nullptr;
         if (!mapping)
         {
             return -12; // ENOMEM
@@ -209,17 +209,16 @@ public:
             .pages = static_cast<u32>(request.length / LL_PAGE),
             .references = 1,
         };
-        const i64 result = ask(
-            {.argument = 0,
-             .offset = request.offset,
-             .length = request.length,
-             .kind = LL_FILE_MAP,
-             .flags = request.protection},
-            call,
-            record,
-            false,
-            mapping
-        );
+        const i64 result =
+            ask({.argument = 0,
+                 .offset = request.offset,
+                 .length = request.length,
+                 .kind = LL_FILE_MAP,
+                 .flags = request.protection},
+                call,
+                record,
+                false,
+                mapping);
         if (result < 0)
         {
             host_.drop(mapping);
@@ -643,7 +642,14 @@ private:
             return LL_REQUESTS;
         }
         auto& request = requests_[free];
-        request = {.stage = Stage::queued, .caller = true, .call = call, .record = record.record(), .file = file, .mapping = mapping};
+        request = {
+            .stage = Stage::queued,
+            .caller = true,
+            .call = call,
+            .record = record.record(),
+            .file = file,
+            .mapping = mapping
+        };
         request.record.file = file->number;
         request.record.process = call.pid;
         request.record.flags |= call.euid ? 0u : u32{LL_ADMIN};
@@ -680,13 +686,7 @@ private:
     }
 
     // Asks the domain and waits. A call that may sleep returns call_parks when that takes too long.
-    i64 ask(
-        const Wish& record,
-        const ModuleCall& call,
-        File* file,
-        bool may_park = true,
-        Mapping* mapping = nullptr
-    )
+    i64 ask(const Wish& record, const ModuleCall& call, File* file, bool may_park = true, Mapping* mapping = nullptr)
     {
         // Calls that cannot sleep give up after this many short waits.
         for (usize rounds = 0; rounds < 5000; ++rounds)
@@ -1303,8 +1303,7 @@ private:
 
 // A graphics card. Its driver serves the files of the service and shows the native picture.
 template <class Board, class Service>
-class GraphicsFunction final
-    : public FunctionSession<GraphicsFunction<Board, Service>, Board, GraphicsStorage>
+class GraphicsFunction final : public FunctionSession<GraphicsFunction<Board, Service>, Board, GraphicsStorage>
 {
     using Base = FunctionSession<GraphicsFunction<Board, Service>, Board, GraphicsStorage>;
     using Shared = typename Base::Base;

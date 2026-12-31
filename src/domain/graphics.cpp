@@ -1,7 +1,6 @@
 #if defined(OK_LIBLINUX_NET)
-#include "graphics_host.hpp"
-
 #include "boot.hpp"
+#include "graphics_host.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/display/seat.hpp"
@@ -168,7 +167,9 @@ public:
             height = mode_.height;
         }
         const auto clip = [](u32 from, u32& size, u32 limit)
-        { size = from >= limit ? 0 : size < limit - from ? size : limit - from; };
+        {
+            size = from >= limit ? 0 : size < limit - from ? size : limit - from;
+        };
         clip(x, width, mode_.width < screen.width ? mode_.width : screen.width);
         clip(y, height, mode_.height < screen.height ? mode_.height : screen.height);
         for (u32 row = y; row < y + height && width; ++row)
@@ -178,11 +179,7 @@ public:
             for (usize left = usize{width} * 4; left;)
             {
                 const usize inside = to % LL_PAGE, part = left < LL_PAGE - inside ? left : LL_PAGE - inside;
-                __builtin_memcpy(
-                    reinterpret_cast<u8*>(PageSets::at(*picture.set, to / LL_PAGE)) + inside,
-                    from,
-                    part
-                );
+                __builtin_memcpy(reinterpret_cast<u8*>(PageSets::at(*picture.set, to / LL_PAGE)) + inside, from, part);
                 from += part;
                 to += part;
                 left -= part;
@@ -279,7 +276,8 @@ bool GraphicsHost::alive(const ModuleCall& call)
 void GraphicsHost::name(const ModuleCall& call, char (&out)[16])
 {
     const auto pid = static_cast<sched::ProcessId>(call.pid);
-    const auto* process = module_file_binding.scheduler->own_slot(pid) ? module_file_binding.scheduler->find(pid) : nullptr;
+    const auto* process =
+        module_file_binding.scheduler->own_slot(pid) ? module_file_binding.scheduler->find(pid) : nullptr;
     const auto text = process ? process->shown_name() : std::string_view{"program"};
     const usize size = text.size() < sizeof(out) - 1 ? text.size() : sizeof(out) - 1;
     __builtin_memcpy(out, text.data(), size);
@@ -359,8 +357,7 @@ void GraphicsHost::zap(const void* mapping)
 
 void* GraphicsHost::allocate(usize size)
 {
-    const auto object =
-        kernel_memory().allocate(memory::kernel_memory_slot, size, memory::AllocationContext::kernel);
+    const auto object = kernel_memory().allocate(memory::kernel_memory_slot, size, memory::AllocationContext::kernel);
     return object ? object.value() : nullptr;
 }
 
@@ -399,8 +396,20 @@ void publish_nodes(const ll_graphics& shared, const PciDevice& device)
         region = added.value();
         constexpr char digits[] = "0123456789abcdef";
         const auto& at = device.address;
-        slot_name = {'0', '0', '0', '0', ':', digits[at.bus >> 4], digits[at.bus & 15], ':', digits[at.slot >> 4],
-                     digits[at.slot & 15], '.', digits[at.function & 7]};
+        slot_name = {
+            '0',
+            '0',
+            '0',
+            '0',
+            ':',
+            digits[at.bus >> 4],
+            digits[at.bus & 15],
+            ':',
+            digits[at.slot >> 4],
+            digits[at.slot & 15],
+            '.',
+            digits[at.function & 7]
+        };
         const u32 subsystem = arch::pci_config_read(at, 0x2c);
         static_cast<void>(table.set_sysfs(
             fs::domain_file_slot,
@@ -530,7 +539,9 @@ bool check_graphics()
     map.handle = create.handle;
     good = good && !ask(0xc01064b3, map);
     ModuleMapping mapping{};
-    if (good && !service->map(card, call, {.offset = map.offset, .length = create.size, .protection = 3, .flags = 1}, mapping))
+    if (good
+        && !service
+                ->map(card, call, {.offset = map.offset, .length = create.size, .protection = 3, .flags = 1}, mapping))
     {
         uptr first{}, last{};
         u32 kind{};
