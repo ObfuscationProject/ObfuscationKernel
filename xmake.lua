@@ -632,9 +632,10 @@ target("kernel-sdk")
             exported[define] = true
             table.insert(argv, "--define=" .. define)
         end
-        -- A macro only the library sees gives a header two meanings. These two
+        -- A macro only the library sees gives a header two meanings. These
         -- select sources and are in no exported header.
-        local private = {OK_DISABLE_RESCUE_APPS = true, OK_RAM_DIRECTORY_INDEX = true}
+        local private = {OK_DISABLE_RESCUE_APPS = true, OK_RAM_DIRECTORY_INDEX = true,
+                         OK_LIBLINUX_NET = true, OK_LIBLINUX_DRIVER = true}
         for _, define in ipairs(table.wrap(core:get("defines"))) do
             assert(exported[define] or private[define], "the kernel library's " .. define .. " is missing from the SDK")
         end
