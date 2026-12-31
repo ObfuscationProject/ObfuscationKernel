@@ -294,9 +294,8 @@ template <Profile P>
 void auxv_tests()
 {
     using B = ExecBootstrap<P>;
-    constexpr std::array<std::string_view, 10> names{
-        "i686", "x86_64", "aarch64", "v7l", "riscv64", "riscv32", "loongarch64", "mips", "mips64", "ppc"
-    };
+    constexpr std::array<std::string_view, 10>
+        names{"i686", "x86_64", "aarch64", "v7l", "riscv64", "riscv32", "loongarch64", "mips", "mips64", "ppc"};
     constexpr std::array<u64, 10> caps{0x07800001, 0x07800001, 3, 0x8b044, 0x112d, 0x112d, 8, 0, 0, 0x80800000};
     static_assert(B::Aux::platform == names[static_cast<usize>(P)]);
     static_assert(B::Aux::hwcap == caps[static_cast<usize>(P)]);

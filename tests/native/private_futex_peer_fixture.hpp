@@ -148,8 +148,10 @@ Status record_peer_trap(Kernel& kernel, sched::ProcessId pid, sched::ThreadId ti
     {
         ++peer_fixture.waits;
     }
-    else if (a[0] == peer_word && a[1] == (peer_fixture.round ? 138U : 129U) && role == 3 && peer_fixture.admitted
-             && a[5] == (4U >> (peer_fixture.wakes % 3)))
+    else if (
+        a[0] == peer_word && a[1] == (peer_fixture.round ? 138U : 129U) && role == 3 && peer_fixture.admitted
+        && a[5] == (4U >> (peer_fixture.wakes % 3))
+    )
     {
         constexpr u32 counts[] = {0, 1, 0xffffffffU};
         if (static_cast<u32>(a[2]) != counts[peer_fixture.wakes % 3])

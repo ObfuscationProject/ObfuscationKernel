@@ -264,16 +264,18 @@ usize admission_prefix(
 #ifdef OK_PRIVATE_PPC32_SIGNAL
     if (!interpreter && bytes.size() > 7)
     {
-        need(ppc32_elf_admission::admit(
-                 bytes,
-                 file_bytes,
-                 dynamic || std::to_integer<u8>(bytes[7]) == 3 ? ppc32_elf_admission::Personality::linux_user
-                                                               : ppc32_elf_admission::Personality::native_os,
-                 ppc32_elf_admission::RuntimeProfile::e500v2_scalar_soft_float,
-                 dynamic ? ppc32_elf_admission::Linkage::dynamic_executable
-                         : ppc32_elf_admission::Linkage::static_executable
-        )
-                 .required_prefix_bytes);
+        need(
+            ppc32_elf_admission::admit(
+                bytes,
+                file_bytes,
+                dynamic || std::to_integer<u8>(bytes[7]) == 3 ? ppc32_elf_admission::Personality::linux_user
+                                                              : ppc32_elf_admission::Personality::native_os,
+                ppc32_elf_admission::RuntimeProfile::e500v2_scalar_soft_float,
+                dynamic ? ppc32_elf_admission::Linkage::dynamic_executable
+                        : ppc32_elf_admission::Linkage::static_executable
+            )
+                .required_prefix_bytes
+        );
     }
 #endif
     return required;
