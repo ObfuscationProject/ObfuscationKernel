@@ -40,6 +40,8 @@ struct Report
 struct Supervisor
 {
     u64 generation{};
+    // Starts since the last generation that ran for a while.
+    u32 attempts{};
     bool occupied{};
     bool blocked{};
 };

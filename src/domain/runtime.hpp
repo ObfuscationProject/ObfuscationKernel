@@ -97,6 +97,9 @@ constexpr Package approve(
     return result;
 }
 
+// Why a domain ended and the last thing its driver said.
+void report(End end, u64 calls, std::string_view text);
+
 // The driver that was loaded from a file, if any. Its bytes stay for a restart.
 extern Package loaded;
 
@@ -192,6 +195,10 @@ int run_network()
                 service.finish(End::fault);
             }
         }
+        if (service.end() != End::stopped)
+        {
+            report(service.end(), service.calls(), service.text());
+        }
         if (service.end() == End::unsafe)
         {
             board.fail_stop();
@@ -201,7 +208,7 @@ int run_network()
             log("OK_LIBLINUX net=stopped charged=0\n");
             return 0;
         }
-        if (owner.blocked || stopping() || service.end() == End::refused || owner.generation >= 4
+        if (owner.blocked || stopping() || service.end() == End::refused || owner.attempts >= 4
             || (scenario == 1 && !service.watchdog_fired()) || (scenario == 2 && !service.guard_fault()))
         {
             progress.failed = true;

@@ -678,7 +678,7 @@ public:
         restore_tables();
         smp::rcu_resume();
         if (ok_domain_context.root != translation.root() || ok_domain_context.frame != reinterpret_cast<uptr>(&f)
-            || f.cs != 8 || !(f.flags & 0x200) || (f.vector != 14 && (f.pc < LL_IMAGE_BASE || f.pc >= limit_)))
+            || f.cs != 8 || !(f.flags & 0x200) || f.vector == 2 || f.vector == 8 || f.vector == 18)
         {
             uncertain();
         }
@@ -686,6 +686,11 @@ public:
         const bool interrupt = (vector >= 32 && vector < 64) || vector == 239 || vector == 240 || vector == 255;
         const bool expired = interrupt && arch::execution::domain_interrupt(vector);
         timer.cancel();
+        // A jump through a bad pointer ends the domain, like any other fault of the driver.
+        if (vector != 14 && (f.pc < LL_IMAGE_BASE || f.pc >= limit_))
+        {
+            return Exit::fault;
+        }
         if (interrupt)
         {
             return expired ? Exit::timer : Exit::interrupt;

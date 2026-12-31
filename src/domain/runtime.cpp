@@ -115,6 +115,30 @@ void log(std::string_view text)
     }
 }
 
+void report(End end, u64 calls, std::string_view text)
+{
+    constexpr std::array<std::string_view, 9>
+        names{"none", "stopped", "refused", "protocol", "fault", "timeout", "device", "unsafe", "quarantined"};
+    log("OK_LIBLINUX net_end=");
+    log(names[static_cast<usize>(end)]);
+    log(" calls=");
+    std::array<char, 20> digits{};
+    usize first = digits.size();
+    do
+    {
+        digits[--first] = static_cast<char>('0' + calls % 10);
+        calls /= 10;
+    } while (calls);
+    log({digits.data() + first, digits.size() - first});
+    if (!text.empty())
+    {
+        log(" text=\"");
+        log(text);
+        log("\"");
+    }
+    log("\n");
+}
+
 namespace
 {
 Status start_worker(Kernel& kernel)
