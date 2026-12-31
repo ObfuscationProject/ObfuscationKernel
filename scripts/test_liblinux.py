@@ -87,7 +87,8 @@ def main():
         passed = ("OK_LIBLINUX admission=checked\nOK_LIBLINUX spin=retired\nOK_LIBLINUX guard=retired\n"
                   "OK_LIBLINUX dma_timeout=reset\nOK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0\n")
         assert not qemu_test.domain_passed("x86_64", passed)
-        network = ("OK_LIBLINUX net_spin=retired\nOK_LIBLINUX net_guard=retired\n"
+        network = ("OK_LIBLINUX net_end=timeout calls=12\nOK_LIBLINUX net_spin=retired\n"
+                   "OK_LIBLINUX net_end=fault calls=12\nOK_LIBLINUX net_guard=retired\n"
                    "OK_LIBLINUX net=attached\n"
                    "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128\n")
         qemu_test.domain_network("x86_64", command, 9)
@@ -97,6 +98,8 @@ def main():
         assert "virtio-mmio.force-legacy=false" in arm and any("virtio-net-device," in arg for arg in arm)
         assert qemu_test.domain_passed("aarch64", network)
         assert not qemu_test.domain_passed("aarch64", network.replace("irq=1", "irq=0"))
+        assert not qemu_test.domain_passed("aarch64", network.replace("net_end=fault", "net_end=timeout"))
+        assert not qemu_test.domain_passed("aarch64", network + "OK_LIBLINUX net_end=device calls=90\n")
         passed += network
         assert qemu_test.domain_passed("x86_64", passed)
         assert not qemu_test.domain_passed("x86_64", passed.replace("irq=2", "irq=1"))
