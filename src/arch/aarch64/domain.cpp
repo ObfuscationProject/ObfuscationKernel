@@ -268,6 +268,8 @@ namespace ok::domain
 {
 int worker(void*)
 {
-    return run_network<arm::Machine, LL_AARCH64>();
+    const int code = run_network<arm::Machine, LL_AARCH64>();
+    progress.ended = true;
+    return code;
 }
 } // namespace ok::domain

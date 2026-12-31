@@ -15,7 +15,7 @@ extern Port port;
 
 struct Progress
 {
-    bool attached{}, timer{}, irq{}, transmitted{}, failed{};
+    bool attached{}, timer{}, irq{}, transmitted{}, failed{}, ended{};
 };
 
 extern Progress progress;
@@ -97,9 +97,16 @@ constexpr Package approve(
     return result;
 }
 
+// The driver that was loaded from a file, if any. Its bytes stay for a restart.
+extern Package loaded;
+
 // Only the fixture knows how to misbehave for the two trials.
 inline Package select(u32 scenario)
 {
+    if (!loaded.file.empty())
+    {
+        return loaded;
+    }
 #if defined(OK_LIBLINUX_DRIVER)
     if (!scenario)
     {
@@ -121,7 +128,7 @@ int run_network()
         Network service(owner, storage, board, port);
         u32 scenario = 0;
 #if defined(OK_ENABLE_TEST_POINTS)
-        if (owner.generation < 2)
+        if (loaded.file.empty() && owner.generation < 2)
         {
             scenario = owner.generation + 1;
         }

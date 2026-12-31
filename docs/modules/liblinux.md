@@ -51,8 +51,31 @@ the same way, for example one from the
 A debug kernel still gives the fixture the first two generations, for
 the spin and guard trials, and then starts the driver. The option is for
 qualification: a kernel that contains a driver is a combined work, and
-its licence must permit that. Drivers as files of their own, with a
-trust policy for them, are not implemented.
+its licence must permit that.
+
+### Driver packages
+
+A driver normally stays a file of its own, with its own licence. A
+package is the 64-byte manifest followed by the ELF. At boot a kernel with
+the domain looks for `/lib/modules/linux-net.okdrv` in the boot archive,
+before the distribution's own drivers look for a card and before a disk
+covers the archive. `Kernel::load_external_kernel_module` recognises a
+package by the manifest's magic. It copies the file into frames, takes
+the SHA-256 digests of both parts and starts the worker. The copy stays
+for the whole boot: a restart admits only the same bytes. The call
+waits up to two seconds until the driver has the link. If the driver
+does not take the card, the worker is stopped, the copy is freed and the
+distribution's driver can use it.
+
+The digest check protects a restart, not the first load. Whoever can
+write the boot archive or make the kernel load a module can already run
+code in the kernel, so a package is trusted like a native module.
+Neither user personality can load one. Signatures are planned for both
+kinds of file.
+
+`OK_LIBLINUX package=loaded` or `package=refused reason=...` reports the
+outcome. A kernel with a distribution runs no built-in fixture, unless it
+was built with `--liblinux_driver`.
 
 On each start the supervisor captures the ELF, at most 16 KiB for block
 and 260 KiB for a network driver, and exactly 64 bytes of manifest. It

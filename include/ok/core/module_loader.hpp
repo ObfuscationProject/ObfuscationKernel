@@ -119,6 +119,19 @@ public:
     // file is staged in frames, loaded, and the staging frames are released.
     Result<NativeModuleContext> load_file(std::string_view path);
     [[nodiscard]] Result<bool> file_is_elf(std::string_view path);
+    // The first four bytes as a little-endian word, zero for a shorter file.
+    [[nodiscard]] Result<u32> file_magic(std::string_view path);
+
+    // A whole file in frames that the caller releases, for native modules and driver domains.
+    struct StagedFile
+    {
+        memory::PhysicalFrame first{};
+        usize pages{};
+        std::span<const std::byte> bytes{};
+    };
+
+    Result<StagedFile> stage_file(std::string_view path, memory::ChargeAccount& charges);
+    Status release_staged(const StagedFile& file, memory::ChargeAccount& charges);
     // Refused while another module imports its symbols, a consumer holds one
     // of its devices or an interrupt handler lies in its memory. Otherwise
     // runs exit, .fini_array and releases its frames.

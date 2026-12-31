@@ -3,6 +3,7 @@
 
 #include "ok/arch/execution.hpp"
 #include "ok/core/kernel.hpp"
+#include "ok/core/module_loader.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
 
 extern "C" void ok_platform_console_write_char(char);
@@ -11,12 +12,14 @@ namespace ok::domain
 {
 constinit Port port{};
 constinit Progress progress{};
+constinit Package loaded{};
 
 namespace
 {
 Kernel* system_kernel{};
 Kernel* attached{};
 bool registered{};
+constinit memory::ChargeAccount package_charges{};
 
 // Selected only by the Ethernet service. Storage and session ownership stay
 // with the original extension, including during COMMIT.
@@ -112,21 +115,105 @@ void log(std::string_view text)
     }
 }
 
+namespace
+{
+Status start_worker(Kernel& kernel)
+{
+    if (registered || kernel.native_udp().configured() || kernel.network_interface().configured())
+    {
+        return Status::busy("the Ethernet link has a driver");
+    }
+    if (!arch::execution::initialize() || !arch::initialize_clock() || !interrupt::start_platform_irqs())
+    {
+        return Status::unsupported("driver domain needs platform interrupts and a clock");
+    }
+    system_kernel = &kernel;
+    progress = {};
+    if (auto status = create_worker(); !status)
+    {
+        return status;
+    }
+    registered = true;
+    return {};
+}
+} // namespace
+
+Status load_network_driver(Kernel& kernel, std::string_view path)
+{
+    if (registered)
+    {
+        return Status::busy("the driver domain is in use");
+    }
+    auto& loader = native_module_loader();
+    auto file = loader.stage_file(path, package_charges);
+    if (!file)
+    {
+        return file.status();
+    }
+    const Bytes bytes{reinterpret_cast<const u8*>(file.value().bytes.data()), file.value().bytes.size()};
+    Status status = Status::exec_format("driver package is too short");
+    if (bytes.size() > 64)
+    {
+        // Whoever may load kernel code vouches for the file. A restart accepts only the same bytes.
+        loaded = {bytes.subspan(64), bytes.first(64), {.authority = Authority::exact}};
+        loaded.policy.image = sha256(loaded.file);
+        loaded.policy.manifest = sha256(loaded.manifest);
+        status = start_worker(kernel);
+    }
+    if (status)
+    {
+        const auto started = arch::monotonic_nanoseconds();
+        while (started && !progress.attached && !progress.ended)
+        {
+            const auto now = arch::monotonic_nanoseconds();
+            if (!now || now.value() - started.value() > 2'000'000'000)
+            {
+                break;
+            }
+            interrupt::service_slice_interrupts();
+            static_cast<void>(sched::run_kernel_tasks());
+        }
+        if (progress.attached)
+        {
+            return {};
+        }
+        static_cast<void>(stop_network());
+        status = Status::no_device("the driver did not take a network device");
+    }
+    loaded = {};
+    static_cast<void>(loader.release_staged(file.value(), package_charges));
+    return status;
+}
+
+void load_boot_driver(Kernel& kernel)
+{
+    if (!native_module_loader().file_magic(boot_driver))
+    {
+        return;
+    }
+    const auto status = kernel.load_external_kernel_module(boot_driver);
+    log(status ? "OK_LIBLINUX package=loaded\n" : "OK_LIBLINUX package=refused reason=");
+    if (!status)
+    {
+        log(status.message());
+        log("\n");
+    }
+}
+
 void start_network(Kernel& kernel)
 {
-    if (registered || kernel.native_udp().configured() || !arch::execution::initialize() || !arch::initialize_clock()
-        || !interrupt::start_platform_irqs())
+#if !defined(OK_LIBLINUX_DRIVER)
+    // A distribution loads the driver it wants. The fixture is for the kernel's own boot check.
+    if (kernel.extension() != nullptr)
+    {
+        return;
+    }
+#endif
+    if (!start_worker(kernel))
     {
         log("OK_LIBLINUX net=unavailable\n");
         return;
     }
-    system_kernel = &kernel;
-    if (!create_worker())
-    {
-        log("OK_LIBLINUX net=no-task\n");
-        return;
-    }
-    registered = true;
     static_cast<void>(sched::run_kernel_tasks());
 #if defined(OK_ENABLE_TEST_POINTS)
     // Run the normal Ethernet pass before standalone debug exit. Address

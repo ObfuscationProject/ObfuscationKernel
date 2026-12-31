@@ -708,6 +708,8 @@ namespace ok::domain
 {
 int worker(void*)
 {
-    return run_network<x86::Machine, LL_X86_64>();
+    const int code = run_network<x86::Machine, LL_X86_64>();
+    progress.ended = true;
+    return code;
 }
 } // namespace ok::domain
