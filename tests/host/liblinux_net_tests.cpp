@@ -119,7 +119,8 @@ struct Model
         assert(!(cpu & (1u << id)));
         auto* b = reinterpret_cast<ll_net_buffer*>(storage->buffers[id]);
         assert(storage->queues[0].descriptors[id].address == reinterpret_cast<uptr>(b));
-        b->buffers = 1;
+        // Real devices differ in this field.
+        b->buffers = id & 1;
         std::memcpy(b->frame, packet(seed).data(), LL_FRAME_MAX);
         complete(0, id, sizeof(*b));
     }
