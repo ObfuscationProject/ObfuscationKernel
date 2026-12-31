@@ -144,7 +144,8 @@ def domain_network(arch: str, command: list[str]) -> None:
         device = "virtio-net-device"
     else:
         device = "virtio-net-pci,disable-legacy=on,addr=0x8,romfile="
-    command += ["-netdev", "user,id=domain", "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
+    # A hub without a peer takes every frame. Every QEMU build has it, unlike user networking.
+    command += ["-netdev", "hubport,id=domain,hubid=0", "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
 
 
 def domain_passed(arch: str, stdout: str) -> bool:

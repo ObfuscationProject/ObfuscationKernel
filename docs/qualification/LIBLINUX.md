@@ -55,7 +55,7 @@ xmake run okernel_image
 ```
 
 Repeat with `-a aarch64`. Both runners add a dedicated modern Virtio
-NIC with user networking and MAC 52:54:00:12:34:56. The PC uses
+NIC on a hub without a peer and MAC 52:54:00:12:34:56. The PC uses
 `virtio-net-pci` at `00:08.0` with its ROM disabled. Arm uses
 `virtio-net-device` with `virtio-mmio.force-legacy=false` and GICv2.
 Do not attach another driver to this NIC.
