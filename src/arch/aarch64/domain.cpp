@@ -14,8 +14,15 @@ struct alignas(LL_PAGE) Frame
 };
 
 static_assert(offsetof(Frame, sp) == 248 && offsetof(Frame, syndrome) == 272 && offsetof(Frame, root) == 304);
-constinit Frame frame{};
-constinit Translation translation{};
+
+// What the CPU needs to run one worker.
+struct Room
+{
+    Frame frame{};
+    Translation translation{};
+};
+
+constinit std::array<Room, places> rooms{};
 extern "C" u64 ok_domain_enter(Frame*, uptr);
 extern "C" u8 ok_domain_code_end[];
 
@@ -23,6 +30,12 @@ extern "C" u8 ok_domain_code_end[];
 class Cpu
 {
 public:
+    explicit Cpu(Place place)
+        : frame(rooms[static_cast<usize>(place)].frame)
+        , translation(rooms[static_cast<usize>(place)].translation)
+    {
+    }
+
     template <class Backing>
     bool publish(Backing& storage)
     {
@@ -41,7 +54,7 @@ public:
         return true;
     }
 
-    static auto& driver()
+    [[nodiscard]] auto& driver()
     {
         return translation.driver;
     }
@@ -117,6 +130,10 @@ public:
                    : Exit::fault;
     }
 
+protected:
+    Frame& frame;
+    Translation& translation;
+
 private:
     uptr limit_{};
 };
@@ -125,6 +142,11 @@ class Machine final : public Cpu
 {
 public:
     Route<Machine> route{*this};
+
+    explicit Machine(Place place)
+        : Cpu(place)
+    {
+    }
 
     u64 take()
     {
@@ -291,10 +313,8 @@ private:
 
 namespace ok::domain
 {
-int worker(void*)
+int worker(void* place)
 {
-    const int code = run_domain<arm::Machine, arm::Cpu, LL_AARCH64>();
-    progress.ended = true;
-    return code;
+    return run_domain<arm::Machine, arm::Cpu, LL_AARCH64>(static_cast<Place>(reinterpret_cast<uptr>(place)));
 }
 } // namespace ok::domain

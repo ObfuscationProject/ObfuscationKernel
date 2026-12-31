@@ -222,7 +222,7 @@ struct Trial
         const auto op = request.operation;
         if (op == LL_NOTIFY && !request.offset)
         {
-            auto& queue = s.net.queue[0];
+            auto& queue = s.region.queue[0];
             if (test == Test::descriptor)
             {
                 queue.descriptors[1].address = reinterpret_cast<uptr>(&s.program);
@@ -365,7 +365,7 @@ struct Trial
         }
         if (test == Test::rx_generation)
         {
-            s.net.rx.slots[0].generation = id - 1;
+            s.region.rx.slots[0].generation = id - 1;
             Packet destination{};
             assert(!port.receive(destination) && port.corrupt());
             worker.resume(now, false);
@@ -397,7 +397,7 @@ struct Trial
                 }
                 worker.resume(now += 61'000'000'000, false);
                 assert(worker.live() && worker.timers() == 1 && !port.pending() && !owner.attempts);
-                std::memcpy(s.net.text, "the last line\n", 14);
+                std::memcpy(s.region.text, "the last line\n", 14);
                 worker.finish(End::fault);
                 assert(worker.text() == "the last line");
                 return;
@@ -427,15 +427,15 @@ struct Trial
             const auto first = port.reap(3);
             assert(first && first.value().completed == 3 && first.value().credit == 3);
             assert(port.reap(8).value().completed == 5);
-            assert(s.net.link.stats.tx_packets == 8 && s.net.link.stats.tx_busy == 1);
-            assert(s.net.link.stats.rx_bytes == 8 * LL_FRAME_MAX);
+            assert(s.region.link.stats.tx_packets == 8 && s.region.link.stats.tx_busy == 1);
+            assert(s.region.link.stats.rx_bytes == 8 * LL_FRAME_MAX);
             model.receive(0, 42);
             worker.resume(now += LL_TICK_NS, false);
             return;
         }
         if (waits == 4)
         {
-            assert(worker.timers() == 1 && s.net.link.stats.rx_dropped == 1);
+            assert(worker.timers() == 1 && s.region.link.stats.rx_dropped == 1);
             Packet received{};
             assert(!port.receive(std::span(received).first(13)));
             for (u32 i = 0; i < LL_NET_COUNT; ++i)
@@ -462,7 +462,7 @@ struct Trial
         }
         if (waits == 8)
         {
-            assert(port.reap(8).value().completed == 1 && s.net.link.stats.tx_packets == 9);
+            assert(port.reap(8).value().completed == 1 && s.region.link.stats.tx_packets == 9);
         }
         worker.resume(now += LL_TICK_NS, waits == 250);
     }
@@ -481,7 +481,7 @@ extern "C" ll_exchange* ll_net_wire()
 
 extern "C" ll_net* ll_net_data()
 {
-    return &current->s.net;
+    return &current->s.region;
 }
 
 extern "C" ll_net_buffer* ll_net_dma(ll_u32 id)
@@ -814,7 +814,7 @@ void mappings()
     {
         assert(walk(page.va) == (reinterpret_cast<uptr>(page.page) | page.pc));
     }
-    assert(walk(LL_NET_BASE) == (reinterpret_cast<uptr>(&s.net) | x86::rw));
+    assert(walk(LL_NET_BASE) == (reinterpret_cast<uptr>(&s.region) | x86::rw));
     root.permissions(2);
     assert(!walk(LL_NET_DMA) && walk(LL_NET_DMA + LL_PAGE) == (reinterpret_cast<uptr>(s.buffers[1]) | x86::rw));
     root.permissions(0);

@@ -7,6 +7,11 @@
 
 namespace ok::domain
 {
+constexpr usize page_count(usize bytes)
+{
+    return (bytes + LL_PAGE - 1) / LL_PAGE;
+}
+
 struct alignas(LL_PAGE) Table
 {
     u64 entries[512]{};
@@ -15,11 +20,13 @@ struct alignas(LL_PAGE) Table
 // The heap comes in runs, each contiguous for a device. Neighbours may be apart.
 inline constexpr usize heap_run = LL_PCI_RUN, heap_run_pages = heap_run / LL_PAGE;
 
-// What every domain has. The driver's own memory is only named here.
+// What every domain has. The driver's own memory is only named here. Region is what it shares
+// with the kernel for its service, and has a text for messages.
+template <class Region>
 struct alignas(LL_PAGE) DomainStorage
 {
     alignas(LL_PAGE) ll_exchange wire{};
-    alignas(LL_PAGE) ll_net net{};
+    alignas(LL_PAGE) Region region{};
     alignas(LL_PAGE) u8 stack[LL_STACK_TOP - LL_STACK_BASE]{};
     // Never mapped for the driver.
     alignas(LL_PAGE) Program program{};
@@ -45,7 +52,7 @@ struct alignas(LL_PAGE) DomainStorage
     }
 };
 
-static_assert(sizeof(DomainStorage) == 13 * LL_PAGE && LL_NET_BASE >= LL_STACK_TOP);
+static_assert(sizeof(DomainStorage<ll_net>) == 13 * LL_PAGE && LL_NET_BASE >= LL_STACK_TOP);
 static_assert(LL_NET_BASE + sizeof(ll_net) <= LL_NET_DMA);
 // One private page table holds everything but a PCI domain's heap and device memory.
 static_assert(LL_PCI_RUNS_BASE + LL_PAGE <= LL_CODE_BASE + 512 * LL_PAGE);
@@ -61,8 +68,8 @@ enum class Access : u8
 };
 
 // Calls map(address, backing, size, access) for each part of a domain that is always mapped.
-template <class Map>
-bool map_domain(const DomainStorage& s, Map&& map)
+template <class Region, class Map>
+bool map_domain(const DomainStorage<Region>& s, Map&& map)
 {
     const auto& p = s.program;
     const auto part = [&](usize from, usize to, Access access)
@@ -70,7 +77,7 @@ bool map_domain(const DomainStorage& s, Map&& map)
     if (!part(0, p.text, Access::code) || !part(p.text, p.rodata, Access::constant)
         || !part(p.rodata, p.data, Access::data) || !map(LL_SHARED_BASE, &s.wire, sizeof(s.wire), Access::data)
         || !map(LL_STACK_BASE, s.stack, sizeof(s.stack), Access::data)
-        || !map(LL_NET_BASE, &s.net, sizeof(s.net), Access::data))
+        || !map(LL_NET_BASE, &s.region, sizeof(s.region), Access::data))
     {
         return false;
     }

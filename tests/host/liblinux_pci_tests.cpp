@@ -223,7 +223,7 @@ struct Model
     }
 };
 
-static_assert(PciBoard<Model>);
+static_assert(PciBoard<Model, PciStorage>);
 
 struct Bench
 {
@@ -313,7 +313,7 @@ extern "C" ll_exchange* ll_pci_wire()
 
 extern "C" ll_net* ll_pci_net()
 {
-    return &bench->memory->storage()->net;
+    return &bench->memory->storage()->region;
 }
 
 extern "C" void ll_pci_enter()
@@ -435,7 +435,7 @@ void teaching_device()
         b.model.messages = messages;
         auto& worker = b.start();
         execute();
-        assert(worker.end() == End::stopped && !worker.attached() && b.model.fences == 1 && b.model.orderly);
+        assert(worker.end() == End::stopped && !worker.link().attached() && b.model.fences == 1 && b.model.orderly);
         assert(worker.text() == (messages ? "line=2 transfers=3 messages=1" : "line=2 transfers=3 messages=0"));
         assert(b.model.writes == 0 && b.frames.used_frames() == before);
     }
@@ -616,10 +616,10 @@ void ethernet()
 {
     Bench b;
     auto& worker = b.start(0, LL_PCI | LL_ETHERNET);
-    auto& net = b.memory->storage()->net;
+    auto& net = b.memory->storage()->region;
     assert(!b.status({.operation = LL_HELLO}));
     // Probing sleeps long before there is a link.
-    assert(b.wait() && !worker.attached() && !b.port.up());
+    assert(b.wait() && !worker.link().attached() && !b.port.up());
     worker.resume(b.now += LL_TICK_NS, false);
     assert(worker.waiting());
     worker.interrupt(0);
@@ -632,7 +632,7 @@ void ethernet()
     assert(event.operation == LL_IRQ && event.auxiliary == 0x80000003);
     net.link =
         {.generation = worker.generation(), .mac = {0x52, 0x54, 0, 1, 2, 3}, .up = 1, .reserved = 0, .stats = {}};
-    assert(b.wait() && worker.attached() && b.port.up() && b.port.config().mac[5] == 3);
+    assert(b.wait() && worker.link().attached() && b.port.up() && b.port.config().mac[5] == 3);
     std::array<std::byte, 60> frame{};
     assert(b.port.try_transmit(frame) && b.port.try_transmit(frame));
     worker.resume(b.now, false);
@@ -683,7 +683,7 @@ void ethernet()
         Bench bad;
         bad.start(0, LL_PCI | LL_ETHERNET);
         assert(!bad.status({.operation = LL_HELLO}));
-        auto& link = bad.memory->storage()->net.link;
+        auto& link = bad.memory->storage()->region.link;
         link = {.generation = bad.service->generation(), .mac = {2}, .up = 1, .reserved = 0, .stats = {}};
         if (fault == 0)
         {

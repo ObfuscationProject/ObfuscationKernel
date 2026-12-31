@@ -67,7 +67,7 @@ public:
         }
         low_ = table(pdpt->entries[0]);
         high_ = table(pdpt->entries[3]);
-        if (!low_ || !high_ || high_->entries[window_index])
+        if (!low_ || !high_)
         {
             return false;
         }

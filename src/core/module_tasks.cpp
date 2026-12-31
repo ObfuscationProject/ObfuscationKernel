@@ -625,21 +625,28 @@ namespace domain
 {
 namespace
 {
-constinit KernelTask task{};
-constinit TaskWaitQueue waiters{};
-constinit std::atomic<bool> pending{};
-alignas(16) u8 supervisor_stack[64 * 1024]{};
+struct Worker
+{
+    KernelTask task{};
+    TaskWaitQueue waiters{};
+    std::atomic<bool> pending{};
+    alignas(16) u8 stack[64 * 1024]{};
+};
+
+constinit std::array<Worker, places> workers{};
+constexpr std::array<std::string_view, places> names{"liblinux-net", "liblinux-gpu"};
 } // namespace
 
-Status create_worker()
+Status create_worker(Place place)
 {
+    auto& own = workers[static_cast<usize>(place)];
     if (auto status = tasks_instance.create(
-            task,
-            reinterpret_cast<uptr>(supervisor_stack),
-            sizeof(supervisor_stack),
+            own.task,
+            reinterpret_cast<uptr>(own.stack),
+            sizeof(own.stack),
             worker,
-            nullptr,
-            "liblinux-net",
+            reinterpret_cast<void*>(static_cast<uptr>(place)),
+            names[static_cast<usize>(place)],
             0xff,
             nullptr
         );
@@ -647,26 +654,28 @@ Status create_worker()
     {
         return status;
     }
-    if (!tasks_instance.wake(task))
+    if (!tasks_instance.wake(own.task))
     {
-        static_cast<void>(tasks_instance.rollback_created(task));
+        static_cast<void>(tasks_instance.rollback_created(own.task));
         return Status::busy("driver task could not start");
     }
     return {};
 }
 
-void wake()
+void wake(Place place)
 {
-    pending.store(true, std::memory_order_release);
-    tasks_instance.wake_up(waiters, 1);
+    auto& own = workers[static_cast<usize>(place)];
+    own.pending.store(true, std::memory_order_release);
+    tasks_instance.wake_up(own.waiters, 1);
 }
 
-Status park(u64 timeout)
+Status park(Place place, u64 timeout)
 {
+    auto& own = workers[static_cast<usize>(place)];
     return tasks_instance.wait(
-        waiters,
-        [](void*) { return pending.exchange(false, std::memory_order_acquire); },
-        nullptr,
+        own.waiters,
+        [](void* data) { return static_cast<Worker*>(data)->pending.exchange(false, std::memory_order_acquire); },
+        &own,
         WaitMode::interruptible,
         timeout
     );
@@ -677,18 +686,19 @@ bool stopping()
     return tasks_instance.should_stop();
 }
 
-Status join_worker()
+Status join_worker(Place place)
 {
-    const auto code = tasks_instance.stop(task);
+    auto& own = workers[static_cast<usize>(place)];
+    const auto code = tasks_instance.stop(own.task);
     if (!code)
     {
         return code.status();
     }
-    if (auto status = tasks_instance.release(task); !status)
+    if (auto status = tasks_instance.release(own.task); !status)
     {
         return status;
     }
-    __builtin_memset(supervisor_stack, 0, sizeof(supervisor_stack));
+    __builtin_memset(own.stack, 0, sizeof(own.stack));
     return code.value() ? Status::io_error("domain stopped after failure") : Status{};
 }
 } // namespace domain

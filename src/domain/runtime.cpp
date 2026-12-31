@@ -11,15 +11,13 @@ extern "C" void ok_platform_console_write_char(char);
 namespace ok::domain
 {
 constinit Port port{};
-constinit Progress progress{};
-constinit Package loaded{};
+constinit std::array<Resident, places> residents{};
 constinit bool trials{};
 
 namespace
 {
 Kernel* system_kernel{};
 Kernel* attached{};
-bool registered{};
 constinit memory::ChargeAccount package_charges{};
 
 // Selected only by the Ethernet service. Storage and session ownership stay
@@ -32,7 +30,7 @@ public:
         auto result = port.try_transmit(bytes);
         if (result)
         {
-            wake();
+            wake(Place::network);
         }
         return result;
     }
@@ -42,7 +40,7 @@ public:
         auto result = port.receive(bytes);
         if (port.emptied())
         {
-            wake();
+            wake(Place::network);
         }
         return result;
     }
@@ -209,9 +207,14 @@ void announce(const PciDevice& device)
 
 namespace
 {
-Status start_worker(Kernel& kernel)
+Status start_worker(Kernel& kernel, Place place)
 {
-    if (registered || kernel.native_udp().configured() || kernel.network_interface().configured())
+    auto& own = resident(place);
+    if (own.registered)
+    {
+        return Status::busy("the driver domain is in use");
+    }
+    if (place == Place::network && (kernel.native_udp().configured() || kernel.network_interface().configured()))
     {
         return Status::busy("the Ethernet link has a driver");
     }
@@ -220,22 +223,48 @@ Status start_worker(Kernel& kernel)
         return Status::unsupported("driver domain needs platform interrupts and a clock");
     }
     system_kernel = &kernel;
-    progress = {};
-    if (auto status = create_worker(); !status)
+    own.progress = {};
+    if (auto status = create_worker(place); !status)
     {
         return status;
     }
-    registered = true;
+    own.registered = true;
     return {};
+}
+
+Status stop_worker(Place place)
+{
+    auto& own = resident(place);
+    if (!own.registered)
+    {
+        return {};
+    }
+    const auto status = join_worker(place);
+    own.registered = false;
+    return status;
+}
+
+// Lets the workers run until the condition holds or the time is over.
+template <class Condition>
+bool await(Condition condition, u64 patience)
+{
+    const auto started = arch::monotonic_nanoseconds();
+    while (started && !condition())
+    {
+        const auto now = arch::monotonic_nanoseconds();
+        if (!now || now.value() - started.value() > patience)
+        {
+            return false;
+        }
+        interrupt::service_slice_interrupts();
+        static_cast<void>(sched::run_kernel_tasks());
+    }
+    return static_cast<bool>(started);
 }
 } // namespace
 
-Status load_network_driver(Kernel& kernel, std::string_view path)
+Status load_driver(Kernel& kernel, std::string_view path)
 {
-    if (registered)
-    {
-        return Status::busy("the driver domain is in use");
-    }
     auto& loader = native_module_loader();
     auto file = loader.stage_file(path, package_charges);
     if (!file)
@@ -250,53 +279,57 @@ Status load_network_driver(Kernel& kernel, std::string_view path)
         // The matches follow, at most 256 of 16 bytes. Admission checks the rest of the word.
         head += (bytes[24] | (usize{bytes[25]} << 8)) * sizeof(ll_pci_match);
     }
-    if (bytes.size() > head)
+    const auto place = bytes.size() > 20 && (bytes[20] & LL_GRAPHICS) ? Place::graphics : Place::network;
+    auto& own = resident(place);
+    const bool free = !own.registered;
+    if (!free)
+    {
+        status = Status::busy("the driver domain is in use");
+    }
+    else if (bytes.size() > head)
     {
         // Whoever may load kernel code vouches for the file. A restart accepts only the same bytes.
-        loaded = {bytes.subspan(head), bytes.first(head), {.authority = Authority::exact}};
-        loaded.policy.image = sha256(loaded.file);
-        loaded.policy.manifest = sha256(loaded.manifest);
-        status = start_worker(kernel);
+        own.loaded = {bytes.subspan(head), bytes.first(head), {.authority = Authority::exact}};
+        own.loaded.policy.image = sha256(own.loaded.file);
+        own.loaded.policy.manifest = sha256(own.loaded.manifest);
+        status = start_worker(kernel, place);
     }
     if (status)
     {
         // A real card needs much longer to come up than a virtual queue.
-        const u64 patience = loaded.pci() ? 10'000'000'000 : 2'000'000'000;
-        const auto started = arch::monotonic_nanoseconds();
-        while (started && !progress.attached && !progress.ended)
-        {
-            const auto now = arch::monotonic_nanoseconds();
-            if (!now || now.value() - started.value() > patience)
-            {
-                break;
-            }
-            interrupt::service_slice_interrupts();
-            static_cast<void>(sched::run_kernel_tasks());
-        }
+        const u64 patience = own.loaded.pci() ? 10'000'000'000 : 2'000'000'000;
+        auto& progress = own.progress;
+        static_cast<void>(await([&] { return progress.attached || progress.ended; }, patience));
         if (progress.attached)
         {
             return {};
         }
-        static_cast<void>(stop_network());
-        status = Status::no_device("the driver did not take a network device");
+        static_cast<void>(stop_worker(place));
+        status = Status::no_device("the driver did not take a device");
     }
-    loaded = {};
+    if (free)
+    {
+        own.loaded = {};
+    }
     static_cast<void>(loader.release_staged(file.value(), package_charges));
     return status;
 }
 
-void load_boot_driver(Kernel& kernel)
+void load_boot_drivers(Kernel& kernel)
 {
-    if (!native_module_loader().file_magic(boot_driver))
+    for (const auto path : boot_drivers)
     {
-        return;
-    }
-    const auto status = kernel.load_external_kernel_module(boot_driver);
-    log(status ? "OK_LIBLINUX package=loaded\n" : "OK_LIBLINUX package=refused reason=");
-    if (!status)
-    {
-        log(status.message());
-        log("\n");
+        if (!native_module_loader().file_magic(path))
+        {
+            continue;
+        }
+        const auto status = kernel.load_external_kernel_module(path);
+        log(status ? "OK_LIBLINUX package=loaded\n" : "OK_LIBLINUX package=refused reason=");
+        if (!status)
+        {
+            log(status.message());
+            log("\n");
+        }
     }
 }
 
@@ -307,21 +340,13 @@ namespace
 void run_trials(Kernel& kernel)
 {
     trials = true;
-    if (start_worker(kernel))
+    if (start_worker(kernel, Place::network))
     {
-        const auto started = arch::monotonic_nanoseconds();
-        while (started && !progress.ended)
+        if (!await([] { return resident(Place::network).progress.ended; }, 20'000'000'000))
         {
-            const auto now = arch::monotonic_nanoseconds();
-            if (!now || now.value() - started.value() > 20'000'000'000)
-            {
-                log("OK_LIBLINUX pci=late\n");
-                break;
-            }
-            interrupt::service_slice_interrupts();
-            static_cast<void>(sched::run_kernel_tasks());
+            log("OK_LIBLINUX pci=late\n");
         }
-        static_cast<void>(stop_network());
+        static_cast<void>(stop_worker(Place::network));
     }
     trials = false;
 }
@@ -340,7 +365,7 @@ void start_network(Kernel& kernel)
 #if defined(OK_ENABLE_TEST_POINTS)
     run_trials(kernel);
 #endif
-    if (!start_worker(kernel))
+    if (!start_worker(kernel, Place::network))
     {
         log("OK_LIBLINUX net=unavailable\n");
         return;
@@ -351,44 +376,42 @@ void start_network(Kernel& kernel)
     // detection waits up to a second before it sends the first frame. The
     // peer in the test runner then asks for echoes.
     // A real card may need seconds before its driver attaches.
-    const auto started = arch::monotonic_nanoseconds();
-    while (started && !progress.failed && !progress.ended)
-    {
-        const auto now = arch::monotonic_nanoseconds();
-        if (!now || now.value() - started.value() > 20'000'000'000)
+    const auto& progress = resident(Place::network).progress;
+    static_cast<void>(await(
+        [&]
         {
-            break;
-        }
-        if (progress.attached)
-        {
-            static_cast<void>(kernel.poll_network());
-        }
-        interrupt::service_slice_interrupts();
-        static_cast<void>(sched::run_kernel_tasks());
-        if (progress.timer && progress.irq && progress.transmitted
-            && kernel.native_udp().interface()->stats().echo_replies >= 128)
-        {
-            log("OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128\n");
-            break;
-        }
-    }
+            if (progress.failed || progress.ended)
+            {
+                return true;
+            }
+            if (progress.attached)
+            {
+                static_cast<void>(kernel.poll_network());
+            }
+            const bool live = progress.timer && progress.irq && progress.transmitted
+                              && kernel.native_udp().interface()->stats().echo_replies >= 128;
+            if (live)
+            {
+                log("OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128\n");
+            }
+            return live;
+        },
+        20'000'000'000
+    ));
 #endif
 }
 
 bool network_running()
 {
-    return registered && progress.attached && !progress.failed;
+    const auto& own = resident(Place::network);
+    return own.registered && own.progress.attached && !own.progress.failed;
 }
 
-Status stop_network()
+Status stop_domains()
 {
-    if (!registered)
-    {
-        return {};
-    }
-    const auto status = join_worker();
-    registered = false;
-    return status;
+    auto status = stop_worker(Place::graphics);
+    const auto network = stop_worker(Place::network);
+    return status ? network : status;
 }
 } // namespace ok::domain
 #endif

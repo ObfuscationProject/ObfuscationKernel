@@ -1,12 +1,14 @@
 #pragma once
 
+#include "ethernet.hpp"
 #include "ok/driver/pci.hpp"
 #include "session.hpp"
 #include "window.hpp"
 
 namespace ok::domain
 {
-struct alignas(LL_PAGE) PciStorage : DomainStorage
+template <class Region>
+struct alignas(LL_PAGE) FunctionStorage : DomainStorage<Region>
 {
     // The bus address of each heap run, which the driver may read.
     alignas(LL_PAGE) u64 bus[LL_PAGE / 8]{};
@@ -14,9 +16,14 @@ struct alignas(LL_PAGE) PciStorage : DomainStorage
     alignas(LL_PAGE) u8 zeros[LL_PAGE]{};
     alignas(LL_PAGE) Table tables[25]{};
 
-    static constexpr usize shared_pages = 40, file_pages = 1 + LL_PCI_IMAGE_PAGES, heap_pages_limit = LL_PCI_HEAP_PAGES;
+    // The exchange, the region, the stack, the kernel's own page, the two above and the tables.
+    static constexpr usize shared_pages =
+        1 + page_count(sizeof(Region)) + (LL_STACK_TOP - LL_STACK_BASE) / LL_PAGE + 3 + 25;
+    static constexpr usize file_pages = 1 + LL_PCI_IMAGE_PAGES, heap_pages_limit = LL_PCI_HEAP_PAGES;
     static constexpr uptr heap_address = LL_PCI_HEAP_BASE;
 };
+
+using PciStorage = FunctionStorage<ll_net>;
 
 static_assert(sizeof(PciStorage) == PciStorage::shared_pages * LL_PAGE);
 static_assert(LL_PCI_HEAP_BASE + LL_PCI_HEAP_PAGES * LL_PAGE <= LL_PCI_COHERENT_BASE);
@@ -24,9 +31,8 @@ static_assert(LL_PCI_COHERENT_BASE + LL_PCI_COHERENT_PAGES * LL_PAGE <= LL_PCI_B
 static_assert(LL_PCI_BAR_BASE + LL_PCI_BAR_PAGES * LL_PAGE <= LL_PCI_HEAP_BASE + (u64{1} << 30));
 
 template <class T>
-concept PciBoard =
-    requires(T& p, PciStorage& s, uptr va, u64 address, u16 offset, usize n, PciInterrupt kind, bool on) {
-        { p.publish(s) } -> std::same_as<bool>;
+concept FunctionControl =
+    requires(T& p, uptr va, u64 address, u16 offset, usize n, PciInterrupt kind, bool on) {
         { p.claim(address) } -> std::same_as<bool>;
         { p.bar(u8{}) } -> std::same_as<Result<PciBar>>;
         { p.read(offset) } -> std::same_as<u32>;
@@ -47,6 +53,11 @@ concept PciBoard =
         { p.fence(on) } -> std::same_as<Fence>;
         { p.retire() } -> std::same_as<bool>;
     };
+
+template <class T, class Backing>
+concept PciBoard = FunctionControl<T> && requires(T& p, Backing& s) {
+    { p.publish(s) } -> std::same_as<bool>;
+};
 
 // Which writes to its configuration space a driver may do. The kernel owns the
 // header, the interrupt and power state, and whatever creates new functions.
@@ -122,10 +133,13 @@ private:
 
 // A driver that programs its PCI function itself. Bus addresses it gives to
 // the device are its own responsibility. See docs/design/LIBLINUX_PCI.md.
-template <PciBoard Board>
-class PciFunction final : public Session<PciFunction<Board>, Board, PciStorage>
+// Self is the service that the driver gives to the rest of the kernel.
+template <class Self, class Board, class Backing>
+requires PciBoard<Board, Backing>
+class FunctionSession : public Session<Self, Board, Backing>
 {
-    using Base = Session<PciFunction<Board>, Board, PciStorage>;
+protected:
+    using Base = Session<Self, Board, Backing>;
     friend Base;
     // A probe reads much of the configuration space without a pause.
     static constexpr u32 slice_limit = 1024;
@@ -134,19 +148,11 @@ class PciFunction final : public Session<PciFunction<Board>, Board, PciStorage>
     // Taking a card down has its pauses.
     static constexpr u64 stop_grace = 3'000'000'000;
     using Base::arm;
-    using Base::attached_;
-    using Base::board_;
     using Base::common;
-    using Base::header_;
-    using Base::id_;
-    using Base::park;
-    using Base::port_;
-    using Base::s_;
-    using Base::token;
 
 public:
-    PciFunction(Supervisor& owner, PciStorage& storage, Board& board, Port& port)
-        : Base(owner, storage, board, port)
+    FunctionSession(Supervisor& owner, Backing& storage, Board& board)
+        : Base(owner, storage, board)
     {
     }
 
@@ -160,7 +166,7 @@ public:
         {
             return this->refuse(result);
         }
-        return this->begin(LL_PCI_MINOR, target, package.profile, package.heap_pages, scenario);
+        return this->begin(Self::minor, target, package.profile, package.heap_pages, scenario);
     }
 
     void interrupt(u32 vectors)
@@ -172,7 +178,7 @@ public:
         }
     }
 
-private:
+protected:
     [[nodiscard]] bool stalled() const
     {
         return false;
@@ -412,36 +418,9 @@ private:
         }
     }
 
-    // How many frames the driver finished since the last wait. It copies a frame
-    // out of the ring, so the kernel learns only here that the device sent it.
-    bool completed(u64 total)
+    // The operations of every driver that programs a function.
+    bool control(ll_message& r)
     {
-        for (; completed_ != total; ++completed_)
-        {
-            if (!port_.complete())
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    [[nodiscard]] u64 link() const
-    {
-        u64 config = u64{s_.net.link.up & 1u} << 48;
-        for (usize i = 0; i < 6; ++i)
-        {
-            config |= u64{s_.net.link.mac[i]} << (8 * i);
-        }
-        return config;
-    }
-
-    bool dispatch(ll_message& r)
-    {
-        if (r.handle != token(1))
-        {
-            return false;
-        }
         const bool plain = !r.offset && !r.length && !r.flags;
         switch (r.operation)
         {
@@ -491,19 +470,107 @@ private:
                 return plain;
             case LL_ARM:
                 return plain && arm(r.value);
-            case LL_WAIT:
-            {
-                const bool ready = (header_.required & LL_ETHERNET) && s_.net.link.generation == id_;
-                return plain && (ready || !attached_) && park(ready, link()) && completed(r.value);
-            }
             default:
                 return plain && common(r);
         }
     }
 
+    using Base::board_;
+    using Base::header_;
+    using Base::id_;
+    using Base::s_;
+    using Base::park;
+    using Base::token;
+
+private:
+
     Addresses<32> registers_{LL_PCI_BAR_BASE, LL_PCI_BAR_PAGES};
     Addresses<128> memory_{LL_PCI_COHERENT_BASE, LL_PCI_COHERENT_PAGES};
-    u64 completed_{};
     u32 vectors_{}, pending_{};
+};
+
+// A network card. Without LL_ETHERNET the driver serves nobody, as the fixture does.
+template <class Board>
+class PciFunction final : public FunctionSession<PciFunction<Board>, Board, PciStorage>
+{
+    using Base = FunctionSession<PciFunction<Board>, Board, PciStorage>;
+    using Shared = typename Base::Base;
+    friend Shared;
+    friend Base;
+    using Base::header_;
+    using Base::id_;
+    using Base::park;
+    using Base::s_;
+    static constexpr u16 minor = LL_PCI_MINOR;
+
+public:
+    PciFunction(Supervisor& owner, PciStorage& storage, Board& board, Port& port)
+        : Base(owner, storage, board)
+        , link_(port, storage.region)
+    {
+    }
+
+    [[nodiscard]] const Ethernet& link() const
+    {
+        return link_;
+    }
+
+private:
+    [[nodiscard]] bool broken() const
+    {
+        return link_.broken();
+    }
+
+    [[nodiscard]] bool news(ll_message& event) const
+    {
+        return link_.news(event);
+    }
+
+    void close()
+    {
+        link_.close();
+    }
+
+    // How many frames the driver finished since the last wait. It copies a frame
+    // out of the ring, so the kernel learns only here that the device sent it.
+    bool completed(u64 total)
+    {
+        for (; completed_ != total; ++completed_)
+        {
+            if (!link_.port().complete())
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] u64 state() const
+    {
+        u64 config = u64{s_.region.link.up & 1u} << 48;
+        for (usize i = 0; i < 6; ++i)
+        {
+            config |= u64{s_.region.link.mac[i]} << (8 * i);
+        }
+        return config;
+    }
+
+    bool dispatch(ll_message& r)
+    {
+        if (r.handle != this->token(1))
+        {
+            return false;
+        }
+        if (r.operation != LL_WAIT)
+        {
+            return this->control(r);
+        }
+        const bool ready = (header_.required & LL_ETHERNET) && s_.region.link.generation == id_;
+        return !r.offset && !r.length && !r.flags && (ready || !link_.attached())
+               && (!ready || link_.publish(id_, state())) && park() && completed(r.value);
+    }
+
+    Ethernet link_;
+    u64 completed_{};
 };
 } // namespace ok::domain
