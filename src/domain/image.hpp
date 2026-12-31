@@ -37,7 +37,9 @@ struct Image
 // loads are mapped from there, so nothing is copied after the digest was taken.
 struct Program
 {
-    alignas(LL_PAGE) u8 file[(1 + LL_IMAGE_PAGES) * LL_PAGE]{};
+    static constexpr usize pages = 1 + LL_IMAGE_PAGES, capacity = pages * LL_PAGE;
+    // One run of whole pages that belongs to the domain.
+    u8* file{};
     // Offsets from LL_IMAGE_BASE: the end of the code itself, then of each load in whole pages.
     usize code{}, text{}, rodata{}, data{}, entry{};
 

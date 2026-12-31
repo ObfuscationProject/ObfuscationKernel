@@ -1,6 +1,7 @@
 #pragma once
 
 #include "boot.hpp"
+#include "memory.hpp"
 #include "network.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -10,6 +11,7 @@
 namespace ok::domain
 {
 void log(std::string_view text);
+memory::FrameAllocator& frames();
 bool connect(Port& port);
 extern Port port;
 
@@ -123,7 +125,14 @@ inline Package select(u32 scenario)
 template <NetBoard Board, u32 Target>
 int run_network()
 {
-    static constinit NetStorage storage{};
+    NetMemory memory(frames());
+    if (!memory.storage())
+    {
+        progress.failed = true;
+        log("OK_LIBLINUX net=refused reason=memory\n");
+        return -1;
+    }
+    auto& storage = *memory.storage();
     Supervisor owner{};
     for (;;)
     {
@@ -202,6 +211,10 @@ int run_network()
         if (service.end() == End::unsafe)
         {
             board.fail_stop();
+        }
+        if (service.end() == End::quarantined)
+        {
+            memory.abandon();
         }
         if (service.end() == End::stopped)
         {

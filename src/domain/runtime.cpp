@@ -95,6 +95,11 @@ KernelExtension* network_device(Kernel& kernel)
     return attached == &kernel ? &adapter : kernel.extension();
 }
 
+memory::FrameAllocator& frames()
+{
+    return system_kernel->memory().frames();
+}
+
 bool connect(Port& device)
 {
     if (system_kernel->native_udp().configured() || system_kernel->network_interface().configured()

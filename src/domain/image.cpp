@@ -205,7 +205,8 @@ Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy)
 Status admit(Program& program, Bytes file, Bytes manifest, const Policy& policy, u32 target)
 {
     program.code = program.text = program.rodata = program.data = program.entry = 0;
-    if (policy.authority != Authority::exact || file.size() <= LL_PAGE || file.size() > sizeof(program.file))
+    if (policy.authority != Authority::exact || file.size() <= LL_PAGE || !program.file
+        || file.size() > Program::capacity)
     {
         return Status::denied("domain policy or input size");
     }
@@ -278,7 +279,7 @@ Status admit(Program& program, Bytes file, Bytes manifest, const Policy& policy,
         return Status::exec_format("domain entry");
     }
     // The rest of the capture is the driver's zeroed memory, not what followed it in the file.
-    __builtin_memset(program.file + LL_PAGE + filled, 0, sizeof(program.file) - LL_PAGE - filled);
+    __builtin_memset(program.file + LL_PAGE + filled, 0, Program::capacity - LL_PAGE - filled);
     program.entry = static_cast<usize>(entry - LL_IMAGE_BASE);
     program.text = ends[0];
     program.rodata = ends[1];

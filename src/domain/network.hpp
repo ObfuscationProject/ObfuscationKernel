@@ -5,18 +5,40 @@
 
 namespace ok::domain
 {
+// The heap comes in runs, each contiguous for a device. Neighbours may be apart.
+inline constexpr usize heap_run_pages = 16, heap_run = heap_run_pages * LL_PAGE;
+inline constexpr usize heap_runs = LL_HEAP_PAGES / heap_run_pages;
+static_assert(LL_HEAP_PAGES % heap_run_pages == 0);
+
+// What the kernel and the driver share. The driver's own memory is only named here.
 struct alignas(LL_PAGE) NetStorage
 {
-    Program program{};
     alignas(LL_PAGE) ll_exchange wire{};
     alignas(LL_PAGE) ll_net net{};
     alignas(LL_PAGE) Queue queues[2]{};
     alignas(LL_PAGE) u8 buffers[2 * LL_NET_COUNT][LL_PAGE]{};
     u8 stack[LL_STACK_TOP - LL_STACK_BASE]{};
-    alignas(LL_PAGE) u8 heap[LL_HEAP_PAGES * LL_PAGE]{};
+    // Never mapped for the driver.
+    alignas(LL_PAGE) Program program{};
+    std::array<u8*, heap_runs> heap{};
+
+    static constexpr usize shared_pages = 31;
+    static constexpr usize pages = shared_pages + Program::pages + LL_HEAP_PAGES;
+
+    // Everything a generation wrote. The memory itself stays for the next one.
+    void clear()
+    {
+        __builtin_memset(static_cast<void*>(this), 0, offsetof(NetStorage, program));
+        __builtin_memset(program.file, 0, Program::capacity);
+        program = {.file = program.file};
+        for (u8* run : heap)
+        {
+            __builtin_memset(run, 0, heap_run);
+        }
+    }
 };
 
-static_assert(sizeof(NetStorage) == 352 * LL_PAGE && LL_NET_COUNT == LL_QUEUE_SIZE);
+static_assert(sizeof(NetStorage) == NetStorage::shared_pages * LL_PAGE && LL_NET_COUNT == LL_QUEUE_SIZE);
 static_assert(LL_NET_BASE + sizeof(ll_net) <= LL_NET_DMA && LL_NET_BASE >= LL_STACK_TOP);
 static_assert(LL_NET_DMA + 2 * LL_NET_COUNT * LL_PAGE <= LL_IMAGE_BASE);
 static_assert(LL_IMAGE_BASE + LL_IMAGE_PAGES * LL_PAGE <= LL_HEAP_BASE);
@@ -40,8 +62,17 @@ bool map_domain(const NetStorage& s, Map&& map)
     return part(0, p.text, Access::code) && part(p.text, p.rodata, Access::constant)
            && part(p.rodata, p.data, Access::data) && map(LL_SHARED_BASE, &s.wire, sizeof(s.wire), Access::data)
            && map(LL_STACK_BASE, s.stack, sizeof(s.stack), Access::data)
-           && map(LL_NET_BASE, &s.net, sizeof(s.net), Access::data)
-           && map(LL_HEAP_BASE, s.heap, sizeof(s.heap), Access::data);
+           && map(LL_NET_BASE, &s.net, sizeof(s.net), Access::data) && [&]
+    {
+        for (usize i = 0; i < s.heap.size(); ++i)
+        {
+            if (!map(LL_HEAP_BASE + i * heap_run, s.heap[i], heap_run, Access::data))
+            {
+                return false;
+            }
+        }
+        return true;
+    }();
 }
 
 // The network gate covers both the bounded copy calls and the scheduler slice.
@@ -344,7 +375,7 @@ public:
 
     [[nodiscard]] usize charged() const
     {
-        return id_ && owner_.occupied && owner_.generation == id_ ? sizeof(s_) : 0;
+        return id_ && owner_.occupied && owner_.generation == id_ ? NetStorage::pages * LL_PAGE : 0;
     }
 
     [[nodiscard]] bool watchdog_fired() const
@@ -507,7 +538,7 @@ public:
             }
             text_[text_size_] = c;
         }
-        __builtin_memset(static_cast<void*>(&s_), 0, sizeof(s_));
+        s_.clear();
         owner_.occupied = false;
     }
 

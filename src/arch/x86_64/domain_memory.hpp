@@ -80,6 +80,11 @@ public:
                 s,
                 [&](uptr va, const void* base, usize size, Access access)
                 {
+                    const auto address = reinterpret_cast<uptr>(base);
+                    if (address >= LL_CODE_BASE || size > LL_CODE_BASE - address)
+                    {
+                        return false;
+                    }
                     place(va, base, size, access == Access::code ? rx : access == Access::constant ? ro : rw);
                     return true;
                 }
