@@ -22,12 +22,12 @@ of both fixtures with call and address hooks. The supervisor admits
 the ELF files. The hosted copies use simulated DMA and interrupts.
 Run sanitizers and the wider regression gates in CI.
 It checks the hash pair, absent and signed policy, changed bytes, invalid
-ELF fields and imports, sizes, features, ring pressure, index wrap,
+ELF fields and imports, the borders of each load of a driver image, sizes, features, ring pressure, index wrap,
 concurrent transfer, stale generations, wild and duplicate frees, refused
 memory, page-table entries, pre-DMA rollback, hung execution, corrupt
 completions, interrupt/acknowledgement ordering, retirement and failure
 classes. It also checks scratch disk preparation and verdict handling
-without launching a VM.
+without launching a VM, and tries the peer against a guest in miniature.
 
 The network cases run twice with different target descriptions. The
 Arm case changes the machine and manifest metadata on a captured test
@@ -55,10 +55,15 @@ xmake run okernel_image
 ```
 
 Repeat with `-a aarch64`. Both runners add a dedicated modern Virtio
-NIC whose frames go to an unread local UDP port, with MAC 52:54:00:12:34:56. The PC uses
+NIC with MAC 52:54:00:12:34:56. Its frames go over a local UDP port to
+a peer inside the runner, [`domain_peer.py`](../../scripts/domain_peer.py). The PC uses
 `virtio-net-pci` at `00:08.0` with its ROM disabled. Arm uses
 `virtio-net-device` with `virtio-mmio.force-legacy=false` and GICv2.
 Do not attach another driver to this NIC.
+
+Add `--liblinux_driver=FILE` to run a driver image from the
+[liblinux repository](https://github.com/ObfuscationProject/liblinux)
+after the two trials. The expected markers are the same.
 
 The x86_64 runner also selects a dedicated modern, read-only `virtio-blk-pci` at
 `00:06.0`, removes the default NIC and seeds sector zero of its temporary
@@ -75,15 +80,19 @@ OK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0
 ```
 
 On **both** targets expect these network markers before ordinary test
-success. The three values in the live marker mean at least one observed
-TX completion, device event and timed wake. Record actual counts and
-the peer trace separately.
+success. The first three values in the live marker mean at least one
+observed TX completion, device event and timed wake. The last means that
+the kernel answered 128 IPv6 echo requests. The peer sends them once it
+has seen the guest's address detection, with payloads from 0 to 1452
+bytes, and compares every reply with its request. The runner adds its
+own line and fails below 64 distinct replies or on any wrong one.
 
 ```text
 OK_LIBLINUX net_spin=retired
 OK_LIBLINUX net_guard=retired
-OK_LIBLINUX net=live tx=1 irq=1 timer=1
+OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128
 OK_TEST_PASS ...
+OK_LIBLINUX_PEER echoes=... wrong=0
 ```
 
 ## PC block checks

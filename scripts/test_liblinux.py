@@ -3,11 +3,53 @@
 import argparse
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
+import domain_peer
 import qemu_test
+
+
+def peer_checks():
+    """A guest in miniature: address detection, neighbour discovery, good echoes and a spoiled one."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as near, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as far:
+        near.bind(("127.0.0.1", 0))
+        far.bind(("127.0.0.1", 0))
+        far.settimeout(5)
+        far.connect(near.getsockname())
+        peer = domain_peer.EchoPeer(near)
+        mac, address = bytes.fromhex("525400123456"), socket.inet_pton(socket.AF_INET6, "fe80::1")
+
+        def send(message, source=address):
+            far.send(domain_peer.packet(domain_peer.MAC, domain_peer.ADDRESS, message, source, mac))
+
+        peer.start()
+        try:
+            send(bytes([135]) + bytes(7) + address, bytes(16))
+            requests = {}
+            while len(requests) < 40:
+                frame = far.recv(2048)
+                message = frame[54:]
+                assert frame[:12] == mac + domain_peer.MAC and frame[38:54] == address
+                assert not domain_peer.checksum(frame[22:38], address, message)
+                requests[message[6:8]] = len(frame)
+                send(b"\x81" + message[1:])
+            assert max(requests.values()) == 1514
+            send(bytes([135]) + bytes(7) + domain_peer.ADDRESS)
+            while (frame := far.recv(2048))[54] == 128:
+                message = frame[54:]
+            assert frame[54] == 136 and frame[-6:] == domain_peer.MAC
+            assert len(peer.verified) >= 39 and not peer.wrong
+            send(b"\x81" + message[1:] + b"x")
+            deadline = time.monotonic() + 5
+            while not peer.wrong and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert peer.wrong == 1
+        finally:
+            peer.stop()
 
 
 def main():
@@ -17,6 +59,7 @@ def main():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     cc = os.environ.get("CC", "gcc")
+    peer_checks()
     with tempfile.TemporaryDirectory(prefix="liblinux-") as tmp:
         out = Path(tmp)
         flags = ["-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Iinclude", "-Isrc", "-I", tmp]
@@ -45,7 +88,7 @@ def main():
                   "OK_LIBLINUX dma_timeout=reset\nOK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0\n")
         assert not qemu_test.domain_passed("x86_64", passed)
         network = ("OK_LIBLINUX net_spin=retired\nOK_LIBLINUX net_guard=retired\n"
-                   "OK_LIBLINUX net=live tx=1 irq=1 timer=1\n")
+                   "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128\n")
         qemu_test.domain_network("x86_64", command, 9)
         assert any("virtio-net-pci,disable-legacy=on,addr=0x8,romfile=" in arg for arg in command)
         arm = qemu_test.qemu_command("aarch64", Path("unused"), Path("kernel"), "none", False, disk)

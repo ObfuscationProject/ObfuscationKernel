@@ -14,6 +14,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import domain_peer
+
 
 QEMU_DEBUG_EXIT_SUCCESS = 33
 DEFAULT_QEMU_TIMEOUT_SECONDS = 100.0
@@ -145,8 +147,8 @@ def domain_network(arch: str, command: list[str], peer: int) -> None:
         device = "virtio-net-device"
     else:
         device = "virtio-net-pci,disable-legacy=on,addr=0x8,romfile="
-    # Frames go to a UDP port that nobody reads. Every QEMU build has this
-    # backend, unlike user networking, and it completes each transmission.
+    # Every QEMU build has this backend, unlike user networking. The frames
+    # go to the EchoPeer behind that UDP port.
     link = f"dgram,id=domain,local.type=inet,local.host=127.0.0.1,local.port=0,remote.type=inet,remote.host=127.0.0.1,remote.port={peer}"
     command += ["-netdev", link, "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
 
@@ -161,7 +163,7 @@ def domain_passed(arch: str, stdout: str) -> bool:
     ] if arch == "x86_64" else []
     if arch in ("x86_64", "aarch64"):
         expected += ["OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_guard=retired",
-                     "OK_LIBLINUX net=live tx=1 irq=1 timer=1"]
+                     "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128"]
     else:
         expected = ["OK_LIBLINUX refused=unsupported-architecture"]
     return [line for line in stdout.splitlines() if line.startswith("OK_LIBLINUX ")] == expected
@@ -353,9 +355,23 @@ def run_kernel(
         if liblinux and arch in ("x86_64", "aarch64"):
             peer.bind(("127.0.0.1", 0))
             domain_network(arch, command, peer.getsockname()[1])
-        if not debug_exit:
-            return run_until_marker(command, timeout)
-        return subprocess.run(command, text=True, capture_output=True, check=False, timeout=timeout)
+            echo = domain_peer.EchoPeer(peer)
+            echo.start()
+            try:
+                result = run_guest(command, debug_exit, timeout)
+            finally:
+                echo.stop()
+            result.stdout += f"OK_LIBLINUX_PEER echoes={len(echo.verified)} wrong={echo.wrong}\n"
+            if (len(echo.verified) < 64 or echo.wrong) and result.returncode in (0, QEMU_DEBUG_EXIT_SUCCESS):
+                result.returncode = 13
+            return result
+        return run_guest(command, debug_exit, timeout)
+
+
+def run_guest(command: list[str], debug_exit: bool, timeout: float | None) -> subprocess.CompletedProcess[str]:
+    if not debug_exit:
+        return run_until_marker(command, timeout)
+    return subprocess.run(command, text=True, capture_output=True, check=False, timeout=timeout)
 
 
 def run_until_marker(command: list[str], timeout: float | None) -> subprocess.CompletedProcess[str]:

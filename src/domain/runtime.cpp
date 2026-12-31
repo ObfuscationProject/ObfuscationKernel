@@ -130,21 +130,23 @@ void start_network(Kernel& kernel)
     static_cast<void>(sched::run_kernel_tasks());
 #if defined(OK_ENABLE_TEST_POINTS)
     // Run the normal Ethernet pass before standalone debug exit. Address
-    // detection waits up to a second before it sends the first frame.
+    // detection waits up to a second before it sends the first frame. The
+    // peer in the test runner then asks for echoes.
     const auto started = arch::monotonic_nanoseconds();
     while (started && progress.attached && !progress.failed)
     {
         const auto now = arch::monotonic_nanoseconds();
-        if (!now || now.value() - started.value() > 5'000'000'000)
+        if (!now || now.value() - started.value() > 20'000'000'000)
         {
             break;
         }
         static_cast<void>(kernel.poll_network());
         interrupt::service_slice_interrupts();
         static_cast<void>(sched::run_kernel_tasks());
-        if (progress.timer && progress.irq && progress.transmitted)
+        if (progress.timer && progress.irq && progress.transmitted
+            && kernel.native_udp().interface()->stats().echo_replies >= 128)
         {
-            log("OK_LIBLINUX net=live tx=1 irq=1 timer=1\n");
+            log("OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128\n");
             break;
         }
     }

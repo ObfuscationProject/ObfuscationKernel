@@ -4,8 +4,9 @@ The first external target is one unchanged virtio-net driver, one CPU,
 one split queue pair, MTU 1500 and complete checksummed Ethernet frames.
 Use the [interface inventory](../modules/liblinux-virtio-net.md) to plan
 the build. The [kernel contract](../modules/liblinux.md) describes the
-smaller MIT C fixture that runs today. Passing its tests proves neither
-Linux source compatibility nor correct behavior of the external driver.
+smaller MIT C fixture that the kernel's own tests run. Passing its tests
+proves neither Linux source compatibility nor correct behavior of the
+external driver.
 
 The kernel supervisor stays GPL-3.0. Only the MIT C exchange headers and
 the independently written MIT fixtures cross the repository boundary.
@@ -25,9 +26,9 @@ operation can be offered to an external driver.
 
 | Stage | Facilities the MIT layer must supply | Exchange mapping and exit check |
 | --- | --- | --- |
-| 1. Build and admission | Compiler annotations, fixed-width and endian types, configuration, constants, error pointers, module tables, strings and diagnostics | **Local** declarations and an audited link map. Match machine, digest pair and layout before `LL_HELLO`. **Gap** for larger text, writable data, BSS, relocations and package trust policy. Reject unexpected imports. |
+| 1. Build and admission | Compiler annotations, fixed-width and endian types, configuration, constants, error pointers, module tables, strings and diagnostics | **Local** declarations and an audited link map. Match machine, digest pair and layout before `LL_HELLO`. An image has code, constants, data and zeroed memory at a fixed place, at most 256 KiB, without relocations. **Gap** for a package trust policy. Reject unexpected imports. |
 | 2. Execution | One logical CPU, lists, atomics, barriers, reference counts, spin/IRQ-save pairs, mutexes, completions, per-CPU state and RCU | **Local** serialization and deferred callbacks on the single worker. Use acquire/release on shared indices. A logical interrupt disable defers a callback. It must leave physical watchdog interrupts enabled. Test nested masks, no sleeping in atomic sections and a suspended reader. |
-| 3. Memory | Checked allocation, zeroing, pages, page fragments, scatterlists, DMA direction, mapping errors, coherent allocation and sync | **Local** allocator with accounting. **Gap** for an ordinary heap in the network profile. `LL_ALLOC` in the block profile cannot supply it. `LL_DMA` grants eight page buffers per direction. Map or bounce a fragment into the correct lease, withhold CPU access after submission and unwind pins only after completion or a verified fence. |
+| 3. Memory | Checked allocation, zeroing, pages, page fragments, scatterlists, DMA direction, mapping errors, coherent allocation and sync | **Local** allocator with accounting over the 1 MiB at `LL_HEAP_BASE`. `LL_DMA` grants eight page buffers per direction. Map or bounce a fragment into the correct lease, withhold CPU access after submission and unwind pins only after completion or a verified fence. |
 | 4. Time and interrupts | Monotonic ticks, jiffies conversion, timer lists, delayed work, queue flush/cancel, IRQ registration, synchronization and affinity | Multiplex the earliest deadline onto `LL_ARM` and `LL_WAIT`. Dispatch `LL_TIMER`, `LL_NET_WAKE` or a generation-checked `LL_IRQ`. Match `LL_IRQ_ACK` before another call. **Local** pending bits survive disabled callbacks. Recheck both queues after enabling callbacks. Test coalescing, early wake, cancellation and peer silence. |
 | 5. Virtio core | Device and driver registration, matching, feature tests, probe, config access, reset and removal | Read `LL_NET_FEATURES_READ`, require VERSION_1, MAC and STATUS, then `LL_NET_NEGOTIATE`. The supervisor owns PCI or MMIO access and reset. Snapshot MAC and carrier with `LL_NET_CONFIG`. Refuse an unstable snapshot or changed device identity. |
 | 6. Virtqueues | Split descriptors, add/get/detach buffer, queue contexts, kick preparation, notification, used-index polling, broken queues | `LL_BIND_QUEUE` binds RX 0 and TX 1 by lease. `LL_NET_READY` completes setup. Publish checked proposals to `ll_net_queue`, then `LL_NOTIFY`. `LL_NET_POLL` returns completions and CPU ownership. **Local** cookies map heads to buffer owners. Test wrap, reordered heads, duplicate completion and rollback after each partial bind. |

@@ -41,12 +41,22 @@ target GCC and linker. The owner opts into trusting that build
 by enabling the option. Each fixture has its own immutable
 approved pair of SHA-256 digests, one for the complete ELF and one for the
 manifest. A running worker cannot supply or alter the policy. Changing
-the trusted build changes the approved pair. There is no external package
-or key installation path yet. Absent policy and the reserved signed mode
-both refuse admission. Signed mode cannot fall back to exact hashes.
+the trusted build changes the approved pair. Absent policy and the
+reserved signed mode both refuse admission. Signed mode cannot fall back
+to exact hashes.
 
-On each start the supervisor captures at most 16 KiB of ELF and exactly
-64 bytes of manifest, hashes both copies and validates only those bytes.
+`--liblinux_driver=FILE` embeds a network driver image from outside in
+the same way, for example one from the
+[liblinux repository](https://github.com/ObfuscationProject/liblinux).
+A debug kernel still gives the fixture the first two generations, for
+the spin and guard trials, and then starts the driver. The option is for
+qualification: a kernel that contains a driver is a combined work, and
+its licence must permit that. Drivers as files of their own, with a
+trust policy for them, are not implemented.
+
+On each start the supervisor captures the ELF, at most 16 KiB for block
+and 260 KiB for a network driver, and exactly 64 bytes of manifest. It
+hashes both copies and validates only those bytes.
 The manifest is sixteen little-endian 32-bit words in this order.
 
 | Words | Required values |
@@ -54,15 +64,26 @@ The manifest is sixteen little-endian 32-bit words in this order.
 | 0–3 | Magic, exchange major and minor, ELF machine |
 | 4–7 | Page size, profile, bus-zero slot and PCI ID (MMIO uses zero and device ID 1) |
 | 8–11 | Arena pages, queue size, nanoseconds per nominal tick, ring slots |
-| 12–15 | Maximum code pages, worker count, two zeros |
+| 12–15 | Maximum image pages, worker count, two zeros |
 
-The accepted ELF64 little-endian `ET_DYN` subset has one page-aligned
-RX load at file and virtual offset 4096, at most two pages, with the
-entry in file-backed text. The three section headers describe the null
-section, that same text and the section-name strings. There is no
-interpreter, dynamic table, import, relocation, writable segment or BSS.
-The loader copies code to private backing. It never enters an arbitrary
-Linux module or uses the native module loader.
+The block profile accepts an ELF64 little-endian `ET_DYN` file with one
+page-aligned RX load at file and virtual offset 4096, at most two pages,
+with the entry in file-backed text. The three section headers describe
+the null section, that same text and the section-name strings.
+
+The network profile accepts an ELF64 little-endian `ET_EXEC` file linked
+with [`program.ld`](../../include/liblinux/program.ld) for
+`LL_IMAGE_BASE`. It has exactly three loads: code (RX), constants (R) and
+data (RW, with zeroed memory behind it). Each begins at the first free
+page after the one before, and its file offset is its distance from the
+base plus 4096. Together they take at most 64 pages. The entry lies in
+the code. Section headers are ignored. The capture is the backing: the
+loads are mapped from the bytes that were hashed, and everything after
+the stored data is cleared first.
+
+Neither profile has an interpreter, dynamic table, import or relocation.
+The loader never enters an arbitrary Linux module or uses the native
+module loader.
 
 ## Block profile, MIT exchange 1.0
 
@@ -183,14 +204,17 @@ transition state requires machine fail-stop under the design's third
 recovery class. A CPU spinning with physical interrupts disabled may
 never reach the supervisor.
 
-## Network profile, MIT exchange 1.1
+## Network profile, MIT exchange 1.2
 
-The only new SDK file is `include/liblinux/split_net.h`. The existing
+The new SDK files are `include/liblinux/split_net.h` and
+`include/liblinux/program.ld`. The existing
 control records and block profile keep their layouts. No native, module
 or UAPI layout or module symbol changes. The module ABI does not change.
 The new operation numbers start at 32. Network manifests require
-feature 2, machine 62 or 183 and zero general arena pages. The text-only
-ELF bounds and exact pair policy are the same as for block.
+feature 2, machine 62 or 183 and 256 arena pages. These are a heap at
+`LL_HEAP_BASE`, zeroed for every generation, which the driver divides
+itself without calls. The exact pair policy is the same as for block.
+Version 1.1 had no heap and only one load of code.
 
 | New C layout | Bytes | Contents |
 | --- | ---: | --- |
@@ -204,13 +228,15 @@ ELF bounds and exact pair policy are the same as for block.
 
 A generation starts with a fresh stack and zero rings. `LL_SHARED_BASE`
 still names the control exchange. `LL_NET_BASE` names the network
-records. The 33-page reservation covers three image pages including
-metadata, one control page, seven network pages, two private hardware
-queues, sixteen page buffers and four worker stack pages. A native task
+records. The 352-page reservation (1.4 MiB) covers 66 pages for the
+captured image and its metadata, one control page, seven network pages,
+two private hardware queues, sixteen page buffers, four worker stack
+pages and the 256-page heap. A native task
 record and 64 KiB supervisor stack, page tables and transition state
 are fixed additional overhead. No native stack, hardware descriptor
 table or BAR is mapped in the worker. Native kernel aliases and the
-transition state are trusted. The worker root maps text RX and data NX.
+transition state are trusted. The worker root maps code RX, constants
+read-only and everything else NX.
 See [x86_64](../arch/x86_64.md) and [aarch64](../arch/aarch64.md).
 
 | Call or event | Contract |
