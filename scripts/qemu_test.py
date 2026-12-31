@@ -204,8 +204,7 @@ def domain_passed(arch: str, stdout: str, card: tuple[str, str] | None = None) -
             ["OK_LIBLINUX net_end=timeout", "OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_end=fault",
              "OK_LIBLINUX net_guard=retired"]
         if serves_graphics(card):
-            # The nodes come in the order of the driver, and the check uses the first one.
-            expected += ["OK_LIBLINUX node=dri/card0", "OK_LIBLINUX node=dri/renderD128",
+            expected += ["OK_LIBLINUX node=dri/renderD128", "OK_LIBLINUX node=dri/card0",
                          "OK_LIBLINUX graphics=attached", "OK_LIBLINUX screen=offered",
                          "OK_LIBLINUX graphics=live driver=virtio_gpu"]
         else:
