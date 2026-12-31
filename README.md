@@ -147,3 +147,16 @@ See [native execution](docs/NATIVE_EXECUTION.md) for profile limits and
 [the native loader](docs/modules/native-module-loader.md) for supported
 ET_REL relocations. Neither host checks nor QEMU establish physical
 machine support.
+
+## Licence
+
+The kernel is under the GNU General Public License, version 3
+([LICENSE](LICENSE)). Two sets of interface headers have terms of
+their own, so that programs under other licences can use them:
+
+- [include/ok/uapi](include/ok/uapi) is under the Mozilla Public
+  License 2.0 ([text](include/ok/uapi/LICENSE)). A program that
+  includes these headers keeps its own licence, open or closed. Who
+  distributes a changed header publishes the changed file.
+- [include/liblinux](include/liblinux) is under the MIT licence
+  ([text](include/liblinux/LICENSE)).
