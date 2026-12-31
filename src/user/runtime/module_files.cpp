@@ -167,12 +167,6 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
     {
         return eintr;
     }
-    // The call may come from a sleep in its service (park_module_call), which waits on another key.
-    if (const auto parked = syscall_origins.bound_module_call(origin, thread->native_frame);
-        parked && parked->key != key)
-    {
-        syscall_origins.release_terminal(origin, thread->native_frame, false);
-    }
     if (!syscall_origins.bind_module_call(origin, thread->native_frame, {ticket.value(), fd, key})
         || !arm_module_retry(scheduler, process, *thread, ticket.value(), key, now.value()))
     {

@@ -1665,13 +1665,20 @@ public:
     }
 
     // A module file call binds every wait it arms: the first one binds, a
-    // later one of the same re-dispatched call replaces the ticket.
+    // later one of the same re-dispatched call replaces the ticket. The key may
+    // change: a call sleeps in its service and then waits for its restart.
     bool bind_module_call(const Identity& identity, const Frame& frame, const ModuleCallBinding& binding)
     {
         const auto* record = resolve(identity, false);
         if (!record || record->kind != Kind::linux_restart)
         {
             return false;
+        }
+        if (record->bound && record->terminal == Terminal::module_call && record->module_binding.key != binding.key
+            && record->module_binding.fd == binding.fd
+            && binding.ticket.generation > record->module_binding.ticket.generation)
+        {
+            release_terminal(identity, frame, false);
         }
         if (!record->bound)
         {
