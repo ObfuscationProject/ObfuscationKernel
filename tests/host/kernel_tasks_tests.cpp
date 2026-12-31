@@ -219,6 +219,30 @@ struct Owned
     void* stack{nullptr};
 };
 
+// A record without storage of its own is used again after its task was stopped.
+void record_reused()
+{
+    alignas(64) static std::byte stack[stack_size];
+    static KernelTask task{};
+    const auto entry = [](void*) { return tasks.should_stop() ? 1 : 2; };
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        CHECK(
+            tasks.create(task, reinterpret_cast<uptr>(stack), sizeof(stack), entry, nullptr, i ? "b" : "long", 1, &task)
+        );
+        CHECK(!task.name[1] == (i == 1) && !task.stop_requested.load());
+        CHECK(tasks.wake(task));
+        if (i)
+        {
+            CHECK(tasks.run_pending());
+        }
+        const auto code = tasks.stop(task);
+        CHECK(code && code.value() == (i ? 2 : 1) && tasks.release(task));
+        HostedSwitch::free(task.context);
+        task.context = {};
+    }
+}
+
 KernelTask& spawn(KernelTaskEntry entry, void* argument, std::string_view name = "model")
 {
     auto* owned = new Owned{};
@@ -2808,6 +2832,7 @@ void interrupted_race()
 
 int main()
 {
+    record_reused();
     lifecycle();
     wait_queues();
     mutexes();

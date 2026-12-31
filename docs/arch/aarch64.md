@@ -20,6 +20,9 @@ global native translations as well as domain entries. The fixture uses
 general registers only, with FP access disabled during the slice.
 The supervisor handles SVC 0x81, the physical timer PPI and GICv2
 device interrupts. The NIC uses a dedicated modern virtio-mmio slot.
+A domain with a PCI function of its own has a page directory for the
+gigabyte from 0x80000000. Its registers are Device-nGnRE and write
+combining memory is Normal non-cacheable.
 
 ## Native execution
 

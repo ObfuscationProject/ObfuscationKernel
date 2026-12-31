@@ -18,7 +18,7 @@ nice -n 10 python3 -B scripts/test_pci_config.py
 ```
 
 The first runner builds independent x86_64 C ELFs and hosted copies
-of both fixtures with call and address hooks. The supervisor admits
+of the three fixtures with call and address hooks. The supervisor admits
 the ELF files. The hosted copies use simulated DMA and interrupts.
 Run sanitizers and the wider regression gates in CI.
 It checks the hash pair, absent and signed policy, changed bytes, invalid
@@ -41,6 +41,12 @@ and retained charges. The tests inspect private translation entries for
 both architectures. They never load CR3 or TTBR0, execute the private
 entry, preempt real code or route an interrupt through a controller.
 
+The PCI cases run that fixture against a model of the `edu` device and play
+a driver of their own for the rest: which configuration writes are refused,
+hidden pages of an interrupt table, borders of a BAR, contiguous memory
+below an address, the choice of vectors, a link that comes late, credit for
+frames and the time a removal may take.
+
 ## Guest gate for the caller
 
 Keep the normal ten-profile debug and release builds, boot tests and
@@ -59,6 +65,7 @@ NIC with MAC 52:54:00:12:34:56. Its frames go over a local UDP port to
 a peer inside the runner, [`domain_peer.py`](../../scripts/domain_peer.py). The PC uses
 `virtio-net-pci` at `00:08.0` with its ROM disabled. Arm uses
 `virtio-net-device` with `virtio-mmio.force-legacy=false` and GICv2.
+Both also get `edu,dma_mask=0xffffffff` at `00:07.0` for the PCI fixture.
 Do not attach another driver to this NIC.
 
 Add `--liblinux_driver=FILE` to run a driver image from the
@@ -79,7 +86,23 @@ OK_LIBLINUX dma_timeout=reset
 OK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0
 ```
 
-On **both** targets expect these network markers before ordinary test
+On **both** targets the PCI fixture runs next. It provokes three failures.
+The last line of its text counts the interrupts over the line, the
+transfers and whether a message interrupt arrived.
+
+```text
+OK_LIBLINUX pci=00:07.0 id=1234:11e8 dma=unprotected
+OK_LIBLINUX pci_end=timeout calls=...
+OK_LIBLINUX pci_spin=retired
+OK_LIBLINUX pci_end=fault calls=...
+OK_LIBLINUX pci_guard=retired
+OK_LIBLINUX pci_end=fault calls=... text="failed: stopped during a transfer"
+OK_LIBLINUX pci_dma=retired
+OK_LIBLINUX pci_end=stopped calls=... text="line=2 transfers=3 messages=1"
+OK_LIBLINUX pci=pass charged=0
+```
+
+After it, expect these network markers before ordinary test
 success. The first three values in the live marker mean at least one
 observed TX completion, device event and timed wake. The last means that
 the kernel answered 128 IPv6 echo requests. The peer sends them once it

@@ -152,7 +152,8 @@ def domain_network(arch: str, command: list[str], peer: int) -> None:
     link = f"dgram,id=domain,local.type=inet,local.host=127.0.0.1,local.port=0,remote.type=inet,remote.host=127.0.0.1,remote.port={peer}"
     command += ["-netdev", link, "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
     # The PCI fixture's device. It reaches only 256 MiB unless told otherwise.
-    command += ["-device", "edu,addr=0x9,dma_mask=0xffffffff"]
+    # On the PC its line must not be the one that the block probe needs for itself.
+    command += ["-device", "edu,addr=0x7,dma_mask=0xffffffff"]
 
 
 def domain_passed(arch: str, stdout: str) -> bool:
@@ -165,7 +166,7 @@ def domain_passed(arch: str, stdout: str) -> bool:
     ] if arch == "x86_64" else []
     if arch in ("x86_64", "aarch64"):
         # Three trials, then registers, interrupts and transfers of a PCI function.
-        expected += ["OK_LIBLINUX pci=00:09.0 id=1234:11e8 dma=unprotected", "OK_LIBLINUX pci_end=timeout",
+        expected += ["OK_LIBLINUX pci=00:07.0 id=1234:11e8 dma=unprotected", "OK_LIBLINUX pci_end=timeout",
                      "OK_LIBLINUX pci_spin=retired", "OK_LIBLINUX pci_end=fault", "OK_LIBLINUX pci_guard=retired",
                      "OK_LIBLINUX pci_end=fault", "OK_LIBLINUX pci_dma=retired", "OK_LIBLINUX pci_end=stopped",
                      "OK_LIBLINUX pci=pass charged=0"]

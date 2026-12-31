@@ -1,7 +1,9 @@
 # Giving a driver domain a PCI function
 
-Status: design, nothing of it is built. It extends the
-[driver domain](../modules/liblinux.md), whose only device today is a pair
+Status: steps 1 and 2 of the order of work below are built. The
+[module document](../modules/liblinux.md) describes the result. No Linux
+driver uses it yet. It extends the
+[driver domain](../modules/liblinux.md), whose first device was a pair
 of virtqueues that the kernel owns. Real network cards and the GPU drivers
 program registers and memory of their own, so they need a second device
 profile. The [porting plan](LIBLINUX_PORTING.md) covers the Linux side.
@@ -35,8 +37,9 @@ function). They are independent. An e1000e package is Ethernet over PCI and
 keeps the frame rings, link record and statistics of `ll_net` unchanged. A
 GPU package is a different service over the same PCI profile.
 
-The manifest gains the device profile, up to 32 PCI match entries (vendor,
+The manifest gains the device profile, up to 256 PCI match entries (vendor,
 device and optional subsystem and class) and the heap size the driver wants.
+The e1000e table alone has more than a hundred entries.
 The kernel picks the first unclaimed function that matches. A package whose
 function is absent is reported and skipped. It never takes a function that a
 native driver has claimed, and it is offered its functions before native
@@ -49,11 +52,12 @@ operations. Everything else of the exchange stays as it is.
 
 | Operation | Result |
 | --- | --- |
-| `LL_PCI_INFO` | Identity, class, revision, subsystem, and size and flags of each BAR |
+| `LL_CLOCK` | Time in nanoseconds and the frequency of the CPU counter |
+| `LL_PCI_BAR` | Bus address, size and flags of one BAR. Identity, class and subsystem come from the configuration space |
 | `LL_PCI_CONFIG` | Read of 1, 2 or 4 bytes of the function's own configuration space, or a filtered write |
 | `LL_PCI_MAP`, `LL_PCI_UNMAP` | A range of a memory BAR in the domain's address space, uncached or write combining |
 | `LL_PCI_COHERENT`, `LL_PCI_COHERENT_FREE` | Contiguous memory below an address mask, with its domain address and bus address |
-| `LL_PCI_VECTORS` | A number of MSI-X or MSI vectors, or the INTx line, all masked |
+| `LL_PCI_VECTORS` | A number of MSI-X or MSI vectors, or the INTx line, all open |
 | `LL_PCI_MASK` | Mask or unmask one vector |
 | `LL_PCI_MASTER` | Bus mastering on or off |
 | `LL_PCI_RESET` | Function reset. The kernel restores the BARs |
@@ -69,7 +73,9 @@ Rules that keep the kernel in charge of the bus:
   A driver that maps the whole BAR receives a mapping with that page
   replaced by a read-only page of zeros.
 - After `LL_PCI_MAP` register access is an ordinary load or store. It needs
-  no exit, so it does not count against the 64 exits of a time slice.
+  no exit, so it does not count against the exits of a time slice. This
+  profile allows 1024 of them instead of 64, because a probe reads much of
+  the configuration space without a pause.
 
 **Streaming DMA.** The heap is at present ordinary scattered memory. For
 this profile the kernel allocates it in contiguous runs of 64 KiB or more
@@ -79,9 +85,9 @@ crosses a run boundary is copied through a bounce buffer inside the domain.
 The profile requires cache-coherent DMA at first, which x86_64 and aarch64
 with `dma-coherent` provide. Other machines refuse the package.
 
-**Interrupts.** Each vector has one bit in a pending word of the shared
-page. The kernel's handler sets the bit and wakes the worker, and a wait
-returns when an unmasked bit is set. A message is an edge and needs no
+**Interrupts.** Each vector has one bit in a pending word of the
+kernel. The kernel's handler sets the bit and wakes the worker. The next
+event carries all bits that were set and clears them. A message is an edge and needs no
 masking by the kernel. INTx is a level, so the kernel masks the function's
 line before it wakes the worker and the runtime unmasks it after the
 handler returned. A shared INTx line works because the function's own
@@ -121,13 +127,13 @@ succeeded: Linux drivers reset their card themselves while probing. If step
 
 The image and heap come from the page allocator instead of static storage.
 This costs nothing on systems without a driver domain. The one supervisor
-object becomes a small table, with one worker per domain.
+object becomes a small table, with one worker per domain, in step 5.
 
 ## Order of work
 
-1. **Memory and table.** Heap and image from the page allocator, supervisor
-   table with one entry in use. All present tests must pass unchanged.
-2. **Profile and fixture.** The exchange header, the kernel side over the
+1. **Memory.** Built. Heap and image come from the page allocator. The
+   supervisor table waits for step 5, its first user.
+2. **Profile and fixture.** Built. The exchange header, the kernel side over the
    existing PCI service, and an MIT fixture that drives QEMU's `edu` device:
    registers, a DMA transfer each way, INTx and MSI. Fault trials: endless
    loop, wild access, end during a transfer, refused configuration writes.

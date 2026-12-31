@@ -318,7 +318,7 @@ void interrupts()
     CHECK(!bus.claim(n, owner));
 }
 
-void firmware(bool arm)
+void firmware(bool arm, bool map)
 {
     using namespace fdt_test;
     Tree tree;
@@ -333,7 +333,14 @@ void firmware(bool arm)
     tree.prop("ranges", cells({0x02000000, 0, 0x40000000, 0, 0x80000000, 0, 0x4000000, 0x03000000, 4, 0, 8, 0, 1, 0}));
     tree.prop("interrupt-map-mask", cells({0x1800, 0, 0, 7}));
     tree.prop("interrupt-map", arm ? cells({0x800, 0, 0, 2, 4, 0, 0, 0, 3, 4}) : cells({0x800, 0, 0, 2, 4, 33}));
-    tree.prop("msi-parent", cells({5}));
+    if (map)
+    {
+        tree.prop("msi-map", cells({0, 5, 0, 0x10000}));
+    }
+    else
+    {
+        tree.prop("msi-parent", cells({5}));
+    }
     tree.end();
     tree.begin("controller");
     tree.prop("phandle", cells({4}));
@@ -358,8 +365,9 @@ void firmware(bool arm)
 
 int main()
 {
-    firmware(true);
-    firmware(false);
+    firmware(true, false);
+    firmware(true, true);
+    firmware(false, false);
     topology();
     interrupts();
     std::puts("PCI_BUS_PASS scope=model");
