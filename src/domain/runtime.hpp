@@ -240,6 +240,7 @@ void serve(Service& service, Board& board, bool trial)
     while (service.live())
     {
         u64 timeout{};
+        bool ran{};
         {
             const typename Host::Scope gate;
             const auto now = arch::monotonic_nanoseconds();
@@ -250,6 +251,7 @@ void serve(Service& service, Board& board, bool trial)
             }
             service.interrupt(board.take());
             service.resume(now.value(), stopping());
+            ran = !service.waiting();
             while (service.live() && !service.waiting())
             {
                 if (!smp::rcu_enter(smp::RcuMode::idle))
@@ -271,6 +273,11 @@ void serve(Service& service, Board& board, bool trial)
                 break;
             }
             timeout = service.deadline() - now.value();
+        }
+        // One wake can stand for several events, and each turn delivers one. Sleep only when none was left.
+        if (ran)
+        {
+            continue;
         }
         const auto status = park(Host::place, timeout);
         if (!status && status.code() != StatusCode::would_block && !stopping())
