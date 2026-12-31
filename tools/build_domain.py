@@ -1,43 +1,56 @@
 #!/usr/bin/env python3
-"""Build only the in-tree MIT fixture. Emit its boot policy into native read-only data."""
+"""Build only the in-tree MIT fixtures. Emit their boot policy into native read-only data.
+
+With --driver a finished driver image from elsewhere is approved and embedded in the same way.
+"""
 import argparse
 import hashlib
 from pathlib import Path
 import struct
 import subprocess
 
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tests/fixtures/liblinux"
 
-def build(directory: Path, cc: str, ld: str, arch: str, name: str) -> None:
-    root = Path(__file__).resolve().parents[1]
-    fixture = root / "tests/fixtures/liblinux"
-    directory.mkdir(parents=True, exist_ok=True)
-    obj = directory / f"{name}.o"
-    elf = directory / f"{name}.elf"
+
+def manifest(arch: str, name: str) -> bytes:
+    if name == "block":
+        return struct.pack("<16I", 0x58454c4c, 1, 0, 62, 4096, 1, 6, 0x10421af4, 4, 8, 10000000, 4, 2, 1, 0, 0)
     arm = arch == "aarch64"
-    machine = ["-mgeneral-regs-only", "-mno-outline-atomics"] if arm else ["-mno-red-zone"]
-    subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
-                    "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fvisibility=hidden",
-                    *machine, "-fPIC", "-I", str(root / "include"), "-c", str(fixture / f"{name}.c"),
-                    "-o", str(obj)], check=True)
-    subprocess.run([ld, "-shared", "-s", "--no-undefined", "--build-id=none", "-z", "max-page-size=4096",
-                    f"--defsym=LL_TABLE_RESERVED={32 if arm else 0}",
-                    "-T", str(fixture / "image.ld"), "-o", str(elf), str(obj)], check=True)
-    manifest = struct.pack("<16I", 0x58454c4c, 1, 0, 62, 4096, 1, 6, 0x10421af4, 4, 8, 10000000, 4, 2, 1, 0, 0)
-    if name == "net":
-        manifest = struct.pack("<16I", 0x58454c4c, 1, 1, 183 if arm else 62, 4096, 2, 0 if arm else 8,
-                               1 if arm else 0x10411af4, 0, 8, 10000000, 4, 2, 1, 0, 0)
-    image = elf.read_bytes()
+    return struct.pack("<16I", 0x58454c4c, 1, 2, 183 if arm else 62, 4096, 2, 0 if arm else 8,
+                       1 if arm else 0x10411af4, 256, 8, 10000000, 4, 64, 1, 0, 0)
+
+
+def emit(output: Path, image: bytes, description: bytes) -> None:
     parts = []
-    for symbol, data in (("fixture", image), ("manifest", manifest), ("approved_image", hashlib.sha256(image).digest()),
-                       ("approved_manifest", hashlib.sha256(manifest).digest())):
+    for symbol, data in (("fixture", image), ("manifest", description),
+                         ("approved_image", hashlib.sha256(image).digest()),
+                         ("approved_manifest", hashlib.sha256(description).digest())):
         parts.append(f"constexpr u8 {symbol}[] = {{")
         for i in range(0, len(data), 24):
             parts.append(",".join(map(str, data[i:i+24])) + ",")
         parts.append("};")
-    output = directory / ("net.inc" if name == "net" else "fixture.inc")
     content = "\n".join(parts) + "\n"
     if not output.exists() or output.read_text() != content:
         output.write_text(content)
+
+
+def build(directory: Path, cc: str, ld: str, arch: str, name: str) -> None:
+    obj = directory / f"{name}.o"
+    elf = directory / f"{name}.elf"
+    machine = ["-mgeneral-regs-only", "-mno-outline-atomics"] if arch == "aarch64" else ["-mno-red-zone"]
+    # The block fixture has no loads but code. A network image is linked for its fixed place.
+    block = name == "block"
+    machine += ["-fPIC"] if block else ["-fno-pic", "-fno-pie"]
+    link = ["-shared", "-T", str(FIXTURES / "image.ld")] if block else \
+        ["-static", "-z", "noexecstack", "-T", str(ROOT / "include/liblinux/program.ld")]
+    subprocess.run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
+                    "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-fvisibility=hidden",
+                    *machine, "-I", str(ROOT / "include"), "-c", str(FIXTURES / f"{name}.c"),
+                    "-o", str(obj)], check=True)
+    subprocess.run([ld, "-s", "--no-undefined", "--build-id=none", "-z", "max-page-size=4096", *link,
+                    "-o", str(elf), str(obj)], check=True)
+    emit(directory / ("net.inc" if name == "net" else "fixture.inc"), elf.read_bytes(), manifest(arch, name))
 
 
 if __name__ == "__main__":
@@ -46,7 +59,11 @@ if __name__ == "__main__":
     parser.add_argument("cc")
     parser.add_argument("ld")
     parser.add_argument("arch", choices=("x86_64", "aarch64"), nargs="?", default="x86_64")
+    parser.add_argument("--driver", type=Path, help="a network driver image linked with program.ld")
     args = parser.parse_args()
+    args.directory.mkdir(parents=True, exist_ok=True)
     if args.arch == "x86_64":
         build(args.directory, args.cc, args.ld, args.arch, "block")
     build(args.directory, args.cc, args.ld, args.arch, "net")
+    if args.driver:
+        emit(args.directory / "driver.inc", args.driver.read_bytes(), manifest(args.arch, "net"))

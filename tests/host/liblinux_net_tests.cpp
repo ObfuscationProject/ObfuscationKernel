@@ -6,6 +6,8 @@
 #include <cassert>
 #include <csetjmp>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 using namespace ok;
 using namespace ok::domain;
@@ -117,7 +119,8 @@ struct Model
         assert(!(cpu & (1u << id)));
         auto* b = reinterpret_cast<ll_net_buffer*>(storage->buffers[id]);
         assert(storage->queues[0].descriptors[id].address == reinterpret_cast<uptr>(b));
-        b->buffers = 1;
+        // Real devices differ in this field.
+        b->buffers = id & 1;
         std::memcpy(b->frame, packet(seed).data(), LL_FRAME_MAX);
         complete(0, id, sizeof(*b));
     }
@@ -155,7 +158,8 @@ enum class Test
 struct Session
 {
     Supervisor owner{};
-    NetStorage s{};
+    std::unique_ptr<NetStorage> storage = std::make_unique<NetStorage>();
+    NetStorage& s = *storage;
     Port port{};
     Model model{};
     std::optional<Network<Model>> service{};
@@ -199,7 +203,7 @@ struct Session
             auto& queue = s.net.queue[0];
             if (test == Test::descriptor)
             {
-                queue.descriptors[1].address = reinterpret_cast<uptr>(&s.image);
+                queue.descriptors[1].address = reinterpret_cast<uptr>(&s.program);
             }
             if (test == Test::duplicate)
             {
@@ -523,6 +527,101 @@ void Session::run(Test mode, End expected)
     }
 }
 
+// A driver image with each load at its own length, then every field that admission reads, wrong.
+void programs()
+{
+    const auto program = std::make_unique<Program>();
+    std::array<u8, 64> description = std::to_array(manifest);
+    std::vector<u8> file(4 * LL_PAGE + 59, 0xcc);
+    const auto put = [&](usize at, u64 value, usize width)
+    {
+        for (usize i = 0; i < width; ++i)
+        {
+            file[at + i] = static_cast<u8>(value >> (8 * i));
+        }
+    };
+    const auto admitted = [&](u32 target = LL_X86_64)
+    {
+        const Policy policy{Authority::exact, sha256(file), sha256(description)};
+        return admit(*program, file, description, policy, target).ok();
+    };
+    std::memcpy(file.data(), fixture, 64);
+    std::memset(file.data() + 64, 0, LL_PAGE - 64);
+    put(24, LL_IMAGE_BASE + 4999, 8);
+    const u64 stored[] = {5000, 1, 60}, size[] = {5000, 1, 3 * LL_PAGE}, start[] = {0, 2 * LL_PAGE, 3 * LL_PAGE};
+    for (usize i = 0; i < 3; ++i)
+    {
+        const usize ph = 64 + 56 * i;
+        put(ph, 1, 4);
+        put(ph + 4, i == 0 ? 5 : i == 1 ? 4 : 6, 4);
+        put(ph + 8, LL_PAGE + start[i], 8);
+        put(ph + 16, LL_IMAGE_BASE + start[i], 8);
+        put(ph + 24, LL_IMAGE_BASE + start[i], 8);
+        put(ph + 32, stored[i], 8);
+        put(ph + 40, size[i], 8);
+        put(ph + 48, LL_PAGE, 8);
+    }
+    const auto valid = file;
+    std::memset(program->file, 0xee, sizeof(program->file));
+    // The last byte of the data load is missing.
+    assert(!admitted());
+    file.resize(5 * LL_PAGE, 0xcc);
+    const auto good = file;
+    assert(!admitted(LL_AARCH64) && !program->code && admitted());
+    assert(program->code == 5000 && program->entry == 4999 && program->text == 2 * LL_PAGE);
+    assert(program->rodata == 3 * LL_PAGE && program->data == 6 * LL_PAGE);
+    const u8* data = program->image() + 3 * LL_PAGE;
+    assert(data[59] == 0xcc && data[60] == 0);
+    assert(std::all_of(data + 60, program->image() + LL_IMAGE_PAGES * LL_PAGE, [](u8 byte) { return !byte; }));
+    // The whole space, and one byte more.
+    put(64 + 112 + 40, (LL_IMAGE_PAGES - 3) * LL_PAGE, 8);
+    assert(admitted() && program->data == LL_IMAGE_PAGES * LL_PAGE);
+    put(64 + 112 + 40, (LL_IMAGE_PAGES - 3) * LL_PAGE + 1, 8);
+    assert(!admitted());
+    const auto refuse = [&](usize at, u64 value, usize width)
+    {
+        file = good;
+        put(at, value, width);
+        assert(!admitted());
+    };
+    for (const usize at : {0, 4, 5, 6, 8, 16, 18, 20, 32, 48, 52, 54, 56})
+    {
+        refuse(at, good[at] + 1u, 1);
+    }
+    refuse(24, LL_IMAGE_BASE - 1, 8);
+    refuse(24, LL_IMAGE_BASE + 5000, 8);
+    for (usize i = 0; i < 3; ++i)
+    {
+        const usize ph = 64 + 56 * i;
+        refuse(ph, 2, 4);
+        refuse(ph + 4, 7, 4);
+        for (const usize field : {8, 16, 24})
+        {
+            refuse(ph + field, ~u64{0} & ~u64{LL_PAGE - 1}, 8);
+            refuse(ph + field, LL_IMAGE_BASE + start[i] + LL_PAGE, 8);
+        }
+        refuse(ph + 32, 0, 8);
+        refuse(ph + 32, size[i] + 1, 8);
+        refuse(ph + 40, 0, 8);
+        refuse(ph + 40, ~u64{0}, 8);
+        refuse(ph + 48, 2 * LL_PAGE, 8);
+    }
+    file = good;
+    file.resize(sizeof(program->file) + 1);
+    assert(!admitted());
+    file.assign(LL_PAGE, 0);
+    assert(!admitted());
+    file = good;
+    for (usize i = 0; i < 16; ++i)
+    {
+        ++description[4 * i];
+        assert(!admitted());
+        --description[4 * i];
+    }
+    const Policy other{Authority::exact, sha256(valid), sha256(description)};
+    assert(!admit(*program, file, description, other, LL_X86_64) && !program->code && admitted());
+}
+
 void rings()
 {
     ll_frames frames{};
@@ -553,10 +652,39 @@ void mappings()
 {
     static NetStorage s{};
     static arm::Translation table{};
-    assert(table.initialize(s, 0x40080000, 0x41000000));
+    s.program.text = LL_PAGE;
+    s.program.rodata = 2 * LL_PAGE;
+    s.program.data = 4 * LL_PAGE;
+    // Backing, arm access and PC access of the pages around each load's border.
+    const u8* image = s.program.image();
+
+    const struct
+    {
+        uptr va;
+        const u8* page;
+        u64 arm, pc;
+    } layout[] = {
+        {LL_IMAGE_BASE, image, arm::Translation::rx, x86::rx},
+        {LL_IMAGE_BASE + LL_PAGE, image + LL_PAGE, arm::Translation::ro, x86::ro},
+        {LL_IMAGE_BASE + 2 * LL_PAGE, image + 2 * LL_PAGE, arm::Translation::rw, x86::rw},
+        {LL_IMAGE_BASE + 3 * LL_PAGE, image + 3 * LL_PAGE, arm::Translation::rw, x86::rw},
+        {LL_IMAGE_BASE + 4 * LL_PAGE, nullptr, 0, 0},
+        {LL_HEAP_BASE - LL_PAGE, nullptr, 0, 0},
+        {LL_HEAP_BASE, s.heap, arm::Translation::rw, x86::rw},
+        {LL_HEAP_BASE + (LL_HEAP_PAGES - 1) * LL_PAGE,
+         s.heap + (LL_HEAP_PAGES - 1) * LL_PAGE,
+         arm::Translation::rw,
+         x86::rw},
+    };
+
+    assert(table.initialize(s, 0x40080000 + 0x200000, 0x41000000));
     auto& entries = table.leaves[0].entries;
     assert(!table.root.entries[0] && !table.root.entries[2]);
-    assert(entries[0] == (reinterpret_cast<uptr>(s.image.text) | arm::Translation::rx));
+    for (const auto& page : layout)
+    {
+        assert(entries[(page.va - LL_CODE_BASE) / LL_PAGE] == (reinterpret_cast<uptr>(page.page) | page.arm));
+    }
+    assert(arm::Translation::ro != arm::Translation::rw && !(arm::Translation::rw & 128));
     assert(!entries[(LL_STACK_BASE - LL_CODE_BASE) / LL_PAGE - 1]);
     assert(!entries[(LL_NET_DMA - LL_CODE_BASE) / LL_PAGE]);
     table.permissions(s, 2);
@@ -566,7 +694,7 @@ void mappings()
     );
     table.permissions(s, 0);
     assert(!entries[(LL_NET_DMA - LL_CODE_BASE) / LL_PAGE + 1]);
-    assert(!table.map(LL_CODE_BASE, LL_PAGE, 0));
+    assert(!table.map(LL_IMAGE_BASE, LL_PAGE, 0));
     static x86::Translation<+[] {}> root;
     static x86::Table boot, level, low, high;
     boot.entries[0] = reinterpret_cast<uptr>(&level) | 3;
@@ -582,6 +710,10 @@ void mappings()
         }
         return page->entries[(va >> 12) & 511];
     };
+    for (const auto& page : layout)
+    {
+        assert(walk(page.va) == (reinterpret_cast<uptr>(page.page) | page.pc));
+    }
     assert(walk(LL_NET_BASE) == (reinterpret_cast<uptr>(&s.net) | x86::rw));
     root.permissions(2);
     assert(!walk(LL_NET_DMA) && walk(LL_NET_DMA + LL_PAGE) == (reinterpret_cast<uptr>(s.buffers[1]) | x86::rw));
@@ -592,6 +724,7 @@ void mappings()
 
 void network_tests()
 {
+    programs();
     rings();
     mappings();
     for (const auto target : {LL_X86_64, LL_AARCH64})
@@ -621,12 +754,11 @@ void network_tests()
         Session(target).run(Test::wrong_irq, End::stopped);
         Session reboot(target);
         assert(!admit(
-            reboot.s.image,
+            reboot.s.program,
             reboot.image,
             reboot.description,
             reboot.policy,
-            target == LL_X86_64 ? LL_AARCH64 : LL_X86_64,
-            LL_SPLIT_NET
+            target == LL_X86_64 ? LL_AARCH64 : LL_X86_64
         ));
         reboot.run(Test::hung, End::timeout);
         reboot.run(Test::guard, End::fault);

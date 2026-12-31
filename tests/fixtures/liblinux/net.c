@@ -130,7 +130,8 @@ static int pump(struct driver* d, unsigned tx)
         else
         {
             const ll_net_buffer* b = BUFFER(item.id);
-            if (item.length < 26 || item.length > sizeof(*b) || b->flags || b->segmentation || b->buffers != 1)
+            // The number of buffers means nothing without merged buffers. Some devices leave it zero.
+            if (item.length < 26 || item.length > sizeof(*b) || b->flags || b->segmentation)
             {
                 return 0;
             }

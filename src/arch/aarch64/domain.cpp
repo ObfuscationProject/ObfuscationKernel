@@ -33,10 +33,10 @@ public:
             return false;
         }
         storage_ = &storage;
-        frame.pc = LL_CODE_BASE + storage.image.entry;
+        frame.pc = LL_IMAGE_BASE + storage.program.entry;
         frame.sp = LL_STACK_TOP;
         frame.flags = 0x344;
-        arch::publish_kernel_code(reinterpret_cast<uptr>(storage.image.text), storage.image.size);
+        arch::publish_kernel_code(reinterpret_cast<uptr>(storage.program.image()), storage.program.code);
         asm volatile("ic iallu; dsb sy; isb" ::: "memory");
         return true;
     }
@@ -229,7 +229,7 @@ public:
             }
             return Exit::interrupt;
         }
-        if (frame.pc < LL_CODE_BASE || frame.pc - LL_CODE_BASE >= storage_->image.size)
+        if (frame.pc < LL_IMAGE_BASE || frame.pc - LL_IMAGE_BASE >= storage_->program.code)
         {
             return Exit::fault;
         }

@@ -1,14 +1,14 @@
 # First unmodified network driver in liblinux
 
-The next build target is one external, byte-identical `virtio_net.c`
-from the owner's Linux 6.18.68 baseline, linked with the independent
-MIT runtime in the liblinux repository. Keep the Linux tree external.
-The kernel [network fixture](liblinux.md) exercises a scheduled worker,
-a bounded Ethernet exchange and checked split queues. Its two-page
-text-only loader and fixed DMA profile cannot yet host the external
-package. See the [porting order](../design/LIBLINUX_PORTING.md).
+`virtio_net.c` of Linux 6.18.68 builds unchanged with the independent MIT
+runtime in the [liblinux repository](https://github.com/ObfuscationProject/liblinux).
+The result is about 80 KiB. That repository tests it against a model of
+this supervisor. `--liblinux_driver=FILE` runs it in the
+[network domain](liblinux.md). The Linux tree stays external.
+See the [porting order](../design/LIBLINUX_PORTING.md).
 
-This inventory is an estimate from the owner's design, the independent
+This inventory was written before that work and is kept as the list of
+interfaces to check for the next driver. It is an estimate from the owner's design, the independent
 review and public interface documentation. It is **not** a preprocessor,
 object or link-map inventory. It includes macros, inline APIs and types
 likely to be needed even for code paths that will be turned off. Some

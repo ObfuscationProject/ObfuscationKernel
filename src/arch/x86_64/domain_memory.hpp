@@ -64,37 +64,27 @@ public:
         {
             return false;
         }
-        if constexpr (std::same_as<Backing, Storage>)
-        {
-            storage_ = &s;
-        }
-        else
-        {
-            net_ = &s;
-            for (usize i = 0; i < sizeof(s.net); i += LL_PAGE)
-            {
-                worker_.entries[(LL_NET_BASE - LL_CODE_BASE + i) / LL_PAGE] = (reinterpret_cast<uptr>(&s.net) + i) | rw;
-            }
-        }
         pml4_.entries[0] = reinterpret_cast<uptr>(&pdpt_) | 3;
         pdpt_.entries[0] = reinterpret_cast<uptr>(&low_dir_) | 3;
         pdpt_.entries[1] = reinterpret_cast<uptr>(&worker_dir_) | 3;
         worker_dir_.entries[0] = reinterpret_cast<uptr>(&worker_) | 3;
-        for (usize i = 0; i < sizeof(s.image.text); i += LL_PAGE)
+        if constexpr (std::same_as<Backing, Storage>)
         {
-            const auto address = reinterpret_cast<uptr>(s.image.text + i);
-            if (!net_ && !seal(address))
-            {
-                return false;
-            }
-            worker_.entries[i / LL_PAGE] = address | rx;
+            storage_ = &s;
+            return place(s);
         }
-        worker_.entries[(LL_SHARED_BASE - LL_CODE_BASE) / LL_PAGE] = reinterpret_cast<uptr>(&s.wire) | rw;
-        for (usize i = 0; i < sizeof(s.stack); i += LL_PAGE)
+        else
         {
-            worker_.entries[(LL_STACK_BASE - LL_CODE_BASE + i) / LL_PAGE] = reinterpret_cast<uptr>(s.stack + i) | rw;
+            net_ = &s;
+            return map_domain(
+                s,
+                [&](uptr va, const void* base, usize size, Access access)
+                {
+                    place(va, base, size, access == Access::code ? rx : access == Access::constant ? ro : rw);
+                    return true;
+                }
+            );
         }
-        return true;
     }
 
     void permissions(u32 pages, bool pinned, bool writing)
@@ -175,6 +165,29 @@ public:
     }
 
 private:
+    void place(uptr va, const void* base, usize size, u64 access)
+    {
+        for (usize i = 0; i < size; i += LL_PAGE)
+        {
+            worker_.entries[(va - LL_CODE_BASE + i) / LL_PAGE] = (reinterpret_cast<uptr>(base) + i) | access;
+        }
+    }
+
+    bool place(Storage& s)
+    {
+        for (usize i = 0; i < sizeof(s.image.text); i += LL_PAGE)
+        {
+            if (!seal(reinterpret_cast<uptr>(s.image.text + i)))
+            {
+                return false;
+            }
+        }
+        place(LL_CODE_BASE, s.image.text, sizeof(s.image.text), rx);
+        place(LL_SHARED_BASE, &s.wire, sizeof(s.wire), rw);
+        place(LL_STACK_BASE, s.stack, sizeof(s.stack), rw);
+        return true;
+    }
+
     struct Split
     {
         Table leaves;

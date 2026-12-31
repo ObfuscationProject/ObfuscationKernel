@@ -534,12 +534,12 @@ public:
         }
         auto& f = traps.frame;
         f = {};
-        f.pc = LL_CODE_BASE + s.image.entry;
+        f.pc = LL_IMAGE_BASE + s.program.entry;
         f.sp = LL_STACK_TOP - 8;
         f.cs = 8;
         f.ss = 16;
         f.flags = 0x202;
-        limit_ = LL_CODE_BASE + s.image.size;
+        limit_ = LL_IMAGE_BASE + s.program.code;
         auto& state = ok_domain_context;
         state = {};
         state.fp[0] = 0x7f;
@@ -678,7 +678,7 @@ public:
         restore_tables();
         smp::rcu_resume();
         if (ok_domain_context.root != translation.root() || ok_domain_context.frame != reinterpret_cast<uptr>(&f)
-            || f.cs != 8 || !(f.flags & 0x200) || (f.vector != 14 && (f.pc < LL_CODE_BASE || f.pc >= limit_)))
+            || f.cs != 8 || !(f.flags & 0x200) || (f.vector != 14 && (f.pc < LL_IMAGE_BASE || f.pc >= limit_)))
         {
             uncertain();
         }
