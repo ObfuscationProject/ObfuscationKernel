@@ -93,7 +93,9 @@ public:
         {
             return missing;
         }
-        return ((value ^ read) & 0x407) ? Status::io_error("PCI command rejected") : Status{};
+        // The handler of an interrupt that is already pending may set the line's disable bit again.
+        const u32 checked = value & 0x400 ? 0x407 : 0x7;
+        return ((value ^ read) & checked) ? Status::io_error("PCI command rejected") : Status{};
     }
 
     static Result<u16> capability(Node& n, u16 id, bool extended = false)

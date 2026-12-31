@@ -638,6 +638,8 @@ public:
             {
                 if (auto s = mask(v, true); !s && Fabric::present(n))
                 {
+                    // Messages are transfers too, so this silences a vector that cannot be masked.
+                    static_cast<void>(master(n, false));
                     return s;
                 }
             }

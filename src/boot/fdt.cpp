@@ -1107,6 +1107,11 @@ public:
         {
             node.msi_parent = be32(value.data());
         }
+        // One controller for every function: requester 0, its phandle, base and 65536 entries.
+        if (name == "msi-map" && size == 16 && !be32(value.data()) && be32(value.data() + 12) == 0x10000)
+        {
+            node.msi_parent = be32(value.data() + 4);
+        }
         if (name == "bus-range" && size == 8)
         {
             if (auto status = set_once(node.bus_seen); !status)

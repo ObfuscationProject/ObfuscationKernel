@@ -104,7 +104,8 @@ auto access(const NativeModuleContext& c, Address a, F call, bool claim = false)
     {
         return busy;
     }
-    if (stopped || !native_module_loader().memory_slot(c) || retired[c.slot] == c.generation)
+    const bool domain = c.slot == memory::kernel_memory_slot && c.generation;
+    if (stopped || (!domain && (!native_module_loader().memory_slot(c) || retired[c.slot] == c.generation)))
     {
         return Status::denied("inactive PCI owner");
     }

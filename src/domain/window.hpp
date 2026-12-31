@@ -1,0 +1,164 @@
+#pragma once
+
+#include "storage.hpp"
+
+#include <span>
+
+namespace ok::domain
+{
+// The gigabyte from LL_PCI_HEAP_BASE in a PCI domain's own translation: heap,
+// coherent memory and device registers. Encode(address, access) gives a leaf.
+// Every entry into the domain drops all translations of the CPU, so a change
+// needs no other flush, and a freed address may be used again at once.
+template <u64 (*Encode)(u64, Access), u64 Branch>
+class Window final
+{
+public:
+    static constexpr uptr base = LL_PCI_HEAP_BASE, size = uptr{1} << 30;
+
+    void initialize(std::span<Table> tables)
+    {
+        __builtin_memset(static_cast<void*>(tables.data()), 0, tables.size_bytes());
+        directory_ = tables.data();
+        leaves_ = tables.subspan(1);
+        used_ = 0;
+    }
+
+    // The entry for the level above.
+    [[nodiscard]] u64 link() const
+    {
+        return reinterpret_cast<uptr>(directory_) | Branch;
+    }
+
+    bool map(uptr va, u64 address, usize pages, Access access)
+    {
+        if (!directory_ || va < base || ((va | address) & (LL_PAGE - 1))
+            || (va - base) / LL_PAGE + pages > size / LL_PAGE)
+        {
+            return false;
+        }
+        for (usize i = 0; i < pages; ++i)
+        {
+            auto* leaf = find(va + i * LL_PAGE, true);
+            if (!leaf || *leaf)
+            {
+                unmap(va, i);
+                return false;
+            }
+            *leaf = Encode(address + i * LL_PAGE, access);
+        }
+        return true;
+    }
+
+    void unmap(uptr va, usize pages)
+    {
+        for (usize i = 0; i < pages; ++i)
+        {
+            if (auto* leaf = find(va + i * LL_PAGE, false))
+            {
+                *leaf = 0;
+            }
+        }
+    }
+
+    [[nodiscard]] u64 lookup(uptr va)
+    {
+        const auto* leaf = find(va, false);
+        return leaf ? *leaf : 0;
+    }
+
+private:
+    u64* find(uptr va, bool create)
+    {
+        auto& branch = directory_->entries[(va >> 21) & 511];
+        if (!branch)
+        {
+            if (!create || used_ == leaves_.size())
+            {
+                return nullptr;
+            }
+            branch = reinterpret_cast<uptr>(&leaves_[used_++]) | Branch;
+        }
+        // The CPU may have marked the entry as accessed.
+        const auto leaves = static_cast<uptr>(branch & ~u64{LL_PAGE - 1});
+        return &reinterpret_cast<Table*>(leaves)->entries[(va >> 12) & 511];
+    }
+
+    Table* directory_{};
+    std::span<Table> leaves_{};
+    usize used_{};
+};
+
+// Hands out page-aligned addresses of one range, with an unmapped page after each.
+template <usize Slots>
+class Addresses final
+{
+public:
+    struct Piece
+    {
+        uptr address{};
+        usize pages{};
+        u8* memory{};
+    };
+
+    constexpr Addresses(uptr base, usize pages)
+        : base_(base)
+        , pages_(pages)
+    {
+    }
+
+    Piece* take(usize pages)
+    {
+        Piece* slot{};
+        for (auto& piece : pieces_)
+        {
+            if (!piece.pages)
+            {
+                slot = &piece;
+                break;
+            }
+        }
+        if (!slot || !pages || pages > pages_)
+        {
+            return nullptr;
+        }
+        uptr at = base_;
+        for (bool moved = true; moved;)
+        {
+            moved = false;
+            for (const auto& piece : pieces_)
+            {
+                if (piece.pages && at < piece.address + (piece.pages + 1) * LL_PAGE
+                    && piece.address < at + (pages + 1) * LL_PAGE)
+                {
+                    at = piece.address + (piece.pages + 1) * LL_PAGE;
+                    moved = true;
+                }
+            }
+        }
+        if ((at - base_) / LL_PAGE + pages > pages_)
+        {
+            return nullptr;
+        }
+        *slot = {at, pages, nullptr};
+        return slot;
+    }
+
+    Piece* find(u64 address)
+    {
+        for (auto& piece : pieces_)
+        {
+            if (piece.pages && piece.address == address)
+            {
+                return &piece;
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    uptr base_;
+    usize pages_;
+    std::array<Piece, Slots> pieces_{};
+};
+} // namespace ok::domain

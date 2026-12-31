@@ -13,7 +13,7 @@ option_end()
 option("liblinux_driver")
     set_default("")
     set_showmenu(true)
-    set_description("Run this network driver image instead of the fixture (needs --liblinux=y)")
+    set_description("Run this driver image or package instead of the fixture (needs --liblinux=y)")
 option_end()
 
 option("private_futex_peer_fixture")
@@ -238,6 +238,11 @@ local function qemu_test_argv(target)
     end
     if get_config("liblinux") then
         table.insert(argv, "--liblinux")
+        local driver = get_config("liblinux_driver")
+        if driver and driver ~= "" then
+            table.insert(argv, "--liblinux-driver")
+            table.insert(argv, driver)
+        end
     end
     return argv
 end

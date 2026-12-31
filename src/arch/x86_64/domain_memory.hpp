@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../domain/network.hpp"
+#include "../../domain/window.hpp"
 #include "../x86_common/pit.hpp"
 
 namespace ok::domain::x86
@@ -19,10 +20,16 @@ constexpr u64 nx = u64{1} << 63;
 constexpr u64 rx = 1, ro = nx | 1, rw = nx | 3;
 constexpr uptr window = 0xf0000000;
 
-struct alignas(LL_PAGE) Table
+// PAT entry 4 is write combining (ok/arch/kernel_mappings.hpp).
+constexpr u64 leaf(u64 address, Access access)
 {
-    u64 entries[512]{};
-};
+    return address
+           | (access == Access::code        ? rx
+              : access == Access::constant  ? ro
+              : access == Access::device    ? rw | 0x18
+              : access == Access::combining ? rw | 0x80
+                                            : rw);
+}
 
 inline Table* table(u64 entry)
 {
@@ -75,12 +82,31 @@ public:
         }
         else
         {
-            net_ = &s;
+            native_ = true;
+            if constexpr (std::same_as<Backing, NetStorage>)
+            {
+                net_ = &s;
+            }
+            else
+            {
+                driver_.initialize(s.tables);
+                pdpt_.entries[LL_PCI_HEAP_BASE >> 30] = driver_.link();
+                place(LL_PCI_RUNS_BASE, s.bus, sizeof(s.bus), ro);
+            }
             return map_domain(
                 s,
                 [&](uptr va, const void* base, usize size, Access access)
                 {
-                    place(va, base, size, access == Access::code ? rx : access == Access::constant ? ro : rw);
+                    const auto address = reinterpret_cast<uptr>(base);
+                    if (address >= LL_CODE_BASE || size > LL_CODE_BASE - address)
+                    {
+                        return false;
+                    }
+                    if (va >= LL_PCI_HEAP_BASE)
+                    {
+                        return driver_.map(va, address, size / LL_PAGE, access);
+                    }
+                    place(va, base, size, leaf(0, access));
                     return true;
                 }
             );
@@ -107,9 +133,15 @@ public:
         }
     }
 
+    // Heap, coherent memory and registers of a PCI domain.
+    [[nodiscard]] auto& driver()
+    {
+        return driver_;
+    }
+
     bool identity(uptr address, u64 access)
     {
-        if (address >= LL_CODE_BASE || (address & 4095) || (access == rx && !net_ && !seal(address)))
+        if (address >= LL_CODE_BASE || (address & 4095) || (access == rx && !native_ && !seal(address)))
         {
             return false;
         }
@@ -231,10 +263,11 @@ private:
     Table pml4_, pdpt_, worker_dir_, worker_, low_dir_, leaves_[8], mmio_;
     Table* low_{};
     Table* high_{};
+    Window<leaf, 3> driver_{};
     Storage* storage_{};
     NetStorage* net_{};
     Split split_[3]{};
     usize count_{}, used_{};
-    bool mapped_{};
+    bool mapped_{}, native_{};
 };
 } // namespace ok::domain::x86

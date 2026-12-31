@@ -49,7 +49,8 @@ enum ll_result
     LL_OK,
     LL_NO_MEMORY,
     LL_DENIED,
-    LL_INVALID
+    LL_INVALID,
+    LL_UNSUPPORTED
 };
 
 typedef struct ll_header

@@ -790,6 +790,7 @@ void mappings()
 } // namespace
 
 void network_tests();
+void pci_tests();
 
 int main()
 {
@@ -803,7 +804,9 @@ int main()
     loop();
     net_pci();
     network_tests();
+    pci_tests();
     std::puts(
-        "liblinux scope=hosted admission=pass rings=pass ownership=pass block=pass net=pass restart=pass failures=pass"
+        "liblinux scope=hosted admission=pass rings=pass ownership=pass block=pass net=pass pci=pass restart=pass "
+        "failures=pass"
     );
 }

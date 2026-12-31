@@ -8,6 +8,7 @@ import os
 import select
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,8 @@ import domain_peer
 QEMU_DEBUG_EXIT_SUCCESS = 33
 DEFAULT_QEMU_TIMEOUT_SECONDS = 100.0
 VIRTUAL_DISK_SIZE = 16 * 1024 * 1024
+# Network cards that QEMU has, by their PCI identity.
+DOMAIN_CARDS = {"8086:10d3": "e1000e", "8086:10c9": "igb"}
 BASE_COVERAGE_FIELDS = ("fs", "simplefs", "ext4", "user", "posix", "shell", "modes", "gui")
 CAPABILITY_COVERAGE_FIELDS = {
     "display": ("framebuffer", "ramfb", "virtio_gpu"),
@@ -141,19 +144,37 @@ def domain_disk(command: list[str], disk: Path) -> None:
     ]
 
 
-def domain_network(arch: str, command: list[str], peer: int) -> None:
+def domain_card(driver: Path | None) -> tuple[str, str] | None:
+    """The PCI identity and QEMU's name of the card that an embedded driver package is for."""
+    data = driver.read_bytes() if driver else b""
+    if not data.startswith(struct.pack("<I", 0x58454c4c)) or not data[20] & 4:
+        return None
+    for i in range(int.from_bytes(data[24:28], "little")):
+        found = int.from_bytes(data[64 + 16 * i:68 + 16 * i], "little")
+        identity = f"{found & 0xffff:04x}:{found >> 16:04x}"
+        if identity in DOMAIN_CARDS:
+            return identity, DOMAIN_CARDS[identity]
+    raise QemuConfigurationError(f"QEMU has no card for {driver}")
+
+
+def domain_network(arch: str, command: list[str], peer: int, card: tuple[str, str] | None = None) -> None:
     if arch == "aarch64":
         command += ["-global", "virtio-mmio.force-legacy=false", "-nic", "none"]
         device = "virtio-net-device"
     else:
         device = "virtio-net-pci,disable-legacy=on,addr=0x8,romfile="
+    if card:
+        device = f"{card[1]},addr=0x8,romfile="
     # Every QEMU build has this backend, unlike user networking. The frames
     # go to the EchoPeer behind that UDP port.
     link = f"dgram,id=domain,local.type=inet,local.host=127.0.0.1,local.port=0,remote.type=inet,remote.host=127.0.0.1,remote.port={peer}"
     command += ["-netdev", link, "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
+    # The PCI fixture's device. It reaches only 256 MiB unless told otherwise.
+    # On the PC its line must not be the one that the block probe needs for itself.
+    command += ["-device", "edu,addr=0x7,dma_mask=0xffffffff"]
 
 
-def domain_passed(arch: str, stdout: str) -> bool:
+def domain_passed(arch: str, stdout: str, card: tuple[str, str] | None = None) -> bool:
     expected = [
         "OK_LIBLINUX admission=checked",
         "OK_LIBLINUX spin=retired",
@@ -162,10 +183,19 @@ def domain_passed(arch: str, stdout: str) -> bool:
         "OK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0",
     ] if arch == "x86_64" else []
     if arch in ("x86_64", "aarch64"):
+        # Three trials, then registers, interrupts and transfers of a PCI function.
+        expected += ["OK_LIBLINUX pci=00:07.0 id=1234:11e8 dma=unprotected", "OK_LIBLINUX pci_end=timeout",
+                     "OK_LIBLINUX pci_spin=retired", "OK_LIBLINUX pci_end=fault", "OK_LIBLINUX pci_guard=retired",
+                     "OK_LIBLINUX pci_end=fault", "OK_LIBLINUX pci_dma=retired", "OK_LIBLINUX pci_end=stopped",
+                     "OK_LIBLINUX pci=pass charged=0"]
+        if 'text="line=2 transfers=3 messages=1"' not in stdout:
+            return False
         # Both trials end for the reason they provoke, and the domain after them stays up.
-        expected += ["OK_LIBLINUX net_end=timeout", "OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_end=fault",
-                     "OK_LIBLINUX net_guard=retired", "OK_LIBLINUX net=attached",
-                     "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128"]
+        # A driver for a real card takes no part in them.
+        expected += [f"OK_LIBLINUX pci=00:08.0 id={card[0]} dma=unprotected"] if card else \
+            ["OK_LIBLINUX net_end=timeout", "OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_end=fault",
+             "OK_LIBLINUX net_guard=retired"]
+        expected += ["OK_LIBLINUX net=attached", "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128"]
     else:
         expected = ["OK_LIBLINUX refused=unsupported-architecture"]
     lines = [line for line in stdout.splitlines() if line.startswith("OK_LIBLINUX ")]
@@ -345,6 +375,7 @@ def run_kernel(
     timeout: float | None,
     cpus: int = 1,
     liblinux: bool = False,
+    card: tuple[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory(prefix="okernel-qemu-") as tmp, \
          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
@@ -357,7 +388,7 @@ def run_kernel(
             domain_disk(command, scratch_disk)
         if liblinux and arch in ("x86_64", "aarch64"):
             peer.bind(("127.0.0.1", 0))
-            domain_network(arch, command, peer.getsockname()[1])
+            domain_network(arch, command, peer.getsockname()[1], card)
             echo = domain_peer.EchoPeer(peer)
             echo.start()
             try:
@@ -1029,6 +1060,7 @@ def main() -> int:
     parser.add_argument("--display", default="none")
     parser.add_argument("--no-debug-exit", action="store_true")
     parser.add_argument("--liblinux", action="store_true", help="require the opt-in driver domain fixtures")
+    parser.add_argument("--liblinux-driver", type=Path, help="the driver that the kernel embeds instead of a fixture")
     parser.add_argument("--timeout", type=float, default=DEFAULT_QEMU_TIMEOUT_SECONDS)
     parser.add_argument("--smp", type=smp_cpu_count, default=1,
                         help=f"QEMU vCPU count (1..{MAX_QEMU_CPUS}); above 1 requires the hardware OK_SMP marker")
@@ -1054,7 +1086,9 @@ def main() -> int:
             file=sys.stderr,
         )
     try:
-        result = run_kernel(arch, qemu, kernel, args.display, use_debug_exit, args.timeout, args.smp, args.liblinux)
+        card = domain_card(args.liblinux_driver)
+        result = run_kernel(arch, qemu, kernel, args.display, use_debug_exit, args.timeout, args.smp, args.liblinux,
+                            card)
     except QemuConfigurationError as error:
         print(str(error), file=sys.stderr)
         write_summary(kernel, arch, "", 127, 11, args.smp)
@@ -1079,7 +1113,7 @@ def main() -> int:
         print(result.stderr, end="", file=sys.stderr)
     validation_code = validate_output(arch, result.stdout, result.returncode, use_debug_exit, args.smp,
                                       args.tsc_skew_test)
-    if args.liblinux and not domain_passed(arch, result.stdout):
+    if args.liblinux and not domain_passed(arch, result.stdout, card):
         print("missing or unexpected liblinux boot result", file=sys.stderr)
         validation_code = validation_code or 13
     write_summary(kernel, arch, result.stdout, result.returncode, validation_code, args.smp)

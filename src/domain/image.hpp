@@ -1,6 +1,6 @@
 #pragma once
 
-#include "liblinux/split_net.h"
+#include "liblinux/pci.h"
 #include "ok/core/types.hpp"
 
 #include <array>
@@ -37,7 +37,9 @@ struct Image
 // loads are mapped from there, so nothing is copied after the digest was taken.
 struct Program
 {
-    alignas(LL_PAGE) u8 file[(1 + LL_IMAGE_PAGES) * LL_PAGE]{};
+    // One run of whole pages that belongs to the domain: the file's header page, then the image.
+    u8* file{};
+    usize capacity{};
     // Offsets from LL_IMAGE_BASE: the end of the code itself, then of each load in whole pages.
     usize code{}, text{}, rodata{}, data{}, entry{};
 
@@ -50,4 +52,15 @@ struct Program
 [[nodiscard]] Digest sha256(Bytes bytes);
 [[nodiscard]] Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy);
 [[nodiscard]] Status admit(Program& program, Bytes file, Bytes manifest, const Policy& policy, u32 target);
+
+// What the manifest of a PCI package says. Its matches follow the first 64 bytes.
+struct PciPackage
+{
+    u32 profile{}, heap_pages{}, matches{};
+};
+
+[[nodiscard]] Result<PciPackage> describe_pci(Bytes manifest, const Policy& policy, u32 target);
+[[nodiscard]] ll_pci_match pci_match(Bytes manifest, usize index);
+// The image alone, after its manifest was accepted.
+[[nodiscard]] Status load(Program& program, Bytes file, const Policy& policy, u32 target);
 } // namespace ok::domain

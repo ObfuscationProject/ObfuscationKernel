@@ -19,12 +19,12 @@ constinit Translation translation{};
 extern "C" u64 ok_domain_enter(Frame*, uptr);
 extern "C" u8 ok_domain_code_end[];
 
-class Machine final
+// Enters a worker on this CPU and says why it came back.
+class Cpu
 {
 public:
-    Route<Machine> route{*this};
-
-    bool publish(NetStorage& storage)
+    template <class Backing>
+    bool publish(Backing& storage)
     {
         const auto code = reinterpret_cast<uptr>(ok_domain_enter);
         if (reinterpret_cast<uptr>(ok_domain_code_end) != code + LL_PAGE
@@ -32,7 +32,7 @@ public:
         {
             return false;
         }
-        storage_ = &storage;
+        limit_ = LL_IMAGE_BASE + storage.program.code;
         frame.pc = LL_IMAGE_BASE + storage.program.entry;
         frame.sp = LL_STACK_TOP;
         frame.flags = 0x344;
@@ -41,18 +41,105 @@ public:
         return true;
     }
 
-    void permissions(u32 mask)
+    static auto& driver()
     {
-        translation.permissions(*storage_, mask);
+        return translation.driver;
     }
 
     bool retire()
     {
-        translation.root.entries[1] = 0;
+        translation.root.entries[1] = translation.root.entries[LL_PCI_HEAP_BASE >> 30] = 0;
         asm volatile("dsb ishst; tlbi vmalle1; dsb nsh; isb" ::: "memory");
         __builtin_memset(static_cast<void*>(&translation), 0, sizeof(translation));
         frame = {};
         return true;
+    }
+
+    [[noreturn]] void fail_stop()
+    {
+        for (;;)
+        {
+            asm volatile("msr daifset,#0xf; wfe" ::: "memory");
+        }
+    }
+
+    Exit enter()
+    {
+        using arch::arm::GicV2;
+        const uptr root = reinterpret_cast<uptr>(&translation.root);
+        u64 frequency;
+        asm volatile("mrs %0,cntfrq_el0" : "=r"(frequency));
+        asm volatile("msr cntp_tval_el0,%0; msr cntp_ctl_el0,%1; isb" ::"r"(frequency / 100), "r"(u64{1}) : "memory");
+        const bool irq = ok_domain_enter(&frame, root);
+        const u32 claim = irq ? GicV2::claim() : GicV2::spurious_id;
+        asm volatile("msr cntp_ctl_el0,xzr; isb" ::: "memory");
+        smp::rcu_resume();
+        if (frame.root != root || (frame.flags & 0x8f) != 4)
+        {
+            fail_stop();
+        }
+        if (irq)
+        {
+            const u32 id = claim & 1023;
+            if (id < 16)
+            {
+                asm volatile("dmb ish" ::: "memory");
+                GicV2::complete(claim);
+                static_cast<void>(smp::receive_ipi());
+            }
+            else if (id == GicV2::timer_ppi)
+            {
+                GicV2::complete(claim);
+                ok_interrupt_tick();
+                return Exit::timer;
+            }
+            else if (id >= 32 && id < 1020)
+            {
+                ok_interrupt_top_half(id);
+            }
+            else if (id < 1020)
+            {
+                GicV2::complete(claim);
+            }
+            return Exit::interrupt;
+        }
+        if (frame.pc < LL_IMAGE_BASE || frame.pc >= limit_)
+        {
+            return Exit::fault;
+        }
+        if ((frame.syndrome >> 26) == 0x15 && (frame.syndrome & 0xffff) == 0x81 && frame.sp >= LL_STACK_BASE
+            && frame.sp <= LL_STACK_TOP && !(frame.sp & 15))
+        {
+            return Exit::call;
+        }
+        return (frame.syndrome >> 26) == 0x25 && (frame.syndrome & 0x7f) == 0x47 && frame.fault == LL_STACK_BASE - 8
+                   ? Exit::guard
+                   : Exit::fault;
+    }
+
+private:
+    uptr limit_{};
+};
+
+class Machine final : public Cpu
+{
+public:
+    Route<Machine> route{*this};
+
+    u64 take()
+    {
+        return route.take();
+    }
+
+    bool publish(NetStorage& storage)
+    {
+        storage_ = &storage;
+        return Cpu::publish(storage);
+    }
+
+    void permissions(u32 mask)
+    {
+        translation.permissions(*storage_, mask);
     }
 
     bool claim(u64 generation)
@@ -181,68 +268,6 @@ public:
         return Fence::unsafe;
     }
 
-    [[noreturn]] void fail_stop()
-    {
-        for (;;)
-        {
-            asm volatile("msr daifset,#0xf; wfe" ::: "memory");
-        }
-    }
-
-    Exit enter()
-    {
-        using arch::arm::GicV2;
-        const uptr root = reinterpret_cast<uptr>(&translation.root);
-        u64 frequency;
-        asm volatile("mrs %0,cntfrq_el0" : "=r"(frequency));
-        asm volatile("msr cntp_tval_el0,%0; msr cntp_ctl_el0,%1; isb" ::"r"(frequency / 100), "r"(u64{1}) : "memory");
-        const bool irq = ok_domain_enter(&frame, root);
-        const u32 claim = irq ? GicV2::claim() : GicV2::spurious_id;
-        asm volatile("msr cntp_ctl_el0,xzr; isb" ::: "memory");
-        smp::rcu_resume();
-        if (frame.root != root || (frame.flags & 0x8f) != 4)
-        {
-            fail_stop();
-        }
-        if (irq)
-        {
-            const u32 id = claim & 1023;
-            if (id < 16)
-            {
-                asm volatile("dmb ish" ::: "memory");
-                GicV2::complete(claim);
-                static_cast<void>(smp::receive_ipi());
-            }
-            else if (id == GicV2::timer_ppi)
-            {
-                GicV2::complete(claim);
-                ok_interrupt_tick();
-                return Exit::timer;
-            }
-            else if (id >= 32 && id < 1020)
-            {
-                ok_interrupt_top_half(id);
-            }
-            else if (id < 1020)
-            {
-                GicV2::complete(claim);
-            }
-            return Exit::interrupt;
-        }
-        if (frame.pc < LL_IMAGE_BASE || frame.pc - LL_IMAGE_BASE >= storage_->program.code)
-        {
-            return Exit::fault;
-        }
-        if ((frame.syndrome >> 26) == 0x15 && (frame.syndrome & 0xffff) == 0x81 && frame.sp >= LL_STACK_BASE
-            && frame.sp <= LL_STACK_TOP && !(frame.sp & 15))
-        {
-            return Exit::call;
-        }
-        return (frame.syndrome >> 26) == 0x25 && (frame.syndrome & 0x7f) == 0x47 && frame.fault == LL_STACK_BASE - 8
-                   ? Exit::guard
-                   : Exit::fault;
-    }
-
 private:
     u32 read(u32 offset)
     {
@@ -268,7 +293,7 @@ namespace ok::domain
 {
 int worker(void*)
 {
-    const int code = run_network<arm::Machine, LL_AARCH64>();
+    const int code = run_domain<arm::Machine, arm::Cpu, LL_AARCH64>();
     progress.ended = true;
     return code;
 }

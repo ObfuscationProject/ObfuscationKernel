@@ -257,6 +257,11 @@ void pci_config_write(PciFunction function, u16 offset, u32 value)
     port.write(function, offset, value);
 }
 
+void managed_pci_update(PciFunction f, u16 offset, u32 clear, u32 set)
+{
+    port.update(f, offset, clear, set, true);
+}
+
 void pci_config_update(PciFunction function, u16 offset, u32 clear, u32 set)
 {
     port.update(function, offset, clear, set);

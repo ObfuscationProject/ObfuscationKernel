@@ -413,6 +413,11 @@ public:
         task.entry = entry;
         task.argument = argument;
         task.state = KernelTaskState::created;
+        // The record may have served another task that was stopped.
+        task.wake_pending = task.timer_fired = false;
+        task.stop_requested.store(false, std::memory_order_relaxed);
+        task.exit_code = 0;
+        task.name = {};
         task.owner = owner;
         task.storage = storage;
         task.generation = next_generation_++;

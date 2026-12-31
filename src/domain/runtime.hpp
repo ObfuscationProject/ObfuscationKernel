@@ -1,15 +1,18 @@
 #pragma once
 
 #include "boot.hpp"
+#include "memory.hpp"
 #include "network.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/smp/rcu_state.hpp"
+#include "pci_board.hpp"
 
 namespace ok::domain
 {
 void log(std::string_view text);
+memory::FrameAllocator& frames();
 bool connect(Port& port);
 extern Port port;
 
@@ -33,8 +36,8 @@ public:
     bool bind(interrupt::PlatformLine line, u64 generation)
     {
         generation_ = generation;
-        return !interrupt::platform_irq_bound(line.line)
-               && interrupt::bind_device_irq(binding_, line.line, line.trigger).ok();
+        // Others may use the line too. Every handler asks its own device first.
+        return interrupt::bind_device_irq(binding_, line.line, line.trigger).ok();
     }
 
     bool close()
@@ -69,6 +72,11 @@ namespace package
 #include "net.inc"
 } // namespace package
 
+namespace function
+{
+#include "pci.inc"
+} // namespace function
+
 #if defined(OK_LIBLINUX_DRIVER)
 namespace driver
 {
@@ -81,6 +89,12 @@ struct Package
     Bytes file;
     Bytes manifest;
     Policy policy;
+
+    // The device profile in the sixth word of the manifest.
+    [[nodiscard]] bool pci() const
+    {
+        return manifest.size() > 64 && (manifest[20] & LL_PCI);
+    }
 };
 
 template <usize ImageSize, usize ManifestSize>
@@ -98,17 +112,27 @@ constexpr Package approve(
 }
 
 // Why a domain ended and the last thing its driver said.
-void report(End end, u64 calls, std::string_view text);
+void report(std::string_view kind, End end, u64 calls, std::string_view text);
+
+// The next worker runs the PCI fixture instead of a network driver.
+extern bool trials;
 
 // The driver that was loaded from a file, if any. Its bytes stay for a restart.
 extern Package loaded;
 
-// Only the fixture knows how to misbehave for the two trials.
+// Names the function that a domain gets, and what protects the rest of the machine from it.
+void announce(const PciDevice& device);
+
+// Only the fixtures know how to misbehave for the trials.
 inline Package select(u32 scenario)
 {
     if (!loaded.file.empty())
     {
         return loaded;
+    }
+    if (trials)
+    {
+        return approve(function::fixture, function::manifest, function::approved_image, function::approved_manifest);
     }
 #if defined(OK_LIBLINUX_DRIVER)
     if (!scenario)
@@ -120,59 +144,41 @@ inline Package select(u32 scenario)
     return approve(package::fixture, package::manifest, package::approved_image, package::approved_manifest);
 }
 
-template <NetBoard Board, u32 Target>
-int run_network()
+// Runs one domain until it ends.
+template <class Service, class Board>
+void serve(Service& service, Board& board, bool trial)
 {
-    static constinit NetStorage storage{};
-    Supervisor owner{};
-    for (;;)
+    while (service.live())
     {
-        Board board{};
-        Network service(owner, storage, board, port);
-        u32 scenario = 0;
-#if defined(OK_ENABLE_TEST_POINTS)
-        if (loaded.file.empty() && owner.generation < 2)
-        {
-            scenario = owner.generation + 1;
-        }
-#endif
+        u64 timeout{};
         {
             const net::ServiceScope gate;
-            const auto chosen = select(scenario);
-            if (!service.start(chosen.file, chosen.manifest, chosen.policy, Target, scenario))
+            const auto now = arch::monotonic_nanoseconds();
+            if (!now)
             {
-                log("OK_LIBLINUX net=refused\n");
+                service.finish(End::timeout);
+                break;
             }
-        }
-        while (service.live())
-        {
-            u64 timeout{};
+            service.interrupt(board.take());
+            service.resume(now.value(), stopping());
+            while (service.live() && !service.waiting())
             {
-                const net::ServiceScope gate;
-                const auto now = arch::monotonic_nanoseconds();
-                if (!now)
+                if (!smp::rcu_enter(smp::RcuMode::idle))
                 {
-                    service.finish(End::timeout);
+                    service.finish(End::fault);
                     break;
                 }
-                service.interrupt(board.route.take());
-                service.resume(now.value(), stopping());
-                while (service.live() && !service.waiting())
-                {
-                    if (!smp::rcu_enter(smp::RcuMode::idle))
-                    {
-                        service.finish(End::fault);
-                        break;
-                    }
-                    const auto reason = board.enter();
-                    smp::rcu_resume();
-                    service.trap(reason);
-                }
-                if (!service.live())
-                {
-                    break;
-                }
-                if (scenario || stopping() || (!progress.attached && !connect(port)))
+                const auto reason = board.enter();
+                smp::rcu_resume();
+                service.trap(reason);
+            }
+            if (!service.live())
+            {
+                break;
+            }
+            if (service.attached())
+            {
+                if (trial || (!progress.attached && !connect(port)))
                 {
                     service.finish(End::protocol);
                     break;
@@ -184,39 +190,134 @@ int run_network()
                 }
                 progress.irq |= service.interrupts() != 0;
                 progress.timer |= service.timers() != 0;
-                progress.transmitted |= storage.net.link.stats.tx_packets != 0;
+                progress.transmitted |= service.transmitted();
                 interrupt::post_event(interrupt::EventSource::network);
-                timeout = service.deadline() - now.value();
             }
-            const auto status = park(timeout);
-            if (!status && status.code() != StatusCode::would_block && !stopping())
-            {
-                const net::ServiceScope gate;
-                service.finish(End::fault);
-            }
+            timeout = service.deadline() - now.value();
         }
-        if (service.end() != End::stopped)
+        const auto status = park(timeout);
+        if (!status && status.code() != StatusCode::would_block && !stopping())
         {
-            report(service.end(), service.calls(), service.text());
+            const net::ServiceScope gate;
+            service.finish(End::fault);
         }
-        if (service.end() == End::unsafe)
+    }
+}
+
+// Starts a domain again after a failure, as often as its supervisor allows.
+// Trials ask the fixture for failures first: 1 loops, 2 leaves its memory and
+// 3 ends while a transfer runs.
+template <class Service, class Backing, class Make, class Start>
+int supervise(Memory<Backing>& memory, std::string_view kind, u32 failures, Make make, Start start)
+{
+    constexpr std::array<std::string_view, 3> names{"spin", "guard", "dma"};
+    if (!memory.storage())
+    {
+        progress.failed = true;
+        log("OK_LIBLINUX net=refused reason=memory\n");
+        return -1;
+    }
+    Supervisor owner{};
+    u32 lingering{};
+    for (;;)
+    {
+        auto board = make();
+        Service service(owner, *memory.storage(), board, port);
+        const u32 scenario = owner.generation < failures ? static_cast<u32>(owner.generation) + 1 : 0;
+        {
+            const net::ServiceScope gate;
+            if (!start(service, scenario))
+            {
+                log("OK_LIBLINUX net=refused\n");
+            }
+        }
+        serve(service, board, scenario != 0);
+        const auto end = service.end();
+        if (end != End::stopped || trials)
+        {
+            report(kind, end, service.calls(), service.text());
+        }
+        if (end == End::unsafe)
         {
             board.fail_stop();
         }
-        if (service.end() == End::stopped)
+        if (end == End::quarantined)
         {
-            log("OK_LIBLINUX net=stopped charged=0\n");
+            memory.abandon();
+        }
+        memory.trim();
+        // The next driver enables bus mastering before it resets its card. Until then the
+        // card may write to the old buffers, so they are lost. That happens only a few times.
+        const bool renewed = !service.lingering() || (++lingering < 4 && memory.renew());
+        if (end == End::stopped)
+        {
+            log(trials ? "OK_LIBLINUX pci=pass charged=0\n" : "OK_LIBLINUX net=stopped charged=0\n");
             return 0;
         }
-        if (owner.blocked || stopping() || service.end() == End::refused || owner.attempts >= 4
-            || (scenario == 1 && !service.watchdog_fired()) || (scenario == 2 && !service.guard_fault()))
+        const bool as_asked = scenario == 1   ? service.watchdog_fired()
+                              : scenario == 2 ? service.guard_fault()
+                              : scenario == 3 ? end == End::fault
+                                              : true;
+        if (owner.blocked || !renewed || stopping() || end == End::refused || owner.attempts >= 4 || !as_asked)
         {
             progress.failed = true;
-            return !progress.attached && service.end() == End::refused ? 0 : -1;
+            return !progress.attached && end == End::refused ? 0 : -1;
         }
-        log(scenario == 1   ? "OK_LIBLINUX net_spin=retired\n"
-            : scenario == 2 ? "OK_LIBLINUX net_guard=retired\n"
-                            : "OK_LIBLINUX net=restart\n");
+        log("OK_LIBLINUX ");
+        log(kind);
+        if (scenario)
+        {
+            log("_");
+            log(names[scenario - 1]);
+            log("=retired\n");
+        }
+        else
+        {
+            log("=restart\n");
+        }
     }
+}
+
+template <NetBoard Board, class Cpu, u32 Target>
+int run_domain()
+{
+    const auto chosen = select(0);
+    u32 failures{};
+#if defined(OK_ENABLE_TEST_POINTS)
+    failures = trials ? 3 : loaded.file.empty() && !chosen.pci() ? 2 : 0;
+#endif
+    if (!chosen.pci())
+    {
+        Memory<NetStorage> memory(frames(), LL_HEAP_PAGES);
+        return supervise<Network<Board>>(
+            memory,
+            "net",
+            failures,
+            [] { return Board{}; },
+            [](auto& service, u32 scenario)
+            {
+                const auto part = select(scenario);
+                return service.start(part.file, part.manifest, part.policy, Target, scenario);
+            }
+        );
+    }
+    const auto package = describe_pci(chosen.manifest, chosen.policy, Target);
+    const auto device = package ? find_function(chosen.manifest, package.value().matches) : package.status();
+    if (!device)
+    {
+        log("OK_LIBLINUX pci=absent\n");
+        progress.failed = true;
+        return 0;
+    }
+    announce(device.value());
+    Memory<PciStorage> memory(frames(), package.value().heap_pages);
+    return supervise<PciFunction<FunctionBoard<Cpu>>>(
+        memory,
+        trials ? "pci" : "net",
+        failures,
+        [&] { return FunctionBoard<Cpu>(memory, device.value().address); },
+        [&](auto& service, u32 scenario)
+        { return service.start(chosen.file, chosen.policy, package.value(), Target, scenario); }
+    );
 }
 } // namespace ok::domain
