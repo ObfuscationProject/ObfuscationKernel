@@ -1,4 +1,7 @@
 #include "../../../src/fs/inotify.hpp"
+#include "../../../src/user/runtime/linux_rseq.hpp"
+#include "../../../src/user/runtime/linux_time.hpp"
+#include "../../../src/user/runtime/linux_xattr.hpp"
 #include "../../../src/user/runtime/mqueue_abi.hpp"
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_sleep.hpp"
@@ -262,6 +265,17 @@ Status verify_linux_abi_decode_and_errno()
     }
     namespace lu = abi::linux_user;
     using Profile = lu::Codec<lu::configured_native_profile()>;
+    constexpr auto profile = lu::configured_native_profile();
+    namespace native = user::native;
+    static_assert(!native::legacy_time::matches<profile>(native::rseq::number<profile>));
+    static_assert(native::rseq::number<profile> >= native::xattr::first<profile> + 12);
+    native::rseq::Registration registration{};
+    if (registration.update({}, arch::execution::user_begin, 31, 0, 0, 0) != -22
+        || registration.update({}, arch::execution::user_begin, 32, 1, 0, 0) != -22 || registration.address
+        || native::legacy_time::result<profile>({}, 0, {42, 123}) != 42)
+    {
+        return Status::fault("Linux rseq admission and time model failed");
+    }
     static_assert(Profile::syscall_number(lu::Operation::inotify_init1));
     static_assert(Profile::syscall_number(lu::Operation::inotify_add_watch));
     static_assert(Profile::syscall_number(lu::Operation::inotify_rm_watch));

@@ -69,7 +69,8 @@ AT_MINSIGSTKSZ. The minimum follows the profile's signal stack check.
 The platform string, executable name and random bytes live on the
 initial stack. The per-exec snapshot includes their pointers and the
 optional clock ELF address. Procfs adds the same constant suffix as
-the loader, including AT_NULL. No rseq registration is advertised.
+the loader, including AT_NULL. AT_RSEQ_FEATURE_SIZE and AT_RSEQ_ALIGN are absent.
+[Registration](syscalls.md#linux-restartable-sequences) accepts the baseline 32-byte record.
 
 | Profile | AT_PLATFORM | AT_HWCAP | Minimum stack bytes |
 | --- | --- | --- | --- |

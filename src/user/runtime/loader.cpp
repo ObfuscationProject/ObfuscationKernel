@@ -1,4 +1,5 @@
 // ELF admission, the initial stack (argv/envp/auxv), image installation and exec.
+#include "linux_rseq.hpp"
 #include "ok/arch/direct.hpp"
 #include "private.hpp"
 #ifdef OK_KERNEL_FREESTANDING
@@ -1760,6 +1761,7 @@ Status install(
     // Every fallible origin and signal preparation has completed while the
     // staged image still owns records borrowed by its backend. Transfer only
     // now; block addresses do not change when the directory moves.
+    rseq::registrations[thread.entry_stack.slot] = {};
     resources.lock_future = {};
     resources.native_pages = std::move(image.pages);
     image.space = {};

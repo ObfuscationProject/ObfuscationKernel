@@ -115,9 +115,37 @@ time widths. On any miss, including process and thread CPU clocks, it
 issues the corresponding syscall and returns its result. clock_getres
 and gettimeofday use syscall paths directly. The latter returns a
 target-word timeval and a zero timezone on profiles with that number.
-RV32 uses time64 clock calls.
+RV32 uses time64 clock calls. The [legacy time call](../../src/user/runtime/linux_time.hpp)
+on x86_64, i386, MIPS O32 and PPC32 returns whole realtime seconds. A
+non-null pointer receives the same value as one target long. Unrepresentable
+time32 values give EOVERFLOW.
+
+## Linux restartable sequences
+
+[Registration](../../src/user/runtime/linux_rseq.hpp) belongs to a thread's
+entry stack lease. A private fork copies the caller's registration. Thread
+creation, vfork and successful exec start with none. The record needs
+32-byte alignment and at least 32 bytes. A duplicate registration gives
+EBUSY, a different address or length gives EINVAL and a mismatched signature
+gives EPERM. Unregister with flag 1 resets cpu_id to -1.
+
+The scheduler updates the two CPU fields on migration. Node zero is the
+only NUMA node and the CPU index supplies a concurrency ID. Before ordinary
+signal delivery on a scheduled return the runtime checks the active
+version-zero critical section and the signature preceding its abort PC.
+It clears the descriptor and redirects an interrupted PC in the half-open
+pre-commit interval. Invalid descriptor memory or signature terminates the
+process with SIGSEGV. The supported protocol uses zero flags. There is no
+membarrier integration or rseq feature advertisement in auxv.
 
 ## Other Linux paths
+
+The twelve [extended attribute calls](../../src/user/runtime/linux_xattr.hpp)
+check the target and return EOPNOTSUPP (ENOTSUP) on all providers, including
+for a list query. They cannot persist attributes, ACLs or security labels.
+Path forms follow the last symlink except for the l-prefixed calls. The
+descriptor forms reject closed and O_PATH descriptors. The adapter checks
+attribute names, set flags and set value ranges before lookup.
 
 The Linux getrandom adapter accepts NONBLOCK, RANDOM and INSECURE.
 RANDOM with INSECURE or unknown flags gives EINVAL. All valid requests
@@ -132,7 +160,7 @@ extension bytes, and converts the stack base and size into the initial
 stack pointer. Pthread clones use the thread path. SIGCHLD forks and
 vfork-style spawns use the staged child path with optional TID stores,
 CLEAR_SIGHAND and a close-on-exec pidfd. Unsupported sharing patterns
-give ENOSYS. Linux rseq is absent and gives ENOSYS. The Linux adapter also routes
+give ENOSYS. The Linux adapter also routes
 [epoll_pwait2](desktop-abi.md), [FIOCLEX and FIONCLEX](../abi/linux-pipes.md)
 and [socket FIONREAD](network.md) through the existing services.
 
@@ -195,7 +223,7 @@ The native C header is `include/ok/uapi/syscall.h` (0.25.0).
 The x86_64 register decoder in `src/syscall/linux.cpp` exercises this
 table. Its startup stubs include `PosixService::rseq` and
 `signal_noop` in `src/posix/process.cpp`. Both return success without
-installing state. Linux user dispatch has no rseq implementation.
+installing state. Linux traps use the separate per-thread registration above.
 See the profile table for available Linux forms of each operation.
 
 - FD I/O: `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `close`,

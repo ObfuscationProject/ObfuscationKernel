@@ -115,4 +115,16 @@ inline void check_service_gate([[maybe_unused]] const char* site) noexcept
 {
     smp::check_held(service_gate, site);
 }
+
+// The claim of the running call belongs to its thread, so a local operation may use it too.
+inline void check_call_claim([[maybe_unused]] const char* site) noexcept
+{
+    if constexpr (smp::lock_debug_enabled)
+    {
+        if (!service_gate.admitted_on_current_cpu())
+        {
+            smp::count_check(smp::KernelCheck::held, site);
+        }
+    }
+}
 } // namespace ok::net
