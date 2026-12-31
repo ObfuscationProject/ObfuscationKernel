@@ -35,15 +35,18 @@ public:
         }
     }
 
-    // What a user may still take. Half of the memory for all, a third for each.
+    // What a user may still take. Half of the memory for all, a third for each, and two thirds of the numbers.
     [[nodiscard]] bool admits(u32 user, usize pages) const
     {
-        usize own = pages;
+        usize own = pages, count{};
         for (const auto& set : sets_)
         {
-            own += set.references && set.user == user ? set.pages : 0;
+            const bool his = set.references && set.user == user;
+            own += his ? set.pages : 0;
+            count += his;
         }
-        return pages && pages <= pages_max && total_ + pages <= limit_ && own <= limit_ * 2 / 3;
+        return pages && pages <= pages_max && total_ + pages <= limit_ && own <= limit_ * 2 / 3
+               && count < capacity * 2 / 3;
     }
 
     // Everything but the number. Null without memory.

@@ -50,7 +50,7 @@ namespace ok::fs
 inline constexpr usize module_slot_capacity = 16; // The native module loader's table.
 // The owner of the kernel's own regions and files.
 inline constexpr u16 kernel_file_slot = module_slot_capacity;
-// The files that a driver domain serves. They count as files of modules.
+// The files that a driver domain serves.
 inline constexpr u16 domain_file_slot = kernel_file_slot + 1;
 inline constexpr u32 audio_major = 10, audio_minor = 244;
 inline constexpr u32 events_major = 10, events_minor = 245;
@@ -102,7 +102,8 @@ public:
     static constexpr usize module_file_capacity = 128;
     static constexpr usize kernel_file_capacity = 256;
     static constexpr usize ordinary_window_files = 220;
-    static constexpr usize file_capacity = module_file_capacity + kernel_file_capacity;
+    static constexpr usize domain_file_capacity = 256;
+    static constexpr usize file_capacity = module_file_capacity + kernel_file_capacity + domain_file_capacity;
     // Top-level /dev entries the table may add: nodes without a directory
     // plus directories.
     static constexpr usize root_entry_capacity = 8;
@@ -377,8 +378,10 @@ inline u32 ModuleFileTable::take_generation()
 
 inline ModuleFileTable::FileRecord* ModuleFileTable::allocate_file(u16 owner)
 {
-    const usize kernel = slots_[kernel_file_slot].files;
-    if (owner == kernel_file_slot ? kernel == kernel_file_capacity : statistics_.files - kernel == module_file_capacity)
+    const usize kernel = slots_[kernel_file_slot].files, domain = slots_[domain_file_slot].files;
+    if (owner == kernel_file_slot   ? kernel == kernel_file_capacity
+        : owner == domain_file_slot ? domain == domain_file_capacity
+                                    : statistics_.files - kernel - domain == module_file_capacity)
     {
         return nullptr;
     }

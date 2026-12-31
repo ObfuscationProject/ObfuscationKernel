@@ -4,6 +4,8 @@
 #include "ok/core/module_files.hpp"
 #include "pages.hpp"
 
+#include <utility>
+
 namespace ok::domain
 {
 // What a graphics domain shares with the kernel: the records, then the window for copies.
@@ -32,8 +34,11 @@ static_assert(LL_REQUESTS < ModuleCallParking::waits);
 //                          the time is over, interrupted when a signal came
 //   job(ready)             the worker waits until ready() or about 20 ms
 //   alive(call)            the thread still exists
+//   stopped(call)          its process is stopped
 //   copy_in, copy_out      user memory of the calling process
-//   reserve, install, cancel, find   descriptors of the calling process
+//   reserve, cancel        descriptors of the calling process
+//   with_file(call, fd, use)  use(record) for a file of the service, or use(null). It cannot close meanwhile
+//   redraw()               the card shows a new buffer
 //   zap(mapping)           removes a mapping's pages from every program
 //   make<T>(), drop(T*)    small objects
 template <class Host>
@@ -43,9 +48,13 @@ class Graphics final
     using Wait = typename Host::Wait;
 
 public:
-    static constexpr usize file_capacity = 128;
-    // Places that programs leave to the kernel's own requests, and that one process may take.
-    static constexpr usize kernel_places = 8, process_places = 24;
+    static constexpr usize file_capacity = 264;
+    // Places that programs leave to the kernel's own requests, and that a process or a user may take.
+    static constexpr usize kernel_places = 8, process_places = 24, user_places = 40;
+    // The same for files. The kernel needs a record when a descriptor is closed before it is filled.
+    static constexpr usize kernel_files = 8, user_files = 192;
+    // O_ACCMODE and O_NONBLOCK, which a file keeps.
+    static constexpr u32 open_flags = 0x803;
     // How often the worker looks after a thread that has a job, about half a second.
     static constexpr usize job_rounds = 25;
 
@@ -56,7 +65,9 @@ public:
         u64 generation{};
         // Zero for a descriptor that is reserved and not filled yet.
         u32 number{};
-        u32 ready{};
+        u32 ready{}, user{};
+        // The request that reserved this file, and its descriptor, until the driver fills it.
+        u64 holder{}, descriptor{};
         bool used{}, known{}, asking{}, wanted{}, gone{};
     };
 
@@ -90,7 +101,7 @@ public:
 
     i64 open(ModuleFile& file, const ModuleCall& call, u32 device)
     {
-        auto* record = claim(&file);
+        auto* record = claim(&file, call);
         if (!record)
         {
             return -23; // ENFILE
@@ -100,9 +111,9 @@ public:
         if (number <= 0)
         {
             const Guard guard(lock_);
-            if (busy(*record))
+            if (record->generation == generation_ && (record->number || busy(*record)))
             {
-                // The driver may still open it.
+                // The driver has opened it or still may.
                 record->file = nullptr;
                 record->gone = true;
             }
@@ -219,10 +230,14 @@ public:
                 record,
                 false,
                 mapping);
-        if (result < 0)
+        if (result <= 0 || !mapping)
         {
-            host_.drop(mapping);
-            return result;
+            // Without it the service has kept the object, which the driver may still answer for.
+            if (mapping)
+            {
+                host_.drop(mapping);
+            }
+            return result < 0 ? result : -5;
         }
         out.object = mapping;
         out.first_page = 0;
@@ -261,6 +276,7 @@ public:
                 return;
             }
             garbage = sets_.put(*mapping->set);
+            mapping->set = nullptr;
             unlink(mappings_, mapping);
             current = mapping->generation == generation_;
             if (current)
@@ -293,6 +309,7 @@ public:
     {
         PageSets::Set* set{};
         ll_screen screen{};
+        u64 generation{};
     };
 
     // A reference to the buffer that the card shows. Null without one.
@@ -314,7 +331,8 @@ public:
         {
             const Guard guard(lock_);
             garbage = sets_.put(*picture.set);
-            if (picture_.screen.serial == picture.screen.serial && width && height)
+            if (picture_.generation == picture.generation && picture_.screen.serial == picture.screen.serial && width
+                && height)
             {
                 damage_.add(x, y, x + width, y + height);
             }
@@ -332,10 +350,11 @@ public:
 
     // ---- The worker ---------------------------------------------------------------
 
-    void begin(u64 generation, GraphicsRegion& region)
+    // Every domain of this boot gets a number of its own here, whoever started it.
+    void begin(GraphicsRegion& region)
     {
         const Guard guard(lock_);
-        generation_ = generation;
+        generation_ = ++generations_;
         region_ = &region;
         last_ = 0;
     }
@@ -343,8 +362,11 @@ public:
     // The driver is there and serves its files.
     void serve()
     {
-        const Guard guard(lock_);
-        live_ = true;
+        {
+            const Guard guard(lock_);
+            live_ = true;
+        }
+        host_.redraw();
     }
 
     // Everybody who waits gets an error, and old files stay errors. Memory that programs still map lives on.
@@ -358,14 +380,13 @@ public:
             region_ = nullptr;
             damage_ = {};
             showing_ = false;
-            closed = closed_;
-            closed_ = nullptr;
             for (auto& request : requests_)
             {
                 if (request.stage == Stage::free)
                 {
                     continue;
                 }
+                bury(request);
                 if (request.caller && !request.deserted)
                 {
                     request.result = -5; // EIO
@@ -385,12 +406,11 @@ public:
                     file = {};
                 }
             }
+            closed = std::exchange(closed_, nullptr);
         }
         while (closed)
         {
-            auto* next = closed->next;
-            host_.drop(closed);
-            closed = next;
+            erase(std::exchange(closed, closed->next));
         }
         for (usize i = 0; i < LL_REQUESTS; ++i)
         {
@@ -424,14 +444,23 @@ public:
         bool found{};
         {
             const Guard guard(lock_);
-            prepare(closed);
-            for (usize i = 0; i < LL_REQUESTS && !found; ++i)
+            for (auto& request : requests_)
             {
+                // The driver has taken these before it asked for more.
+                if (request.stage == Stage::told)
+                {
+                    request = {};
+                }
+            }
+            prepare(closed);
+            for (usize n = 0; n < LL_REQUESTS && !found; ++n)
+            {
+                const usize i = turn_ = (turn_ + 1) % LL_REQUESTS;
                 auto& request = requests_[i];
                 if (request.stage == Stage::queued)
                 {
                     event.operation = LL_REQUEST;
-                    // Requests without an answer are over with the next call of the domain.
+                    // Requests without an answer are over when the domain wants the next news.
                     request.stage = request.record.kind == LL_FILE_RELEASE || request.record.kind == LL_MAP_RELEASE
                                         ? Stage::told
                                         : Stage::sent;
@@ -452,7 +481,12 @@ public:
         }
         if (closed)
         {
-            host_.drop(closed);
+            erase(closed);
+        }
+        if (found || closed)
+        {
+            // There may be more.
+            host_.wake_worker();
         }
         return found;
     }
@@ -468,13 +502,6 @@ public:
     {
         {
             const Guard guard(lock_);
-            for (auto& request : requests_)
-            {
-                if (request.stage == Stage::told)
-                {
-                    request = {};
-                }
-            }
             if (r.offset != LL_NOBODY && (r.offset >= LL_REQUESTS || requests_[r.offset].stage != Stage::sent))
             {
                 return false;
@@ -493,7 +520,7 @@ public:
             case LL_FD_CANCEL:
                 return !nobody && work(r);
             case LL_FD_INSTALL:
-                return !nobody && r.auxiliary && !(r.auxiliary >> 32) && work(r);
+                return !nobody && r.auxiliary && !(r.auxiliary >> 32) && install(r);
             case LL_FILE_WAKE:
                 return woken(r.value);
             case LL_FILE_UNMAP:
@@ -522,7 +549,7 @@ private:
         queued,
         sent,
         done,
-        // Told without an answer to come. Free after the domain's next call.
+        // Told without an answer to come. Free when the domain has come back.
         told
     };
 
@@ -550,17 +577,18 @@ private:
     struct Job
     {
         ll_message message{};
-        bool posted{}, running{};
+        bool posted{}, running{}, finished{};
     };
 
     struct Request
     {
         Stage stage{};
         // The thread went away, or the kernel does not care for the answer.
-        bool deserted{}, cancel{}, interrupted{}, caller{};
+        bool deserted{}, cancel{}, interrupted{}, caller{}, refused{};
         ModuleCall call{};
         ll_request_record record{};
         File* file{};
+        // Its object is the request's until the caller takes the answer.
         Mapping* mapping{};
         i64 result{};
         Job job{};
@@ -579,18 +607,23 @@ private:
         }
     };
 
-    File* claim(ModuleFile* file)
+    File* claim(ModuleFile* file, const ModuleCall& call, u64 holder = 0)
     {
         const Guard guard(lock_);
+        File* free{};
+        usize taken{}, own{};
         for (auto& record : files_)
         {
-            if (live_ && !record.used)
-            {
-                record = {.file = file, .generation = generation_, .used = true};
-                return &record;
-            }
+            free = record.used ? free : &record;
+            taken += record.used;
+            own += record.used && record.user == call.uid;
         }
-        return nullptr;
+        if (!live_ || taken >= file_capacity - kernel_files || (call.uid && own >= user_files))
+        {
+            return nullptr;
+        }
+        *free = {.file = file, .generation = generation_, .user = call.uid, .holder = holder, .used = true};
+        return free;
     }
 
     void stale(File& file)
@@ -607,10 +640,10 @@ private:
     }
 
     // The request that this thread sleeps on, or a new one. LL_REQUESTS without a place.
-    usize enter(const Wish& record, const ModuleCall& call, File* file, Mapping* mapping, i64& error)
+    usize enter(const Wish& record, const ModuleCall& call, File* file, Mapping*& mapping, i64& error)
     {
         const Guard guard(lock_);
-        usize free = LL_REQUESTS, taken{}, own{};
+        usize free = LL_REQUESTS, taken{}, own{}, users{};
         for (usize i = 0; i < LL_REQUESTS; ++i)
         {
             auto& request = requests_[i];
@@ -620,7 +653,8 @@ private:
                 continue;
             }
             ++taken;
-            own += request.call.pid == call.pid;
+            own += request.caller && request.call.pid == call.pid;
+            users += request.caller && request.call.uid == call.uid;
             if (request.caller && request.call.tid == call.tid && request.call.pid == call.pid && !request.deserted)
             {
                 if (file == request.file && same(request, record, call))
@@ -631,12 +665,13 @@ private:
                 desert(request);
             }
         }
-        if (!live_ || file->generation != generation_)
+        if (!live_ || file->generation != generation_ || (!file->number && record.kind != LL_FILE_OPEN))
         {
             error = -19; // ENODEV
             return LL_REQUESTS;
         }
-        if (taken >= LL_REQUESTS - kernel_places || own >= process_places || free == LL_REQUESTS)
+        if (taken >= LL_REQUESTS - kernel_places || own >= process_places || (call.uid && users >= user_places)
+            || free == LL_REQUESTS)
         {
             error = 0;
             return LL_REQUESTS;
@@ -648,7 +683,7 @@ private:
             .call = call,
             .record = record.record(),
             .file = file,
-            .mapping = mapping
+            .mapping = std::exchange(mapping, nullptr)
         };
         request.record.file = file->number;
         request.record.process = call.pid;
@@ -668,25 +703,48 @@ private:
 
     void desert(Request& request)
     {
-        if (request.stage == Stage::done)
+        // The domain does not know of the one yet and has answered the other.
+        if (request.stage == Stage::queued || request.stage == Stage::done)
         {
-            request = {};
-            return;
-        }
-        if (request.stage == Stage::queued)
-        {
-            // The domain does not know of it yet.
+            bury(request);
             request = {};
             return;
         }
         request.deserted = true;
         request.cancel = true;
-        request.mapping = nullptr;
-        request.job.posted = false;
+        request.job.posted = request.job.running;
+    }
+
+    // Nobody takes the mapping of this request. The domain hears of it if it has given it a number.
+    void bury(Request& request)
+    {
+        if (auto* mapping = std::exchange(request.mapping, nullptr))
+        {
+            mapping->next = closed_;
+            closed_ = mapping;
+        }
+    }
+
+    void erase(Mapping* mapping)
+    {
+        PageSets::Garbage garbage;
+        if (mapping->set)
+        {
+            const Guard guard(lock_);
+            garbage = sets_.put(*mapping->set);
+        }
+        discard(garbage);
+        host_.drop(mapping);
     }
 
     // Asks the domain and waits. A call that may sleep returns call_parks when that takes too long.
-    i64 ask(const Wish& record, const ModuleCall& call, File* file, bool may_park = true, Mapping* mapping = nullptr)
+    i64 ask(const Wish& record, const ModuleCall& call, File* file, bool may_park = true)
+    {
+        Mapping* none{};
+        return ask(record, call, file, may_park, none);
+    }
+
+    i64 ask(const Wish& record, const ModuleCall& call, File* file, bool may_park, Mapping*& mapping)
     {
         // Calls that cannot sleep give up after this many short waits.
         for (usize rounds = 0; rounds < 5000; ++rounds)
@@ -713,14 +771,17 @@ private:
                     continue;
                 }
                 i64 result{};
-                if (finish(request, call, result))
+                if (finish(request, call, mapping, result))
                 {
                     return result;
                 }
                 if (waited == Wait::signal)
                 {
                     const Guard guard(lock_);
-                    request.interrupted = request.cancel = true;
+                    if (owns(request, call))
+                    {
+                        request.interrupted = request.cancel = true;
+                    }
                 }
                 host_.wake_worker();
                 if (may_park)
@@ -733,6 +794,7 @@ private:
             {
                 desert(request);
             }
+            break;
         }
         return -5; // EIO
     }
@@ -742,7 +804,7 @@ private:
         return request.stage != Stage::free && request.caller && !request.deserted && request.call.tid == call.tid;
     }
 
-    bool finish(Request& request, const ModuleCall& call, i64& result)
+    bool finish(Request& request, const ModuleCall& call, Mapping*& mapping, i64& result)
     {
         const Guard guard(lock_);
         if (!owns(request, call))
@@ -756,6 +818,12 @@ private:
             return false;
         }
         result = request.result;
+        mapping = request.mapping;
+        if (mapping && result > 0)
+        {
+            mapping->next = mappings_;
+            mappings_ = mapping;
+        }
         request = {};
         return true;
     }
@@ -765,6 +833,7 @@ private:
     {
         ll_message message;
         u8* window{};
+        u64 holder{};
         {
             const Guard guard(lock_);
             if (!request.job.posted || !owns(request, call))
@@ -773,6 +842,7 @@ private:
             }
             message = request.job.message;
             window = region_->window;
+            holder = request.record.number;
             request.job.running = true;
         }
         // The domain stands still meanwhile, so nobody else touches the window.
@@ -785,13 +855,10 @@ private:
                 message.status = host_.copy_out(call, message.value, window, message.length) ? LL_OK : LL_DENIED;
                 break;
             case LL_FD_RESERVE:
-                reserve(message, call);
+                reserve(message, call, holder);
                 break;
             case LL_FD_CANCEL:
                 host_.cancel(call, static_cast<i32>(message.value));
-                break;
-            case LL_FD_INSTALL:
-                install(message, call);
                 break;
             case LL_FD_FIND:
                 find(message, call);
@@ -802,16 +869,23 @@ private:
         const Guard guard(lock_);
         request.job.message = message;
         request.job.posted = request.job.running = false;
+        request.job.finished = true;
         return true;
     }
 
-    void reserve(ll_message& message, const ModuleCall& call)
+    void reserve(ll_message& message, const ModuleCall& call, u64 holder)
     {
-        auto* record = claim(nullptr);
+        auto* record = claim(nullptr, call, holder);
         const i64 fd = record ? host_.reserve(call, record, message.flags, record->file) : -23;
         if (fd >= 0)
         {
             message.value = static_cast<u64>(fd);
+            const Guard guard(lock_);
+            // Another thread may have closed it already.
+            if (record->holder == holder)
+            {
+                record->descriptor = message.value;
+            }
             return;
         }
         if (record)
@@ -822,43 +896,57 @@ private:
         message.status = LL_NO_MEMORY;
     }
 
-    void install(ll_message& message, const ModuleCall& call)
+    // Fills a descriptor that this request reserved. The worker does it alone, because the driver
+    // cannot do anything about a failure.
+    bool install(const ll_message& r)
     {
-        auto* record = static_cast<File*>(host_.find(call, static_cast<i32>(message.value)));
         const Guard guard(lock_);
-        if (record && record->generation == generation_ && !record->number)
+        const auto number = static_cast<u32>(r.auxiliary);
+        File* spare{};
+        for (auto& file : files_)
         {
-            record->number = static_cast<u32>(message.auxiliary);
-            return;
-        }
-        // Another thread closed the reserved descriptor. The file is over at once.
-        for (auto& spare : files_)
-        {
-            if (!spare.used)
+            if (!file.used)
             {
-                spare = {
-                    .generation = generation_,
-                    .number = static_cast<u32>(message.auxiliary),
-                    .used = true,
-                    .gone = true
-                };
-                return;
+                spare = &file;
+            }
+            else if (
+                !file.gone && !file.number && file.generation == generation_
+                && file.holder == requests_[r.offset].record.number && file.descriptor == r.value
+            )
+            {
+                file.number = number;
+                file.holder = 0;
+                file.file->flags = r.flags & open_flags;
+                return true;
             }
         }
+        // The program closed it or is gone. The file is over at once.
+        if (spare)
+        {
+            *spare = {.generation = generation_, .number = number, .used = true, .gone = true};
+        }
+        return true;
     }
 
     void find(ll_message& message, const ModuleCall& call)
     {
-        const auto* record = static_cast<const File*>(host_.find(call, static_cast<i32>(message.value)));
-        const Guard guard(lock_);
-        if (record && record->generation == generation_ && record->number)
-        {
-            message.auxiliary = record->number;
-        }
-        else
-        {
-            message.status = LL_DENIED;
-        }
+        host_.with_file(
+            call,
+            static_cast<i32>(message.value),
+            [&](void* found)
+            {
+                const auto* record = static_cast<const File*>(found);
+                const Guard guard(lock_);
+                if (record && record->generation == generation_ && record->number)
+                {
+                    message.auxiliary = record->number;
+                }
+                else
+                {
+                    message.status = LL_DENIED;
+                }
+            }
+        );
     }
 
     // ---- Calls of the domain ----------------------------------------------------
@@ -886,32 +974,38 @@ private:
                     return !request.job.posted;
                 }
             );
-            const bool there = host_.alive(request.call);
+            const bool there = host_.alive(request.call), stopped = host_.stopped(request.call);
             const Guard guard(lock_);
-            if (!request.job.posted)
+            if (request.job.finished)
             {
-                if (request.deserted)
-                {
-                    break;
-                }
                 r = request.job.message;
                 return true;
             }
-            // A stopped program must not stop the picture. One that has begun finishes.
-            if (!request.job.running && (!there || rounds > job_rounds))
+            if (request.job.running)
+            {
+                continue;
+            }
+            if (!there || request.deserted)
             {
                 desert(request);
                 break;
             }
+            // A stopped program must not stop the picture. If its call fails for this, it ends with EINTR.
+            if (stopped || rounds > job_rounds)
+            {
+                request.job.posted = false;
+                request.refused = true;
+                break;
+            }
         }
-        r.status = LL_DENIED;
+        // The driver cannot do anything about a descriptor that stays. The exit of the program closes it.
+        r.status = r.operation == LL_FD_CANCEL ? LL_OK : LL_DENIED;
         return true;
     }
 
     bool reply(const ll_message& r)
     {
-        const auto result = static_cast<i64>(r.value);
-        Mapping* unused{};
+        auto result = static_cast<i64>(r.value);
         File* told{};
         {
             const Guard guard(lock_);
@@ -923,7 +1017,8 @@ private:
                 request.file->ready = result < 0 ? u32{module_poll_err} : static_cast<u32>(result);
                 // A change that came in the meantime needs another question.
                 request.file->known = !request.file->wanted;
-                told = request.file;
+                // Nobody waits for the news that there is nothing.
+                told = request.file->ready ? request.file : nullptr;
             }
             else if (kind == LL_SCREEN_SHOW)
             {
@@ -938,32 +1033,29 @@ private:
                 }
                 request.file->number = static_cast<u32>(result);
             }
-            else if (kind == LL_FILE_OPEN && request.deserted)
+            else if (kind == LL_FILE_OPEN && request.deserted && request.file->gone)
             {
+                // Its open() is over. One that is not cleans up by itself.
                 *request.file = {};
             }
-            else if (kind == LL_FILE_MAP && result > 0 && !accept(r, request, unused))
+            else if (kind == LL_FILE_MAP && result > 0 && !accept(r, request, result))
             {
                 return false;
             }
             if (request.caller && !request.deserted)
             {
-                request.result = unused ? -19 : result; // ENODEV
+                request.result = request.refused && result < 0 ? -4 : result;
                 request.stage = Stage::done;
             }
             else
             {
+                bury(request);
                 request = {};
             }
         }
-        if (unused)
-        {
-            // The caller of a mapping that cannot be used is told so, and the domain forgets it.
-            const Guard guard(lock_);
-            unused->next = closed_;
-            closed_ = unused;
-        }
         host_.wake_place(r.offset);
+        // A release or the rest of the picture may have waited for this.
+        host_.wake_worker();
         if (told)
         {
             wake(*told);
@@ -972,51 +1064,53 @@ private:
     }
 
     // Fills the mapping of a program from the answer. Memory of the card itself cannot be mapped yet.
-    bool accept(const ll_message& r, Request& request, Mapping*& unused)
+    bool accept(const ll_message& r, Request& request, i64& result)
     {
-        auto* mapping = request.mapping;
-        const auto number = static_cast<u32>(r.value);
+        auto& mapping = *request.mapping;
         auto* set = r.flags & LL_MAP_SET ? sets_.find(r.auxiliary >> 32) : nullptr;
         const u64 first = r.auxiliary & 0xffffffff;
-        const bool usable = mapping && set && first < set->pages && mapping->pages <= set->pages - first;
-        if (r.value >> 31 || (r.flags & LL_MAP_SET && (!set || (mapping && !usable))))
+        if (r.value >> 31
+            || (r.flags & LL_MAP_SET && (!set || first >= set->pages || mapping.pages > set->pages - first)))
         {
             return false;
         }
-        if (!usable || request.deserted)
+        mapping.number = static_cast<u32>(r.value);
+        mapping.generation = generation_;
+        if (!set)
         {
-            // Its record goes to the domain as a release. The caller drops its own.
-            unused = host_.template make<Mapping>();
-            if (unused)
-            {
-                unused->number = number;
-            }
+            // The caller is told so, and the domain forgets it.
+            bury(request);
+            result = -19; // ENODEV
             return true;
         }
         ++set->references;
-        mapping->set = set;
-        mapping->first = static_cast<u32>(first);
-        mapping->number = number;
-        mapping->memory = r.flags;
-        mapping->generation = generation_;
-        mapping->next = mappings_;
-        mappings_ = mapping;
+        mapping.set = set;
+        mapping.first = static_cast<u32>(first);
+        mapping.memory = r.flags;
         return true;
     }
 
     bool woken(u64 number)
     {
-        // The worker looks for something to do before it parks again, and asks then.
-        const Guard guard(lock_);
-        for (auto& file : files_)
         {
-            if (file.used && !file.gone && file.number == number && file.generation == generation_)
+            const Guard guard(lock_);
+            for (auto& file : files_)
             {
-                file.known = false;
-                file.wanted = true;
+                if (file.used && !file.gone && file.number == number && file.generation == generation_)
+                {
+                    file.known = false;
+                    file.wanted = true;
+                }
             }
         }
+        // The question goes out when the domain wants the next news.
+        host_.wake_worker();
         return true;
+    }
+
+    static bool covers(const Mapping& mapping, u64 offset, u64 bytes)
+    {
+        return mapping.offset < offset + bytes && offset < mapping.offset + u64{mapping.pages} * LL_PAGE;
     }
 
     void unmap(u64 offset, u64 bytes)
@@ -1028,12 +1122,19 @@ private:
                 const Guard guard(lock_);
                 for (auto* mapping = mappings_; mapping && !found; mapping = mapping->next)
                 {
-                    if (!mapping->dead && mapping->generation == generation_ && mapping->offset < offset + bytes
-                        && offset < mapping->offset + u64{mapping->pages} * LL_PAGE)
+                    if (!mapping->dead && mapping->generation == generation_ && covers(*mapping, offset, bytes))
                     {
                         mapping->dead = true;
                         ++mapping->references;
                         found = mapping;
+                    }
+                }
+                for (auto& request : requests_)
+                {
+                    // Answered, and not taken by its program yet.
+                    if (auto* mapping = request.mapping; mapping && mapping->set && covers(*mapping, offset, bytes))
+                    {
+                        mapping->dead = true;
                     }
                 }
             }
@@ -1135,23 +1236,34 @@ private:
 
     bool screen()
     {
-        drop_picture();
-        const Guard guard(lock_);
-        const ll_screen screen = region_->screen;
-        if (!screen.serial)
+        PageSets::Garbage garbage;
         {
-            return true;
+            const Guard guard(lock_);
+            const ll_screen screen = region_->screen;
+            auto* set = screen.serial ? sets_.find(screen.set) : nullptr;
+            if (screen.serial
+                && (!set || !screen.width || !screen.height || screen.width > 16384 || screen.height > 16384
+                    || screen.pitch < screen.width * 4 || screen.pitch > 1u << 17 || (screen.pitch & 3)
+                    || u64{screen.pitch} * screen.height > u64{set->pages} * LL_PAGE))
+            {
+                return false;
+            }
+            auto* old = picture_.set;
+            picture_ = {};
+            damage_ = {};
+            if (set)
+            {
+                ++set->references;
+                picture_ = {set, screen, generation_};
+                damage_.add(0, 0, screen.width, screen.height);
+            }
+            if (old)
+            {
+                garbage = sets_.put(*old);
+            }
         }
-        auto* set = sets_.find(screen.set);
-        if (!set || !screen.width || !screen.height || screen.width > 16384 || screen.height > 16384
-            || screen.pitch < screen.width * 4 || screen.pitch > 1u << 17 || (screen.pitch & 3)
-            || u64{screen.pitch} * screen.height > u64{set->pages} * LL_PAGE)
-        {
-            return false;
-        }
-        ++set->references;
-        picture_ = {set, screen};
-        damage_ = {0, 0, screen.width, screen.height};
+        discard(garbage);
+        host_.redraw();
         return true;
     }
 
@@ -1196,9 +1308,11 @@ private:
         };
         if (closed_)
         {
-            closed = closed_;
-            closed_ = closed->next;
-            put({.kind = LL_MAP_RELEASE, .command = closed->number}, nullptr);
+            closed = std::exchange(closed_, closed_->next);
+            if (closed->number)
+            {
+                put({.kind = LL_MAP_RELEASE, .command = closed->number}, nullptr);
+            }
             return;
         }
         if (!showing_ && picture_.set && damage_.right > damage_.left)
@@ -1296,7 +1410,8 @@ private:
     Picture picture_{};
     Damage damage_{};
     GraphicsRegion* region_{};
-    u64 generation_{}, last_{};
+    u64 generation_{}, generations_{}, last_{};
+    usize turn_{};
     u32 shown_{};
     bool live_{}, showing_{};
 };
@@ -1327,7 +1442,7 @@ public:
         auto status = Base::start(file, policy, package, target);
         if (status)
         {
-            service_.begin(id_, s_.region);
+            service_.begin(s_.region);
         }
         return status;
     }
@@ -1364,7 +1479,7 @@ public:
         const uptr address = piece->address;
         auto& window = board_.views();
         bool complete = true;
-        for (usize i = window.missing(address, set.pages); i && complete; --i)
+        for (usize i = window.spares(), all = window.missing(address, set.pages); i < all && complete; ++i)
         {
             const uptr table = tables_ < tables_memory_.size() ? service_.sets().page() : 0;
             complete = table != 0;
@@ -1422,6 +1537,11 @@ private:
         }
         if (takes(r.operation))
         {
+            if (r.operation == LL_COPY_IN || r.operation == LL_COPY_OUT)
+            {
+                // The program decides how many of these there are, and the CPU is free during each.
+                this->uncounted();
+            }
             return service_.call(r, *this);
         }
         if (r.operation != LL_WAIT)

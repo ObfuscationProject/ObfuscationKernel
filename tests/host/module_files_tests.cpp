@@ -188,6 +188,9 @@ void files()
         slot = made.value();
     }
     CHECK(table.create_anonymous(3, ops, nullptr, 2, "[x]").status().code() == StatusCode::system_file_limit);
+    // The files of a driver domain do not take their places.
+    auto domain = table.create_anonymous(fs::domain_file_slot, ops, nullptr, 2, "[drm]");
+    CHECK(domain && table.put(domain.value()));
     // The kernel's own services have a share the modules cannot take.
     auto kernel = table.create_anonymous(fs::kernel_file_slot, ops, nullptr, 2, "[kernel]");
     CHECK(kernel && table.put(kernel.value()) && ops.releases == 3);

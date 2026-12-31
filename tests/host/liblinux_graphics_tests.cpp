@@ -19,7 +19,8 @@ using namespace ok::domain;
 
 namespace
 {
-constexpr u32 blocking = 0x100, quick = 0x101, copying = 0x102, handing = 0x103, finding = 0x104, stuck = 0x105;
+constexpr u32 blocking = 0x100, quick = 0x101, copying = 0x102, handing = 0x103, finding = 0x104, stuck = 0x105,
+              closing = 0x106;
 
 struct TestHost
 {
@@ -33,7 +34,9 @@ struct TestHost
         signal
     };
 
-    std::atomic<u32> file_wakes{}, zapped{}, objects{}, gone_thread{};
+    std::atomic<u32> file_wakes{}, zapped{}, objects{}, gone_thread{}, stopped_thread{}, redrawn{};
+    // Runs once in the calling thread, between an answer and its collection.
+    static inline thread_local std::function<void()> answered{};
     std::atomic<bool> signal{}, spoiled{};
     std::map<i32, std::unique_ptr<ModuleFile>> table{};
     std::mutex table_lock{};
@@ -68,6 +71,10 @@ struct TestHost
             }
             std::this_thread::yield();
         }
+        if (const auto act = std::exchange(answered, {}))
+        {
+            act();
+        }
         return Wait::done;
     }
 
@@ -75,6 +82,16 @@ struct TestHost
     void job(Ready ready)
     {
         static_cast<void>(await(0, ready, false));
+    }
+
+    bool stopped(const ModuleCall& call)
+    {
+        return call.tid == stopped_thread;
+    }
+
+    void redraw()
+    {
+        ++redrawn;
     }
 
     bool alive(const ModuleCall& call)
@@ -121,10 +138,11 @@ struct TestHost
         release(*file);
     }
 
-    void* find(const ModuleCall&, i32 fd)
+    template <class Use>
+    void with_file(const ModuleCall&, i32 fd, Use use)
     {
         const std::lock_guard guard(table_lock);
-        return table.contains(fd) ? table[fd]->private_data : nullptr;
+        use(table.contains(fd) ? table[fd]->private_data : nullptr);
     }
 
     void zap(const void*)
@@ -185,6 +203,7 @@ struct Ram
 struct Domain
 {
     Screens& service;
+    TestHost* service_host{};
     GraphicsRegion region{};
     View view{};
     std::thread thread{};
@@ -195,8 +214,9 @@ struct Domain
     u32 set{};
     i64 pending_fd{-1};
 
-    explicit Domain(Screens& s)
+    Domain(Screens& s, TestHost& host)
         : service(s)
+        , service_host(&host)
     {
     }
 
@@ -253,6 +273,15 @@ struct Domain
                 ++open;
                 call(LL_FD_INSTALL, place, fd.value, ++files);
                 return reply(place, static_cast<i64>(fd.value));
+            }
+            case closing:
+            {
+                const auto fd = call(LL_FD_RESERVE, place);
+                assert(!fd.status);
+                service_host->cancel({}, static_cast<i32>(fd.value));
+                ++open;
+                call(LL_FD_INSTALL, place, fd.value, ++files);
+                return reply(place, -9);
             }
             case finding:
             {
@@ -322,9 +351,9 @@ struct Domain
         }
     }
 
-    void run(u64 generation)
+    void run()
     {
-        service.begin(generation, region);
+        service.begin(region);
         const auto got = call(LL_PAGES_GET, LL_NOBODY, 0, 0, 4);
         assert(!got.status && got.value);
         set = static_cast<u32>(got.value);
@@ -411,11 +440,11 @@ void graphics_tests()
     host.release = [&](ModuleFile& file) { service->release(file); };
     const auto free = [&] { return ram->frames.free_frames() + ram->slab.page_account().used(); };
     const usize all = free();
-    auto domain = std::make_unique<Domain>(*service);
+    auto domain = std::make_unique<Domain>(*service, host);
     const auto one = caller(101), two = caller(202);
     ModuleFile a{}, b{}, c{};
     assert(service->open(a, one, 0) == -23);
-    domain->run(1);
+    domain->run();
     assert(service->attached() && !service->open(a, one, 0) && !service->open(b, two, 0));
     assert(service->open(c, one, 9) == -13);
     assert(ioctl(*service, a, one, quick) == 1 && ioctl(*service, b, two, quick) == 2);
@@ -454,6 +483,71 @@ void graphics_tests()
     eventually([&] { return domain->cancels == cancels + 2; });
     host.gone_thread = 0;
 
+    // Many files that nobody asks anything about.
+    for (u32 i = 0; i < 3 * LL_REQUESTS; ++i)
+    {
+        assert(!service->open(c, one, 0));
+        service->release(c);
+    }
+    eventually([&] { return domain->open == 2; });
+    assert(ioctl(*service, a, one, closing) == -9);
+    eventually([&] { return domain->open == 2; });
+    {
+        // One user leaves files to others.
+        std::vector<std::unique_ptr<ModuleFile>> all_files;
+        const auto greedy = caller(505);
+        for (;;)
+        {
+            auto file = std::make_unique<ModuleFile>();
+            if (service->open(*file, greedy, 0))
+            {
+                break;
+            }
+            all_files.push_back(std::move(file));
+        }
+        assert(all_files.size() == Screens::user_files && !service->open(c, two, 0));
+        service->release(c);
+        for (auto& file : all_files)
+        {
+            service->release(*file);
+        }
+        eventually([&] { return domain->open == 2; });
+    }
+
+    // Threads that exit before they take their answers.
+    const auto exits = [&](auto done)
+    {
+        return [&, done]
+        {
+            host.gone_thread = one.tid;
+            eventually(done);
+        };
+    };
+    std::atomic<u32> turns{};
+    TestHost::answered = exits([&] { return ++turns > 100'000; });
+    assert(service->open(c, one, 0) == -4);
+    host.gone_thread = 0;
+    eventually([&] { return domain->open == 2; });
+    turns = 0;
+    TestHost::answered = exits([&] { return ++turns > 100'000; });
+    assert(service->open(c, one, 9) == -4);
+    host.gone_thread = 0;
+    ModuleMapping lost{};
+    const ModuleMapRequest page{.offset = 0x2000, .length = LL_PAGE, .protection = 3, .flags = 1};
+    TestHost::answered = exits([&] { return domain->maps == 0; });
+    assert(service->map(a, one, page, lost) == -4 && service->sets().total() == 4);
+    host.gone_thread = 0;
+    eventually([&] { return !host.objects; });
+
+    // A stopped program does not hold up the driver. Its call ends as if a signal had come.
+    domain->pause = true;
+    assert(service->ioctl(a, one, copying, reinterpret_cast<uptr>(&word)) <= call_parks);
+    host.stopped_thread = one.tid;
+    domain->pause = false;
+    assert(ioctl(*service, b, two, quick) == 2);
+    host.stopped_thread = 0;
+    assert(ioctl(*service, a, one, copying, reinterpret_cast<uptr>(&word)) == -4);
+
     // Readiness is asked for without a wait, and a wake asks again.
     host.file_wakes = 0;
     assert(!service->poll(a));
@@ -464,6 +558,14 @@ void graphics_tests()
     domain->ready = module_poll_in;
     service->read(a, one, 0x10000, 64);
     eventually([&] { return service->poll(a) == module_poll_in; });
+
+    domain->ready = 0;
+    service->read(a, one, 0x10000, 64);
+    const u32 polls = domain->polls;
+    host.file_wakes = 0;
+    assert(service->read(a, one, 0x10000, 64) == -11);
+    eventually([&] { return domain->polls > polls; });
+    assert(ioctl(*service, a, one, quick) == 1 && !host.file_wakes);
 
     // Mappings show pages of a set and keep them.
     ModuleMapping mapping{};
@@ -533,9 +635,17 @@ void graphics_tests()
     }
     assert(ioctl(*service, a, one, quick) == 1);
 
+    // The driver ends between an answer and its collection.
+    TestHost::answered = [&]
+    {
+        domain->join();
+        service->end();
+    };
+    ModuleMapping lost_too{};
+    const u32 objects = host.objects;
+    assert(service->map(a, one, page, lost_too) == -5 && host.objects == objects);
+
     // The end of the driver: sleepers get an error, files stay errors, mapped memory stays.
-    domain->join();
-    service->end();
     assert(service->ioctl(b, many[0], stuck, 0) == -5 && service->ioctl(b, many.back(), stuck, many.size() - 1) == -19);
     for (u32 i = 1; i < Screens::process_places; ++i)
     {
@@ -551,14 +661,14 @@ void graphics_tests()
     service->release(b);
 
     // The next one has its own numbers.
-    domain = std::make_unique<Domain>(*service);
-    domain->run(2);
+    domain = std::make_unique<Domain>(*service, host);
+    domain->run();
     ModuleFile d{};
     assert(!service->open(d, one, 0) && ioctl(*service, d, one, quick) == 1);
     domain->join();
     const u32 zapped = host.zapped;
     ModuleMapping third{};
-    domain->run(3);
+    domain->run();
     assert(!service->open(a, one, 0) && !service->map(a, one, wish, third));
     domain->join();
     domain->call(LL_FILE_UNMAP, LL_NOBODY, 0, 0x2000);

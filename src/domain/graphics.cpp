@@ -6,6 +6,7 @@
 #include "ok/display/seat.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/driver_call.hpp"
 #include "ok/user/module_mappings.hpp"
 #include "runtime.hpp"
 
@@ -30,6 +31,8 @@ class Files final : public ModuleFileOperations
 public:
     Status open(ModuleFile& file, const ModuleCall& call) override
     {
+        // An open that is dispatched again comes with the kernel lock, which the driver may need.
+        const smp::DriverCallWindow unlocked;
         switch (service->open(file, call, file.major << 20 | file.minor))
         {
             case 0:
@@ -124,14 +127,15 @@ public:
         {
             return false;
         }
-        pixels_ = reinterpret_cast<u32*>(memory.value().address);
-        __builtin_memset(pixels_, 0, pages * LL_PAGE);
+        auto* pixels = reinterpret_cast<u32*>(memory.value().address);
+        __builtin_memset(pixels, 0, pages * LL_PAGE);
         mode_ = {
             .width = screen.width,
             .height = screen.height,
             .pitch = static_cast<u32>(pitch),
             .refresh_mhz = screen.refresh < 1000 ? screen.refresh * 1000 : 0
         };
+        pixels_ = pixels;
         return true;
     }
 
@@ -153,19 +157,12 @@ public:
     // While the driver restarts there is nothing to show. Its new buffer gets the whole picture.
     Status flush(u32 x, u32 y, u32 width, u32 height) override
     {
-        auto picture = service->hold_picture();
+        const auto picture = pixels_ ? service->hold_picture() : GraphicsService::Picture{};
         if (!picture.set)
         {
             return {};
         }
         const auto& screen = picture.screen;
-        if (serial_ != screen.serial)
-        {
-            serial_ = screen.serial;
-            x = y = 0;
-            width = mode_.width;
-            height = mode_.height;
-        }
         const auto clip = [](u32 from, u32& size, u32 limit)
         {
             size = from >= limit ? 0 : size < limit - from ? size : limit - from;
@@ -197,7 +194,6 @@ public:
 private:
     u32* pixels_{};
     display::ScanoutMode mode_{};
-    u32 serial_{};
 };
 
 constinit Screen screen{};
@@ -273,6 +269,16 @@ bool GraphicsHost::alive(const ModuleCall& call)
     return module_file_binding.scheduler->thread_runs(static_cast<sched::ThreadId>(call.tid));
 }
 
+bool GraphicsHost::stopped(const ModuleCall& call)
+{
+    return !from_kernel(call) && module_file_binding.scheduler->frozen(static_cast<sched::ProcessId>(call.pid));
+}
+
+void GraphicsHost::redraw()
+{
+    static_cast<void>(screen.activate());
+}
+
 void GraphicsHost::name(const ModuleCall& call, char (&out)[16])
 {
     const auto pid = static_cast<sched::ProcessId>(call.pid);
@@ -306,9 +312,10 @@ bool GraphicsHost::copy_out(const ModuleCall& call, uptr to, const void* from, u
 
 i64 GraphicsHost::reserve(const ModuleCall& call, void* record, u32 flags, ModuleFile*& file)
 {
-    constexpr u32 close_on_exec = 0x080000, access = 0x803;
+    constexpr u32 close_on_exec = 0x080000;
     auto created =
-        fs::kernel_module_files.create_anonymous(fs::domain_file_slot, files, record, flags & access, "[drm]");
+        fs::kernel_module_files
+            .create_anonymous(fs::domain_file_slot, files, record, flags & GraphicsService::open_flags, "[drm]");
     if (!created)
     {
         return -23; // ENFILE
@@ -327,23 +334,26 @@ i64 GraphicsHost::reserve(const ModuleCall& call, void* record, u32 flags, Modul
     return -24; // EMFILE
 }
 
-void* GraphicsHost::find(const ModuleCall& call, i32 fd)
+ModuleFile* GraphicsHost::hold(const ModuleCall& call, i32 fd)
 {
     const auto file = native_module_file_get(call, fd, &files);
-    if (!file)
+    return file ? file.value() : nullptr;
+}
+
+void GraphicsHost::put(ModuleFile* file)
+{
+    if (file)
     {
-        return nullptr;
+        static_cast<void>(fs::kernel_module_files.put(file));
     }
-    auto* record = file.value()->private_data;
-    static_cast<void>(fs::kernel_module_files.put(file.value()));
-    return record;
 }
 
 void GraphicsHost::cancel(const ModuleCall& call, i32 fd)
 {
-    if (find(call, fd))
+    if (auto* file = hold(call, fd))
     {
         static_cast<void>(module_file_binding.posix->close(fd));
+        put(file);
     }
 }
 

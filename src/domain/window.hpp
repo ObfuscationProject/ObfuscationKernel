@@ -23,6 +23,7 @@ public:
         leaves_ = tables.subspan(1);
         used_ = 0;
         spare_ = nullptr;
+        spares_ = 0;
     }
 
     // Another table for leaves, zeroed. It stays until the window is initialized again.
@@ -30,6 +31,12 @@ public:
     {
         table.entries[0] = reinterpret_cast<uptr>(spare_);
         spare_ = &table;
+        ++spares_;
+    }
+
+    [[nodiscard]] usize spares() const
+    {
+        return spares_;
     }
 
     // How many tables a mapping needs that are not there yet.
@@ -105,6 +112,7 @@ private:
             {
                 spare_ = reinterpret_cast<Table*>(static_cast<uptr>(table->entries[0]));
                 table->entries[0] = 0;
+                --spares_;
             }
             branch = reinterpret_cast<uptr>(table) | Branch;
         }
@@ -117,6 +125,7 @@ private:
     std::span<Table> leaves_{};
     usize used_{};
     Table* spare_{};
+    usize spares_{};
 };
 
 // Hands out page-aligned addresses of one range, with an unmapped page after each.

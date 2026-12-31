@@ -343,7 +343,8 @@ transfers.
 A driver that offers Ethernet gets its link when it first waits with
 `ll_net_link.generation` filled in, so a probe may sleep as long as it
 needs before that. Loading waits up to ten seconds for it. A slice may
-contain 1024 calls, and ten ticks may pass without one. After `LL_SHUTDOWN` the driver has three seconds for
+contain 1024 calls, not counting copies for a program, and ten ticks may
+pass without one. After `LL_SHUTDOWN` the driver has three seconds for
 its removal.
 
 The end of a domain needs nothing from the driver. The kernel turns bus
@@ -382,11 +383,19 @@ driver then answer `ENODEV` and `POLLHUP`. Render nodes are open to
 everyone, the others to root. A descriptor that the driver makes, a fence
 or a shared buffer, is a file of the same service.
 
-**Requests.** There are 64 places. One process gets 24, and eight are left
-to the kernel itself: readiness, releases and the picture. User copies and
-changes of the descriptor table are done by the calling thread, never by
-the worker. The driver stands still until then. A thread that exits or is
-stopped makes the copy fail.
+One user other than root gets 192 of the 256 files.
+
+**Requests.** There are 64 places. One process gets 24, one user other than
+root 40, and eight are left to the kernel itself: readiness, releases and
+the picture. The calling thread does user copies and reserves and closes
+descriptors, never the worker. The driver stands still until then. If the
+thread exits or its process is stopped, the copy fails. The driver cannot
+do anything about a failed `LL_FD_INSTALL` or `LL_FD_CANCEL`, so these two
+always succeed: the worker fills the descriptor itself, and a file that
+found its descriptor closed is released at once.
+
+A thread may exit between an answer and its collection. The number or the
+mapping in that answer goes back to the driver as a release.
 
 **Long calls.** An `ioctl` waits in place for two milliseconds. Then the
 thread sleeps on a wait key of its place and the same call is dispatched
@@ -399,10 +408,12 @@ thread that comes back with another call gives up the old one. `open`,
 blocks in the driver: `EAGAIN` puts the reader to sleep on the file.
 
 **Readiness.** `poll` never waits for the driver. It answers with the last
-state and asks the driver when that may be old. The answer wakes the file.
+state and asks the driver when that may be old. An answer other than
+"nothing" wakes the file.
 
 **Buffers.** A page set holds up to 1 GiB of single zeroed pages. All sets
-together may take half of the memory, those of one user a third. The
+together may take half of the memory, those of one user a third, and two
+thirds of the 4095 numbers. The
 driver, each mapping and the picture hold a reference, so memory that a
 program still maps outlives the driver. A mapping of the card's own memory
 is refused with `ENODEV` for now. If the card may still write after an
@@ -410,8 +421,8 @@ abnormal end, its sets are lost until the next boot.
 
 **The picture.** The native desktop draws into memory of the kernel. Each
 part that changed is copied into the buffer that the driver shows, and one
-`LL_SCREEN_SHOW` at a time carries the damage. After a restart the whole
-picture goes to the new buffer. If its size differs, the common part shows.
+`LL_SCREEN_SHOW` at a time carries the damage. Every new buffer, also after a
+restart, gets the whole picture at once. If its size differs, the common part shows.
 
 The debug boot of a kernel with an embedded graphics package asks the
 driver for its version, makes, maps and frees a buffer and shows two

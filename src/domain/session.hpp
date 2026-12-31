@@ -268,6 +268,12 @@ protected:
         return !owner_.occupied && !owner_.blocked && owner_.attempts < 4 && !id_;
     }
 
+    // This call is not part of the slice's limit.
+    void uncounted()
+    {
+        --slice_;
+    }
+
     Status refuse(Status reason)
     {
         end_ = End::refused;

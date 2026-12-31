@@ -778,7 +778,8 @@ void views()
     assert(!window.lookup(edge));
     window.add(tables[1]);
     window.add(tables[2]);
-    assert(window.map(edge, 0x5000, 2, Access::data) && !window.missing(edge, 2));
+    assert(window.spares() == 2);
+    assert(window.map(edge, 0x5000, 2, Access::data) && !window.missing(edge, 2) && !window.spares());
     assert(window.lookup(edge + LL_PAGE) == x86::leaf(0x6000, Access::data) && !window.lookup(edge + 2 * LL_PAGE));
     assert(!window.map(edge, 0x9000, 1, Access::data));
     window.unmap(edge, 2);

@@ -808,7 +808,8 @@ int main()
     pci_tests();
     graphics_tests();
     std::puts(
-        "liblinux scope=hosted admission=pass rings=pass ownership=pass block=pass net=pass pci=pass graphics=pass restart=pass "
+        "liblinux scope=hosted admission=pass rings=pass ownership=pass block=pass net=pass pci=pass graphics=pass "
+        "restart=pass "
         "failures=pass"
     );
 }

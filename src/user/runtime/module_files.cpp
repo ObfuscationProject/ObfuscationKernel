@@ -11,6 +11,7 @@
 #include "ok/fs/module_file_table.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
+#include "ok/smp/driver_call.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "private.hpp"
 
@@ -36,32 +37,6 @@ inline namespace runtime_detail
 {
 namespace
 {
-// A resumed call or a replaced slot may reach a driver through locked
-// dispatch. Its worker can be waiting for the kernel lock on another CPU.
-class DriverCallWindow final : private NonCopyable
-{
-public:
-    DriverCallWindow()
-    {
-        if (held_)
-        {
-            smp::bkl_unlock();
-        }
-    }
-
-    ~DriverCallWindow()
-    {
-        if (held_)
-        {
-            interrupt::lock_kernel_serving_interrupts();
-            smp::bkl_mark_work();
-        }
-    }
-
-private:
-    bool held_{smp::kernel_lock.owned_by_current_cpu()};
-};
-
 sched::PinnedDescription module_target(Kernel& kernel, uptr fd)
 {
     if (fd >= sched::max_process_fds)
@@ -500,7 +475,7 @@ bool module_file_ioctl(
     const auto call = module_call(kernel, process, *target.get());
     {
         const ModuleCallScope scope{&process, kernel.scheduler().current_thread()};
-        const DriverCallWindow unlocked;
+        const smp::DriverCallWindow unlocked;
         const auto command = static_cast<u32>(a[1]);
         result = event::hooks.operations && file.value()->operations == event::hooks.operations
                      ? event::hooks.control(
@@ -594,7 +569,7 @@ i64 module_file_vector_io(
     const auto transfer = [&](const PipeVector& vector)
     {
         u64 at = position;
-        const DriverCallWindow unlocked;
+        const smp::DriverCallWindow unlocked;
         const i64 moved = writing ? operations.write(*file.value(), call, vector.base, vector.length, at)
                                   : operations.read(*file.value(), call, vector.base, vector.length, at);
         return moved;
@@ -730,7 +705,7 @@ bool module_file_mmap(
     const ModuleMapRequest request{a[5], size, static_cast<u32>(protection), static_cast<u32>(mode)};
     ModuleMapping mapping{};
     {
-        const DriverCallWindow unlocked;
+        const smp::DriverCallWindow unlocked;
         result = file.value()->operations->mmap(*file.value(), call, request, mapping);
     }
     if (result < 0)
