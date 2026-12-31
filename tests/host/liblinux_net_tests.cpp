@@ -246,8 +246,11 @@ struct Trial
         }
         if (op == LL_WAIT && test == Test::hung)
         {
-            worker.trap(Exit::timer);
-            assert(worker.live());
+            for (int i = 0; i < 9; ++i)
+            {
+                worker.trap(Exit::timer);
+                assert(worker.live());
+            }
             worker.trap(Exit::timer);
             return;
         }

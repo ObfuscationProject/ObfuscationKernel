@@ -475,7 +475,7 @@ void graphics_tests()
     auto domain = std::make_unique<Domain>(*service, host);
     const auto one = caller(101), two = caller(202);
     ModuleFile a{}, b{}, c{};
-    assert(service->open(a, one, 0) == -23);
+    assert(service->open(a, one, 0) == -19);
     domain->run();
     assert(service->attached() && !service->open(a, one, 0) && !service->open(b, two, 0));
     assert(service->open(c, one, 9) == -13);
@@ -720,6 +720,8 @@ void graphics_tests()
     service->retire(false);
     assert(!service->hold_picture().set && service->poll(a) == (module_poll_err | module_poll_hup));
     assert(ioctl(*service, a, one, quick) == -19 && map(*service, a, one, wish, second) == -19);
+    ModuleFile late{};
+    assert(service->open(late, one, 0) == -19 && !late.private_data);
     assert(!service->fault(mapping.object, 0, address, memory) && service->sets().total() == 4);
     service->map_close(mapping.object);
     assert(!service->sets().total() && !host.objects);

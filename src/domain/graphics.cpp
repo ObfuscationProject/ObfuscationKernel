@@ -111,7 +111,8 @@ constinit Files files{};
 class Screen final : public display::ScanoutDevice
 {
 public:
-    // Memory for the first picture. A later one of another size shows what fits.
+    // Memory for the first picture. A later one of another size shows what fits. A larger screen
+    // shows a desktop of the largest size that a buffer of the seat can have, in its upper left corner.
     bool prepare()
     {
         const auto picture = service->hold_picture();
@@ -120,7 +121,10 @@ public:
             return false;
         }
         const auto& screen = picture.screen;
-        const usize pitch = usize{screen.width} * 4, pages = page_count(pitch * screen.height);
+        const u32 width = screen.width < 1920 ? screen.width : 1920;
+        const u32 height = screen.height < 1080 ? screen.height : 1080;
+        static_assert(display::max_buffer_bytes == usize{1920} * 1080 * 4);
+        const usize pitch = usize{width} * 4, pages = page_count(pitch * height);
         const auto memory = frames().allocate_contiguous(pages, charges);
         service->show(picture, 0, 0, 0, 0);
         if (!memory)
@@ -130,8 +134,8 @@ public:
         auto* pixels = reinterpret_cast<u32*>(memory.value().address);
         __builtin_memset(pixels, 0, pages * LL_PAGE);
         mode_ = {
-            .width = screen.width,
-            .height = screen.height,
+            .width = width,
+            .height = height,
             .pitch = static_cast<u32>(pitch),
             .refresh_mhz = screen.refresh < 1000 ? screen.refresh * 1000 : 0
         };

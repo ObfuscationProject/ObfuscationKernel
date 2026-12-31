@@ -381,7 +381,8 @@ driver. `src/domain/graphics.cpp` connects it to the kernel.
 
 **Files.** The driver names its nodes in the region. They appear below
 `/dev/dri` with major 226 and stay over a restart. Open files of the old
-driver then answer `ENODEV` and `POLLHUP`. Render nodes are open to
+driver then answer `ENODEV`, and `poll` answers `POLLERR | POLLHUP`. While
+there is no driver, `open` fails with `ENXIO`. Render nodes are open to
 everyone, the others to root. A descriptor that the driver makes, a fence
 or a shared buffer, is a file of the same service.
 
@@ -423,7 +424,8 @@ state and asks the driver when that may be old. An answer other than
 together may take half of the memory, those of one user a third, and two
 thirds of the 4095 numbers. The
 driver, each mapping and the picture hold a reference, so memory that a
-program still maps outlives the driver. A mapping of the card's own memory
+program still maps outlives the driver. It stays that program's and is never
+part of a new buffer before the last mapping has gone. A mapping of the card's own memory
 is refused with `ENODEV` for now. If the card may still write after an
 abnormal end, its sets are lost until the next boot.
 
@@ -431,6 +433,13 @@ abnormal end, its sets are lost until the next boot.
 part that changed is copied into the buffer that the driver shows, and one
 `LL_SCREEN_SHOW` at a time carries the damage. Every new buffer, also after a
 restart, gets the whole picture at once. If its size differs, the common part shows.
+Presenting succeeds while there is no driver, so the desktop does not notice a
+restart. The display has one mode, the size of the first picture and at most
+1920x1080, the largest buffer of seat0.
+
+**A test's restart.** In debug kernels root can end the driver with the ioctl
+`0x4c47` on an open `/dev/dri/card0`. The supervisor then ends the generation as after a
+fault: `OK_LIBLINUX graphics=inject-fault`. It counts as one of the four attempts.
 
 The debug boot of a kernel with an embedded graphics package asks the
 driver for its version, makes, maps and frees a buffer and shows two
@@ -455,7 +464,7 @@ four. The Arm virt profile discovers exactly one modern MMIO NIC
 among 32 transports. Reserve the device exclusively for this experiment
 in the guest configuration. Do not load a distribution driver for it.
 
-In the virtio profile, two watchdog timer returns without a call, more than 64 exits without
+In the virtio profile, ten watchdog timer returns without a call, more than 64 exits without
 parking or a TX head outstanding for 50 ticks end a generation. The
 supervisor polls the TX queue before it decides that a head is late.
 On x86_64 a jump out of the driver's code ends the generation like any

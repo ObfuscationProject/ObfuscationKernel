@@ -93,8 +93,9 @@ Letting the compositor draw with the graphics processor is a later step. It
 needs no other display interface, only a way to present a page set.
 
 One device has one owner. When the domain takes the card, the native
-`virtio-gpu` module does not get it. When the domain gives up, the native
-module may attach. The rescue console needs neither.
+`virtio-gpu` module does not get it. When the package is refused at boot, the
+native module serves the card. After boot it does not: the display keeps the
+domain's memory until the next boot. The rescue console needs neither.
 
 ## virtio inside the runtime
 

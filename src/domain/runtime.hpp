@@ -243,6 +243,18 @@ void serve(Service& service, Board& board, bool trial)
         bool ran{};
         {
             const typename Host::Scope gate;
+#if defined(OK_ENABLE_TEST_POINTS)
+            if constexpr (Host::place == Place::graphics)
+            {
+                // End between slices, after any copy through the shared window has finished.
+                if (service.service().fault_requested())
+                {
+                    log("OK_LIBLINUX graphics=inject-fault\n");
+                    service.finish(End::fault);
+                    break;
+                }
+            }
+#endif
             const auto now = arch::monotonic_nanoseconds();
             if (!now)
             {
