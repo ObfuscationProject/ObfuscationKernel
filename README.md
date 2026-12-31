@@ -15,7 +15,7 @@ journalled and non-journalled writers. Support depends on the volume
 features and the block provider.
 
 The public C interface starts at [syscall.h](include/ok/uapi/syscall.h)
-(UAPI 0.25.0). Kernel modules use ABI 109. Linux call numbers and data
+(UAPI 0.25.0). Kernel modules use ABI 110. Linux call numbers and data
 layouts depend on the profile. See the [program limits](docs/qualification/LINUX_PROGRAMS.md)
 before choosing a binary.
 

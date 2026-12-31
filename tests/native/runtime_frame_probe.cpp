@@ -1,4 +1,5 @@
 #include "execution_table_pages.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/boot/qemu_runtime_frames.hpp"
 #include "ok/boot/raw_handoff.hpp"
@@ -118,13 +119,8 @@ extern "C" void* memchr(const void* source, int value, ok::usize n)
     return nullptr;
 }
 
-// Malta reaches physical RAM through its KSEG0 alias; elsewhere identity. The
-// kernel's boot path applies the same entry direct offset (boot_memory.cpp).
-#if defined(OK_ARCH_TARGET_MIPS) || defined(OK_ARCH_TARGET_MIPS64)
-constexpr ok::uptr direct_offset = static_cast<ok::uptr>(static_cast<__INTPTR_TYPE__>(-2147483648LL));
-#else
-constexpr ok::uptr direct_offset = 0;
-#endif
+constexpr ok::uptr direct_offset = ok::arch::direct_offset<ok::arch::Architecture::OK_PROBE_ARCH>;
+
 struct ProbeReader
 {
     ok::usize calls{};
@@ -226,45 +222,6 @@ static bool entry_mode()
 #endif
 }
 
-// Frames are supervisor addresses: physical plus the entry direct offset, as
-// MemoryManager::initialize builds them for the kernel. The backend maps them
-// as user backing and the probe stores through them.
-static ok::Status initialize_frames(
-    const ok::boot::QualifiedBootMemory& memory,
-    ok::memory::FrameAllocator& frames,
-    std::span<std::byte> metadata
-)
-{
-    using namespace ok;
-    if constexpr (direct_offset == 0)
-    {
-        return boot::initialize_qualified_frames(memory, frames, metadata);
-    }
-    if (!memory.valid() || memory.policy().page_size != memory::vm_test_page_size || memory.managed().empty())
-    {
-        return Status::invalid_argument("qualified memory exceeds frame allocator contract");
-    }
-    static StaticVector<memory::MemoryRegion, boot::max_qualified_ranges> regions;
-    regions.clear();
-    for (const auto range : memory.managed())
-    {
-        if (range.address > ~uptr{0} - direct_offset || range.size > ~uptr{0} - direct_offset - range.address)
-        {
-            return Status::overflow("direct-map address of qualified RAM wraps");
-        }
-        if (auto status = regions.push_back(
-                {static_cast<uptr>(range.address) + direct_offset,
-                 static_cast<usize>(range.size),
-                 memory::RegionType::usable}
-            );
-            !status)
-        {
-            return status;
-        }
-    }
-    return frames.initialize({regions.begin(), regions.size()}, memory::vm_test_page_size, metadata);
-}
-
 static void memory_probe(const ok::boot::FirmwareMemory& source, bool discovered)
 {
     using namespace ok;
@@ -310,7 +267,7 @@ static void memory_probe(const ok::boot::FirmwareMemory& source, bool discovered
         status = arch::execution::initialize();
         if (status)
         {
-            status = initialize_frames(memory, frames, frame_metadata.bytes);
+            status = initialize_qualified_frames(memory, frames, frame_metadata.bytes, direct_offset);
         }
         if (status && frames.total_frames() != 1024)
         {

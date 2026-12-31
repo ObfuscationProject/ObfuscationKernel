@@ -1,34 +1,41 @@
 #pragma once
 
+#include "ok/arch/direct.hpp"
 #include "ok/arch/execution.hpp"
 
 namespace ok::arch::execution::x86_tables
 {
-// A space always needs these three zeroed pages. Keep the original
-// independent allocation path when the identity window is fragmented.
+// Fall back to independent pages when direct memory is fragmented.
 template <typename Table>
 struct RootTables
 {
     Table* pml4{};
     Table* pdpt{};
-    Table* directory{};
+    Table* directories[2]{};
+
     bool contiguous{};
 
-    Status acquire(auto single, uptr limit = user_begin)
+    u64& entry(usize index) const
+    {
+        return directories[index >> 9]->entries[index & 511];
+    }
+
+    Status acquire(auto single, uptr limit = ram_base + arch::x86::ram_size)
     {
         static_assert(sizeof(Table) == page_size);
-        if (auto run = allocate_table_pages(3))
+        if (auto run = allocate_table_pages(4))
         {
             const auto base = run.value();
-            if (base < limit && 3 * page_size <= limit - base)
+            if (base - ram_base < limit - ram_base && 4 * page_size <= limit - base)
             {
                 pml4 = reinterpret_cast<Table*>(base);
                 pdpt = reinterpret_cast<Table*>(base + page_size);
-                directory = reinterpret_cast<Table*>(base + 2 * page_size);
+                directories[0] = reinterpret_cast<Table*>(base + 2 * page_size);
+                directories[1] = reinterpret_cast<Table*>(base + 3 * page_size);
                 contiguous = true;
                 return {};
             }
-            if (auto status = release_table_pages(base, 3); !status)
+            if (auto status = release_table_pages(base, 4); !status)
             {
                 return status;
             }
@@ -37,7 +44,7 @@ struct RootTables
         {
             return run.status();
         }
-        for (auto** table : {&pml4, &pdpt, &directory})
+        for (auto** table : {&pml4, &pdpt, &directories[0], &directories[1]})
         {
             auto allocated = single();
             if (!allocated)
@@ -54,14 +61,15 @@ struct RootTables
     {
         if (contiguous)
         {
-            if (auto status = release_table_pages(reinterpret_cast<uptr>(pml4), 3); !status && result)
+            if (auto status = release_table_pages(reinterpret_cast<uptr>(pml4), 4); !status && result)
             {
                 result = status;
             }
             *this = {};
             return;
         }
-        single(directory, result);
+        single(directories[1], result);
+        single(directories[0], result);
         single(pdpt, result);
         single(pml4, result);
     }

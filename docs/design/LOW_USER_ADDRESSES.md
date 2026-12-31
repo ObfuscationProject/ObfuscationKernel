@@ -12,42 +12,119 @@ directory. They are policy within each backend's translation constraints.
 
 | Profiles | User interval (end excluded) | What occupies the surrounding address space |
 | --- | --- | --- |
-| x86_64, i386 | 0x40000000–0x80000000 | The first GiB is the supervisor identity window. Each CR3 shares its directory. The next PDPT entry owns the user directory. High slots include device windows. i386 uses PAE. |
+| x86_64 | 0x00010000–0x80000000 | Two private user directories and a shared high supervisor branch. |
+| i386 | 0x40000000–0x80000000 | The first GiB is the supervisor identity window. Each CR3 shares its directory. The next PDPT entry owns the user directory. High slots include device windows. i386 uses PAE. |
 | aarch64, arm32 | 0x10000000–0x40000000 | The virt board has low MMIO and RAM beginning at 1 GiB. The user tables fit between privileged identity mappings. AArch64 uses TTBR0 with TTBR1 disabled. |
 | rv64, rv32 | 0x40000000–0x80000000 | The window fits below virt RAM. Sv39 dedicates a root slot to it and Sv32 bounds the set of leaf tables. Traps enter M-mode with physical access. There is no shared low kernel directory imposing this floor. |
 | loongarch64 | 0x40000000–0x80000000 | PLV0 has direct access through DMW0. PLV3 TLB refill uses the bounded user records. The floor is a software choice. |
 | mips, mips64 | 0x40000000–0x80000000 | The kernel runs in unmapped KSEG0. The window uses the upper GiB of the low 2 GiB user segment. Software refill could cover more of that segment. |
 | ppc | 0x40000000–0x80000000 | Book E retains the supervisor's 256 MiB identity mapping at zero. User refill uses a separate bounded directory above that mapping. The gap up to 1 GiB is policy. |
 
-## x86_64 options
+## x86_64 virtual addresses
 
-`boot.S` maps the first GiB using 512 large pages. In `execution.cpp`,
-initialization saves the present supervisor slots and space creation
-copies them into each PDPT. Traps need code, tables, per-CPU objects and
-stacks under the incoming CR3. Frame and page-table addresses double as
-kernel pointers below 1 GiB. The address 0x400000 is inside this map.
-Changing just the lower bound risks aliasing or exposing kernel memory.
+All intervals exclude the upper bound. PML4 slot 511 is supervisor-only.
+The last four entries of its PDPT have these uses.
 
-* **Move the kernel and direct map high.** Keep a low bootstrap mapping
-  through the jump and AP startup, then retain only high supervisor
-  mappings in process roots. Relink code, convert physical pointers
-  explicitly, and move trap, stack and device mappings. This consumes
-  high virtual space and page tables but preserves access to all RAM
-  and avoids a CR3 switch on ordinary entry.
-* **Separate the roots.** Keep the kernel's low identity map in its own
-  root. Map only a supervisor entry island in every user root, including
-  transition stacks and the descriptor and interrupt data needed before
-  switching CR3. This keeps kernel address capacity at the cost of extra
-  translations, entry/exit switches, nested-fault handling and explicit
-  user-copy access.
-* **Carve a hole.** Split the low supervisor directory, reserve the same
-  hole in every kernel mapping and relocate all conflicting code, data
-  and allocations. Each address granted this way costs direct-map space.
-  A fixed hole cannot accommodate arbitrary executable layouts.
+| Start | Use |
+| --- | --- |
+| 0xffffffff00000000 | Slots 508 and 509 reach physical 1–3 GiB for firmware, including ACPI near the end of low RAM on large PCs. |
+| 0xffffffff80000000 | Slot 510 directly maps physical 0–1 GiB with 2 MiB leaves. The image starts at 0xffffffff80100000. |
+| 0xffffffffc0000000 | Slot 511 holds devices. The first 2 MiB select the ECAM block under the PCI configuration lock. |
+| 0xffffffffd0000000 | 64 MiB of 4 KiB kernel mappings for buffer pages and device ranges, with PAT attributes. |
+| 0xffffffffe0000000, 0xfffffffff8000000 | The two 32 MiB uncached PCI placement windows. |
+| 0xfffffffff0000000 | Temporary native BAR mapping for the domain supervisor. |
+| 0xfffffffffec00000, 0xfffffffffee00000 | Uncached I/O and local APIC blocks. |
 
-Prefer a high kernel and direct map on x86_64. Keep native link addresses
-stable. Extend the directory and range checks together, preserve a null
-guard, and audit fixed mmap, ELF, stack growth, copy, fault and TLB paths.
-Test supervisor-only access under user CR3, interrupt and nested entry,
-and AP startup before enabling low loads. Other profiles need their own
-table and capacity reviews. This proposal changes no bounds.
+The managed RAM policy remains the first physical GiB. E820 ranges above
+it remain visible as excluded, including RAM above 4 GiB. Every eligible
+frame, the metadata carve, the bootstrap stack, all interrupt and task
+stacks, CPU state, kernel tables, module images and the linked archive
+have one direct address. This keeps code, data and loaded modules within
+signed 32-bit reach. Extending managed RAM would need a larger separate
+map and a placement constraint or separate executable window for modules.
+
+Firmware tables above physical 3 GiB are out of reach. A PC with more low
+RAM than that (QEMU's i440FX with 3 to 3.5 GiB) therefore runs without
+ACPI: one processor and no soft power-off.
+
+## Boot and restart
+
+The raw BIOS payload still loads at physical 1 MiB and enters at
+0x101000. The Multiboot address fields and ELF load addresses are
+physical too, but the kernel still has no Multiboot memory-map decoder
+([handoff](../qualification/BOOT_MEMORY_HANDOFF.md)): only the BIOS
+sector supplies the map it needs. The stub builds the high branch and a
+temporary non-global identity translation for the first 2 MiB. After
+enabling long mode it jumps to the full high address, reloads the
+descriptor pointer, removes the low branch and flushes CR3 before C++
+runs. Linker symbols used by C++ are high even for the reserved
+bootstrap extent.
+
+For each INIT/SIPI the BSP writes the trampoline at physical 0x8000
+through the direct map. Only a temporary startup root maps it low.
+The AP starts with a physical CR3, takes its high stack and jumps high,
+switches to the permanent kernel root before joining the kernel, and
+installs its own GDT, TSS, IDT and GS base. The startup root keeps its low
+entry: a processor that arrives after the BSP gave up on it still has to
+execute the halt loop of the trampoline, and nothing else loads that
+root. A restart repeats this work without inserting any low mapping into
+a running root.
+
+## Address ownership
+
+* The boot reader translates bounded firmware reads. The physical map,
+  reservations, APIC identifiers, PCI resources and MSI destinations
+  remain physical. Translate MMIO only for CPU access. The VGA console
+  uses the direct alias of 0xb8000. Framebuffers in RAM use that same
+  direct-map convention and advertise the physical scanout address.
+* The existing frame handle and the runtime mapping record's backing
+  field hold the supervisor address. This lets slabs, file buffers,
+  stacks, user page fills, module relocation and the archive reader
+  dereference their storage directly. Subtract the offset for physical
+  diagnostics, DMA, CR3 and page-table entries. Fault PCs, stack traces,
+  ELF symbols and process map addresses remain virtual.
+* Use pointer-taking helpers for table and DMA encoding, typed pointers
+  for the inverse and a separate conversion for device windows. Check
+  the direct interval before admitting backing. The physical frame
+  number is never a fallback pointer. The ordinary kernel root has no
+  low branch, so a missed conversion faults there. The first 64 KiB
+  are vacant even on a process root. A null kernel dereference after
+  trap setup takes the fatal kernel page fault path. A bogus nonzero
+  pointer can still coincide with user memory while on a process CR3.
+* Build x86_64 kernel and module C++ with the kernel code model.
+  The small model can emit unsigned absolute R_X86_64_32 references
+  which cannot represent high addresses. ABI 110 requires rebuilt
+  modules. The loader already checks R_X86_64_32S and PC-relative
+  reach. No relocation truncation or change to exported layouts is
+  needed. External drivers must also use physical DMA addresses.
+
+## Roots and access
+
+A process has one root. PML4[0] links its own PDPT and two user page
+directories. The full 2 MiB region number selects one of 1024 slots
+through creation, fault, rollback, device insertion, zap and retirement.
+Page zero through 0xffff stay absent. Mappings consume records on demand.
+The native link address and automatic placement bases stay fixed.
+ELF admission, fixed ranges, stack guards, advice, locking, procfs and
+copies use the same half-open bounds. Check the start before subtracting
+it from the end. Expanding past 2 GiB would require more directories,
+a wider installed-leaf index, review of address results treated as
+signed 32-bit values and a new upper stack layout.
+
+PML4[511] shares the kernel branch, so traps use the incoming CR3.
+SYSCALL swaps GS and loads a trusted stack. The existing dispatch
+switches and PCID generations stay in place. Return uses IRETQ after
+checking the executable PC, SP and TLS bounds, with no SYSRET path.
+Copies walk user leaves and use the direct alias with the checked
+permissions. User translations are never global. Writers still quiesce
+windows and invalidate stale generations before reuse. Global buffer
+mappings retain their cross-CPU PGE flush protocol.
+
+Each liblinux worker has a private root. Its low addresses describe
+only the exchange ABI, worker image, stack and grants. Its separate
+high branch maps just the transition text, saved root, descriptor
+tables and trusted trap stacks at their native addresses. Never copy
+the native high branch into this root. Split and seal the direct aliases
+for the block probe. Drop global translations on transitions so a
+worker cannot inherit a cached native window. Hardware queues, heap
+bus tables and coherent grants carry physical addresses.

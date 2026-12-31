@@ -103,18 +103,19 @@ void check_copies()
     Table directory{}, leaves{};
     alignas(page_size) u8 low[page_size]{}, high[page_size]{};
     Space space{};
-    space.roots.directory = &directory;
-    directory.entries[(user_begin >> 21) & 511] = reinterpret_cast<uptr>(&leaves) | present | arch::execution::user;
+    // Table entries hold physical addresses, which the copy reaches through the direct map.
+    space.roots.directories[user_begin >> 30] = &directory;
+    directory.entries[(user_begin >> 21) & 511] = arch::physical_address(&leaves) | present | arch::execution::user;
     auto& first = leaves.entries[(user_begin >> 12) & 511];
     auto& second = leaves.entries[((user_begin >> 12) + 1) & 511];
-    first = reinterpret_cast<uptr>(low) | present | arch::execution::user | writable;
+    first = arch::physical_address(low) | present | arch::execution::user | writable;
     const auto address = user_begin + page_size;
     for (usize n : {1u, 8u, 16u, 63u, 64u, 4096u})
     {
         u8 source[page_size], result[page_size];
         std::memset(source, 31, n);
         const auto at = address - (n > 1 ? n / 2 : 1);
-        second = reinterpret_cast<uptr>(high) | present | arch::execution::user | writable;
+        second = arch::physical_address(high) | present | arch::execution::user | writable;
         assert(copy_pages<true>(space, at, source, n));
         assert(copy_pages<false>(space, at, result, n) && !std::memcmp(result, source, n));
         if (n > 1)

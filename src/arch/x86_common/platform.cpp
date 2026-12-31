@@ -1,6 +1,7 @@
 #include "ok/interrupt/platform.hpp"
 
 #include "../../interrupt/console_ring.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/types.hpp"
 #include "ok/display/device.hpp"
@@ -100,7 +101,7 @@ void serial_write_char(char value)
 
 volatile ok::u16* vga_buffer()
 {
-    return reinterpret_cast<volatile ok::u16*>(0xb8000);
+    return ok::arch::direct_pointer<volatile ok::u16>(0xb8000);
 }
 
 void vga_newline()

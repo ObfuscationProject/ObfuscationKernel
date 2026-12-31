@@ -40,9 +40,10 @@ quota failure is distinct from exhaustion and leaves both unchanged.
 `allocate_contiguous(count, ...)` returns physically adjacent frames within one
 range for metadata and buffers that need a single span.
 
-`PhysicalFrame::address` is the supervisor direct-map address: the physical
-address on every profile except MIPS, where it is the KSEG0 alias the kernel and
-the execution backend already use.
+`PhysicalFrame::address` and `PageMapping::physical_address` hold supervisor
+direct pointers. MIPS uses KSEG0 and x86_64 uses its [high direct
+map](../design/LOW_USER_ADDRESSES.md). Other profiles use physical addresses
+directly. Keep firmware ranges and DMA addresses physical.
 
 The allocator is immovable and must outlive its handles. Any CPU may call it
 with interrupts masked, outside interrupt top halves: its own lock (rank
@@ -321,9 +322,10 @@ A range edit reuses its last leaf table until it crosses a directory
 boundary. A staged installation drops a cached miss. The index includes
 leaves added by mapping updates and device faults. Unmapping the last page keeps its leaf
 installed. Retirement visits these slots after translation users have left.
-ARM32 tracks a group of four coarse tables per backing page. On x86_64 each
-new zeroed PDPT receives just the present supervisor slots from boot and
-the new user directory.
+ARM32 tracks a group of four coarse tables per backing page. On x86_64
+PML4 slot 511 shares the high supervisor branch, and slot zero links a
+private PDPT with two directories. Indexing all 1024 slots keeps user
+mappings a GiB apart independent through remap and retirement.
 
 Exec and exit validate exact frame tokens in runs of up to 64 before
 destroying the space. After the table drains, ordinary references retire

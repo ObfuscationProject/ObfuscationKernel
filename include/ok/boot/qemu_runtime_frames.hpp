@@ -68,7 +68,8 @@ inline Result<usize> qualified_frame_metadata_bytes(const QualifiedBootMemory& q
 inline Status initialize_qualified_frames(
     const QualifiedBootMemory& qualified,
     memory::FrameAllocator& frames,
-    std::span<std::byte> metadata
+    std::span<std::byte> metadata,
+    uptr offset = 0
 )
 {
     if (!qualified.valid() || qualified.policy().page_size != memory::vm_test_page_size || qualified.managed().empty()
@@ -82,13 +83,12 @@ inline Status initialize_qualified_frames(
     for (const auto range : qualified.managed())
     {
         // Do not truncate full-width firmware addresses into a 32-bit profile.
-        if (range.address > ~uptr{0} || range.size > ~usize{0}
-            || range.size > ~uptr{0} - static_cast<uptr>(range.address))
+        if (range.address > ~uptr{0} - offset || range.size > ~uptr{0} - offset - range.address)
         {
             return Status::overflow("qualified range is not natively representable");
         }
         if (auto status = regions.push_back(
-                {static_cast<uptr>(range.address), static_cast<usize>(range.size), memory::RegionType::usable}
+                {static_cast<uptr>(range.address) + offset, static_cast<usize>(range.size), memory::RegionType::usable}
             );
             !status)
         {

@@ -6,6 +6,7 @@
 //
 // Clock discovery reuses these ACPI and FDT handoffs.
 #include "../boot/pci.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/arch/pci_config.hpp"
 #include "ok/arch/pci_window.hpp"
 #include "ok/arch/realtime.hpp"
@@ -57,22 +58,11 @@ struct Report
 }
 
 #if defined(__x86_64__) || defined(__i386__)
-// The boot identity map (x86_64) or the paging-disabled bootstrap (i386)
-// covers the first GiB, where QEMU's pc firmware keeps its ACPI tables.
-constexpr u64 identity_limit = 0x40000000;
-
-std::span<const std::byte> identity_window(void*, u64 physical, usize size)
-{
-    if (physical == 0 || physical >= identity_limit || size > identity_limit - physical)
-    {
-        return {};
-    }
-    return {reinterpret_cast<const std::byte*>(static_cast<uptr>(physical)), size};
-}
 
 PowerRegisterWrite acpi_write(const boot::AcpiRegister& reg, u32 value, u32 mask)
 {
-    return {reg.address, value, mask, reg.width, reg.space == boot::AcpiSpace::io, false};
+    const bool io = reg.space == boot::AcpiSpace::io;
+    return {io ? reg.address : x86::firmware_address(reg.address), value, mask, reg.width, io, false};
 }
 
 void discover(PlatformPowerControls& controls, Report& report)
@@ -80,7 +70,7 @@ void discover(PlatformPowerControls& controls, Report& report)
     // The 8042 reset pulse is the PC's reboot of last resort, with or without ACPI.
     controls.reboot = PowerMechanism::acpi_reset;
     report.reboot = "8042";
-    const boot::PhysicalReader reader{&identity_window, nullptr};
+    const boot::PhysicalReader reader{&x86::firmware_window, nullptr};
     u64 rsdp = 0;
     boot::AcpiPowerControl acpi{};
     if (!boot::find_acpi_rsdp(reader, rsdp))
@@ -94,7 +84,7 @@ void discover(PlatformPowerControls& controls, Report& report)
         return;
     }
     const auto usable = [](const boot::AcpiRegister& reg)
-    { return reg.present && (reg.space == boot::AcpiSpace::io || reg.address < identity_limit); };
+    { return reg.present && (reg.space == boot::AcpiSpace::io || x86::firmware_range(reg.address, reg.width)); };
     if (acpi.reset.present && usable(acpi.reset))
     {
         controls.reboot_writes[0] = acpi_write(acpi.reset, acpi.reset_value, ~u32{0});
@@ -382,7 +372,7 @@ void discover_pci_hosts()
     }
 #else
 #if defined(__x86_64__) || defined(__i386__)
-    const boot::PhysicalReader reader{&identity_window, nullptr};
+    const boot::PhysicalReader reader{&x86::firmware_window, nullptr};
     u64 rsdp = 0;
     if (boot::find_acpi_rsdp(reader, rsdp))
     {
@@ -467,7 +457,7 @@ void discover_realtime_source([[maybe_unused]] void (*write)(std::string_view te
     // ACPI tables still has one at the ISA ports.
     std::string_view century{"window-1970-2069"};
 #if defined(__x86_64__) || defined(__i386__)
-    const boot::PhysicalReader reader{&identity_window, nullptr};
+    const boot::PhysicalReader reader{&x86::firmware_window, nullptr};
     u64 rsdp = 0;
     boot::AcpiCmosClock acpi{};
     if (boot::find_acpi_rsdp(reader, rsdp) && boot::parse_acpi_cmos_clock(reader, rsdp, acpi))

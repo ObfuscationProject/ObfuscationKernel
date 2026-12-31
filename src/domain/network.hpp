@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ethernet.hpp"
+#include "ok/arch/direct.hpp"
 #include "session.hpp"
 
 namespace ok::domain
@@ -139,7 +140,7 @@ private:
 
     u64 address(u32 q) const
     {
-        return reinterpret_cast<uptr>(&s_.buffers[q * LL_NET_COUNT]);
+        return arch::physical_address(&s_.buffers[q * LL_NET_COUNT]);
     }
 
     void permissions()

@@ -1,4 +1,5 @@
 // ELF admission, the initial stack (argv/envp/auxv), image installation and exec.
+#include "ok/arch/direct.hpp"
 #include "private.hpp"
 #ifdef OK_KERNEL_FREESTANDING
 #include "../../arch/user_clock_elf.hpp"
@@ -1017,8 +1018,8 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     // bias; an ET_DYN main program is mapped at a second one. Both are fixed
     // qualification addresses inside every profile's user window, clear of
     // the stack and of the first-fit mmap area's start (no ASLR claim).
-    constexpr uptr dynamic_main_bias = hw::user_begin + 0x02000000;
-    constexpr uptr dynamic_interpreter_bias = hw::user_begin + 0x20000000;
+    constexpr uptr dynamic_main_bias = hw::layout_base + 0x02000000;
+    constexpr uptr dynamic_interpreter_bias = hw::layout_base + 0x20000000;
     uptr interpreter_entry = 0;
     uptr main_bias = 0;
     PathString interpreter_path;
@@ -1706,9 +1707,9 @@ Status install(
         emit(" pages=");
         emit_number(image.pages.size());
         emit(" physical_first=");
-        emit_hex(image.frames.first);
+        emit_hex(image.frames.first - arch::ram_base);
         emit(" physical_last=");
-        emit_hex(image.frames.last);
+        emit_hex(image.frames.last - arch::ram_base);
         emit(" owner=retained\n");
     }
 #endif

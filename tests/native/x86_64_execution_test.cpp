@@ -18,7 +18,7 @@ namespace native = ok::arch::execution;
 
 extern "C"
 {
-    extern const u8 ok_native_user_begin[], ok_native_user_end[];
+    extern const u8 ok_native_user_guard[], ok_native_user_begin[], ok_native_user_end[];
     extern const u8 ok_native_user_kernel_read[], ok_native_user_readonly_write[];
     extern const u8 ok_native_user_nx[], ok_native_user_unmapped[], ok_native_user_invalid[];
     extern const u8 ok_native_user_device[];
@@ -33,13 +33,13 @@ alignas(4096) u8 data_b[4096]{};
 alignas(4096) u8 stack_a[4096]{};
 alignas(4096) u8 stack_b[4096]{};
 constexpr usize dense_pages = 192;
-constexpr uptr dense_va = native::user_begin + 0x01000000;
+constexpr uptr dense_va = native::layout_base + 0x01000000;
 alignas(4096) u8 dense_data[dense_pages][4096]{};
 alignas(4096) u8 dense_replacement[4096]{};
 std::array<native::PageMapping, dense_pages + 2> dense_mappings{};
 std::array<native::PageMapping, dense_pages + 1> sparse_mappings{};
-constexpr uptr code_va = native::user_begin;
-constexpr uptr data_va = native::user_begin + 8192;
+constexpr uptr code_va = 0x400000;
+constexpr uptr data_va = code_va + 8192;
 constexpr uptr stack_va = native::user_end - 4096;
 
 void out(u16 port, u8 value)
@@ -1044,12 +1044,40 @@ extern "C" [[noreturn]] void kernel_main()
         {data_va, reinterpret_cast<uptr>(data_b), native::page_read | native::page_write},
         {stack_va, reinterpret_cast<uptr>(stack_b), native::page_read | native::page_write},
     };
+    const native::PageMapping distinct[] = {
+        {data_va, reinterpret_cast<uptr>(data_a), native::page_read},
+        {data_va + (1UL << 30), reinterpret_cast<uptr>(data_b), native::page_read | native::page_write},
+    };
+    auto pair = native::create_space(distinct);
+    require(
+        pair && !native::user_range(pair.value(), data_va, 1, true)
+            && native::user_range(pair.value(), distinct[1].virtual_address, 1, true),
+        "separate user directories a GiB apart"
+    );
+    require(native::destroy_space(pair.value()).ok(), "release both user directories");
     auto result_a = native::create_space(mappings_a);
     auto result_b = native::create_space(mappings_b);
     require(result_a.ok() && result_b.ok(), "create hardware address spaces");
     auto space_a = result_a.value();
     auto space_b = result_b.value();
-    require(!native::user_range(space_a, 0x100000, 1), "reject kernel pointer");
+    for (const uptr invalid : {uptr{0xffff}, native::user_end, uptr{1} << 47, uptr{0xffffffff80100000}})
+    {
+        u8 byte{};
+        require(!native::user_range(space_a, invalid, 1), "reject out-of-range pointer");
+        require(!native::copy_from_user(space_a, &byte, invalid, 1), "reject out-of-range copy");
+        require(!native::copy_to_user(space_a, invalid, &byte, 1), "reject out-of-range store");
+        auto bad = native::initial_frame(invalid, native::user_end);
+        require(!native::enter(space_a, bad), "reject invalid user PC");
+    }
+    // A length that wraps must not turn into a small or empty range.
+    for (const uptr length : {uptr{0} - code_va, uptr{0} - code_va + 1, ~uptr{}, native::user_end - code_va + 1})
+    {
+        u8 byte{};
+        require(!native::user_range(space_a, code_va, length), "reject a wrapping or overlong range");
+        require(!native::copy_from_user(space_a, &byte, code_va, length), "reject a wrapping or overlong copy");
+    }
+    auto bad_stack = native::initial_frame(code_va, uptr{1} << 47);
+    require(!native::enter(space_a, bad_stack), "reject non-canonical stack");
     require(!native::user_range(space_a, data_va + 4095, 2), "reject partially unmapped buffer");
     require(!native::user_range(space_a, native::user_end - 1, static_cast<usize>(-1)), "reject overflowed buffer");
     require(!native::user_range(space_a, code_va, 1, true), "reject write to code");
@@ -1102,7 +1130,8 @@ extern "C" [[noreturn]] void kernel_main()
     );
     print("OK_NATIVE_TEST timer_preemption=pass\n");
 
-    check_fault(space_a, ok_native_user_kernel_read, native::TrapKind::page_fault, 0x100000, 5);
+    check_fault(space_a, ok_native_user_guard, native::TrapKind::page_fault, 0xffff, 4);
+    check_fault(space_a, ok_native_user_kernel_read, native::TrapKind::page_fault, 0xffffffff80100000, 5);
     check_fault(space_a, ok_native_user_readonly_write, native::TrapKind::page_fault, code_va, 7);
     check_fault(space_a, ok_native_user_nx, native::TrapKind::page_fault, data_va, 21);
     check_fault(space_a, ok_native_user_unmapped, native::TrapKind::page_fault, 0x60000000, 4);

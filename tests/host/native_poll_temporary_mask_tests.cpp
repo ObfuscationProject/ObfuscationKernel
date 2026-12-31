@@ -166,9 +166,9 @@ void invoke(
         auto instance = native::desktop_epoll_create(kernel, g.pid, false);
         expect(instance >= 0);
         expect(!native::desktop_epoll_control(kernel, g.pid, instance, 1, fd, 1, 42));
-        // A packed event count can be valid even if the buffer exceeds the user window.
+        // The largest count that epoll accepts is valid even if the buffer exceeds the user window.
         native::EpollOutput layout{};
-        layout.capacity = 1u << 27;
+        layout.capacity = 0x7fffffffu / 12;
         layout.record_bytes = 12;
         native::PollRequest request{};
         request.output = output;

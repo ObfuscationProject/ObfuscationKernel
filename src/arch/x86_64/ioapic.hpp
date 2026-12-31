@@ -2,6 +2,7 @@
 
 #include "../../interrupt/pic8259.hpp"
 #include "lapic.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/boot/acpi.hpp"
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/smp/bringup.hpp"
@@ -59,7 +60,7 @@ inline constinit u32 tick_gsi{};
 class IoApic final
 {
 public:
-    // boot.S maps this 2 MiB uncached at the same address.
+    // Physical; boot.S maps this 2 MiB uncached in the device window.
     static constexpr uptr window_begin = 0xfec00000;
     static constexpr uptr window_end = 0xfee00000;
 
@@ -87,7 +88,7 @@ public:
         {
             return Status::unsupported("the I/O APIC lies outside the mapped window");
         }
-        base_ = static_cast<uptr>(chosen->address);
+        base_ = pc_device_offset + chosen->address;
         const u32 version = read(version_register);
         const usize entries = ((version >> 16) & 0xff) + 1;
         if ((version & 0xff) < 0x10 || entries < 16)

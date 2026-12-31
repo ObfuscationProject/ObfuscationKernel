@@ -24,11 +24,11 @@ holds the gap survey and the guest results).
   resolved like any path (`/lib/ld-musl-<arch>.so.1` is a symlink to
   `/usr/lib/libc.so` in the OS image); the old pinned x86-64 path is gone.
   Main ELF `EI_OSABI` 3 still selects the Linux personality.
-- Load biases: an ET_DYN main program maps at `user_begin + 32 MiB`, the
-  interpreter at `user_begin + 512 MiB` (x86 and the other `0x40000000`
+- Load biases: an ET_DYN main program maps at `layout_base + 32 MiB`, the
+  interpreter at `layout_base + 512 MiB` (x86 and the other `0x40000000`
   windows: `0x42000000` and `0x60000000`, as before on x86-64; arm32 and
   aarch64: `0x12000000` and `0x30000000`). An ET_EXEC main program keeps its
-  link address. These are fixed qualification addresses; there is no ASLR.
+  link address, on x86_64 down to `user_begin` at `0x10000`. These are fixed qualification addresses; there is no ASLR.
   The auxiliary vector carries `AT_BASE`, the relocated `AT_PHDR`/`AT_ENTRY`
   and `AT_RANDOM` on every profile (`encode_auxv` was already generic).
 - `mmap`/`mprotect`: Linux-personality processes may request `PROT_EXEC` or

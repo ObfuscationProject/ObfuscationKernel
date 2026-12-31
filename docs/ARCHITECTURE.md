@@ -104,7 +104,7 @@ and [rescue tools](modules/debug-shell.md). ObfuscationOS owns its desktop,
 session policy, external drivers and applications. It consumes the matching
 architecture and mode from `build/sdk/<arch>/<mode>`. See
 [the exporter](../tools/export_sdk.py) for manifest schema 1,
-[module.hpp](../include/ok/core/module.hpp) for module ABI 109 and
+[module.hpp](../include/ok/core/module.hpp) for module ABI 110 and
 [the C headers](../include/ok/uapi/) for UAPI 0.25.0.
 
 Use `tests/host/` for models, `tests/kernel/` for in-kernel checks and

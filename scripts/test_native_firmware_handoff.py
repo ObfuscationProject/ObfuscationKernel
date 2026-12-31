@@ -2,6 +2,8 @@
 """Isolated actual-QEMU typed firmware discovery; never enables an allocator."""
 from pathlib import Path
 import argparse, hashlib, json, os, re, select, subprocess, sys, time
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tools'))
+from bios_image import assemble as bios_image
 sys.dont_write_bytecode=True
 stage=Path(__file__).resolve().parents[1]
 profiles=json.loads((stage/'scripts/native_firmware_profiles.json').read_text())
@@ -227,8 +229,7 @@ def main():
                 if arch in ('i386','x86_64'):
                     boot=freeze(root/'src/arch/x86_64/boot16.S','src/arch/x86_64/boot16.S');run([tools['gcc'],'-m32','-c',boot,'-o',out/'boot16.o'],log);run([tools['ld'],'-m','elf_i386','-Ttext','0x7c00','--oformat','binary',out/'boot16.o','-o',out/'boot16.bin'],log)
                     sector=(out/'boot16.bin').read_bytes()
-                    if len(sector)!=512 or sector[-2:]!=b'\x55\xaa' or len(data)>16*1024*1024:raise ValueError('invalid BIOS image size')
-                    data=sector+data+bytes(16*1024*1024-len(data))
+                    data=bios_image(sector,data)
             (out/'kernel.bin').write_bytes(data)
         qemu=(a.qemu_dir.resolve() if a.qemu_dir else Path('/usr/bin'))/('qemu-system-'+{'rv64':'riscv64','rv32':'riscv32','arm32':'arm'}.get(arch,arch));command=qemu_command(qemu,arch,out/('probe.elf' if a.arm32_direct_elf else 'kernel.bin'))
         if a.x86_high:command+=['-m','5G']

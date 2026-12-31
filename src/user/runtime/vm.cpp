@@ -1805,11 +1805,11 @@ bool shared_pool_page(const Pages& pages, const hw::PageMapping& page)
 }
 
 // The lowest address the main stack may reach: its soft limit below its end,
-// and at most an eighth of the user window. The stack's own begin when the
-// limit leaves no room to grow.
+// and at most an eighth of the window that automatic placement uses. The
+// stack's own begin when the limit leaves no room to grow.
 uptr stack_floor(const sched::ProcessResources& resources)
 {
-    constexpr u64 most = (hw::user_end - hw::user_begin) / 8;
+    constexpr u64 most = (hw::user_end - hw::layout_base) / 8;
     const u64 limit = resources.limits.stack.current & ~u64{hw::page_size - 1};
     const uptr floor = resources.stack_end - static_cast<uptr>(limit < most ? limit : most);
     return resources.stack_end && floor < resources.stack_begin ? floor : resources.stack_begin;
@@ -1858,7 +1858,7 @@ usize virtual_pages(const sched::ProcessResources& resources)
 // may still grow into, 0 when none is left.
 uptr first_fit(const sched::ProcessResources& resources, usize size)
 {
-    uptr address = hw::user_begin + 16 * 1024 * 1024;
+    uptr address = hw::layout_base + 16 * 1024 * 1024;
     usize index = resources.memory.first_ending_after(address);
     while (valid_native_range(address, size))
     {

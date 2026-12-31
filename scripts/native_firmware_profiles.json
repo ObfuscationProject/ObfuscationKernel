@@ -43,6 +43,7 @@
     },
     "cxxflags": [
       "-mno-red-zone",
+      "-mcmodel=kernel",
       "-ffreestanding",
       "-fno-exceptions",
       "-fno-stack-protector",

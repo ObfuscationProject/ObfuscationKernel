@@ -21,7 +21,7 @@ def main() -> int:
     parser.add_argument("--qemu", type=Path, default=Path("/usr/bin/qemu-system-x86_64"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--poison-bootstrap-tables", action="store_true",
-                        help="Fill the four boot page tables with nonzero RAM before bootstrap initialization")
+                        help="Fill the eight boot page tables with nonzero RAM before bootstrap initialization")
     parser.add_argument("--smp", type=int, default=1,
                         help="QEMU CPUs; with two or more the probe also runs ring-3 code on a secondary CPU")
     args = parser.parse_args()
@@ -30,7 +30,7 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     prefix = args.toolchain.resolve() / "bin/x86_64-elf-"
     gcc, gxx, ld, objcopy = [str(prefix) + tool for tool in ("gcc", "g++", "ld", "objcopy")]
-    flags = ["-std=c++23", "-O2", "-mno-red-zone", "-ffreestanding", "-fno-builtin", "-fno-exceptions",
+    flags = ["-std=c++23", "-O2", "-mno-red-zone", "-mcmodel=kernel", "-ffreestanding", "-fno-builtin", "-fno-exceptions",
              "-fno-stack-protector", "-fno-use-cxa-atexit", "-fno-threadsafe-statics", "-fno-pic", "-fno-pie",
              "-Wall", "-Wextra", "-Werror", "-I", str(project / "include")]
     # The backend, the secondary-CPU start path and the interrupt service (on
@@ -51,16 +51,16 @@ def main() -> int:
         source_path = project / source
         if name == "boot" and args.poison_bootstrap_tables:
             boot_source = source_path.read_text()
-            if boot_source.count("_start:\n") != 1:
+            if boot_source.count("boot_entry:\n") != 1:
                 raise RuntimeError("cannot locate the unique bootstrap entry for RAM fault injection")
             # Inject before the production initializer, after the BIOS has
             # finished loading its padded payload. Production boot has no test
             # hooks and the normal native hardware assertions remain intact.
-            injection = ("_start:\n    cld\n    mov $boot_pml4, %edi\n"
-                         "    mov $0xa5a5a5a5, %eax\n    mov $4096, %ecx\n"
+            injection = ("boot_entry:\n    cld\n    mov $PHYS(boot_pml4), %edi\n"
+                         "    mov $0xa5a5a5a5, %eax\n    mov $8192, %ecx\n"
                          "    rep stosl\n")
             source_path = out / "boot-poisoned.S"
-            source_path.write_text(boot_source.replace("_start:\n", injection, 1))
+            source_path.write_text(boot_source.replace("boot_entry:\n", injection, 1))
         subprocess.run([*command, "-c", str(source_path), "-o", str(target)], check=True)
         objects.append(str(target))
     elf, payload, image = out/"kernel.elf", out/"payload.bin", out/"kernel.bin"

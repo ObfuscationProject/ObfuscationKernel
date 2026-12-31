@@ -57,7 +57,7 @@ struct ModuleMemoryUsage
 };
 
 // Physical address of a direct-map kernel address: the frame allocator's
-// addresses are physical + offset (MIPS KSEG0), identity elsewhere.
+// addresses are physical + offset (x86_64 and MIPS KSEG0), identity elsewhere.
 [[nodiscard]] constexpr u64 direct_to_physical(uptr address, uptr direct_offset)
 {
     return static_cast<u64>(address - direct_offset);

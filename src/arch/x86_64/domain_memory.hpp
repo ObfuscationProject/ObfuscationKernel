@@ -18,7 +18,7 @@ inline void start_probe_clock(auto out)
 constexpr u64 address_mask = 0x000ffffffffff000ull;
 constexpr u64 nx = u64{1} << 63;
 constexpr u64 rx = 1, ro = nx | 1, rw = nx | 3;
-constexpr uptr window = 0xf0000000;
+constexpr uptr window = arch::pc_device_offset + 0xf0000000;
 
 // PAT entry 4 is write combining (ok/arch/kernel_mappings.hpp).
 constexpr u64 leaf(u64 address, Access access)
@@ -33,7 +33,7 @@ constexpr u64 leaf(u64 address, Access access)
 
 inline Table* table(u64 entry)
 {
-    return reinterpret_cast<Table*>(static_cast<uptr>(entry & address_mask));
+    return entry & address_mask ? arch::direct_pointer<Table>(entry & address_mask) : nullptr;
 }
 
 // Private roots run on CPU 0. Flush its global kernel window aliases too.
@@ -50,31 +50,32 @@ class Translation final
 public:
     [[nodiscard]] uptr root() const
     {
-        return reinterpret_cast<uptr>(&pml4_);
+        return arch::physical_address(&pml4_);
     }
 
     template <class Backing>
     bool initialize(uptr native, Backing& s)
     {
-        if (!native || (native & 4095) || reinterpret_cast<uptr>(&s) + sizeof(s) > LL_CODE_BASE)
+        if (!native || (native & 4095) || arch::physical_address(&s) > arch::x86::ram_size - sizeof(s))
         {
             return false;
         }
-        auto* pdpt = table(table(native)->entries[0]);
-        if (!pdpt || pdpt->entries[1])
+        auto* pdpt = table(table(native)->entries[511]);
+        if (!pdpt || table(native)->entries[0])
         {
             return false;
         }
-        low_ = table(pdpt->entries[0]);
-        high_ = table(pdpt->entries[3]);
-        if (!low_ || !high_)
+        direct_ = table(pdpt->entries[510]);
+        devices_ = table(pdpt->entries[511]);
+        if (!direct_ || !devices_)
         {
             return false;
         }
-        pml4_.entries[0] = reinterpret_cast<uptr>(&pdpt_) | 3;
-        pdpt_.entries[0] = reinterpret_cast<uptr>(&low_dir_) | 3;
-        pdpt_.entries[1] = reinterpret_cast<uptr>(&worker_dir_) | 3;
-        worker_dir_.entries[0] = reinterpret_cast<uptr>(&worker_) | 3;
+        pml4_.entries[0] = arch::physical_address(&pdpt_) | 3;
+        pml4_.entries[511] = arch::physical_address(&transition_) | 3;
+        transition_.entries[510] = arch::physical_address(&transition_dir_) | 3;
+        pdpt_.entries[1] = arch::physical_address(&worker_dir_) | 3;
+        worker_dir_.entries[0] = arch::physical_address(&worker_) | 3;
         if constexpr (std::same_as<Backing, Storage>)
         {
             storage_ = &s;
@@ -99,8 +100,8 @@ public:
                 s,
                 [&](uptr va, const void* base, usize size, Access access)
                 {
-                    const auto address = reinterpret_cast<uptr>(base);
-                    if (address >= LL_CODE_BASE || size > LL_CODE_BASE - address)
+                    const auto address = arch::physical_address(base);
+                    if (address >= arch::x86::ram_size || size > arch::x86::ram_size - address)
                     {
                         return false;
                     }
@@ -120,10 +121,10 @@ public:
         for (u32 i = 0; i < LL_ARENA_PAGES; ++i)
         {
             worker_.entries[(LL_ARENA_BASE - LL_CODE_BASE) / LL_PAGE + i] =
-                (pages & (1u << i)) ? reinterpret_cast<uptr>(storage_->arena[i]) | rw : 0;
+                (pages & (1u << i)) ? arch::physical_address(storage_->arena[i]) | rw : 0;
         }
         worker_.entries[(LL_DMA_BASE - LL_CODE_BASE) / LL_PAGE] =
-            pinned && writing ? reinterpret_cast<uptr>(&storage_->dma) | rw : 0;
+            pinned && writing ? arch::physical_address(&storage_->dma) | rw : 0;
     }
 
     void permissions(u32 mask)
@@ -131,7 +132,7 @@ public:
         for (u32 i = 0; i < 2 * LL_NET_COUNT; ++i)
         {
             worker_.entries[(LL_NET_DMA - LL_CODE_BASE) / LL_PAGE + i] =
-                (mask & (1u << i)) ? reinterpret_cast<uptr>(net_->buffers[i]) | rw : 0;
+                (mask & (1u << i)) ? arch::physical_address(net_->buffers[i]) | rw : 0;
         }
     }
 
@@ -146,20 +147,21 @@ public:
         return views_;
     }
 
-    bool identity(uptr address, u64 access)
+    bool share(uptr pointer, u64 access)
     {
-        if (address >= LL_CODE_BASE || (address & 4095) || (access == rx && !native_ && !seal(address)))
+        const auto address = pointer - arch::ram_base;
+        if (address >= arch::x86::ram_size || (address & 4095) || (access == rx && !native_ && !seal(address)))
         {
             return false;
         }
-        auto& pde = low_dir_.entries[address >> 21];
+        auto& pde = transition_dir_.entries[address >> 21];
         if (!pde)
         {
             if (used_ == 8)
             {
                 return false;
             }
-            pde = reinterpret_cast<uptr>(&leaves_[used_++]) | 3;
+            pde = arch::physical_address(&leaves_[used_++]) | 3;
         }
         auto& pte = table(pde)->entries[(address >> 12) & 511];
         if (pte)
@@ -173,7 +175,7 @@ public:
     // A supervisor-only UC mapping of the existing BAR. Never move the device.
     bool map(u64 address)
     {
-        if ((!storage_ && !net_) || high_->entries[window_index] || (address & 0x3fff))
+        if ((!storage_ && !net_) || devices_->entries[window_index] || (address & 0x3fff))
         {
             return false;
         }
@@ -181,7 +183,7 @@ public:
         {
             mmio_.entries[i] = (address + i * LL_PAGE) | rw | 0x18;
         }
-        high_->entries[window_index] = reinterpret_cast<uptr>(&mmio_) | 3;
+        devices_->entries[window_index] = arch::physical_address(&mmio_) | 3;
         mapped_ = true;
         Invalidate();
         return true;
@@ -191,13 +193,13 @@ public:
     {
         if (mapped_)
         {
-            high_->entries[window_index] = 0;
+            devices_->entries[window_index] = 0;
         }
         for (usize i = 0; i < count_; ++i)
         {
-            low_->entries[split_[i].index] = split_[i].prior;
+            direct_->entries[split_[i].index] = split_[i].prior;
         }
-        pml4_.entries[0] = 0;
+        pml4_.entries[511] = pml4_.entries[0] = 0;
         Invalidate();
         __builtin_memset(static_cast<void*>(this), 0, sizeof(*this));
         return true;
@@ -208,7 +210,7 @@ private:
     {
         for (usize i = 0; i < size; i += LL_PAGE)
         {
-            worker_.entries[(va - LL_CODE_BASE + i) / LL_PAGE] = (reinterpret_cast<uptr>(base) + i) | access;
+            worker_.entries[(va - LL_CODE_BASE + i) / LL_PAGE] = (arch::physical_address(base) + i) | access;
         }
     }
 
@@ -216,7 +218,7 @@ private:
     {
         for (usize i = 0; i < sizeof(s.image.text); i += LL_PAGE)
         {
-            if (!seal(reinterpret_cast<uptr>(s.image.text + i)))
+            if (!seal(arch::physical_address(s.image.text + i)))
             {
                 return false;
             }
@@ -239,7 +241,7 @@ private:
     bool seal(uptr address)
     {
         const usize index = address >> 21;
-        auto& pde = low_->entries[index];
+        auto& pde = direct_->entries[index];
         if (pde & 128)
         {
             if (count_ == 3 || (pde & ~u64{0x60}) != ((index << 21) | 0x83))
@@ -253,7 +255,7 @@ private:
             {
                 split.leaves.entries[i] = (index << 21) | (i << 12) | 3;
             }
-            pde = reinterpret_cast<uptr>(&split.leaves) | 3;
+            pde = arch::physical_address(&split.leaves) | 3;
         }
         for (usize i = 0; i < count_; ++i)
         {
@@ -267,9 +269,9 @@ private:
     }
 
     static constexpr usize window_index = (window >> 21) & 511;
-    Table pml4_, pdpt_, worker_dir_, worker_, low_dir_, leaves_[8], mmio_;
-    Table* low_{};
-    Table* high_{};
+    Table pml4_, pdpt_, worker_dir_, worker_, transition_, transition_dir_, leaves_[8], mmio_;
+    Table* direct_{};
+    Table* devices_{};
     Table view_dir_;
     Window<leaf, 3> driver_{};
     Window<leaf, 3, LL_VIEW_BASE> views_{};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/direct.hpp"
 #include "ok/memory/frames.hpp"
 #include "storage.hpp"
 
@@ -8,7 +9,7 @@
 namespace ok::domain
 {
 // The memory of one domain, taken when its worker starts and given back when the worker ends.
-// Every run lies in the kernel's identity map, so its address is also its bus address.
+// DMA limits are bus addresses. The frame allocator compares direct addresses.
 template <class Backing>
 class Memory final
 {
@@ -86,7 +87,8 @@ public:
         {
             return nullptr;
         }
-        auto first = frames_.allocate_contiguous(pages, charges_, 0, reserve, static_cast<uptr>(last - (size - 1)));
+        const auto limit = last >= ~uptr{0} - arch::ram_base ? ~uptr{0} : static_cast<uptr>(last) + arch::ram_base;
+        auto first = frames_.allocate_contiguous(pages, charges_, 0, reserve, limit - (size - 1));
         if (!first)
         {
             return nullptr;
@@ -136,7 +138,7 @@ private:
             storage.heap[storage.runs] = run;
             if constexpr (requires { storage.bus; })
             {
-                storage.bus[storage.runs] = reinterpret_cast<uptr>(run);
+                storage.bus[storage.runs] = arch::physical_address(run);
             }
             ++storage.runs;
         }

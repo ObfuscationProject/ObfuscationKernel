@@ -35,10 +35,10 @@ DEFINES = {'i386': 'I386', 'x86_64': 'X86_64', 'aarch64': 'AARCH64', 'arm32': 'A
            'rv32': 'RV32', 'loongarch64': 'LOONGARCH64', 'mips': 'MIPS', 'mips64': 'MIPS64', 'ppc': 'PPC'}
 # Module placement near each profile's kernel; "far" import offsets exceed the
 # direct branch range of the profiles with stubs.
-BASES = {'i386': 0x00400000, 'x86_64': 0x00400000, 'aarch64': 0x40400000, 'arm32': 0x40400000,
+BASES = {'i386': 0x00400000, 'x86_64': 0xffffffff80400000, 'aarch64': 0x40400000, 'arm32': 0x40400000,
          'rv64': 0x80400000, 'rv32': 0x80400000, 'loongarch64': 0x90400000, 'mips': 0x80400000,
          'mips64': 0xffffffff80400000, 'ppc': 0x01400000}
-FAR = {'x86_64': 0x200000000, 'aarch64': 0x10000000, 'arm32': 0x10000000, 'loongarch64': 0x10000000,
+FAR = {'x86_64': -0x200000000, 'aarch64': 0x10000000, 'arm32': 0x10000000, 'loongarch64': 0x10000000,
        'mips': 0x10000000, 'mips64': 0x10000000, 'ppc': 0x10000000}
 # Imported kernel state (OK_KERNEL_STATE objects) the fixtures reference as data.
 KERNEL_STATE = {'_ZN2ok3smp12spin_serviceE'}

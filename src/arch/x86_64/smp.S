@@ -28,7 +28,7 @@ trampoline_protected:
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %ss
-    // The boot CPU's CR4 (PAE, OSFXSR, OSXMMEXCPT) and its boot PML4.
+    // The boot CPU's CR4 (PAE, OSFXSR, OSXMMEXCPT) and the temporary PML4.
     mov ABS(trampoline_cr4), %eax
     mov %eax, %cr4
     mov ABS(trampoline_cr3), %eax
@@ -55,9 +55,11 @@ trampoline_long:
     // The block names one CPU at a time, and the boot CPU rewrites it for the
     // next one after giving up on this one. Read the stack and CPU first and
     // the APIC id (stored + 1, written before them) last: an id that is this
-    // CPU's own vouches for the two earlier reads, any other halts here.
+    // CPU's own vouches for the earlier reads, any other halts here.
     mov ABS(trampoline_stack), %r8
     mov ABS(trampoline_cpu), %r9
+    mov ABS(trampoline_kernel_root), %r11
+    mov ABS(trampoline_entry), %r12
     mov ABS(trampoline_apic_id), %r10
     mov $1, %eax
     cpuid
@@ -67,9 +69,13 @@ trampoline_long:
     jne 1f
     mov %r8, %rsp
     mov %r9d, %edi
-    mov ABS(trampoline_entry), %rax
+    // The permanent root has no low branch: go to the page's direct address.
+    movabs $(ABS(2f) - 0x80000000), %rdx
+    jmp *%rdx
+2:
+    mov %r11, %cr3
     xor %ebp, %ebp
-    call *%rax
+    call *%r12
 1:
     cli
     hlt
@@ -104,6 +110,8 @@ trampoline_apic_id: // initial APIC id + 1; zero matches no CPU
 trampoline_stack:
     .quad 0
 trampoline_cpu:
+    .quad 0
+trampoline_kernel_root:
     .quad 0
 .global ok_x86_smp_trampoline_end
 ok_x86_smp_trampoline_end:

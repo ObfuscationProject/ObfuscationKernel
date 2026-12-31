@@ -6,8 +6,9 @@
 // gets.
 //
 //   profile      kernel translation      cached         write-combining         uncached
-//   x86_64       window 0xd0000000,      PAT WB         PAT entry 4 = WC        PCD|PWT (UC)
-//                64 MiB, global entries
+//   x86_64       64 MiB window at        PAT WB         PAT entry 4 = WC        PCD|PWT (UC)
+//                0xffffffffd0000000,
+//                global entries
 //   aarch64      window 0x80000000,      Normal WB      Normal non-cacheable    Device-nGnRE
 //                64 MiB (MMU turned on   (MAIR 1)       (MAIR 2, 0x44)          (MAIR 3, 0x04)
 //                for the kernel if off)
@@ -54,10 +55,10 @@ struct KernelMappingTraits
     // A window of 4 KiB kernel pages exists where the kernel runs translated.
     static constexpr bool window = x86_64 || aarch64 || ppc;
     // Its virtual base, free in every address space: x86_64 inside the
-    // shared 3..4 GiB directory (boot_pd_high, clear of the I/O APIC and
+    // shared high device directory (boot_pd_high, clear of the I/O APIC and
     // local APIC blocks); aarch64 the third 1 GiB root entry (RAM is the
     // second); ppc above the user window, below the PCI and CCSR entries.
-    static constexpr uptr window_base = x86_64    ? uptr{0xd0000000}
+    static constexpr uptr window_base = x86_64    ? static_cast<uptr>(0xffffffffd0000000ULL)
                                         : aarch64 ? uptr{0x80000000}
                                         : ppc     ? uptr{0x80000000}
                                                   : 0;

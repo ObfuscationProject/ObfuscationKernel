@@ -797,9 +797,9 @@ void mappings()
     assert(!table.map(LL_IMAGE_BASE, LL_PAGE, 0));
     static x86::Translation<+[] {}> root;
     static Table boot, level, low, high;
-    boot.entries[0] = reinterpret_cast<uptr>(&level) | 3;
-    level.entries[0] = reinterpret_cast<uptr>(&low) | 3;
-    level.entries[3] = reinterpret_cast<uptr>(&high) | 3;
+    boot.entries[511] = reinterpret_cast<uptr>(&level) | 3;
+    level.entries[510] = reinterpret_cast<uptr>(&low) | 3;
+    level.entries[511] = reinterpret_cast<uptr>(&high) | 3;
     assert(root.initialize(reinterpret_cast<uptr>(&boot), s));
     const auto walk = [&](uptr va)
     {
@@ -819,7 +819,7 @@ void mappings()
     assert(!walk(LL_NET_DMA) && walk(LL_NET_DMA + LL_PAGE) == (reinterpret_cast<uptr>(s.buffers[1]) | x86::rw));
     root.permissions(0);
     assert(!walk(LL_NET_DMA + LL_PAGE) && root.retire());
-    // Memory inside the domain's own window has no place in the PC's identity map.
+    // A raw worker address lies beyond the native RAM aperture.
     s.heap[heap_runs - 1] = reinterpret_cast<u8*>(uptr{LL_CODE_BASE});
     assert(!root.initialize(reinterpret_cast<uptr>(&boot), s));
 }

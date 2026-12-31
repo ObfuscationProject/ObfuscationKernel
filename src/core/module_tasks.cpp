@@ -17,6 +17,7 @@
 #include "ok/arch/arch.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/code_publication.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/arch/kernel_mappings.hpp"
 #include "ok/arch/task_switch.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -1207,7 +1208,7 @@ void module_services_smp_check()
             // The window's last page, which no live mapping holds here (the
             // test points released theirs).
             const uptr va = window.value().base + (window.value().pages - 1) * memory::kernel_mapping_page;
-            Ops::install(va, reinterpret_cast<uptr>(&shootdown_page[0]), memory::MappingAttribute::cached);
+            Ops::install(va, arch::physical_address(shootdown_page), memory::MappingAttribute::cached);
             static_cast<void>(*reinterpret_cast<volatile const u8*>(va));
             Ops::clear(va);
             Ops::flush_local(va, 1);
