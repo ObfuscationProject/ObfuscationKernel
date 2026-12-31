@@ -1,11 +1,12 @@
 #pragma once
 
+#include "ethernet.hpp"
 #include "session.hpp"
 
 namespace ok::domain
 {
 // The kernel owns both queues of a virtio network device. The driver only proposes descriptors.
-struct alignas(LL_PAGE) NetStorage : DomainStorage
+struct alignas(LL_PAGE) NetStorage : DomainStorage<ll_net>
 {
     alignas(LL_PAGE) Queue queues[2]{};
     alignas(LL_PAGE) u8 buffers[2 * LL_NET_COUNT][LL_PAGE]{};
@@ -16,7 +17,7 @@ struct alignas(LL_PAGE) NetStorage : DomainStorage
 
     void clear()
     {
-        DomainStorage::clear();
+        DomainStorage<ll_net>::clear();
         __builtin_memset(static_cast<void*>(queues), 0, sizeof(queues));
         __builtin_memset(buffers, 0, sizeof(buffers));
     }
@@ -51,7 +52,6 @@ class Network final : public Session<Network<Board>, Board, NetStorage>
     static constexpr u32 stall_limit = 2;
     static constexpr u64 stop_grace = 0;
     using Base::arm;
-    using Base::attached_;
     using Base::board_;
     using Base::calls_;
     using Base::common;
@@ -60,7 +60,6 @@ class Network final : public Session<Network<Board>, Board, NetStorage>
     using Base::now_;
     using Base::owner_;
     using Base::park;
-    using Base::port_;
     using Base::s_;
     using Base::token;
 
@@ -68,7 +67,8 @@ public:
     using Base::waiting;
 
     Network(Supervisor& owner, NetStorage& storage, Board& board, Port& port)
-        : Base(owner, storage, board, port)
+        : Base(owner, storage, board)
+        , link_(port, storage.region)
     {
     }
 
@@ -83,6 +83,11 @@ public:
             return this->refuse(result);
         }
         return this->begin(LL_NET_MINOR, target, LL_SPLIT_NET, LL_HEAP_PAGES, scenario);
+    }
+
+    [[nodiscard]] const Ethernet& link() const
+    {
+        return link_;
     }
 
     [[nodiscard]] usize charged() const
@@ -105,6 +110,21 @@ private:
     Fence fence(End)
     {
         return board_.fence();
+    }
+
+    [[nodiscard]] bool broken() const
+    {
+        return link_.broken();
+    }
+
+    [[nodiscard]] bool news(ll_message& event) const
+    {
+        return link_.news(event);
+    }
+
+    void close()
+    {
+        link_.close();
     }
 
     void delivered(ll_message& event)
@@ -148,10 +168,10 @@ private:
     bool submit(u32 q)
     {
         auto& queue = s_.queues[q];
-        auto& proposal = s_.net.queue[q];
+        auto& proposal = s_.region.queue[q];
         const u16 next = __atomic_load_n(&proposal.available, __ATOMIC_ACQUIRE);
         const u16 count = next - queue.available;
-        if (!count || count > LL_NET_COUNT || proposal.reserved || (q && count + in_flight() > port_.pending()))
+        if (!count || count > LL_NET_COUNT || proposal.reserved || (q && count + in_flight() > link_.port().pending()))
         {
             return false;
         }
@@ -194,7 +214,7 @@ private:
     bool poll(u32 q)
     {
         const auto& queue = s_.queues[q];
-        auto& mirror = s_.net.queue[q];
+        auto& mirror = s_.region.queue[q];
         const u16 used = __atomic_load_n(&queue.consumed, __ATOMIC_ACQUIRE);
         if (mirror.consumed != consumed_[q] || static_cast<u16>(used - consumed_[q]) > LL_NET_COUNT)
         {
@@ -205,7 +225,8 @@ private:
             const u32 slot = consumed_[q]++ % LL_NET_COUNT;
             const auto item = queue.used[slot];
             if (item.id >= LL_NET_COUNT || !(busy_[q] & (1u << item.id))
-                || (q ? item.length || !port_.complete() : item.length < 26 || item.length > sizeof(ll_net_buffer)))
+                || (q ? item.length || !link_.port().complete()
+                      : item.length < 26 || item.length > sizeof(ll_net_buffer)))
             {
                 return false;
             }
@@ -284,17 +305,18 @@ private:
             case LL_ARM:
                 return ready_ && arm(r.value);
             case LL_WAIT:
-                if (busy_[0] != 255 || in_flight() != port_.pending() || !park(true, config_))
+                if (busy_[0] != 255 || in_flight() != link_.port().pending() || !link_.publish(id_, config_) || !park())
                 {
                     return false;
                 }
-                port_.set_reaper(*this);
+                link_.port().set_reaper(*this);
                 return true;
             default:
                 return common(r);
         }
     }
 
+    Ethernet link_;
     u64 features_{}, config_{}, ack_{};
     u64 submitted_[LL_NET_COUNT]{};
     u32 leased_{}, bound_{}, busy_[2]{};

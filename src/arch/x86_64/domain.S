@@ -37,6 +37,7 @@ ok_domain_enter:
     push %r14
     push %r15
     mov %rcx, %rbx
+    mov %rcx, ok_domain_context(%rip)
     mov %rsp, 536(%rbx)
     sidt 544(%rbx)
     lidt (%rdx)
@@ -107,7 +108,7 @@ ok_domain_park_end:
     mov %cr3, %rsi
     mov ok_domain_root(%rip), %rax
     mov %rax, %cr3
-    lea ok_domain_context(%rip), %rbx
+    mov ok_domain_context(%rip), %rbx
     mov %rsi, 1096(%rbx)
     mov %rsp, 1104(%rbx)
     mov 536(%rbx), %rsp

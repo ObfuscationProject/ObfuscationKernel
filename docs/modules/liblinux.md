@@ -68,6 +68,13 @@ waits up to two seconds, for a PCI card ten, until the driver has the link. If t
 does not take the card, the worker is stopped, the copy is freed and the
 distribution's driver can use it.
 
+There are two places, one for a network driver and one for a graphics
+driver, and the manifest's service bits choose. Each place has its own
+task, trap stack, page tables, heap, generations and PCI ownership, so the
+end of one driver leaves the other alone. Both share CPU 0, one slice at a
+time. The graphics place looks for `/lib/modules/linux-gpu.okdrv`; its
+service is not there yet and such a package is refused.
+
 The digest check protects a restart, not the first load. Whoever can
 write the boot archive or make the kernel load a module can already run
 code in the kernel, so a package is trusted like a native module.

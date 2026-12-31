@@ -2130,7 +2130,7 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     kernel_procfs.attach(kernel_proc_source(kernel));
 #if defined(OK_LIBLINUX_NET)
     // Before the distribution's own drivers look for a card, and before a disk covers the archive.
-    domain::load_boot_driver(kernel);
+    domain::load_boot_drivers(kernel);
 #endif
     if (ok_boot_filesystem != nullptr)
     {

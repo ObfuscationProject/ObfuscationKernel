@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../driver/pci_internal.hpp"
+#include "boot.hpp"
 #include "function.hpp"
 #include "memory.hpp"
 #include "ok/arch/clock.hpp"
@@ -8,8 +9,6 @@
 
 namespace ok::domain
 {
-void wake();
-
 // Another CPU may be inside the PCI service. Its operations are short.
 template <class Operation>
 auto settle(Operation operation) -> decltype(operation())
@@ -42,14 +41,18 @@ auto settle(Operation operation) -> decltype(operation())
 [[nodiscard]] Result<PciDevice> find_function(Bytes manifest, u32 matches);
 
 // One PCI function for a domain, over the kernel's PCI service.
-template <class Cpu>
+template <class Cpu, class Backing>
 class FunctionBoard final : public Cpu
 {
 public:
-    FunctionBoard(Memory<PciStorage>& memory, arch::PciFunction address)
-        : memory_(memory)
+    FunctionBoard(Place place, Memory<Backing>& memory, arch::PciFunction address)
+        : Cpu(place)
+        , place_(place)
+        , memory_(memory)
         , address_(address)
+        , signals(records[static_cast<usize>(place)])
     {
+        signals.place = place;
         signals.pending.store(0, std::memory_order_relaxed);
     }
 
@@ -58,7 +61,7 @@ public:
 
     bool claim(u64 generation)
     {
-        owner_ = pci::domain_owner(static_cast<u32>(generation));
+        owner_ = pci::domain_owner(static_cast<u32>(place_), static_cast<u32>(generation));
         held_ = settle([&] { return native_module_pci_claim(owner_, address_); }).ok();
         return held_;
     }
@@ -90,12 +93,12 @@ public:
 
     bool map(uptr va, u64 address, usize pages, Access access)
     {
-        return Cpu::driver().map(va, address, pages, access);
+        return this->driver().map(va, address, pages, access);
     }
 
     void unmap(uptr va, usize pages)
     {
-        Cpu::driver().unmap(va, pages);
+        this->driver().unmap(va, pages);
     }
 
     u8* allocate(usize pages, u64 last)
@@ -126,8 +129,8 @@ public:
         signals.line = kind == PciInterrupt::intx;
         while (bound_ < count)
         {
-            auto& line = signals.bits[bound_];
-            line = u32{1} << bound_;
+            auto& line = signals.lines[bound_];
+            line = {&signals, u32{1} << bound_};
             const auto bound = settle(
                 [&]
                 { return native_module_pci_irq(owner_, address_, kind, static_cast<u16>(bound_), 0, handle, &line); }
@@ -211,16 +214,25 @@ private:
     // What a handler needs. It outlives the worker, because a broken card may keep its vectors.
     struct Signals
     {
+        struct Line
+        {
+            Signals* owner{};
+            u32 bit{};
+        };
+
+        Place place{};
         arch::PciFunction address{};
         bool line{};
-        std::array<u32, LL_PCI_VECTORS_MAX> bits{};
+        std::array<Line, LL_PCI_VECTORS_MAX> lines{};
         std::atomic<u32> pending{};
     };
 
-    static inline constinit Signals signals{};
+    static inline constinit std::array<Signals, places> records{};
 
     static void handle(void* opaque, interrupt::IrqLine)
     {
+        const auto& line = *static_cast<const typename Signals::Line*>(opaque);
+        auto& signals = *line.owner;
         if (signals.line)
         {
             // Another function may share the line. Bit 19 says that this one asserts it.
@@ -230,12 +242,14 @@ private:
             }
             arch::managed_pci_update(signals.address, 4, 0, 0x400);
         }
-        signals.pending.fetch_or(*static_cast<const u32*>(opaque), std::memory_order_release);
-        wake();
+        signals.pending.fetch_or(line.bit, std::memory_order_release);
+        wake(signals.place);
     }
 
-    Memory<PciStorage>& memory_;
+    Place place_;
+    Memory<Backing>& memory_;
     arch::PciFunction address_;
+    Signals& signals;
     NativeModuleContext owner_{};
     u32 bound_{};
     PciInterrupt kind_{};

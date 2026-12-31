@@ -1,6 +1,6 @@
 #pragma once
 
-#include "liblinux/pci.h"
+#include "liblinux/graphics.h"
 #include "ok/core/types.hpp"
 
 #include <array>

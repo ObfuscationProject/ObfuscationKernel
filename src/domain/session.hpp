@@ -1,6 +1,5 @@
 #pragma once
 
-#include "port.hpp"
 #include "service.hpp"
 #include "storage.hpp"
 
@@ -21,9 +20,12 @@ enum class Exit
 //   stalled()              the device owes a completion for too long
 //   delivered(event)       completes an interrupt event
 //   fence(end)             silences the device and says what it may still do
+//   broken()               the kernel's side found the shared region in disorder
+//   news(event)            fills an event of the service if there is one
+//   close()                the service ends here, before the device is silenced
 //   stop_grace             nanoseconds it may take to stop, slice_limit requests between two waits,
 //                          stall_limit ticks without any request
-// The network gate serializes every method, with the worker stopped on a trap.
+// The caller serializes every method, with the worker stopped on a trap.
 template <class Self, class Board, class Backing>
 class Session
 {
@@ -80,16 +82,6 @@ public:
         return timers_;
     }
 
-    [[nodiscard]] bool attached() const
-    {
-        return attached_;
-    }
-
-    [[nodiscard]] bool transmitted() const
-    {
-        return s_.net.link.stats.tx_packets != 0;
-    }
-
     [[nodiscard]] bool watchdog_fired() const
     {
         return stalls_ == Self::stall_limit;
@@ -120,7 +112,7 @@ public:
         {
             return;
         }
-        if (port_.corrupt() || now < now_)
+        if (self().broken() || now < now_)
         {
             finish(End::protocol);
             return;
@@ -170,11 +162,7 @@ public:
             event.operation = LL_TIMER;
             ++timers_;
         }
-        else if (attached_ && (s_.net.tx.head != s_.net.tx.tail || port_.emptied()))
-        {
-            event.operation = LL_NET_WAKE;
-        }
-        else
+        else if (!self().news(event))
         {
             return;
         }
@@ -238,7 +226,7 @@ public:
         }
         end_ = reason;
         deadline_ = 0;
-        port_.detach();
+        self().close();
         const auto fence = self().fence(reason);
         if (!board_.retire() || fence == Fence::unsafe)
         {
@@ -255,7 +243,7 @@ public:
         }
         for (; text_size_ < text_.size(); ++text_size_)
         {
-            const char c = s_.net.text[text_size_];
+            const char c = s_.region.text[text_size_];
             if (c < ' ' || c > '~')
             {
                 break;
@@ -267,11 +255,10 @@ public:
     }
 
 protected:
-    Session(Supervisor& owner, Backing& storage, Board& board, Port& port)
+    Session(Supervisor& owner, Backing& storage, Board& board)
         : owner_(owner)
         , s_(storage)
         , board_(board)
-        , port_(port)
     {
     }
 
@@ -333,13 +320,10 @@ protected:
         return true;
     }
 
-    // Parks the worker. A driver that offers a link gets it published here.
-    bool park(bool link, u64 config)
+    // Parks the worker until its deadline or an event.
+    bool park()
     {
-        if (!deadline_
-            || (link
-                && (s_.net.tx.head != s_.net.tx.tail
-                    || (attached_ ? !port_.refresh(config) : !port_.attach(s_.net, id_, config)))))
+        if (!deadline_)
         {
             return false;
         }
@@ -348,7 +332,6 @@ protected:
             ready_ = true;
             ready_at_ = now_;
         }
-        attached_ |= link;
         waiting_ = true;
         slice_ = 0;
         return true;
@@ -378,10 +361,9 @@ protected:
     Supervisor& owner_;
     Backing& s_;
     Board& board_;
-    Port& port_;
     ll_header header_{};
     u64 id_{}, calls_{}, now_{}, deadline_{};
-    bool attached_{}, waiting_{};
+    bool waiting_{};
 
 private:
     Self& self()

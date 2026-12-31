@@ -22,7 +22,7 @@ QEMU_DEBUG_EXIT_SUCCESS = 33
 DEFAULT_QEMU_TIMEOUT_SECONDS = 100.0
 VIRTUAL_DISK_SIZE = 16 * 1024 * 1024
 # Network cards that QEMU has, by their PCI identity.
-DOMAIN_CARDS = {"8086:10d3": "e1000e", "8086:10c9": "igb"}
+DOMAIN_CARDS = {"8086:10d3": "e1000e", "8086:10c9": "igb", "1af4:1041": "virtio-net-pci,disable-legacy=on"}
 BASE_COVERAGE_FIELDS = ("fs", "simplefs", "ext4", "user", "posix", "shell", "modes", "gui")
 CAPABILITY_COVERAGE_FIELDS = {
     "display": ("framebuffer", "ramfb", "virtio_gpu"),

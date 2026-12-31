@@ -24,8 +24,9 @@ Status cleanup(const NativeModuleContext& owner);
 Status shutdown();
 
 // A driver domain owns its function like a module, under a slot that no module has.
-constexpr NativeModuleContext domain_owner(u32 generation)
+// Every domain counts its generations by itself.
+constexpr NativeModuleContext domain_owner(u32 place, u32 generation)
 {
-    return {static_cast<u32>(memory::kernel_memory_slot), generation};
+    return {static_cast<u32>(memory::kernel_memory_slot), generation << 1 | place};
 }
 } // namespace ok::pci

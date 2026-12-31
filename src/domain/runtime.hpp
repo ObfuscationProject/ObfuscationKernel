@@ -21,8 +21,6 @@ struct Progress
     bool attached{}, timer{}, irq{}, transmitted{}, failed{}, ended{};
 };
 
-extern Progress progress;
-
 template <class Device>
 class Route final
 {
@@ -57,7 +55,7 @@ private:
         if (route.device_.acknowledge())
         {
             route.pending_.store(route.generation_, std::memory_order_release);
-            wake();
+            wake(Place::network);
         }
     }
 
@@ -117,16 +115,29 @@ void report(std::string_view kind, End end, u64 calls, std::string_view text);
 // The next worker runs the PCI fixture instead of a network driver.
 extern bool trials;
 
-// The driver that was loaded from a file, if any. Its bytes stay for a restart.
-extern Package loaded;
+// What the kernel knows of the domain in a place.
+struct Resident
+{
+    // The driver that was loaded from a file, if any. Its bytes stay for a restart.
+    Package loaded{};
+    Progress progress{};
+    bool registered{};
+};
+
+extern std::array<Resident, places> residents;
+
+inline Resident& resident(Place place)
+{
+    return residents[static_cast<usize>(place)];
+}
 
 // Names the function that a domain gets, and what protects the rest of the machine from it.
 void announce(const PciDevice& device);
 
 // Only the fixtures know how to misbehave for the trials.
-inline Package select(u32 scenario)
+inline Package select(Place place, u32 scenario)
 {
-    if (!loaded.file.empty())
+    if (const auto& loaded = resident(place).loaded; !loaded.file.empty())
     {
         return loaded;
     }
@@ -144,15 +155,52 @@ inline Package select(u32 scenario)
     return approve(package::fixture, package::manifest, package::approved_image, package::approved_manifest);
 }
 
+// How a network domain runs: inside the gate of the network services, which use its port.
+struct NetworkHost
+{
+    using Scope = net::ServiceScope;
+    static constexpr Place place = Place::network;
+
+    static bool trials()
+    {
+        return domain::trials;
+    }
+
+    // After each entry. False ends the domain.
+    template <class Service>
+    static bool settle(const Service& service, bool trial)
+    {
+        auto& progress = resident(place).progress;
+        if (!service.link().attached())
+        {
+            return true;
+        }
+        if (trial || (!progress.attached && !connect(port)))
+        {
+            return false;
+        }
+        if (!progress.attached)
+        {
+            progress.attached = true;
+            log("OK_LIBLINUX net=attached\n");
+        }
+        progress.irq |= service.interrupts() != 0;
+        progress.timer |= service.timers() != 0;
+        progress.transmitted |= service.link().transmitted();
+        interrupt::post_event(interrupt::EventSource::network);
+        return true;
+    }
+};
+
 // Runs one domain until it ends.
-template <class Service, class Board>
+template <class Host, class Service, class Board>
 void serve(Service& service, Board& board, bool trial)
 {
     while (service.live())
     {
         u64 timeout{};
         {
-            const net::ServiceScope gate;
+            const typename Host::Scope gate;
             const auto now = arch::monotonic_nanoseconds();
             if (!now)
             {
@@ -176,29 +224,17 @@ void serve(Service& service, Board& board, bool trial)
             {
                 break;
             }
-            if (service.attached())
+            if (!Host::settle(service, trial))
             {
-                if (trial || (!progress.attached && !connect(port)))
-                {
-                    service.finish(End::protocol);
-                    break;
-                }
-                if (!progress.attached)
-                {
-                    progress.attached = true;
-                    log("OK_LIBLINUX net=attached\n");
-                }
-                progress.irq |= service.interrupts() != 0;
-                progress.timer |= service.timers() != 0;
-                progress.transmitted |= service.transmitted();
-                interrupt::post_event(interrupt::EventSource::network);
+                service.finish(End::protocol);
+                break;
             }
             timeout = service.deadline() - now.value();
         }
-        const auto status = park(timeout);
+        const auto status = park(Host::place, timeout);
         if (!status && status.code() != StatusCode::would_block && !stopping())
         {
-            const net::ServiceScope gate;
+            const typename Host::Scope gate;
             service.finish(End::fault);
         }
     }
@@ -206,34 +242,48 @@ void serve(Service& service, Board& board, bool trial)
 
 // Starts a domain again after a failure, as often as its supervisor allows.
 // Trials ask the fixture for failures first: 1 loops, 2 leaves its memory and
-// 3 ends while a transfer runs.
-template <class Service, class Backing, class Make, class Start>
-int supervise(Memory<Backing>& memory, std::string_view kind, u32 failures, Make make, Start start)
+// 3 ends while a transfer runs. Make(board) gives the service, and the kind names it in reports.
+template <class Host, class Backing, class MakeBoard, class Make, class Start>
+int supervise(
+    Memory<Backing>& memory,
+    std::string_view kind,
+    u32 failures,
+    MakeBoard make_board,
+    Make make,
+    Start start
+)
 {
     constexpr std::array<std::string_view, 3> names{"spin", "guard", "dma"};
+    auto& progress = resident(Host::place).progress;
+    const auto say = [&](std::string_view text)
+    {
+        log("OK_LIBLINUX ");
+        log(kind);
+        log(text);
+    };
     if (!memory.storage())
     {
         progress.failed = true;
-        log("OK_LIBLINUX net=refused reason=memory\n");
+        say("=refused reason=memory\n");
         return -1;
     }
     Supervisor owner{};
     u32 lingering{};
     for (;;)
     {
-        auto board = make();
-        Service service(owner, *memory.storage(), board, port);
+        auto board = make_board();
+        auto service = make(owner, *memory.storage(), board);
         const u32 scenario = owner.generation < failures ? static_cast<u32>(owner.generation) + 1 : 0;
         {
-            const net::ServiceScope gate;
+            const typename Host::Scope gate;
             if (!start(service, scenario))
             {
-                log("OK_LIBLINUX net=refused\n");
+                say("=refused\n");
             }
         }
-        serve(service, board, scenario != 0);
+        serve<Host>(service, board, scenario != 0);
         const auto end = service.end();
-        if (end != End::stopped || trials)
+        if (end != End::stopped || Host::trials())
         {
             report(kind, end, service.calls(), service.text());
         }
@@ -251,7 +301,7 @@ int supervise(Memory<Backing>& memory, std::string_view kind, u32 failures, Make
         const bool renewed = !service.lingering() || (++lingering < 4 && memory.renew());
         if (end == End::stopped)
         {
-            log(trials ? "OK_LIBLINUX pci=pass charged=0\n" : "OK_LIBLINUX net=stopped charged=0\n");
+            say(Host::trials() ? "=pass charged=0\n" : "=stopped charged=0\n");
             return 0;
         }
         const bool as_asked = scenario == 1   ? service.watchdog_fired()
@@ -263,40 +313,39 @@ int supervise(Memory<Backing>& memory, std::string_view kind, u32 failures, Make
             progress.failed = true;
             return !progress.attached && end == End::refused ? 0 : -1;
         }
-        log("OK_LIBLINUX ");
-        log(kind);
         if (scenario)
         {
-            log("_");
+            say("_");
             log(names[scenario - 1]);
             log("=retired\n");
         }
         else
         {
-            log("=restart\n");
+            say("=restart\n");
         }
     }
 }
 
 template <NetBoard Board, class Cpu, u32 Target>
-int run_domain()
+int run_place(Place place)
 {
-    const auto chosen = select(0);
+    const auto chosen = select(place, 0);
     u32 failures{};
 #if defined(OK_ENABLE_TEST_POINTS)
-    failures = trials ? 3 : loaded.file.empty() && !chosen.pci() ? 2 : 0;
+    failures = trials ? 3 : resident(place).loaded.file.empty() && !chosen.pci() ? 2 : 0;
 #endif
     if (!chosen.pci())
     {
         Memory<NetStorage> memory(frames(), LL_HEAP_PAGES);
-        return supervise<Network<Board>>(
+        return supervise<NetworkHost>(
             memory,
             "net",
             failures,
-            [] { return Board{}; },
+            [] { return Board{Place::network}; },
+            [](auto& owner, auto& storage, auto& board) { return Network<Board>(owner, storage, board, port); },
             [](auto& service, u32 scenario)
             {
-                const auto part = select(scenario);
+                const auto part = select(Place::network, scenario);
                 return service.start(part.file, part.manifest, part.policy, Target, scenario);
             }
         );
@@ -306,18 +355,29 @@ int run_domain()
     if (!device)
     {
         log("OK_LIBLINUX pci=absent\n");
-        progress.failed = true;
+        resident(place).progress.failed = true;
         return 0;
     }
     announce(device.value());
+    const auto start = [&](auto& service, u32 scenario)
+    { return service.start(chosen.file, chosen.policy, package.value(), Target, scenario); };
+    using Function = FunctionBoard<Cpu, PciStorage>;
     Memory<PciStorage> memory(frames(), package.value().heap_pages);
-    return supervise<PciFunction<FunctionBoard<Cpu>>>(
+    return supervise<NetworkHost>(
         memory,
         trials ? "pci" : "net",
         failures,
-        [&] { return FunctionBoard<Cpu>(memory, device.value().address); },
-        [&](auto& service, u32 scenario)
-        { return service.start(chosen.file, chosen.policy, package.value(), Target, scenario); }
+        [&] { return Function(place, memory, device.value().address); },
+        [](auto& owner, auto& storage, auto& board) { return PciFunction<Function>(owner, storage, board, port); },
+        start
     );
+}
+
+template <NetBoard Board, class Cpu, u32 Target>
+int run_domain(Place place)
+{
+    const int code = run_place<Board, Cpu, Target>(place);
+    resident(place).progress.ended = true;
+    return code;
 }
 } // namespace ok::domain

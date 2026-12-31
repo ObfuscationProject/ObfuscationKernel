@@ -67,7 +67,8 @@ static_assert(sizeof(Gate) == 16 && offsetof(Context, root) == 1096 && offsetof(
 extern "C"
 {
     alignas(LL_PAGE) u64 ok_domain_root[512]{};
-    alignas(16) Context ok_domain_context{};
+    // Which continuation the next trap goes back to.
+    Context* ok_domain_context{};
     void ok_domain_enter(Frame*, uptr, const Pointer*, Context*);
     extern u8 ok_domain_code_end[], ok_domain_park[], ok_domain_park_end[];
     extern uptr ok_domain_vectors[101];
@@ -75,10 +76,19 @@ extern "C"
 }
 
 constinit Storage storage{};
-constinit Translation<> translation{};
 constinit Tables tables{};
 alignas(LL_PAGE) constinit Gate gates[256]{};
-constinit TrapStack traps{}, emergency{};
+constinit TrapStack emergency{};
+
+// What the CPU needs to run one worker. The block probe borrows the first.
+struct Room
+{
+    TrapStack traps{};
+    alignas(16) Context context{};
+    Translation<> translation{};
+};
+
+constinit std::array<Room, places> rooms{};
 
 void prime_guard(Storage& s)
 {
@@ -93,7 +103,7 @@ void prime_guard(Storage& s)
     pdpt->entries[1] = 0;
 }
 
-void install_tables()
+void install_tables(const TrapStack& traps)
 {
     tables.gdt[1] = 0x00af9b000000ffff;
     tables.gdt[2] = 0x00cf93000000ffff;
@@ -129,14 +139,15 @@ void restore_tables()
 }
 
 template <class Backing>
-bool publish_tables(Backing& s)
+bool publish_tables(Room& room, Backing& s)
 {
+    auto& translation = room.translation;
     const auto code = reinterpret_cast<uptr>(ok_domain_enter);
     if (reinterpret_cast<uptr>(ok_domain_code_end) != code + LL_PAGE || !translation.initialize(ok_domain_root[0], s)
         || !translation.identity(code, rx) || !translation.identity(reinterpret_cast<uptr>(ok_domain_root), ro)
         || !translation.identity(reinterpret_cast<uptr>(&tables), ro)
         || !translation.identity(reinterpret_cast<uptr>(gates), ro)
-        || !translation.identity(reinterpret_cast<uptr>(&traps), rw)
+        || !translation.identity(reinterpret_cast<uptr>(&room.traps), rw)
         || !translation.identity(reinterpret_cast<uptr>(&emergency), rw))
     {
         return false;
@@ -162,17 +173,17 @@ public:
 
     bool publish(Storage& s)
     {
-        return publish_tables(s);
+        return publish_tables(rooms[0], s);
     }
 
     void permissions(u32 pages, bool pinned, bool writing)
     {
-        translation.permissions(pages, pinned, writing);
+        rooms[0].translation.permissions(pages, pinned, writing);
     }
 
     bool retire()
     {
-        return translation.retire();
+        return rooms[0].translation.retire();
     }
 
     u32 config(u32 reg) const
@@ -243,7 +254,7 @@ public:
 
     bool map(u64 base)
     {
-        return translation.map(base);
+        return rooms[0].translation.map(base);
     }
 
     void release()
@@ -303,13 +314,14 @@ private:
     u8 slot_, master_{}, slave_{}, elcr_{};
 };
 
-[[noreturn]] void uncertain()
+[[noreturn]] void uncertain(const TrapStack& traps)
 {
     ok_x86_fatal_trap(traps.frame.vector, traps.frame.pc, traps.frame.error);
 }
 
 bool run(Service<Board>& service, Board& board)
 {
+    auto& [traps, context, translation] = rooms[0];
     auto& frame = traps.frame;
     frame = {};
     frame.pc = LL_CODE_BASE + storage.image.entry;
@@ -317,7 +329,6 @@ bool run(Service<Board>& service, Board& board)
     frame.cs = 8;
     frame.ss = 16;
     frame.sp = LL_STACK_TOP - 8;
-    auto& context = ok_domain_context;
     context = {};
     context.fp[0] = 0x7f;
     context.fp[1] = 0x03;
@@ -347,12 +358,12 @@ bool run(Service<Board>& service, Board& board)
             || !(frame.flags & 0x200) || service.generation() != binding
             || (idle && (frame.pc < park || frame.pc >= reinterpret_cast<uptr>(ok_domain_park_end))))
         {
-            uncertain();
+            uncertain(traps);
         }
         const bool in_image = frame.pc >= LL_CODE_BASE && frame.pc - LL_CODE_BASE < storage.image.size;
         if (!idle && !in_image && frame.vector != 14)
         {
-            uncertain();
+            uncertain(traps);
         }
         if (frame.vector == 32)
         {
@@ -391,7 +402,7 @@ bool run(Service<Board>& service, Board& board)
         }
         else
         {
-            uncertain();
+            uncertain(traps);
         }
         if (idle && !service.waiting())
         {
@@ -401,7 +412,7 @@ bool run(Service<Board>& service, Board& board)
     arch::x86::Pit::stop(Io::out);
     if (service.report().end == End::unsafe)
     {
-        uncertain();
+        uncertain(traps);
     }
     context = {};
     traps = {};
@@ -456,7 +467,7 @@ void probe(Writer write)
     }
     write("OK_LIBLINUX admission=checked\n");
     static constinit Supervisor supervisor{};
-    install_tables();
+    install_tables(rooms[0].traps);
     for (const auto scenario : {1u, 2u, 3u, 0u})
     {
         Board board{};
@@ -466,7 +477,7 @@ void probe(Writer write)
         {
             if (service.report().end == End::unsafe)
             {
-                uncertain();
+                uncertain(rooms[0].traps);
             }
             write("OK_LIBLINUX refused=");
             write(started.message());
@@ -528,16 +539,21 @@ public:
 class Cpu
 {
 public:
+    explicit Cpu(Place place)
+        : room_(rooms[static_cast<usize>(place)])
+    {
+    }
+
     template <class Backing>
     bool publish(Backing& s)
     {
         uptr cr4;
         asm volatile("mov %%cr3,%0; mov %%cr4,%1" : "=r"(ok_domain_root[0]), "=r"(cr4));
-        if ((cr4 & (1u << 18)) || !publish_tables(s))
+        if ((cr4 & (1u << 18)) || !publish_tables(room_, s))
         {
             return false;
         }
-        auto& f = traps.frame;
+        auto& f = room_.traps.frame;
         f = {};
         f.pc = LL_IMAGE_BASE + s.program.entry;
         f.sp = LL_STACK_TOP - 8;
@@ -545,7 +561,7 @@ public:
         f.ss = 16;
         f.flags = 0x202;
         limit_ = LL_IMAGE_BASE + s.program.code;
-        auto& state = ok_domain_context;
+        auto& state = room_.context;
         state = {};
         state.fp[0] = 0x7f;
         state.fp[1] = 3;
@@ -554,41 +570,42 @@ public:
         return true;
     }
 
-    static auto& driver()
+    [[nodiscard]] auto& driver()
     {
-        return translation.driver();
+        return room_.translation.driver();
     }
 
     bool retire()
     {
-        traps = {};
-        ok_domain_context = {};
-        return translation.retire();
+        room_.traps = {};
+        room_.context = {};
+        return room_.translation.retire();
     }
 
     [[noreturn]] void fail_stop()
     {
-        uncertain();
+        uncertain(room_.traps);
     }
 
     Exit enter()
     {
-        auto& f = traps.frame;
+        auto& f = room_.traps.frame;
+        const uptr root = room_.translation.root();
         auto& timer = arch::x86::pc_timer();
         const Pointer idtr{sizeof(gates) - 1, reinterpret_cast<uptr>(gates)};
         timer.arm({arch::x86::Shot::never, LL_TICK_NS}, false);
-        install_tables();
+        install_tables(room_.traps);
         // No global kernel window translations may survive the switch.
         flush();
-        ok_domain_enter(&f, translation.root(), &idtr, &ok_domain_context);
+        ok_domain_enter(&f, root, &idtr, &room_.context);
         uptr fault;
         asm volatile("mov %%cr2,%0" : "=r"(fault));
         restore_tables();
         smp::rcu_resume();
-        if (ok_domain_context.root != translation.root() || ok_domain_context.frame != reinterpret_cast<uptr>(&f)
-            || f.cs != 8 || !(f.flags & 0x200) || f.vector == 2 || f.vector == 8 || f.vector == 18)
+        if (room_.context.root != root || room_.context.frame != reinterpret_cast<uptr>(&f) || f.cs != 8
+            || !(f.flags & 0x200) || f.vector == 2 || f.vector == 8 || f.vector == 18)
         {
-            uncertain();
+            uncertain(room_.traps);
         }
         const auto vector = f.vector;
         const bool interrupt = (vector >= 32 && vector < 96) || vector == 239 || vector == 240 || vector == 255;
@@ -610,6 +627,9 @@ public:
         return vector == 14 && fault == LL_STACK_BASE - 8 && (f.error & 3) == 2 ? Exit::guard : Exit::fault;
     }
 
+protected:
+    Room& room_;
+
 private:
     uptr limit_{};
 };
@@ -622,6 +642,16 @@ public:
     using Cpu::publish;
     using Cpu::retire;
     Route<Machine> route{*this};
+
+    explicit Machine(Place place)
+        : Cpu(place)
+    {
+    }
+
+    bool map(u64 base)
+    {
+        return room_.translation.map(base);
+    }
 
     u64 take()
     {
@@ -720,7 +750,7 @@ public:
 
     void permissions(u32 mask)
     {
-        translation.permissions(mask);
+        room_.translation.permissions(mask);
     }
 
     Fence fence()
@@ -738,10 +768,8 @@ private:
 
 namespace ok::domain
 {
-int worker(void*)
+int worker(void* place)
 {
-    const int code = run_domain<x86::Machine, x86::Cpu, LL_X86_64>();
-    progress.ended = true;
-    return code;
+    return run_domain<x86::Machine, x86::Cpu, LL_X86_64>(static_cast<Place>(reinterpret_cast<uptr>(place)));
 }
 } // namespace ok::domain

@@ -1611,7 +1611,7 @@ Status Kernel::load_external_kernel_module(std::string_view path)
     if (auto magic = native_module_loader().file_magic(path); magic && magic.value() == 0x58454c4c)
     {
 #if defined(OK_LIBLINUX_NET)
-        return domain::load_network_driver(*this, path);
+        return domain::load_driver(*this, path);
 #else
         return Status::unsupported("this kernel has no driver domain");
 #endif
@@ -2777,7 +2777,7 @@ Status Kernel::shutdown_close_admission()
     }
 #endif
 #if defined(OK_LIBLINUX_NET)
-    if (auto status = domain::stop_network(); !status)
+    if (auto status = domain::stop_domains(); !status)
     {
         return status;
     }
