@@ -10,6 +10,12 @@ option("liblinux")
     set_description("Run the experimental liblinux fixtures (x86_64 and aarch64)")
 option_end()
 
+option("liblinux_driver")
+    set_default("")
+    set_showmenu(true)
+    set_description("Run this network driver image instead of the fixture (needs --liblinux=y)")
+option_end()
+
 option("private_futex_peer_fixture")
     set_default(false)
     set_showmenu(true)
@@ -335,8 +341,13 @@ rule("ok.liblinux.fixtures")
     before_build(function (target)
         local cxx = assert(target:tool("cxx"), "systoolchain C++ compiler is unavailable")
         local prefix = path.join(path.directory(cxx), configured_arch_spec.triple)
-        os.vrunv("python3", {"-B", path.join(os.projectdir(), "tools", "build_domain.py"),
-                             domain_dir, prefix .. "-gcc", prefix .. "-ld", target:values("ok.arch")})
+        local argv = {"-B", path.join(os.projectdir(), "tools", "build_domain.py"),
+                      domain_dir, prefix .. "-gcc", prefix .. "-ld", target:values("ok.arch")}
+        local driver = get_config("liblinux_driver")
+        if driver and driver ~= "" then
+            table.join2(argv, {"--driver", path.absolute(driver, os.projectdir())})
+        end
+        os.vrunv("python3", argv)
     end)
 rule_end()
 
@@ -398,6 +409,9 @@ target("okernel")
             add_files(backend .. ".cpp", backend .. ".S")
             add_includedirs(domain_dir)
             add_rules("ok.liblinux.fixtures")
+            if get_config("liblinux_driver") and get_config("liblinux_driver") ~= "" then
+                add_defines("OK_LIBLINUX_DRIVER")
+            end
         end
     end
     if has_config("ram_directory_index") then

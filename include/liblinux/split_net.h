@@ -4,7 +4,7 @@
 
 #include "split_block.h"
 
-#define LL_NET_MINOR 1u
+#define LL_NET_MINOR 2u
 #define LL_AARCH64 183u
 #define LL_SPLIT_NET 2u
 #define LL_NET_SLOT 8u
@@ -13,6 +13,12 @@
 #define LL_FRAME_MAX 1514u
 #define LL_NET_BASE 0x40014000u
 #define LL_NET_DMA 0x40020000u
+// A driver image is linked for this place. program.ld describes its three loads.
+#define LL_IMAGE_BASE 0x40040000u
+#define LL_IMAGE_PAGES 64u
+// Zeroed memory for the driver to divide, whole from the start of every generation.
+#define LL_HEAP_BASE 0x40100000u
+#define LL_HEAP_PAGES 256u
 #define LL_NET_FEATURES ((1ull << 32) | (1u << 16) | (1u << 5))
 
 enum ll_net_operation
@@ -95,7 +101,8 @@ static inline int ll_net_compatible(const ll_header* h, ll_u32 target)
            && ll_le32(h->size) == sizeof(ll_exchange) && ll_le32(h->target) == target
            && (target == LL_X86_64 || target == LL_AARCH64) && (ll_le32(h->offered) & LL_SPLIT_NET)
            && ll_le32(h->required) == LL_SPLIT_NET && h->generation && h->device && ll_le32(h->page_size) == LL_PAGE
-           && ll_le32(h->tick_ns) == LL_TICK_NS && ll_le32(h->slots) == LL_SLOTS && !h->arena_pages && !h->reserved;
+           && ll_le32(h->tick_ns) == LL_TICK_NS && ll_le32(h->slots) == LL_SLOTS
+           && ll_le32(h->arena_pages) == LL_HEAP_PAGES && !h->reserved;
 }
 
 // A peek retains ownership until release. A short destination never consumes a frame.

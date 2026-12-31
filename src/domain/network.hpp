@@ -7,16 +7,42 @@ namespace ok::domain
 {
 struct alignas(LL_PAGE) NetStorage
 {
-    Image image{};
+    Program program{};
     alignas(LL_PAGE) ll_exchange wire{};
     alignas(LL_PAGE) ll_net net{};
     alignas(LL_PAGE) Queue queues[2]{};
     alignas(LL_PAGE) u8 buffers[2 * LL_NET_COUNT][LL_PAGE]{};
     u8 stack[LL_STACK_TOP - LL_STACK_BASE]{};
+    alignas(LL_PAGE) u8 heap[LL_HEAP_PAGES * LL_PAGE]{};
 };
 
-static_assert(sizeof(NetStorage) == 33 * LL_PAGE && LL_NET_COUNT == LL_QUEUE_SIZE);
+static_assert(sizeof(NetStorage) == 352 * LL_PAGE && LL_NET_COUNT == LL_QUEUE_SIZE);
 static_assert(LL_NET_BASE + sizeof(ll_net) <= LL_NET_DMA && LL_NET_BASE >= LL_STACK_TOP);
+static_assert(LL_NET_DMA + 2 * LL_NET_COUNT * LL_PAGE <= LL_IMAGE_BASE);
+static_assert(LL_IMAGE_BASE + LL_IMAGE_PAGES * LL_PAGE <= LL_HEAP_BASE);
+// One private page table holds everything.
+static_assert(LL_HEAP_BASE + LL_HEAP_PAGES * LL_PAGE <= LL_CODE_BASE + 512 * LL_PAGE);
+
+// Calls map(address, backing, size, access) for each part of the domain that is always mapped.
+enum class Access : u8
+{
+    code,
+    constant,
+    data
+};
+
+template <class Map>
+bool map_domain(const NetStorage& s, Map&& map)
+{
+    const auto& p = s.program;
+    const auto part = [&](usize from, usize to, Access access)
+    { return map(LL_IMAGE_BASE + from, p.image() + from, to - from, access); };
+    return part(0, p.text, Access::code) && part(p.text, p.rodata, Access::constant)
+           && part(p.rodata, p.data, Access::data) && map(LL_SHARED_BASE, &s.wire, sizeof(s.wire), Access::data)
+           && map(LL_STACK_BASE, s.stack, sizeof(s.stack), Access::data)
+           && map(LL_NET_BASE, &s.net, sizeof(s.net), Access::data)
+           && map(LL_HEAP_BASE, s.heap, sizeof(s.heap), Access::data);
+}
 
 // The network gate covers both the bounded copy calls and the scheduler slice.
 // Credit returns on hardware completion, never on consumption of the TX copy.
@@ -233,7 +259,7 @@ public:
         {
             return Status::busy("network domain unavailable");
         }
-        if (auto result = admit(s_.image, file, manifest, policy, target, LL_SPLIT_NET); !result)
+        if (auto result = admit(s_.program, file, manifest, policy, target); !result)
         {
             end_ = End::refused;
             return result;
@@ -253,7 +279,7 @@ public:
             LL_PAGE,
             LL_TICK_NS,
             LL_SLOTS,
-            0,
+            LL_HEAP_PAGES,
             scenario,
             0
         };

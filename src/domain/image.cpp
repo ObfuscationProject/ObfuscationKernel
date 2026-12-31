@@ -64,6 +64,34 @@ u64 little(Bytes bytes, usize offset, usize width = 8)
     }
     return n;
 }
+
+// The manifest is captured, compared with its digest and then read, in this order.
+Status describe(Bytes manifest, const Policy& policy, const std::array<u32, 16>& expected)
+{
+    u8 copy[64];
+    if (manifest.size() != sizeof(copy))
+    {
+        return Status::denied("domain manifest size");
+    }
+    __builtin_memcpy(copy, manifest.data(), sizeof(copy));
+    if (sha256(copy) != policy.manifest)
+    {
+        return Status::denied("domain digest");
+    }
+    for (usize i = 0; i < expected.size(); ++i)
+    {
+        if (little(copy, 4 * i, 4) != expected[i])
+        {
+            return Status::unsupported("domain manifest");
+        }
+    }
+    return Status::success();
+}
+
+constexpr usize whole_pages(usize bytes)
+{
+    return (bytes + LL_PAGE - 1) & ~usize{LL_PAGE - 1};
+}
 } // namespace
 
 Digest sha256(Bytes bytes)
@@ -99,65 +127,56 @@ Digest sha256(Bytes bytes)
     return out;
 }
 
-Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy, u32 target, u32 profile)
+Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy)
 {
     image.size = 0;
     image.entry = 0;
-    if (policy.authority != Authority::exact || file.size() <= LL_PAGE || file.size() > 4 * LL_PAGE
-        || manifest.size() != 64)
+    if (policy.authority != Authority::exact || file.size() <= LL_PAGE || file.size() > 4 * LL_PAGE)
     {
         return Status::denied("domain policy or input size");
     }
     // Parse and publish only from this capture, even for a restart.
-    u8 copy[4 * LL_PAGE], description[64];
+    u8 copy[4 * LL_PAGE];
     __builtin_memcpy(copy, file.data(), file.size());
-    __builtin_memcpy(description, manifest.data(), 64);
     const Bytes elf{copy, file.size()};
-    if (sha256(elf) != policy.image || sha256(description) != policy.manifest)
+    if (sha256(elf) != policy.image)
     {
         return Status::denied("domain digest");
     }
-    const bool network = profile == LL_SPLIT_NET;
-    if ((!network && (profile != LL_SPLIT_BLOCK || target != LL_X86_64))
-        || (target != LL_X86_64 && target != LL_AARCH64))
+    if (auto status = describe(
+            manifest,
+            policy,
+            {LL_MAGIC,
+             LL_MAJOR,
+             LL_MINOR,
+             LL_X86_64,
+             LL_PAGE,
+             LL_SPLIT_BLOCK,
+             LL_SLOT,
+             LL_PCI_ID,
+             LL_ARENA_PAGES,
+             LL_QUEUE_SIZE,
+             LL_TICK_NS,
+             LL_SLOTS,
+             2,
+             1,
+             0,
+             0}
+        );
+        !status)
     {
-        return Status::unsupported("domain profile");
-    }
-    const u32 expected[] = {
-        LL_MAGIC,
-        LL_MAJOR,
-        network ? LL_NET_MINOR : LL_MINOR,
-        target,
-        LL_PAGE,
-        profile,
-        network ? (target == LL_X86_64 ? LL_NET_SLOT : 0u) : LL_SLOT,
-        network ? (target == LL_X86_64 ? LL_NET_PCI_ID : 1u) : LL_PCI_ID,
-        network ? 0u : LL_ARENA_PAGES,
-        LL_QUEUE_SIZE,
-        LL_TICK_NS,
-        LL_SLOTS,
-        2,
-        1,
-        0,
-        0
-    };
-    for (usize i = 0; i < 16; ++i)
-    {
-        if (little(description, 4 * i, 4) != expected[i])
-        {
-            return Status::unsupported("domain manifest");
-        }
+        return status;
     }
     // Exactly one RX PT_LOAD and only null, text and section-name sections.
     const auto pc = little(elf, 24), sections = little(elf, 40), size = little(elf, 96);
     if (little(elf, 0) != 0x00010102464c457full || little(elf, 8) != 0 || little(elf, 16, 2) != 3
-        || little(elf, 18, 2) != target || little(elf, 20, 4) != 1 || little(elf, 32) != 64 || little(elf, 48, 4) != 0
-        || little(elf, 52, 2) != 64 || little(elf, 54, 2) != 56 || little(elf, 56, 2) != 1 || little(elf, 58, 2) != 64
-        || little(elf, 60, 2) != 3 || little(elf, 62, 2) != 2 || little(elf, 64, 4) != 1 || little(elf, 68, 4) != 5
-        || little(elf, 72) != LL_PAGE || little(elf, 80) != LL_PAGE || little(elf, 88) != LL_PAGE || !size
-        || size > sizeof(image.text) || size > elf.size() - LL_PAGE || little(elf, 104) != size
-        || little(elf, 112) != LL_PAGE || pc < LL_PAGE || pc - LL_PAGE >= size || sections < LL_PAGE + size
-        || sections != elf.size() - 192 || (sections & 7))
+        || little(elf, 18, 2) != LL_X86_64 || little(elf, 20, 4) != 1 || little(elf, 32) != 64
+        || little(elf, 48, 4) != 0 || little(elf, 52, 2) != 64 || little(elf, 54, 2) != 56 || little(elf, 56, 2) != 1
+        || little(elf, 58, 2) != 64 || little(elf, 60, 2) != 3 || little(elf, 62, 2) != 2 || little(elf, 64, 4) != 1
+        || little(elf, 68, 4) != 5 || little(elf, 72) != LL_PAGE || little(elf, 80) != LL_PAGE
+        || little(elf, 88) != LL_PAGE || !size || size > sizeof(image.text) || size > elf.size() - LL_PAGE
+        || little(elf, 104) != size || little(elf, 112) != LL_PAGE || pc < LL_PAGE || pc - LL_PAGE >= size
+        || sections < LL_PAGE + size || sections != elf.size() - 192 || (sections & 7))
     {
         return Status::exec_format("domain load segment");
     }
@@ -180,6 +199,90 @@ Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy, u32
     __builtin_memcpy(image.text, copy + LL_PAGE, size);
     image.size = static_cast<usize>(size);
     image.entry = static_cast<usize>(pc - LL_PAGE);
+    return Status::success();
+}
+
+Status admit(Program& program, Bytes file, Bytes manifest, const Policy& policy, u32 target)
+{
+    program.code = program.text = program.rodata = program.data = program.entry = 0;
+    if (policy.authority != Authority::exact || file.size() <= LL_PAGE || file.size() > sizeof(program.file))
+    {
+        return Status::denied("domain policy or input size");
+    }
+    if (target != LL_X86_64 && target != LL_AARCH64)
+    {
+        return Status::unsupported("domain profile");
+    }
+    __builtin_memcpy(program.file, file.data(), file.size());
+    const Bytes elf{program.file, file.size()};
+    if (sha256(elf) != policy.image)
+    {
+        return Status::denied("domain digest");
+    }
+    const bool pc = target == LL_X86_64;
+    if (auto status = describe(
+            manifest,
+            policy,
+            {LL_MAGIC,
+             LL_MAJOR,
+             LL_NET_MINOR,
+             target,
+             LL_PAGE,
+             LL_SPLIT_NET,
+             pc ? LL_NET_SLOT : 0u,
+             pc ? LL_NET_PCI_ID : 1u,
+             LL_HEAP_PAGES,
+             LL_QUEUE_SIZE,
+             LL_TICK_NS,
+             LL_SLOTS,
+             LL_IMAGE_PAGES,
+             1,
+             0,
+             0}
+        );
+        !status)
+    {
+        return status;
+    }
+    // A fixed ELF64 program. Section headers describe nothing the loader uses.
+    if (little(elf, 0) != 0x00010102464c457full || little(elf, 8) != 0 || little(elf, 16, 2) != 2
+        || little(elf, 18, 2) != target || little(elf, 20, 4) != 1 || little(elf, 32) != 64 || little(elf, 48, 4) != 0
+        || little(elf, 52, 2) != 64 || little(elf, 54, 2) != 56 || little(elf, 56, 2) != 3)
+    {
+        return Status::exec_format("domain program header");
+    }
+    // Each load begins at the first free page, and the file mirrors the memory one page later.
+    constexpr u32 flags[] = {5, 4, 6};
+    usize ends[3], at = 0, filled = 0;
+    for (usize i = 0; i < 3; ++i)
+    {
+        const usize ph = 64 + 56 * i;
+        const u64 stored = little(elf, ph + 32), size = little(elf, ph + 40);
+        if (little(elf, ph, 4) != 1 || little(elf, ph + 4, 4) != flags[i] || little(elf, ph + 8) != LL_PAGE + at
+            || little(elf, ph + 16) != LL_IMAGE_BASE + at || little(elf, ph + 24) != LL_IMAGE_BASE + at
+            || little(elf, ph + 48) != LL_PAGE || !stored || stored > size || (i < 2 && stored != size)
+            || size > LL_IMAGE_PAGES * LL_PAGE - at || LL_PAGE + at + stored > elf.size())
+        {
+            return Status::exec_format("domain load segment");
+        }
+        filled = at + static_cast<usize>(stored);
+        if (i == 0)
+        {
+            program.code = filled;
+        }
+        ends[i] = at = whole_pages(at + static_cast<usize>(size));
+    }
+    const u64 entry = little(elf, 24);
+    if (entry < LL_IMAGE_BASE || entry - LL_IMAGE_BASE >= program.code)
+    {
+        return Status::exec_format("domain entry");
+    }
+    // The rest of the capture is the driver's zeroed memory, not what followed it in the file.
+    __builtin_memset(program.file + LL_PAGE + filled, 0, sizeof(program.file) - LL_PAGE - filled);
+    program.entry = static_cast<usize>(entry - LL_IMAGE_BASE);
+    program.text = ends[0];
+    program.rodata = ends[1];
+    program.data = ends[2];
     return Status::success();
 }
 } // namespace ok::domain

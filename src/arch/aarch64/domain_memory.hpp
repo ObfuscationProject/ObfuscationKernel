@@ -13,6 +13,7 @@ struct alignas(LL_PAGE) Table
 struct Translation
 {
     static constexpr u64 rx = (u64{1} << 54) | 0xf87;
+    static constexpr u64 ro = (u64{3} << 53) | 0xf87;
     static constexpr u64 rw = (u64{3} << 53) | 0xf07;
     Table root{}, directory{}, leaves[3]{};
     usize used{};
@@ -44,8 +45,9 @@ struct Translation
     bool initialize(NetStorage& storage, uptr code, uptr trap)
     {
         root.entries[1] = reinterpret_cast<uptr>(&directory) | 3;
-        const auto region = [&](uptr va, const void* base, usize size, u64 flags)
+        const auto region = [&](uptr va, const void* base, usize size, Access access)
         {
+            const u64 flags = access == Access::code ? rx : access == Access::constant ? ro : rw;
             for (usize i = 0; i < size; i += LL_PAGE)
             {
                 if (!map(va + i, reinterpret_cast<uptr>(base) + i, flags))
@@ -55,11 +57,8 @@ struct Translation
             }
             return true;
         };
-        return region(LL_CODE_BASE, storage.image.text, sizeof(storage.image.text), rx)
-               && region(LL_SHARED_BASE, &storage.wire, sizeof(storage.wire), rw)
-               && region(LL_STACK_BASE, storage.stack, sizeof(storage.stack), rw)
-               && region(LL_NET_BASE, &storage.net, sizeof(storage.net), rw) && map(code, code, rx)
-               && map(trap, trap, rw) && !leaves[0].entries[(LL_STACK_BASE - LL_CODE_BASE) / LL_PAGE - 1];
+        return map_domain(storage, region) && map(code, code, rx) && map(trap, trap, rw)
+               && !leaves[0].entries[(LL_STACK_BASE - LL_CODE_BASE) / LL_PAGE - 1];
     }
 
     void permissions(NetStorage& storage, u32 mask)

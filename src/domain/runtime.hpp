@@ -69,15 +69,52 @@ namespace package
 #include "net.inc"
 } // namespace package
 
+#if defined(OK_LIBLINUX_DRIVER)
+namespace driver
+{
+#include "driver.inc"
+} // namespace driver
+#endif
+
+struct Package
+{
+    Bytes file;
+    Bytes manifest;
+    Policy policy;
+};
+
+template <usize ImageSize, usize ManifestSize>
+constexpr Package approve(
+    const u8 (&file)[ImageSize],
+    const u8 (&manifest)[ManifestSize],
+    const u8 (&image_digest)[32],
+    const u8 (&manifest_digest)[32]
+)
+{
+    Package result{file, manifest, {.authority = Authority::exact}};
+    __builtin_memcpy(result.policy.image.data(), image_digest, 32);
+    __builtin_memcpy(result.policy.manifest.data(), manifest_digest, 32);
+    return result;
+}
+
+// Only the fixture knows how to misbehave for the two trials.
+inline Package select(u32 scenario)
+{
+#if defined(OK_LIBLINUX_DRIVER)
+    if (!scenario)
+    {
+        return approve(driver::fixture, driver::manifest, driver::approved_image, driver::approved_manifest);
+    }
+#endif
+    static_cast<void>(scenario);
+    return approve(package::fixture, package::manifest, package::approved_image, package::approved_manifest);
+}
+
 template <NetBoard Board, u32 Target>
 int run_network()
 {
-    using namespace package;
     static constinit NetStorage storage{};
     Supervisor owner{};
-    Policy policy{.authority = Authority::exact};
-    __builtin_memcpy(policy.image.data(), approved_image, 32);
-    __builtin_memcpy(policy.manifest.data(), approved_manifest, 32);
     for (;;)
     {
         Board board{};
@@ -91,7 +128,8 @@ int run_network()
 #endif
         {
             const net::ServiceScope gate;
-            if (!service.start(fixture, manifest, policy, Target, scenario))
+            const auto chosen = select(scenario);
+            if (!service.start(chosen.file, chosen.manifest, chosen.policy, Target, scenario))
             {
                 log("OK_LIBLINUX net=refused\n");
             }
