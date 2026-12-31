@@ -11,6 +11,7 @@
 #include "ok/fs/module_file_table.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
+#include "ok/smp/driver_call.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "private.hpp"
 
@@ -36,32 +37,6 @@ inline namespace runtime_detail
 {
 namespace
 {
-// A resumed call or a replaced slot may reach a driver through locked
-// dispatch. Its worker can be waiting for the kernel lock on another CPU.
-class DriverCallWindow final : private NonCopyable
-{
-public:
-    DriverCallWindow()
-    {
-        if (held_)
-        {
-            smp::bkl_unlock();
-        }
-    }
-
-    ~DriverCallWindow()
-    {
-        if (held_)
-        {
-            interrupt::lock_kernel_serving_interrupts();
-            smp::bkl_mark_work();
-        }
-    }
-
-private:
-    bool held_{smp::kernel_lock.owned_by_current_cpu()};
-};
-
 sched::PinnedDescription module_target(Kernel& kernel, uptr fd)
 {
     if (fd >= sched::max_process_fds)
@@ -199,6 +174,57 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
         return eintr;
     }
     complete = false; // The resume decides; a completed retry re-dispatches the call.
+    return eagain;
+}
+
+// The wait that the answer of a file's service names, if it lets the call sleep.
+std::optional<u32> parked_on(i64 result)
+{
+    return result <= ModuleCallParking::parks && result > ModuleCallParking::parks - i64{ModuleCallParking::waits}
+               ? std::optional{static_cast<u32>(ModuleCallParking::parks - result)}
+               : std::nullopt;
+}
+
+// The service of the file is not done with the call. The thread sleeps until the service wakes it,
+// and looks again after a while in case of a signal.
+i64 park_module_call(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ModuleFileHandle file,
+    i32 fd,
+    u32 wait,
+    bool& complete,
+    bool resumes_file = true
+)
+{
+    constexpr u64 patience = 20'000'000;
+    auto& scheduler = kernel.scheduler();
+    auto* thread = scheduler.current_thread();
+    const auto now = arch::monotonic_nanoseconds();
+    const u64 key = ModuleCallParking::key | wait;
+    auto ticket = thread && now ? scheduler.register_current_wait(sched::ThreadWaitReason::device_read, key)
+                                : Status::fault("no thread to park");
+    if (!ticket)
+    {
+        return eintr;
+    }
+    bind_module_wait(process, *thread, file, fd, ticket.value(), key);
+    if (!resumes_file)
+    {
+        // The call is no file call, so it comes back on its own route and looks its file up again.
+        thread->module_read = {};
+    }
+    if (!scheduler.arm_wait_deadline(ticket.value(), now.value() + patience, sched::DeadlineAction::retry)
+        && scheduler.wait_pending(ticket.value()))
+    {
+        scheduler.cancel_current_wait(ticket.value());
+        return eintr;
+    }
+    if (module_call_parking.due(wait))
+    {
+        scheduler.wake_waiters(sched::ThreadWaitReason::device_read, key);
+    }
+    complete = false;
     return eagain;
 }
 } // namespace
@@ -463,7 +489,7 @@ bool module_file_ioctl(
     const auto call = module_call(kernel, process, *target.get());
     {
         const ModuleCallScope scope{&process, kernel.scheduler().current_thread()};
-        const DriverCallWindow unlocked;
+        const smp::DriverCallWindow unlocked;
         const auto command = static_cast<u32>(a[1]);
         result = event::hooks.operations && file.value()->operations == event::hooks.operations
                      ? event::hooks.control(
@@ -480,7 +506,11 @@ bool module_file_ioctl(
                      : file.value()->operations->ioctl(*file.value(), call, command, a[2]);
     }
     static_cast<void>(fs::kernel_module_files.put(file.value()));
-    if (result == module_restart_syscall)
+    if (const auto wait = parked_on(result))
+    {
+        result = park_module_call(kernel, process, target->module_file, static_cast<i32>(a[0]), *wait, complete);
+    }
+    else if (result == module_restart_syscall)
     {
         result = restart_module_call(
             kernel,
@@ -552,7 +582,7 @@ i64 module_file_vector_io(
     const auto transfer = [&](const PipeVector& vector)
     {
         u64 at = position;
-        const DriverCallWindow unlocked;
+        const smp::DriverCallWindow unlocked;
         const i64 moved = writing ? operations.write(*file.value(), call, vector.base, vector.length, at)
                                   : operations.read(*file.value(), call, vector.base, vector.length, at);
         return moved;
@@ -633,6 +663,7 @@ bool module_file_mmap(
     sched::ProcessControlBlock& process,
     const sched::PinnedDescription& target,
     const std::array<uptr, 6>& a,
+    bool& complete,
     i64& result
 )
 {
@@ -688,12 +719,21 @@ bool module_file_mmap(
     const ModuleMapRequest request{a[5], size, static_cast<u32>(protection), static_cast<u32>(mode)};
     ModuleMapping mapping{};
     {
-        const DriverCallWindow unlocked;
+        const smp::DriverCallWindow unlocked;
         result = file.value()->operations->mmap(*file.value(), call, request, mapping);
     }
     if (result < 0)
     {
         static_cast<void>(fs::kernel_module_files.put(file.value()));
+        if (result == module_restart_syscall)
+        {
+            result = eintr;
+        }
+        else if (const auto wait = parked_on(result))
+        {
+            result =
+                park_module_call(kernel, process, target->module_file, static_cast<i32>(a[4]), *wait, complete, false);
+        }
         return true;
     }
     // The area owns this reference from here; a failure closes the mapping

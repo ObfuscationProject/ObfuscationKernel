@@ -24,7 +24,8 @@ struct Translation
     }
 
     Window<leaf, 3> driver{};
-    Table root{}, directory{}, leaves[3]{};
+    Window<leaf, 3, LL_VIEW_BASE> views{};
+    Table view_directory{}, root{}, directory{}, leaves[3]{};
     usize used{};
 
     bool map(uptr va, uptr pa, u64 flags)
@@ -59,6 +60,8 @@ struct Translation
         {
             driver.initialize(storage.tables);
             root.entries[LL_PCI_HEAP_BASE >> 30] = driver.link();
+            views.initialize({&view_directory, 1});
+            root.entries[LL_VIEW_BASE >> 30] = views.link();
             if (!map(LL_PCI_RUNS_BASE, reinterpret_cast<uptr>(storage.bus), ro))
             {
                 return false;

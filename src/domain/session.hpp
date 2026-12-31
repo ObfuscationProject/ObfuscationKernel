@@ -22,6 +22,7 @@ enum class Exit
 //   fence(end)             silences the device and says what it may still do
 //   broken()               the kernel's side found the shared region in disorder
 //   news(event)            fills an event of the service if there is one
+//   takes(operation)       whether this request uses the auxiliary word
 //   close()                the service ends here, before the device is silenced
 //   stop_grace             nanoseconds it may take to stop, slice_limit requests between two waits,
 //                          stall_limit ticks without any request
@@ -206,7 +207,7 @@ public:
         if (__builtin_memcmp(&header_, &wire.header, sizeof(header_)) || ll_get(&wire.commands, &r) != 1
             || wire.commands.head != wire.commands.tail || wire.replies.head != wire.replies.tail
             || wire.events.head != wire.events.tail || r.generation != id_ || !++calls_ || r.sequence != calls_
-            || r.size != sizeof(r) || r.status || r.auxiliary || r.reserved
+            || r.size != sizeof(r) || r.status || (r.auxiliary && !self().takes(r.operation)) || r.reserved
             || (r.operation == LL_HELLO) != (calls_ == 1) || !self().dispatch(r))
         {
             finish(End::protocol);
@@ -265,6 +266,12 @@ protected:
     [[nodiscard]] bool available() const
     {
         return !owner_.occupied && !owner_.blocked && owner_.attempts < 4 && !id_;
+    }
+
+    // This call is not part of the slice's limit.
+    void uncounted()
+    {
+        --slice_;
     }
 
     Status refuse(Status reason)

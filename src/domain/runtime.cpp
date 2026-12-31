@@ -261,6 +261,13 @@ bool await(Condition condition, u64 patience)
     }
     return static_cast<bool>(started);
 }
+
+// A monitor may be ready a little later than its card. Without one the desktop does without this display.
+void offer_first_picture()
+{
+    static_cast<void>(await([] { return graphics_service()->has_picture(); }, 1'000'000'000));
+    offer_screen();
+}
 } // namespace
 
 Status load_driver(Kernel& kernel, std::string_view path)
@@ -302,6 +309,10 @@ Status load_driver(Kernel& kernel, std::string_view path)
         static_cast<void>(await([&] { return progress.attached || progress.ended; }, patience));
         if (progress.attached)
         {
+            if (place == Place::graphics)
+            {
+                offer_first_picture();
+            }
             return {};
         }
         static_cast<void>(stop_worker(place));
@@ -364,6 +375,19 @@ void start_network(Kernel& kernel)
 #endif
 #if defined(OK_ENABLE_TEST_POINTS)
     run_trials(kernel);
+#endif
+#if defined(OK_LIBLINUX_DRIVER) && defined(OK_ENABLE_TEST_POINTS)
+    if (select(Place::graphics, 0).graphics())
+    {
+        const auto& progress = resident(Place::graphics).progress;
+        if (start_worker(kernel, Place::graphics)
+            && await([&] { return progress.attached || progress.ended; }, 20'000'000'000) && progress.attached)
+        {
+            offer_first_picture();
+            static_cast<void>(check_graphics());
+        }
+        return;
+    }
 #endif
     if (!start_worker(kernel, Place::network))
     {

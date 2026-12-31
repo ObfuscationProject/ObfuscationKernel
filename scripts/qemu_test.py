@@ -22,7 +22,8 @@ QEMU_DEBUG_EXIT_SUCCESS = 33
 DEFAULT_QEMU_TIMEOUT_SECONDS = 100.0
 VIRTUAL_DISK_SIZE = 16 * 1024 * 1024
 # Network cards that QEMU has, by their PCI identity.
-DOMAIN_CARDS = {"8086:10d3": "e1000e", "8086:10c9": "igb", "1af4:1041": "virtio-net-pci,disable-legacy=on"}
+DOMAIN_CARDS = {"8086:10d3": "e1000e", "8086:10c9": "igb", "1af4:1041": "virtio-net-pci,disable-legacy=on",
+                "1af4:1050": "virtio-gpu-pci"}
 BASE_COVERAGE_FIELDS = ("fs", "simplefs", "ext4", "user", "posix", "shell", "modes", "gui")
 CAPABILITY_COVERAGE_FIELDS = {
     "display": ("framebuffer", "ramfb", "virtio_gpu"),
@@ -157,6 +158,10 @@ def domain_card(driver: Path | None) -> tuple[str, str] | None:
     raise QemuConfigurationError(f"QEMU has no card for {driver}")
 
 
+def serves_graphics(card: tuple[str, str] | None) -> bool:
+    return card is not None and "gpu" in card[1]
+
+
 def domain_network(arch: str, command: list[str], peer: int, card: tuple[str, str] | None = None) -> None:
     if arch == "aarch64":
         command += ["-global", "virtio-mmio.force-legacy=false", "-nic", "none"]
@@ -165,6 +170,9 @@ def domain_network(arch: str, command: list[str], peer: int, card: tuple[str, st
         device = "virtio-net-pci,disable-legacy=on,addr=0x8,romfile="
     if card:
         device = f"{card[1]},addr=0x8,romfile="
+    if serves_graphics(card):
+        command += ["-device", device, "-device", "edu,addr=0x7,dma_mask=0xffffffff"]
+        return
     # Every QEMU build has this backend, unlike user networking. The frames
     # go to the EchoPeer behind that UDP port.
     link = f"dgram,id=domain,local.type=inet,local.host=127.0.0.1,local.port=0,remote.type=inet,remote.host=127.0.0.1,remote.port={peer}"
@@ -195,7 +203,12 @@ def domain_passed(arch: str, stdout: str, card: tuple[str, str] | None = None) -
         expected += [f"OK_LIBLINUX pci=00:08.0 id={card[0]} dma=unprotected"] if card else \
             ["OK_LIBLINUX net_end=timeout", "OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_end=fault",
              "OK_LIBLINUX net_guard=retired"]
-        expected += ["OK_LIBLINUX net=attached", "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128"]
+        if serves_graphics(card):
+            expected += ["OK_LIBLINUX node=dri/renderD128", "OK_LIBLINUX node=dri/card0",
+                         "OK_LIBLINUX graphics=attached", "OK_LIBLINUX screen=offered",
+                         "OK_LIBLINUX graphics=live driver=virtio_gpu"]
+        else:
+            expected += ["OK_LIBLINUX net=attached", "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128"]
     else:
         expected = ["OK_LIBLINUX refused=unsupported-architecture"]
     lines = [line for line in stdout.splitlines() if line.startswith("OK_LIBLINUX ")]
@@ -386,7 +399,9 @@ def run_kernel(
         command = qemu_command(arch, qemu, runnable_kernel, display, debug_exit, scratch_disk, cpus)
         if liblinux and arch == "x86_64":
             domain_disk(command, scratch_disk)
-        if liblinux and arch in ("x86_64", "aarch64"):
+        if liblinux and arch in ("x86_64", "aarch64") and serves_graphics(card):
+            domain_network(arch, command, 0, card)
+        elif liblinux and arch in ("x86_64", "aarch64"):
             peer.bind(("127.0.0.1", 0))
             domain_network(arch, command, peer.getsockname()[1], card)
             echo = domain_peer.EchoPeer(peer)

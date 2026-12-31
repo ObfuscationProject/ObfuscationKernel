@@ -6,15 +6,15 @@
 
 namespace ok::domain
 {
-// The gigabyte from LL_PCI_HEAP_BASE in a PCI domain's own translation: heap,
+// A gigabyte in a PCI domain's own translation. The one from LL_PCI_HEAP_BASE has heap,
 // coherent memory and device registers. Encode(address, access) gives a leaf.
 // Every entry into the domain drops all translations of the CPU, so a change
 // needs no other flush, and a freed address may be used again at once.
-template <u64 (*Encode)(u64, Access), u64 Branch>
+template <u64 (*Encode)(u64, Access), u64 Branch, uptr Base = LL_PCI_HEAP_BASE>
 class Window final
 {
 public:
-    static constexpr uptr base = LL_PCI_HEAP_BASE, size = uptr{1} << 30;
+    static constexpr uptr base = Base, size = uptr{1} << 30;
 
     void initialize(std::span<Table> tables)
     {
@@ -22,6 +22,32 @@ public:
         directory_ = tables.data();
         leaves_ = tables.subspan(1);
         used_ = 0;
+        spare_ = nullptr;
+        spares_ = 0;
+    }
+
+    // Another table for leaves, zeroed. It stays until the window is initialized again.
+    void add(Table& table)
+    {
+        table.entries[0] = reinterpret_cast<uptr>(spare_);
+        spare_ = &table;
+        ++spares_;
+    }
+
+    [[nodiscard]] usize spares() const
+    {
+        return spares_;
+    }
+
+    // How many tables a mapping needs that are not there yet.
+    [[nodiscard]] usize missing(uptr va, usize pages) const
+    {
+        usize count = 0;
+        for (uptr at = va & ~uptr{0x1fffff}; at < va + pages * LL_PAGE; at += 0x200000)
+        {
+            count += !directory_->entries[(at >> 21) & 511];
+        }
+        return count;
     }
 
     // The entry for the level above.
@@ -73,11 +99,22 @@ private:
         auto& branch = directory_->entries[(va >> 21) & 511];
         if (!branch)
         {
-            if (!create || used_ == leaves_.size())
+            if (!create || (used_ == leaves_.size() && !spare_))
             {
                 return nullptr;
             }
-            branch = reinterpret_cast<uptr>(&leaves_[used_++]) | Branch;
+            auto* table = spare_;
+            if (used_ < leaves_.size())
+            {
+                table = &leaves_[used_++];
+            }
+            else
+            {
+                spare_ = reinterpret_cast<Table*>(static_cast<uptr>(table->entries[0]));
+                table->entries[0] = 0;
+                --spares_;
+            }
+            branch = reinterpret_cast<uptr>(table) | Branch;
         }
         // The CPU may have marked the entry as accessed.
         const auto leaves = static_cast<uptr>(branch & ~u64{LL_PAGE - 1});
@@ -87,6 +124,8 @@ private:
     Table* directory_{};
     std::span<Table> leaves_{};
     usize used_{};
+    Table* spare_{};
+    usize spares_{};
 };
 
 // Hands out page-aligned addresses of one range, with an unmapped page after each.

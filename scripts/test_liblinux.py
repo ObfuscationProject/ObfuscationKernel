@@ -78,8 +78,9 @@ def main():
                         "-o", out / "pci_model.o"], check=True, cwd=root)
         subprocess.run([args.cxx, "-std=c++23", *flags, "-pthread", "-no-pie", "-fno-exceptions",
                         "tests/host/liblinux_tests.cpp", "tests/host/liblinux_net_tests.cpp",
-                        "tests/host/liblinux_pci_tests.cpp", out / "net_model.o", out / "pci_model.o",
-                        "src/domain/image.cpp", "src/domain/boot.cpp", "src/memory/memory.cpp", out / "model.o",
+                        "tests/host/liblinux_pci_tests.cpp", "tests/host/liblinux_graphics_tests.cpp", out / "net_model.o", out / "pci_model.o",
+                        "src/domain/image.cpp", "src/domain/boot.cpp", "src/memory/memory.cpp",
+                        "src/memory/module_memory.cpp", "src/memory/slab.cpp", out / "model.o",
                         "-o", out / "model"], check=True, cwd=root)
         subprocess.run([out / "model"], check=True, cwd=root)
         disk = out / "scratch"
@@ -129,6 +130,14 @@ def main():
         assert qemu_test.domain_passed("aarch64", pci + live, card)
         assert not qemu_test.domain_passed("aarch64", network, card)
         assert not qemu_test.domain_passed("aarch64", pci + live)
+        gpu = ("1af4:1050", "virtio-gpu-pci")
+        qemu_test.domain_network("aarch64", arm, 0, gpu)
+        assert "virtio-gpu-pci,addr=0x8,romfile=" in arm and arm[-1].startswith("edu,")
+        screen = ("OK_LIBLINUX pci=00:08.0 id=1af4:1050 dma=unprotected\nOK_LIBLINUX node=dri/renderD128\n"
+                  "OK_LIBLINUX node=dri/card0\nOK_LIBLINUX graphics=attached\nOK_LIBLINUX screen=offered\n"
+                  "OK_LIBLINUX graphics=live driver=virtio_gpu\n")
+        assert qemu_test.domain_passed("aarch64", pci + screen, gpu)
+        assert not qemu_test.domain_passed("aarch64", pci + screen.replace("live", "failed"), gpu)
         passed += network
         assert qemu_test.domain_passed("x86_64", passed)
         assert not qemu_test.domain_passed("x86_64", passed.replace("irq=2", "irq=1"))

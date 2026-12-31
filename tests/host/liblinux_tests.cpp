@@ -791,6 +791,7 @@ void mappings()
 
 void network_tests();
 void pci_tests();
+void graphics_tests();
 
 int main()
 {
@@ -805,8 +806,10 @@ int main()
     net_pci();
     network_tests();
     pci_tests();
+    graphics_tests();
     std::puts(
-        "liblinux scope=hosted admission=pass rings=pass ownership=pass block=pass net=pass pci=pass restart=pass "
+        "liblinux scope=hosted admission=pass rings=pass ownership=pass block=pass net=pass pci=pass graphics=pass "
+        "restart=pass "
         "failures=pass"
     );
 }

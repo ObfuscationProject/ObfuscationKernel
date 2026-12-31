@@ -1,6 +1,7 @@
 #pragma once
 
 #include "boot.hpp"
+#include "graphics_host.hpp"
 #include "memory.hpp"
 #include "network.hpp"
 #include "ok/arch/clock.hpp"
@@ -92,6 +93,11 @@ struct Package
     [[nodiscard]] bool pci() const
     {
         return manifest.size() > 64 && (manifest[20] & LL_PCI);
+    }
+
+    [[nodiscard]] bool graphics() const
+    {
+        return pci() && (manifest[20] & LL_GRAPHICS);
     }
 };
 
@@ -192,6 +198,41 @@ struct NetworkHost
     }
 };
 
+// How a graphics domain runs. Its service has a lock of its own.
+struct ScreenHost
+{
+    struct Scope
+    {
+        Scope()
+        {
+        }
+    };
+
+    static constexpr Place place = Place::graphics;
+
+    static constexpr bool trials()
+    {
+        return false;
+    }
+
+    template <class Service>
+    static bool settle(const Service& service, bool)
+    {
+        auto& progress = resident(place).progress;
+        if (service.service().attached() && published != service.generation())
+        {
+            published = service.generation();
+            publish_nodes(service.region(), device);
+            log("OK_LIBLINUX graphics=attached\n");
+            progress.attached = true;
+        }
+        return true;
+    }
+
+    static inline constinit u64 published{};
+    static inline constinit PciDevice device{};
+};
+
 // Runs one domain until it ends.
 template <class Host, class Service, class Board>
 void serve(Service& service, Board& board, bool trial)
@@ -199,6 +240,7 @@ void serve(Service& service, Board& board, bool trial)
     while (service.live())
     {
         u64 timeout{};
+        bool ran{};
         {
             const typename Host::Scope gate;
             const auto now = arch::monotonic_nanoseconds();
@@ -209,6 +251,7 @@ void serve(Service& service, Board& board, bool trial)
             }
             service.interrupt(board.take());
             service.resume(now.value(), stopping());
+            ran = !service.waiting();
             while (service.live() && !service.waiting())
             {
                 if (!smp::rcu_enter(smp::RcuMode::idle))
@@ -230,6 +273,11 @@ void serve(Service& service, Board& board, bool trial)
                 break;
             }
             timeout = service.deadline() - now.value();
+        }
+        // One wake can stand for several events, and each turn delivers one. Sleep only when none was left.
+        if (ran)
+        {
+            continue;
         }
         const auto status = park(Host::place, timeout);
         if (!status && status.code() != StatusCode::would_block && !stopping())
@@ -282,6 +330,10 @@ int supervise(
             }
         }
         serve<Host>(service, board, scenario != 0);
+        if constexpr (requires { service.retire(); })
+        {
+            service.retire();
+        }
         const auto end = service.end();
         if (end != End::stopped || Host::trials())
         {
@@ -359,6 +411,23 @@ int run_place(Place place)
         return 0;
     }
     announce(device.value());
+    if (place == Place::graphics)
+    {
+        auto* const service = graphics_service();
+        using Card = FunctionBoard<Cpu, GraphicsStorage>;
+        Memory<GraphicsStorage> memory(frames(), service ? package.value().heap_pages : ~usize{0});
+        ScreenHost::device = device.value();
+        ScreenHost::published = 0;
+        return supervise<ScreenHost>(
+            memory,
+            "graphics",
+            0,
+            [&] { return Card(place, memory, device.value().address); },
+            [&](auto& owner, auto& storage, auto& board)
+            { return GraphicsFunction<Card, GraphicsService>(owner, storage, board, *service); },
+            [&](auto& service, u32) { return service.start(chosen.file, chosen.policy, package.value(), Target); }
+        );
+    }
     const auto start = [&](auto& service, u32 scenario)
     { return service.start(chosen.file, chosen.policy, package.value(), Target, scenario); };
     using Function = FunctionBoard<Cpu, PciStorage>;

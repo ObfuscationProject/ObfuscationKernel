@@ -60,8 +60,9 @@ enum class LockRank : u8
     module_files = 45,        // Leaf: native modules' character regions, device nodes and files.
     task_table = 46,
     file_requests = 47,
-    device = 48,     // A driver's rings; the lowest rank a bottom half takes.
-    module_rcu = 49, // Shared RCU grace-period state (ok/smp/rcu.hpp).
+    driver_domain = 47, // The files of a driver domain (src/domain/graphics.hpp). A leaf.
+    device = 48,        // A driver's rings; the lowest rank a bottom half takes.
+    module_rcu = 49,    // Shared RCU grace-period state (ok/smp/rcu.hpp).
     wait_hash = 50,
     module_workqueue = 51, // A native module work queue's items and workers.
     task = 52,

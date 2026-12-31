@@ -91,6 +91,8 @@ public:
             {
                 driver_.initialize(s.tables);
                 pdpt_.entries[LL_PCI_HEAP_BASE >> 30] = driver_.link();
+                views_.initialize({&view_dir_, 1});
+                pdpt_.entries[LL_VIEW_BASE >> 30] = views_.link();
                 place(LL_PCI_RUNS_BASE, s.bus, sizeof(s.bus), ro);
             }
             return map_domain(
@@ -137,6 +139,11 @@ public:
     [[nodiscard]] auto& driver()
     {
         return driver_;
+    }
+
+    [[nodiscard]] auto& views()
+    {
+        return views_;
     }
 
     bool identity(uptr address, u64 access)
@@ -263,7 +270,9 @@ private:
     Table pml4_, pdpt_, worker_dir_, worker_, low_dir_, leaves_[8], mmio_;
     Table* low_{};
     Table* high_{};
+    Table view_dir_;
     Window<leaf, 3> driver_{};
+    Window<leaf, 3, LL_VIEW_BASE> views_{};
     Storage* storage_{};
     NetStorage* net_{};
     Split split_[3]{};

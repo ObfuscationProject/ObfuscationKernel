@@ -2046,6 +2046,7 @@ bool module_file_mmap(
     sched::ProcessControlBlock& process,
     const sched::PinnedDescription& target,
     const std::array<uptr, 6>& arguments,
+    bool& complete,
     i64& result
 );
 // The device_read channel a poll of a module file watches; 0 for another description.

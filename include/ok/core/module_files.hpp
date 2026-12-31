@@ -79,6 +79,19 @@ enum ModuleCallFlags : u32
 // interpreted.
 inline constexpr i64 module_restart_syscall = -512;
 
+// For services of the kernel itself: an ioctl or mmap that needs longer sleeps and is dispatched again. It
+// returns module_call_parks minus the number of its wait, and takes up its work when it comes back.
+// A signal does not end such a sleep. The service learns of it from its next short wait.
+struct ModuleCallParking
+{
+    static constexpr i64 parks = -0x100000;
+    static constexpr u64 key = u64{0x52} << 56;
+    static constexpr u32 waits = 256;
+
+    // Whether the wait has something to do already.
+    bool (*due)(u32 wait);
+};
+
 // Linux POLL* bits (the same values as OK_POLL*).
 inline constexpr u32 module_poll_in = 0x0001U;
 inline constexpr u32 module_poll_pri = 0x0002U;

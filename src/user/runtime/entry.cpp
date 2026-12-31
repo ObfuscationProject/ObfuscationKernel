@@ -1092,7 +1092,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             }
             // Route and map the same description across a sibling's close.
             i64 result{};
-            if (module_file_mmap(kernel, *process, *pinned, a, result) || display_mmap(*process, *pinned, a, result))
+            if (module_file_mmap(kernel, *process, *pinned, a, complete, result)
+                || display_mmap(*process, *pinned, a, result))
             {
                 return result;
             }

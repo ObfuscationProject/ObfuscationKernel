@@ -122,6 +122,11 @@ private:
         return link_.news(event);
     }
 
+    [[nodiscard]] static constexpr bool takes(u32)
+    {
+        return false;
+    }
+
     void close()
     {
         link_.close();

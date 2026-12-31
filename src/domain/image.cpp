@@ -310,10 +310,11 @@ Result<PciPackage> describe_pci(Bytes manifest, const Policy& policy, u32 target
         .heap_pages = static_cast<u32>(little(manifest, 32, 4)),
         .matches = static_cast<u32>(little(manifest, 24, 4)),
     };
+    const bool graphics = package.profile == (LL_PCI | LL_GRAPHICS);
     const u32 expected[] = {
         LL_MAGIC,
         LL_MAJOR,
-        LL_PCI_MINOR,
+        graphics ? LL_GRAPHICS_MINOR : LL_PCI_MINOR,
         target,
         LL_PAGE,
         package.profile,
@@ -335,7 +336,7 @@ Result<PciPackage> describe_pci(Bytes manifest, const Policy& policy, u32 target
             return Status::unsupported("domain manifest");
         }
     }
-    if (!(package.profile & LL_PCI) || (package.profile & ~(LL_PCI | LL_ETHERNET)) || !package.heap_pages
+    if (!(package.profile & LL_PCI) || (!graphics && (package.profile & ~(LL_PCI | LL_ETHERNET))) || !package.heap_pages
         || package.heap_pages > LL_PCI_HEAP_PAGES || package.heap_pages % (LL_PCI_RUN / LL_PAGE) || !package.matches
         || manifest.size() != 64 + package.matches * sizeof(ll_pci_match))
     {

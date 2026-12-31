@@ -1108,6 +1108,18 @@ ThreadControlBlock* SchedulerState::find_record(ThreadId tid)
     return thread.tid == tid && RecordedThreadSlot{}(thread.slot_state) ? &thread : nullptr;
 }
 
+bool SchedulerState::thread_runs(ThreadId tid) const
+{
+    const auto index = directory_.lookup(tid);
+    if (!index)
+    {
+        return false;
+    }
+    const auto& slot = slots_[*index / max_threads_per_process];
+    return slot.visible() && !slot.flagged(RunFlag::pending_exit)
+           && slot.block().thread_slot(*index % max_threads_per_process).tid == tid;
+}
+
 ThreadControlBlock* SchedulerState::find_thread_by_tid(ThreadId tid)
 {
     check_lookup("SchedulerState::find_thread_by_tid");

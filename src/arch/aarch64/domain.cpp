@@ -59,6 +59,11 @@ public:
         return translation.driver;
     }
 
+    [[nodiscard]] auto& views()
+    {
+        return translation.views;
+    }
+
     bool retire()
     {
         translation.root.entries[1] = translation.root.entries[LL_PCI_HEAP_BASE >> 30] = 0;

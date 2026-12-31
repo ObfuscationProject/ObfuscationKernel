@@ -1,8 +1,8 @@
 # Graphics in a driver domain
 
-Status: steps 1 and 2 are built. For step 3 the DRM core and the unmodified
-`virtio-gpu` run in the runtime's hosted model; the kernel's side is open.
-The exchange is `include/liblinux/graphics.h`, minor 5. It follows
+Status: steps 1 to 3 are built, and the kernel's side is described in
+[driver domains](../modules/liblinux.md#graphics). The exchange is
+`include/liblinux/graphics.h`, minor 5. It follows
 [giving a driver domain a PCI function](LIBLINUX_PCI.md).
 
 ## Goal
@@ -69,14 +69,13 @@ domain ends instead, each request returns `EIO` and each file answers
 `ENODEV`, as after an unplugged device.
 
 Drivers follow nested pointers, so the kernel cannot copy an argument as a
-whole in advance. The outer record's size is in the ioctl number, and the
-kernel sends it along when it fits into the message page. Other copies cost
-a call each.
+whole in advance. Each copy costs a call. The outer record's size is in the
+ioctl number, so the kernel could send it along later.
 
 ## Buffer memory
 
 The domain's heap is for the driver's records. Buffer objects are page sets:
-the kernel allocates them, charges the process whose request asked for them
+the kernel allocates them, charges the user whose request asked for them
 and returns their bus addresses. A set is mapped into the domain only
 when the driver asks (`vmap`). A program's `mmap` gets a reply that names a
 set or a range of the function's memory, an offset and a memory type. The
@@ -87,8 +86,9 @@ stays until the function has been reset, like all of its memory.
 ## The native desktop
 
 The display of the desktop stays `/dev/displayN`. The runtime contains a DRM
-client. It takes the preferred mode, creates two buffers and
-offers them to the kernel as a scanout device. Presenting copies as today.
+client. It takes the preferred mode, creates a buffer and
+offers it to the kernel, which makes a scanout device of it. Presenting
+copies as today.
 Letting the compositor draw with the graphics processor is a later step. It
 needs no other display interface, only a way to present a page set.
 
@@ -119,7 +119,6 @@ both transports with one driver compares them.
 
 ## Open points
 
-- The size of page sets and the share of memory a process may take.
-- Whether polls answer from a state the domain publishes, so that `poll` does
-  not wait for the worker.
+- Mappings of the card's own memory, which `xe` with discrete cards and
+  virtio-gpu's host-visible memory need.
 - The slice limit for long display calculations in `xe`.

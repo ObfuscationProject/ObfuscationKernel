@@ -33,9 +33,10 @@ enum ll_graphics_operation
     LL_COPY_OUT,
     // flags: Linux open flags. Reply value: a free descriptor
     LL_FD_RESERVE,
-    // value: descriptor
+    // value: descriptor. Never refused
     LL_FD_CANCEL,
-    // value: descriptor, auxiliary: file, flags: Linux open flags
+    // value: descriptor, auxiliary: file, flags: Linux open flags. Never refused. If the program has
+    // closed the descriptor or is gone, a release of the file follows
     LL_FD_INSTALL,
     // value: descriptor. Reply auxiliary: file. LL_DENIED for a file of others
     LL_FD_FIND,

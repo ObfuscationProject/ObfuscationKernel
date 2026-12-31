@@ -72,6 +72,7 @@ struct Device final : ModuleFileOperations
     bool wake_read{};
     sched::RecordLock relock{};
     sched::WaitTicket contender{};
+    bool sleep_first{};  // The call sleeps in its service before anything else.
     bool signal_first{}; // The signal arrives after the call entered, before the wait.
 
     Status open(ModuleFile& opened, const ModuleCall&) override
@@ -105,6 +106,10 @@ struct Device final : ModuleFileOperations
     i64 ioctl(ModuleFile&, const ModuleCall&, u32 command, uptr) override
     {
         ++waits;
+        if (std::exchange(sleep_first, false))
+        {
+            return ModuleCallParking::parks - 3;
+        }
         if (std::exchange(signal_first, false))
         {
             enqueue(*kernel_ptr, signal_pid, signal_pid, signal);
@@ -847,7 +852,8 @@ void wake_and_signal(Kernel& kernel)
 // module returns -ERESTARTSYS, the call parks bound to its origin, and the
 // resume restarts it under SA_RESTART (the restarted ioctl then takes the
 // completion) or fails it with EINTR. The completion count is untouched.
-void completion_wait(Kernel& kernel, bool restart)
+// With `slept` the call has slept in its service before, on another key.
+void completion_wait(Kernel& kernel, bool restart, bool slept = false)
 {
     const auto pid = create(kernel);
     const auto fd = open_node(kernel, pid);
@@ -855,10 +861,27 @@ void completion_wait(Kernel& kernel, bool restart)
     auto& process = *kernel.scheduler().find(pid);
     auto& thread = thread_of(kernel, pid, pid);
     const u32 waits = device.waits, interrupted = device.interrupted, successes = device.successes;
+    if (slept)
+    {
+        module_call_parking.due = [](u32) { return false; };
+        device.sleep_first = true;
+        enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_completion, 0);
+        expect(thread.syscall_pending && thread.wait_key == (ModuleCallParking::key | 3) && bound(kernel, pid));
+        CHECK(kernel.scheduler().complete_wait(thread.wait_registration.ticket(), sched::WaitCompletion::ready));
+    }
     device.signal_first = true;
     device.signal_pid = pid;
     device.signal = 10;
-    enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_completion, 0);
+    if (slept)
+    {
+        // The signal finds the call at its next look, not in its sleep.
+        resume(kernel, pid, pid);
+        --device.waits;
+    }
+    else
+    {
+        enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_completion, 0);
+    }
     expect(device.waits == waits + 1 && device.interrupted == interrupted + 1 && device.done.done == 0);
     expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
     if (restart)
@@ -1075,6 +1098,8 @@ int main()
     wake_and_signal(kernel);
     completion_wait(kernel, false);
     completion_wait(kernel, true);
+    completion_wait(kernel, false, true);
+    completion_wait(kernel, true, true);
     mutex_wait(kernel, false);
     mutex_wait(kernel, true);
     queue_waits(kernel);

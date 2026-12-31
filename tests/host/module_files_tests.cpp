@@ -63,7 +63,7 @@ void regions()
     }
     CHECK(table.register_region(0, 512, 0, 1, "x", ops, nullptr).status().code() == StatusCode::denied);
     CHECK(
-        table.register_region(fs::kernel_file_slot + 1, 226, 0, 1, "x", ops, nullptr).status().code()
+        table.register_region(fs::domain_file_slot + 1, 226, 0, 1, "x", ops, nullptr).status().code()
         == StatusCode::denied
     );
     CHECK(table.register_region(0, 226, 0, 257, "x", ops, nullptr).status().code() == StatusCode::invalid_argument);
@@ -188,14 +188,17 @@ void files()
         slot = made.value();
     }
     CHECK(table.create_anonymous(3, ops, nullptr, 2, "[x]").status().code() == StatusCode::system_file_limit);
+    // The files of a driver domain do not take their places.
+    auto domain = table.create_anonymous(fs::domain_file_slot, ops, nullptr, 2, "[drm]");
+    CHECK(domain && table.put(domain.value()));
     // The kernel's own services have a share the modules cannot take.
     auto kernel = table.create_anonymous(fs::kernel_file_slot, ops, nullptr, 2, "[kernel]");
-    CHECK(kernel && table.put(kernel.value()) && ops.releases == 3);
+    CHECK(kernel && table.put(kernel.value()) && ops.releases == 4);
     for (auto* slot : all)
     {
         CHECK(table.put(slot));
     }
-    CHECK(ops.releases == 3 + all.size() && table.statistics().files == 0);
+    CHECK(ops.releases == 4 + all.size() && table.statistics().files == 0);
     CHECK(table.unregister_region(3, drm.value()));
 }
 

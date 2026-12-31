@@ -108,6 +108,7 @@ ticket operations for a module without the kernel's startup define.
 | 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 47 | `file_requests` | A | 1 | Sleeping position and writer owners, wait registration and removal |
+| 47 | `driver_domain` | A, leaf | 1 | The graphics service of a driver domain: requests, open files, mappings, page sets and the damage of the picture (`liblinux.md`). Copies, wakes, page allocation and descriptor changes run outside |
 | 48 | `device` | A | per driver | Driver rings and UART FIFO access, the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Kernel and module [RCU](rcu.md) membership, grace periods and callback lists |
 | 50 | `wait_hash` | A | 64 buckets, one link allocator and one lock per entry stack slot | Bucket links; page free lists of the links; pipe continuation publication. The three kinds are separate holds that never overlap. The per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
