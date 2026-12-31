@@ -1,6 +1,8 @@
 # Graphics in a driver domain
 
-Status: design. Of step 1 the virtio transport is built. It follows
+Status: steps 1 and 2 are built. For step 3 the DRM core and the unmodified
+`virtio-gpu` run in the runtime's hosted model; the kernel's side is open.
+The exchange is `include/liblinux/graphics.h`, minor 5. It follows
 [giving a driver domain a PCI function](LIBLINUX_PCI.md).
 
 ## Goal
@@ -48,14 +50,14 @@ The profile adds these services to the PCI one.
 
 | Direction | Message | Meaning |
 | --- | --- | --- |
-| Kernel to domain | `OPEN`, `RELEASE` | A file of a node, by number |
-| Kernel to domain | `IOCTL`, `READ`, `POLL`, `MAP` | One request with its own number |
-| Kernel to domain | `CANCEL` | The caller has a signal; `signal_pending` becomes true for it |
-| Domain to kernel | `REPLY` | Result of a request |
-| Domain to kernel | `COPY_IN`, `COPY_OUT` | User memory of the caller of a live request |
-| Domain to kernel | `WAKE` | Readiness of a file changed |
-| Domain to kernel | `FILE` | Installs a descriptor for a fence or buffer in the caller |
-| Domain to kernel | `PAGES`, `PAGES_MAP`, `PAGES_FREE` | Buffer memory |
+| Kernel to domain | `LL_REQUEST` | A request waits in the shared region. `offset` is its place and `auxiliary` its number |
+| Kernel to domain | `LL_CANCEL` | The caller has a signal; `signal_pending` becomes true for it |
+| Domain to kernel | `LL_REPLY` | Result of a request |
+
+A request is a record: open, ioctl, read, poll, map, release of a file or of
+a mapping, show a part of the picture. Releases have no reply. The calls of
+the domain for user copies, readiness, descriptors, page sets and the
+picture are listed in the header.
 
 On the kernel's side the nodes are ordinary
 [module files](../modules/module-files.md) on major 226. The calling thread

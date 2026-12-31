@@ -31,28 +31,27 @@ static_assert(LL_PCI_COHERENT_BASE + LL_PCI_COHERENT_PAGES * LL_PAGE <= LL_PCI_B
 static_assert(LL_PCI_BAR_BASE + LL_PCI_BAR_PAGES * LL_PAGE <= LL_PCI_HEAP_BASE + (u64{1} << 30));
 
 template <class T>
-concept FunctionControl =
-    requires(T& p, uptr va, u64 address, u16 offset, usize n, PciInterrupt kind, bool on) {
-        { p.claim(address) } -> std::same_as<bool>;
-        { p.bar(u8{}) } -> std::same_as<Result<PciBar>>;
-        { p.read(offset) } -> std::same_as<u32>;
-        p.write(offset, u32{});
-        // Zero when the function has no such capability, an error when nobody can tell.
-        { p.capability(offset, on) } -> std::same_as<Result<u16>>;
-        { p.map(va, address, n, Access::device) } -> std::same_as<bool>;
-        p.unmap(va, n);
-        // Contiguous zeroed pages that end below an address, or null.
-        { p.allocate(n, address) } -> std::same_as<u8*>;
-        p.release(static_cast<u8*>(nullptr), n);
-        { p.vectors(kind, u32{}) } -> std::same_as<Status>;
-        { p.mask(u32{}, on) } -> std::same_as<Status>;
-        { p.master(on) } -> std::same_as<Status>;
-        { p.reset() } -> std::same_as<Status>;
-        { p.frequency() } -> std::same_as<u64>;
-        { p.clock() } -> std::same_as<u64>;
-        { p.fence(on) } -> std::same_as<Fence>;
-        { p.retire() } -> std::same_as<bool>;
-    };
+concept FunctionControl = requires(T& p, uptr va, u64 address, u16 offset, usize n, PciInterrupt kind, bool on) {
+    { p.claim(address) } -> std::same_as<bool>;
+    { p.bar(u8{}) } -> std::same_as<Result<PciBar>>;
+    { p.read(offset) } -> std::same_as<u32>;
+    p.write(offset, u32{});
+    // Zero when the function has no such capability, an error when nobody can tell.
+    { p.capability(offset, on) } -> std::same_as<Result<u16>>;
+    { p.map(va, address, n, Access::device) } -> std::same_as<bool>;
+    p.unmap(va, n);
+    // Contiguous zeroed pages that end below an address, or null.
+    { p.allocate(n, address) } -> std::same_as<u8*>;
+    p.release(static_cast<u8*>(nullptr), n);
+    { p.vectors(kind, u32{}) } -> std::same_as<Status>;
+    { p.mask(u32{}, on) } -> std::same_as<Status>;
+    { p.master(on) } -> std::same_as<Status>;
+    { p.reset() } -> std::same_as<Status>;
+    { p.frequency() } -> std::same_as<u64>;
+    { p.clock() } -> std::same_as<u64>;
+    { p.fence(on) } -> std::same_as<Fence>;
+    { p.retire() } -> std::same_as<bool>;
+};
 
 template <class T, class Backing>
 concept PciBoard = FunctionControl<T> && requires(T& p, Backing& s) {
@@ -478,12 +477,11 @@ protected:
     using Base::board_;
     using Base::header_;
     using Base::id_;
-    using Base::s_;
     using Base::park;
+    using Base::s_;
     using Base::token;
 
 private:
-
     Addresses<32> registers_{LL_PCI_BAR_BASE, LL_PCI_BAR_PAGES};
     Addresses<128> memory_{LL_PCI_COHERENT_BASE, LL_PCI_COHERENT_PAGES};
     u32 vectors_{}, pending_{};

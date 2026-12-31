@@ -225,7 +225,8 @@ private:
             const u32 slot = consumed_[q]++ % LL_NET_COUNT;
             const auto item = queue.used[slot];
             if (item.id >= LL_NET_COUNT || !(busy_[q] & (1u << item.id))
-                || (q ? item.length || !link_.port().complete() : item.length < 26 || item.length > sizeof(ll_net_buffer)))
+                || (q ? item.length || !link_.port().complete()
+                      : item.length < 26 || item.length > sizeof(ll_net_buffer)))
             {
                 return false;
             }

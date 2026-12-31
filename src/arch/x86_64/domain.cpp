@@ -602,8 +602,8 @@ public:
         asm volatile("mov %%cr2,%0" : "=r"(fault));
         restore_tables();
         smp::rcu_resume();
-        if (room_.context.root != root || room_.context.frame != reinterpret_cast<uptr>(&f)
-            || f.cs != 8 || !(f.flags & 0x200) || f.vector == 2 || f.vector == 8 || f.vector == 18)
+        if (room_.context.root != root || room_.context.frame != reinterpret_cast<uptr>(&f) || f.cs != 8
+            || !(f.flags & 0x200) || f.vector == 2 || f.vector == 8 || f.vector == 18)
         {
             uncertain(room_.traps);
         }

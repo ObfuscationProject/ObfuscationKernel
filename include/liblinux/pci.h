@@ -89,8 +89,8 @@ static inline int ll_pci_compatible(const ll_header* h, ll_u32 target)
     const ll_u32 required = ll_le32(h->required), heap = ll_le32(h->arena_pages);
     return ll_le32(h->magic) == LL_MAGIC && ll_le16(h->major) == LL_MAJOR && ll_le16(h->minor) >= LL_PCI_MINOR
            && ll_le32(h->size) == sizeof(ll_exchange) && ll_le32(h->target) == target && (required & LL_PCI)
-           && !(required & ~(LL_PCI | LL_ETHERNET | LL_GRAPHICS)) && (ll_le32(h->offered) & required) == required && h->generation
-           && h->device && ll_le32(h->page_size) == LL_PAGE && ll_le32(h->tick_ns) == LL_TICK_NS
+           && !(required & ~(LL_PCI | LL_ETHERNET | LL_GRAPHICS)) && (ll_le32(h->offered) & required) == required
+           && h->generation && h->device && ll_le32(h->page_size) == LL_PAGE && ll_le32(h->tick_ns) == LL_TICK_NS
            && ll_le32(h->slots) == LL_SLOTS && heap && heap <= LL_PCI_HEAP_PAGES && !(heap % (LL_PCI_RUN / LL_PAGE))
            && !h->reserved;
 }
