@@ -189,6 +189,10 @@ The parser does not apply relocations or verify signatures.
 ELF first. It calls `NativeModuleLoader::load_file` for a native ET_REL
 object with an `.ok_module` descriptor. Linux .ko files without that
 descriptor are unsupported. Other files go to `ModuleImageLoader`.
+The optional [liblinux domain](liblinux.md) admits its own restricted
+`ET_DYN` fixtures by hash at boot and on each network restart. It does not
+execute Linux `.ko` files.
+
 An optional distribution `KernelExtension` may accept an OKMOD configuration
 package and activate a component already statically linked into the image. The
 kernel has no desktop package names or concrete external module types. The OS

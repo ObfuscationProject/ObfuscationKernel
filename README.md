@@ -19,6 +19,12 @@ The public C interface starts at [syscall.h](include/ok/uapi/syscall.h)
 layouts depend on the profile. See the [program limits](docs/qualification/LINUX_PROGRAMS.md)
 before choosing a binary.
 
+The optional [liblinux driver domain](docs/modules/liblinux.md) runs a
+scheduled MIT Virtio network fixture on x86_64 and aarch64. The x86_64
+boot CPU also runs an early MIT block fixture. Both are disabled by
+default. See the [guest checks](docs/qualification/LIBLINUX.md) before
+reserving test devices.
+
 ## Supported Architecture Profiles
 
 - `i386`

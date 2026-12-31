@@ -179,3 +179,10 @@ jobs:
         run: |
           xmake f -y -m debug -a ${{ matrix.arch }} --native_cow_fork=n
           xmake -y -b okernel_image
+      - name: Boot with the experimental driver domain
+        # i386 stands for the eight profiles that refuse the option at boot.
+        if: contains(fromJSON('["x86_64", "aarch64", "i386"]'), matrix.arch)
+        run: |
+          xmake f -y -m debug -a ${{ matrix.arch }} --native_cow_fork=y --liblinux=y
+          xmake -y -b okernel_image
+          xmake run okernel_image

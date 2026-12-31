@@ -22,6 +22,10 @@
 
 #include <string_view>
 
+#if defined(OK_LIBLINUX)
+#include "../domain/boot.hpp"
+#endif
+
 namespace
 {
 
@@ -386,6 +390,16 @@ extern "C" [[noreturn]] void kernel_main()
         }
 #endif
     }
+#if defined(OK_LIBLINUX)
+    // Only the block probe borrows the controller before AP admission.
+    if (status.ok())
+    {
+        ok::smp::bkl_unlock();
+        ok::domain::boot(platform_write);
+        ok::smp::bkl_lock();
+        ok::smp::bkl_mark_work();
+    }
+#endif
     if (status.ok())
     {
         status = ok::ok_kernel_entry(config);
@@ -453,6 +467,12 @@ extern "C" [[noreturn]] void kernel_main()
             }
             ok::detail::desktop_loop(false);
         }
+#if defined(OK_LIBLINUX) && !defined(OK_ENABLE_KERNEL_GUI)
+        if (ok::domain::network_running())
+        {
+            ok::detail::desktop_loop(false);
+        }
+#endif
 #if defined(OK_ENABLE_KERNEL_GUI)
         ok::detail::desktop_loop(true);
 #else

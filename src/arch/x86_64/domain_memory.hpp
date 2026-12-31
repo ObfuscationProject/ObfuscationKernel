@@ -1,0 +1,227 @@
+#pragma once
+
+#include "../../domain/network.hpp"
+#include "../x86_common/pit.hpp"
+
+namespace ok::domain::x86
+{
+// The native clock leaves channel zero stopped between one-shots.
+inline void start_probe_clock(auto out)
+{
+    constexpr u16 period = arch::x86::Pit::frequency / (1000000000u / LL_TICK_NS);
+    out(0x43, 0x34);
+    out(0x40, static_cast<u8>(period));
+    out(0x40, period >> 8);
+}
+
+constexpr u64 address_mask = 0x000ffffffffff000ull;
+constexpr u64 nx = u64{1} << 63;
+constexpr u64 rx = 1, ro = nx | 1, rw = nx | 3;
+constexpr uptr window = 0xf0000000;
+
+struct alignas(LL_PAGE) Table
+{
+    u64 entries[512]{};
+};
+
+inline Table* table(u64 entry)
+{
+    return reinterpret_cast<Table*>(static_cast<uptr>(entry & address_mask));
+}
+
+// Private roots run on CPU 0. Flush its global kernel window aliases too.
+inline void flush()
+{
+    uptr cr4, root;
+    asm volatile("mov %%cr4,%0; mov %%cr3,%1" : "=r"(cr4), "=r"(root));
+    asm volatile("mov %0,%%cr4; mov %1,%%cr3; mov %2,%%cr4" ::"r"(cr4 & ~uptr{128}), "r"(root), "r"(cr4) : "memory");
+}
+
+template <void (*Invalidate)() = flush>
+class Translation final
+{
+public:
+    [[nodiscard]] uptr root() const
+    {
+        return reinterpret_cast<uptr>(&pml4_);
+    }
+
+    template <class Backing>
+    bool initialize(uptr native, Backing& s)
+    {
+        if (!native || (native & 4095) || reinterpret_cast<uptr>(&s) + sizeof(s) > LL_CODE_BASE)
+        {
+            return false;
+        }
+        auto* pdpt = table(table(native)->entries[0]);
+        if (!pdpt || pdpt->entries[1])
+        {
+            return false;
+        }
+        low_ = table(pdpt->entries[0]);
+        high_ = table(pdpt->entries[3]);
+        if (!low_ || !high_ || high_->entries[window_index])
+        {
+            return false;
+        }
+        if constexpr (std::same_as<Backing, Storage>)
+        {
+            storage_ = &s;
+        }
+        else
+        {
+            net_ = &s;
+            for (usize i = 0; i < sizeof(s.net); i += LL_PAGE)
+            {
+                worker_.entries[(LL_NET_BASE - LL_CODE_BASE + i) / LL_PAGE] = (reinterpret_cast<uptr>(&s.net) + i) | rw;
+            }
+        }
+        pml4_.entries[0] = reinterpret_cast<uptr>(&pdpt_) | 3;
+        pdpt_.entries[0] = reinterpret_cast<uptr>(&low_dir_) | 3;
+        pdpt_.entries[1] = reinterpret_cast<uptr>(&worker_dir_) | 3;
+        worker_dir_.entries[0] = reinterpret_cast<uptr>(&worker_) | 3;
+        for (usize i = 0; i < sizeof(s.image.text); i += LL_PAGE)
+        {
+            const auto address = reinterpret_cast<uptr>(s.image.text + i);
+            if (!net_ && !seal(address))
+            {
+                return false;
+            }
+            worker_.entries[i / LL_PAGE] = address | rx;
+        }
+        worker_.entries[(LL_SHARED_BASE - LL_CODE_BASE) / LL_PAGE] = reinterpret_cast<uptr>(&s.wire) | rw;
+        for (usize i = 0; i < sizeof(s.stack); i += LL_PAGE)
+        {
+            worker_.entries[(LL_STACK_BASE - LL_CODE_BASE + i) / LL_PAGE] = reinterpret_cast<uptr>(s.stack + i) | rw;
+        }
+        return true;
+    }
+
+    void permissions(u32 pages, bool pinned, bool writing)
+    {
+        for (u32 i = 0; i < LL_ARENA_PAGES; ++i)
+        {
+            worker_.entries[(LL_ARENA_BASE - LL_CODE_BASE) / LL_PAGE + i] =
+                (pages & (1u << i)) ? reinterpret_cast<uptr>(storage_->arena[i]) | rw : 0;
+        }
+        worker_.entries[(LL_DMA_BASE - LL_CODE_BASE) / LL_PAGE] =
+            pinned && writing ? reinterpret_cast<uptr>(&storage_->dma) | rw : 0;
+    }
+
+    void permissions(u32 mask)
+    {
+        for (u32 i = 0; i < 2 * LL_NET_COUNT; ++i)
+        {
+            worker_.entries[(LL_NET_DMA - LL_CODE_BASE) / LL_PAGE + i] =
+                (mask & (1u << i)) ? reinterpret_cast<uptr>(net_->buffers[i]) | rw : 0;
+        }
+    }
+
+    bool identity(uptr address, u64 access)
+    {
+        if (address >= LL_CODE_BASE || (address & 4095) || (access == rx && !net_ && !seal(address)))
+        {
+            return false;
+        }
+        auto& pde = low_dir_.entries[address >> 21];
+        if (!pde)
+        {
+            if (used_ == 8)
+            {
+                return false;
+            }
+            pde = reinterpret_cast<uptr>(&leaves_[used_++]) | 3;
+        }
+        auto& pte = table(pde)->entries[(address >> 12) & 511];
+        if (pte)
+        {
+            return false;
+        }
+        pte = address | access;
+        return true;
+    }
+
+    // A supervisor-only UC mapping of the existing BAR. Never move the device.
+    bool map(u64 address)
+    {
+        if ((!storage_ && !net_) || high_->entries[window_index] || (address & 0x3fff))
+        {
+            return false;
+        }
+        for (u32 i = 0; i < 4; ++i)
+        {
+            mmio_.entries[i] = (address + i * LL_PAGE) | rw | 0x18;
+        }
+        high_->entries[window_index] = reinterpret_cast<uptr>(&mmio_) | 3;
+        mapped_ = true;
+        Invalidate();
+        return true;
+    }
+
+    bool retire()
+    {
+        if (mapped_)
+        {
+            high_->entries[window_index] = 0;
+        }
+        for (usize i = 0; i < count_; ++i)
+        {
+            low_->entries[split_[i].index] = split_[i].prior;
+        }
+        pml4_.entries[0] = 0;
+        Invalidate();
+        __builtin_memset(static_cast<void*>(this), 0, sizeof(*this));
+        return true;
+    }
+
+private:
+    struct Split
+    {
+        Table leaves;
+        usize index{};
+        u64 prior{};
+    };
+
+    // Replace a writable 2 MiB bootstrap alias with equivalent 4 KiB leaves,
+    // then remove write permission from code before any RX publication.
+    bool seal(uptr address)
+    {
+        const usize index = address >> 21;
+        auto& pde = low_->entries[index];
+        if (pde & 128)
+        {
+            if (count_ == 3 || (pde & ~u64{0x60}) != ((index << 21) | 0x83))
+            {
+                return false;
+            }
+            auto& split = split_[count_++];
+            split.index = index;
+            split.prior = pde;
+            for (usize i = 0; i < 512; ++i)
+            {
+                split.leaves.entries[i] = (index << 21) | (i << 12) | 3;
+            }
+            pde = reinterpret_cast<uptr>(&split.leaves) | 3;
+        }
+        for (usize i = 0; i < count_; ++i)
+        {
+            if (split_[i].index == index)
+            {
+                split_[i].leaves.entries[(address >> 12) & 511] = address | rx;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static constexpr usize window_index = (window >> 21) & 511;
+    Table pml4_, pdpt_, worker_dir_, worker_, low_dir_, leaves_[8], mmio_;
+    Table* low_{};
+    Table* high_{};
+    Storage* storage_{};
+    NetStorage* net_{};
+    Split split_[3]{};
+    usize count_{}, used_{};
+    bool mapped_{};
+};
+} // namespace ok::domain::x86

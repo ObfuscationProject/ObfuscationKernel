@@ -7,6 +7,7 @@ import argparse
 import os
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -126,6 +127,44 @@ def virtio_disk_args(disk: Path) -> list[str]:
         "-device",
         "virtio-blk-pci,drive=fsdisk",
     ]
+
+
+def domain_disk(command: list[str], disk: Path) -> None:
+    with disk.open("r+b") as handle:
+        handle.write(bytes((i ^ 0xa5) & 255 for i in range(512)))
+    start = command.index("virtio-blk-pci,drive=fsdisk") - 3
+    command[start:start + 4] = [
+        "-m", "512M", "-nic", "none", "-drive", f"file={disk},format=raw,readonly=on,if=none,id=fixture",
+        "-device", "virtio-blk-pci,disable-legacy=on,addr=0x6,drive=fixture",
+    ]
+
+
+def domain_network(arch: str, command: list[str], peer: int) -> None:
+    if arch == "aarch64":
+        command += ["-global", "virtio-mmio.force-legacy=false", "-nic", "none"]
+        device = "virtio-net-device"
+    else:
+        device = "virtio-net-pci,disable-legacy=on,addr=0x8,romfile="
+    # Frames go to a UDP port that nobody reads. Every QEMU build has this
+    # backend, unlike user networking, and it completes each transmission.
+    link = f"dgram,id=domain,local.type=inet,local.host=127.0.0.1,local.port=0,remote.type=inet,remote.host=127.0.0.1,remote.port={peer}"
+    command += ["-netdev", link, "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
+
+
+def domain_passed(arch: str, stdout: str) -> bool:
+    expected = [
+        "OK_LIBLINUX admission=checked",
+        "OK_LIBLINUX spin=retired",
+        "OK_LIBLINUX guard=retired",
+        "OK_LIBLINUX dma_timeout=reset",
+        "OK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0",
+    ] if arch == "x86_64" else []
+    if arch in ("x86_64", "aarch64"):
+        expected += ["OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_guard=retired",
+                     "OK_LIBLINUX net=live tx=1 irq=1 timer=1"]
+    else:
+        expected = ["OK_LIBLINUX refused=unsupported-architecture"]
+    return [line for line in stdout.splitlines() if line.startswith("OK_LIBLINUX ")] == expected
 
 
 def ramfb_args() -> list[str]:
@@ -300,13 +339,20 @@ def run_kernel(
     debug_exit: bool,
     timeout: float | None,
     cpus: int = 1,
+    liblinux: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    with tempfile.TemporaryDirectory(prefix="okernel-qemu-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="okernel-qemu-") as tmp, \
+         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
         runnable_kernel = Path(tmp) / "kernel.bin"
         scratch_disk = Path(tmp) / "fs.img"
         shutil.copyfile(kernel, runnable_kernel)
         create_virtual_disk(scratch_disk)
         command = qemu_command(arch, qemu, runnable_kernel, display, debug_exit, scratch_disk, cpus)
+        if liblinux and arch == "x86_64":
+            domain_disk(command, scratch_disk)
+        if liblinux and arch in ("x86_64", "aarch64"):
+            peer.bind(("127.0.0.1", 0))
+            domain_network(arch, command, peer.getsockname()[1])
         if not debug_exit:
             return run_until_marker(command, timeout)
         return subprocess.run(command, text=True, capture_output=True, check=False, timeout=timeout)
@@ -963,6 +1009,7 @@ def main() -> int:
     parser.add_argument("--qemu", required=True, type=Path, help="SysToolchain QEMU executable")
     parser.add_argument("--display", default="none")
     parser.add_argument("--no-debug-exit", action="store_true")
+    parser.add_argument("--liblinux", action="store_true", help="require the opt-in driver domain fixtures")
     parser.add_argument("--timeout", type=float, default=DEFAULT_QEMU_TIMEOUT_SECONDS)
     parser.add_argument("--smp", type=smp_cpu_count, default=1,
                         help=f"QEMU vCPU count (1..{MAX_QEMU_CPUS}); above 1 requires the hardware OK_SMP marker")
@@ -988,7 +1035,7 @@ def main() -> int:
             file=sys.stderr,
         )
     try:
-        result = run_kernel(arch, qemu, kernel, args.display, use_debug_exit, args.timeout, args.smp)
+        result = run_kernel(arch, qemu, kernel, args.display, use_debug_exit, args.timeout, args.smp, args.liblinux)
     except QemuConfigurationError as error:
         print(str(error), file=sys.stderr)
         write_summary(kernel, arch, "", 127, 11, args.smp)
@@ -1013,6 +1060,9 @@ def main() -> int:
         print(result.stderr, end="", file=sys.stderr)
     validation_code = validate_output(arch, result.stdout, result.returncode, use_debug_exit, args.smp,
                                       args.tsc_skew_test)
+    if args.liblinux and not domain_passed(arch, result.stdout):
+        print("missing or unexpected liblinux boot result", file=sys.stderr)
+        validation_code = validation_code or 13
     write_summary(kernel, arch, result.stdout, result.returncode, validation_code, args.smp)
     return validation_code
 
