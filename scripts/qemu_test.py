@@ -162,7 +162,7 @@ def domain_passed(arch: str, stdout: str) -> bool:
         "OK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0",
     ] if arch == "x86_64" else []
     if arch in ("x86_64", "aarch64"):
-        expected += ["OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_guard=retired",
+        expected += ["OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_guard=retired", "OK_LIBLINUX net=attached",
                      "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128"]
     else:
         expected = ["OK_LIBLINUX refused=unsupported-architecture"]

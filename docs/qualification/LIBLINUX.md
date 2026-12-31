@@ -85,11 +85,14 @@ observed TX completion, device event and timed wake. The last means that
 the kernel answered 128 IPv6 echo requests. The peer sends them once it
 has seen the guest's address detection, with payloads from 0 to 1452
 bytes, and compares every reply with its request. The runner adds its
-own line and fails below 64 distinct replies or on any wrong one.
+own line and fails below 64 distinct replies or on any wrong one. `net=attached` appears in every build, when the domain
+has taken over the Ethernet link. A kernel without this line uses another
+driver, or none.
 
 ```text
 OK_LIBLINUX net_spin=retired
 OK_LIBLINUX net_guard=retired
+OK_LIBLINUX net=attached
 OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128
 OK_TEST_PASS ...
 OK_LIBLINUX_PEER echoes=... wrong=0

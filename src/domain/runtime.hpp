@@ -167,7 +167,11 @@ int run_network()
                     service.finish(End::protocol);
                     break;
                 }
-                progress.attached = true;
+                if (!progress.attached)
+                {
+                    progress.attached = true;
+                    log("OK_LIBLINUX net=attached\n");
+                }
                 progress.irq |= service.interrupts() != 0;
                 progress.timer |= service.timers() != 0;
                 progress.transmitted |= storage.net.link.stats.tx_packets != 0;

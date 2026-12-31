@@ -88,6 +88,7 @@ def main():
                   "OK_LIBLINUX dma_timeout=reset\nOK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0\n")
         assert not qemu_test.domain_passed("x86_64", passed)
         network = ("OK_LIBLINUX net_spin=retired\nOK_LIBLINUX net_guard=retired\n"
+                   "OK_LIBLINUX net=attached\n"
                    "OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128\n")
         qemu_test.domain_network("x86_64", command, 9)
         assert any("virtio-net-pci,disable-legacy=on,addr=0x8,romfile=" in arg for arg in command)
