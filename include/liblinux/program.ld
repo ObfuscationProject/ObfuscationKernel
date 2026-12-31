@@ -13,7 +13,18 @@ SECTIONS
     .text : { *(.text .text.*) } :text
     . = ALIGN(0x1000);
     /* One word keeps each load present when a driver has nothing for it. */
-    .rodata : { QUAD(0) *(.rodata .rodata.*) *(.got .got.plt) } :rodata
+    /* The entry functions of a program of several modules, by level. */
+    .rodata :
+    {
+        QUAD(0) *(.rodata .rodata.*) *(.got .got.plt)
+        . = ALIGN(8);
+        __start_ll_entries_1 = .;
+        KEEP(*(ll_entries_1))
+        __stop_ll_entries_1 = .;
+        __start_ll_entries_2 = .;
+        KEEP(*(ll_entries_2))
+        __stop_ll_entries_2 = .;
+    } :rodata
     . = ALIGN(0x1000);
     .data : { QUAD(0) *(.data .data.*) } :data
     .bss : { *(.bss .bss.* COMMON) } :data
