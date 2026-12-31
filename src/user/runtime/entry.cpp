@@ -9,6 +9,9 @@
 #include "immediate_poll.hpp"
 #include "io_accounting.hpp"
 #include "linux_fault.hpp"
+#include "linux_rseq.hpp"
+#include "linux_time.hpp"
+#include "linux_xattr.hpp"
 #include "mqueue_abi.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/event/node.hpp"
@@ -104,6 +107,7 @@ void process_columns(auto visit)
 
 void lease_fields(auto visit)
 {
+    visit(rseq::registrations);
     syscall_origins.fields(visit);
     vfs_continuations.fields(visit);
     shared_capture.fields(visit);
@@ -5820,6 +5824,22 @@ user_entry:
     bool completed = false;
     if (!running->syscall_pending)
     {
+        // Resolve an interrupted section before a signal can save its return PC.
+        if (budget.entries == 1 && process->resources().personality == Personality::linux)
+        {
+            auto& registration = rseq::registrations[running->entry_stack.slot];
+            if (registration.address
+                && !registration.resume(process->resources().native_space, running->native_frame.pc, cpu))
+            {
+                resume_signals.reset();
+                if (!lock.take_for(chosen.pid))
+                {
+                    finish(kernel, chosen.pid, 0, 11);
+                }
+                put_prev();
+                return runtime_failure.ok();
+            }
+        }
         running->unix_connect = {};
         running->batch_installation = running->batch_deadline = running->batch_socket_deadline = 0;
         running->module_read = {};
@@ -6485,6 +6505,38 @@ user_entry:
                     result = 0;
                     dispatch_captured_socket(kernel, *process, *running);
                 }
+                else if (linux && legacy_time::matches<profile>(classified.number()))
+                {
+                    const auto wall = time::public_clock(0);
+                    const auto destination = lu::NativeBridge<profile>::argument<0>(running->native_frame);
+                    result = wall ? legacy_time::result<profile>(
+                                        process->resources().native_space,
+                                        static_cast<uptr>(destination),
+                                        wall.value()
+                                    )
+                                  : -5;
+                }
+                else if (linux && classified.number() == rseq::number<profile>)
+                {
+                    using Bridge = lu::NativeBridge<profile>;
+                    const auto& frame = running->native_frame;
+                    result = rseq::registrations[running->entry_stack.slot].update(
+                        process->resources().native_space,
+                        static_cast<uptr>(Bridge::argument<0>(frame)),
+                        static_cast<u32>(Bridge::argument<1>(frame)),
+                        static_cast<u32>(Bridge::argument<2>(frame)),
+                        static_cast<u32>(Bridge::argument<3>(frame)),
+                        cpu
+                    );
+                }
+                else if (linux && classified.number() - xattr::first<profile> < 12)
+                {
+                    result = xattr::dispatch<profile>(
+                        kernel.posix(),
+                        process->resources().native_space,
+                        running->native_frame
+                    );
+                }
                 else if (linux && lu::queue_arguments(classified.operation()))
                 {
                     result = queue_call(kernel, *process, *running, classified.operation(), complete);
@@ -6570,6 +6622,7 @@ user_entry:
                                       {
                                           return prepared;
                                       }
+                                      rseq::registrations[created.entry_stack.slot] = {};
 #ifdef OK_PRIVATE_PPC32_SIGNAL
                                       if (!private_ppc_inherit(*process, *running, *process, created, true)
                                           || !private_ppc_state(*process, created)

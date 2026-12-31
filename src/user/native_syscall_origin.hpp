@@ -2649,7 +2649,7 @@ private:
 #ifdef OK_NET_POINT
         OK_NET_POINT(validations, 1);
 #endif
-        net::check_service_gate("SyscallOriginTable::resolve_linux_udp_immediate");
+        net::check_call_claim("SyscallOriginTable::resolve_linux_udp_immediate");
         const auto& identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity || !identity.pid
             || !identity.tid || !identity.image || !identity.capture || !identity.epoch)
@@ -2686,7 +2686,7 @@ private:
 #ifdef OK_NET_POINT
         OK_NET_POINT(validations, 1);
 #endif
-        net::check_service_gate("SyscallOriginTable::resolve_tcp_immediate");
+        net::check_call_claim("SyscallOriginTable::resolve_tcp_immediate");
         const auto& identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity || !identity.pid
             || !identity.tid || !identity.image || !identity.capture || !identity.epoch)
@@ -2719,7 +2719,7 @@ private:
 
     void retire_tcp_immediate(const TcpImmediateCapture& capture)
     {
-        net::check_service_gate("SyscallOriginTable::retire_tcp_immediate");
+        net::check_call_claim("SyscallOriginTable::retire_tcp_immediate");
         const auto& identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity)
         {
@@ -2737,7 +2737,7 @@ private:
 
     void retire_linux_udp_immediate(const LinuxUdpImmediateCapture& capture)
     {
-        net::check_service_gate("SyscallOriginTable::retire_linux_udp_immediate");
+        net::check_call_claim("SyscallOriginTable::retire_linux_udp_immediate");
         const auto& identity = capture.identity_;
         if (capture.owner_ != this || identity.lease.pool != pool_ || identity.lease.slot >= capacity)
         {

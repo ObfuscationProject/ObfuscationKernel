@@ -1177,7 +1177,7 @@ std::optional<Status> direct_socket(
     const auto count = static_cast<usize>(args[2]);
     const auto address = static_cast<uptr>(args[1]);
     std::optional<Result<usize>> result;
-    bool claimed{}, service_needed{};
+    bool claimed{}, service_needed{}, retained{};
     Status capture{};
     std::optional<TcpImmediateAccess<profile>> stream;
     std::optional<LinuxUdpImmediateAccess<profile>> datagram;
@@ -1340,6 +1340,10 @@ std::optional<Status> direct_socket(
                 );
             }
         }
+        // The claim is state of the service: judge and drop it before the gate opens.
+        retained = (stream && stream->live()) || (datagram && datagram->live());
+        stream.reset();
+        datagram.reset();
     }
     if (!claimed)
     {
@@ -1349,7 +1353,7 @@ std::optional<Status> direct_socket(
     {
         return capture;
     }
-    if (!result || (tcp ? !stream->live() : !datagram->live()))
+    if (!result || !retained)
     {
         return Status::denied("socket transfer lost its image");
     }

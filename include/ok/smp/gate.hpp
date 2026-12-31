@@ -515,6 +515,12 @@ public:
         return gate_.owned_exclusive_by_current_cpu();
     }
 
+    // This CPU runs a transaction or a local operation.
+    bool admitted_on_current_cpu() const noexcept
+    {
+        return gate_.owned_by_current_cpu();
+    }
+
     class Local final
     {
     public:

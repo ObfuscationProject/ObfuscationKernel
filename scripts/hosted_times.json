@@ -219,7 +219,7 @@
     "window_service": 194
   },
   "estimated": {
-    "10": ["hosted_suite"],
+    "10": ["hosted_suite", "linux_rseq_xattr"],
     "30": ["hosted_objects"],
     "120": ["ext4_reliability"],
     "125": ["memory_pressure"],

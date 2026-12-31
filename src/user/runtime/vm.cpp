@@ -6,6 +6,7 @@
 #include "ok/arch/realtime.hpp"
 #endif
 #include "image_cache.hpp"
+#include "linux_rseq.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/fs/display_node.hpp"
 #include "ok/uapi/window.h"
@@ -5449,6 +5450,16 @@ i64 fork_attempt(
         return error(status);
     }
 #endif
+    // Only a private address space inherits the calling thread's registration.
+    auto& registration = rseq::registrations[child->leader().entry_stack.slot];
+    registration = {};
+    if (!vfork && process->resources().personality == Personality::linux)
+    {
+        if (const auto* caller = kernel.scheduler().find_thread(pid, calling_tid))
+        {
+            registration = rseq::registrations[caller->entry_stack.slot];
+        }
+    }
     child->leader().native_active = true;
     child->leader().syscall_pending = false;
     // Publication (spec 4.12): under the task table and the parent's task
