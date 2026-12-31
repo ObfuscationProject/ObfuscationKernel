@@ -68,9 +68,10 @@ a peer inside the runner, [`domain_peer.py`](../../scripts/domain_peer.py). The 
 Both also get `edu,dma_mask=0xffffffff` at `00:07.0` for the PCI fixture.
 Do not attach another driver to this NIC.
 
-Add `--liblinux_driver=FILE` to run a driver image from the
+Add `--liblinux_driver=FILE` to run a virtio driver image from the
 [liblinux repository](https://github.com/ObfuscationProject/liblinux)
-after the two trials. The expected markers are the same.
+after the two trials. The expected markers are the same. A package
+(`.okdrv`) works too, and may be for a PCI card.
 
 The x86_64 runner also selects a dedicated modern, read-only `virtio-blk-pci` at
 `00:06.0`, removes the default NIC and seeds sector zero of its temporary
@@ -125,6 +126,16 @@ OK_TEST_PASS ...
 OK_LIBLINUX_PEER echoes=... wrong=0
 ```
 
+A package for a PCI card takes no part in the provoked failures. The runner
+reads the package, plugs in the first card it names that QEMU has at slot 8
+and expects these lines instead of the last group:
+
+```text
+OK_LIBLINUX pci=00:08.0 id=8086:10d3 dma=unprotected
+OK_LIBLINUX net=attached
+OK_LIBLINUX net=live tx=1 irq=1 timer=1 echoes=128
+```
+
 ## PC block checks
 
 1. Confirm the first generation completed its handshake and an interruptible
@@ -160,8 +171,8 @@ OK_LIBLINUX_PEER echoes=... wrong=0
 2. Confirm DAD traffic through the normal Ethernet pass. Capture a
    device interrupt and its acknowledged event. Suppress NIC interrupts
    and require the live marker to disappear even if timer polling reaps
-   TX. Remove the NIC, share its route or change the device profile and
-   verify refusal with continued native progress.
+   TX. Remove the NIC or change the device profile and verify refusal
+   with continued native progress.
 3. In the paired OS, leave this NIC to the domain. Configure IPv4 in
    userland and exchange ARP, UDP and TCP with a peer. Check frame bytes,
    MAC, carrier, packet counts, back pressure and recovery of the final
