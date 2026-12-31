@@ -509,8 +509,9 @@ public:
 
     bool reserve(u8 line)
     {
+        // acknowledge() asks this device first, so another function may use the line too.
         irq = line;
-        return exclusive(line);
+        return true;
     }
 
     void release()
