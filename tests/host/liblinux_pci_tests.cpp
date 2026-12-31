@@ -126,6 +126,11 @@ struct Model
 
     bool map(uptr va, u64 address, usize count, Access access)
     {
+        // As the CPU does with every table on the way to a page that the driver used.
+        for (auto& entry : storage->tables[0].entries)
+        {
+            entry |= entry ? 0x20 : 0;
+        }
         return pages.map(va, address, count, access);
     }
 

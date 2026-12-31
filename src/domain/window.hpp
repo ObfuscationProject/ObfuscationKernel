@@ -79,7 +79,9 @@ private:
             }
             branch = reinterpret_cast<uptr>(&leaves_[used_++]) | Branch;
         }
-        return &reinterpret_cast<Table*>(static_cast<uptr>(branch - Branch))->entries[(va >> 12) & 511];
+        // The CPU may have marked the entry as accessed.
+        const auto leaves = static_cast<uptr>(branch & ~u64{LL_PAGE - 1});
+        return &reinterpret_cast<Table*>(leaves)->entries[(va >> 12) & 511];
     }
 
     Table* directory_{};
