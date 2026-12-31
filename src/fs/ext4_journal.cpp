@@ -43,6 +43,35 @@ constexpr u32 orphan_block_magic = 0x0b10ca04;
 constexpr u32 extents_flag = 0x80000;
 constexpr u16 extent_magic = 0xf30a;
 
+// During the superblock phases the batch contains just one transfer.
+// Checkpoint::count tracks the step instead of the number of data runs.
+namespace control
+{
+enum Step : usize
+{
+    read_log,
+    write_log,
+    read_marker,
+    write_marker,
+    flush_marker
+};
+
+void patch_log(std::byte* bytes, u32 sequence, u32 start, bool v3, bool upgrade)
+{
+    if (upgrade)
+    {
+        put_be32(bytes + 40, (be32(bytes + 40) | jbd2_csum_v3) & ~jbd2_csum_v2);
+        bytes[80] = std::byte{4};
+    }
+    put_be32(bytes + 24, sequence);
+    put_be32(bytes + 28, start);
+    if (v3 || upgrade)
+    {
+        put_be32(bytes + jbd2_superblock_checksum_offset, jbd2_superblock_checksum(bytes));
+    }
+}
+} // namespace control
+
 Status corrupt_journal(std::string_view message)
 {
     return Status::io_error(message);
@@ -787,12 +816,7 @@ Status Ext4FileSystem::recover_journal(const std::byte* torn)
         return status;
     }
     // Empty the log, then clear needs_recovery on the recovered superblock.
-    put_be32(super.data() + 28, 0);
-    put_be32(super.data() + 24, sequence + committed);
-    if (v3)
-    {
-        put_be32(super.data() + jbd2_superblock_checksum_offset, jbd2_superblock_checksum(super.data()));
-    }
+    control::patch_log(super.data(), sequence + committed, 0, v3, false);
     if (auto status = journal_write(0, super); !status)
     {
         return status;
@@ -1167,42 +1191,18 @@ Status Ext4FileSystem::prepare_journal()
     {
         return fail(Status::overflow("ext4 durable transaction exceeds the journal"));
     }
-    const u32 sequence = journal_.sequence;
-    Block block{};
-    // The journal superblock names this transaction as the log start.
-    if (auto status = journal_read(0, block); !status)
+    auto physical = journal_physical(0);
+    if (!physical)
     {
-        return fail(status);
-    }
-    if (journal_.upgrade)
-    {
-        put_be32(block.data() + 40, (be32(block.data() + 40) | jbd2_csum_v3) & ~jbd2_csum_v2);
-        block[80] = std::byte{4};
-    }
-    put_be32(block.data() + 24, sequence);
-    put_be32(block.data() + 28, journal_.head);
-    if (v3)
-    {
-        put_be32(block.data() + jbd2_superblock_checksum_offset, jbd2_superblock_checksum(block.data()));
+        return fail(physical.status());
     }
     auto& state = checkpoint_;
-    bulk::copy(state.uuid.data(), block.data() + 48, state.uuid.size());
-    if (auto status = journal_write(0, block); !status)
-    {
-        return fail(status);
-    }
-    state.phase = Phase::payload;
+    state.writes[0].first_block = static_cast<u64>(physical.value()) * (block_size_ / 512);
+    state.count = control::read_log;
+    state.phase = Phase::marker_flush;
     state.head = journal_.head;
     state.logged = 0;
     state.per_descriptor = per;
-    if (!journal_.recover_on_disk)
-    {
-        if (auto status = set_recovery_flag(true, true); !status)
-        {
-            return fail(status);
-        }
-        state.phase = Phase::marker_flush;
-    }
     return {};
 }
 
@@ -1359,22 +1359,22 @@ Status Ext4FileSystem::journal_quiesce(SyncTicket* ticket)
 
 Status Ext4FileSystem::empty_log()
 {
+    auto& state = checkpoint_;
+    if (journal_.empty_on_disk)
+    {
+        state.phase = Phase::clear_recovery;
+        state.count = control::read_marker;
+        return {};
+    }
+    auto physical = journal_physical(0);
+    if (!physical)
+    {
+        return physical.status();
+    }
     OK_PATH_COUNT(journal_blocks);
-    Block super{};
-    if (auto status = journal_read(0, super); !status)
-    {
-        return status;
-    }
-    put_be32(super.data() + 28, 0);
-    put_be32(super.data() + 24, journal_.sequence);
-    if (journal_.csum_v3)
-    {
-        put_be32(super.data() + jbd2_superblock_checksum_offset, jbd2_superblock_checksum(super.data()));
-    }
-    if (auto status = journal_write(0, super); !status)
-    {
-        return status;
-    }
+    state.writes[0].first_block = static_cast<u64>(physical.value()) * (block_size_ / 512);
+    state.count = control::read_log;
+    state.phase = Phase::empty_log;
     return {};
 }
 
@@ -1569,52 +1569,38 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                     }
                     else
                     {
-                        state.phase = transaction_count_ ? Phase::home_flush
-                                      : state.quiesce    ? Phase::empty_log
-                                                         : Phase::data_barrier;
+                        state.phase = transaction_count_ ? Phase::home_flush : Phase::data_barrier;
                         if (!transaction_count_)
                         {
                             batch_pending_ = 0;
                             batch_clock_ = false;
+                            if (state.quiesce)
+                            {
+                                if (auto status = empty_log(); !status)
+                                {
+                                    return fail(status);
+                                }
+                            }
                         }
                     }
                     continue;
                 }
             }
-            if (state.phase == Phase::empty_log)
+            if (state.phase == Phase::clear_recovery && state.count == control::read_marker
+                && (!journal_.recover_on_disk || keep_recovery()))
             {
-                if (!journal_.empty_on_disk)
-                {
-                    if (auto status = empty_log(); !status)
-                    {
-                        return fail(status);
-                    }
-                    state.phase = Phase::empty_flush;
-                }
-                else
-                {
-                    state.phase = Phase::clear_recovery;
-                }
-                continue;
-            }
-            if (state.phase == Phase::clear_recovery)
-            {
-                if (journal_.recover_on_disk && !keep_recovery())
-                {
-                    if (auto status = set_recovery_flag(false, true); !status)
-                    {
-                        return fail(status);
-                    }
-                }
                 state.phase = Phase::final_flush;
                 continue;
             }
             const bool log =
                 state.phase == Phase::payload || state.phase == Phase::descriptor || state.phase == Phase::commit;
+            const bool header = state.phase == Phase::empty_log || state.phase == Phase::clear_recovery
+                                || (state.phase == Phase::marker_flush && state.count != control::flush_marker);
             // The legacy submission companion only covers data, home writes and their barriers.
-            auto* async = ticket && !log && state.phase != Phase::log_flush && state.phase != Phase::marker_flush
-                              ? submission_
-                              : nullptr;
+            auto* async =
+                ticket && !header && !log && state.phase != Phase::log_flush && state.phase != Phase::marker_flush
+                    ? submission_
+                    : nullptr;
             if (log)
             {
                 if (auto status = stage_log(); !status)
@@ -1654,7 +1640,27 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                     }
                 }
             }
-            if (queue_)
+            if (header)
+            {
+                // The ordered pass is over. The descriptor does not need this
+                // buffer until the journal head and recovery marker are ready.
+                const bool marker = state.count >= control::read_marker;
+                const bool read = state.count == control::read_log || state.count == control::read_marker;
+                const u64 sector = marker ? 2 : state.writes[0].first_block;
+                std::span<std::byte> bytes{state.bitmap.data.data(), marker ? 1024u : block_size_};
+                if (queue_)
+                {
+                    state.batch.reset();
+                    using Kind = driver::BlockTransfer::Kind;
+                    status = read ? state.batch.add({Kind::read, sector, bytes})
+                                  : state.batch.add({Kind::write, sector, {}, bytes});
+                }
+                else
+                {
+                    status = read ? device_->read_blocks(sector, bytes) : device_->write_blocks(sector, bytes);
+                }
+            }
+            else if (queue_)
             {
                 state.batch.reset();
                 if (data || log || state.phase == Phase::home)
@@ -1711,10 +1717,60 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                     return fail(status);
                 }
                 break;
+            case Phase::empty_log:
+            case Phase::clear_recovery:
             case Phase::marker_flush:
-                journal_.recover_on_disk = true;
-                state.phase = Phase::payload;
+            {
+                const bool opening = state.phase == Phase::marker_flush;
+                auto* bytes = state.bitmap.data.data();
+                switch (state.count++)
+                {
+                    case control::read_log:
+                        if (opening)
+                        {
+                            bulk::copy(state.uuid.data(), bytes + 48, state.uuid.size());
+                        }
+                        control::patch_log(
+                            bytes,
+                            journal_.sequence,
+                            opening ? state.head : 0,
+                            journal_.csum_v3,
+                            opening && journal_.upgrade
+                        );
+                        break;
+                    case control::write_log:
+                        if (!opening)
+                        {
+                            state.phase = Phase::empty_flush;
+                        }
+                        else if (journal_.recover_on_disk)
+                        {
+                            state.phase = Phase::payload;
+                        }
+                        break;
+                    case control::read_marker:
+                        patch_recovery(bytes, opening);
+                        break;
+                    case control::write_marker:
+                        // The logged image must not undo the home marker.
+                        if (const auto slot = transaction_slot(1024 / block_size_); slot < transaction_count_)
+                        {
+                            patch_recovery(transaction_data_[slot].data() + 1024 % block_size_, opening);
+                        }
+                        if (!opening)
+                        {
+                            state.phase = Phase::final_flush;
+                        }
+                        break;
+                    case control::flush_marker:
+                        journal_.recover_on_disk = true;
+                        state.phase = Phase::payload;
+                        break;
+                    default:
+                        return fail(Status::fault("invalid ext4 superblock step"));
+                }
                 break;
+            }
             case Phase::payload:
                 if (state.logged == transaction_count_ || !(state.logged % state.per_descriptor))
                 {
@@ -1774,7 +1830,14 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                     }
                     break;
                 }
-                state.phase = state.quiesce ? Phase::empty_log : Phase::idle;
+                state.phase = Phase::idle;
+                if (state.quiesce)
+                {
+                    if (auto status = empty_log(); !status)
+                    {
+                        return fail(status);
+                    }
+                }
                 break;
             case Phase::empty_flush:
                 journal_.empty_on_disk = true;

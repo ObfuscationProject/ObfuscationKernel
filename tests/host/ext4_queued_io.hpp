@@ -197,6 +197,75 @@ void sequential_reads(const std::vector<std::byte>& image, const std::string& da
     }
 }
 
+void queued_superblocks(const std::vector<std::byte>& base, const std::string& data)
+{
+    QueuedDisk disk(base, true);
+    auto volume = std::make_unique<fs::Ext4FileSystem>();
+    CHECK_OK(volume->mount(disk, options(true)));
+    auto file = find(*volume->root(), "bulk");
+    CHECK(file && file->write(0, bytes(data)));
+    fs::SyncTicket ticket;
+    {
+        const fs::SyncScope scope(file.node, ticket);
+        CHECK(file->sync().code() == StatusCode::would_block && ticket.mount);
+    }
+    // Both superblocks need a read/modify/write before the log and
+    // again at quiescence. Each half must be visible to the waiter.
+    using Kind = QueuedDisk::Transfer::Kind;
+    u64 journal{};
+    usize controls{};
+    bool writing{};
+    while (ticket.mount)
+    {
+        CHECK(ticket.waiting && !disk.pending.empty());
+        const auto& op = disk.pending.front().transfer;
+        if (op.kind == Kind::read || writing)
+        {
+            if (!controls && !writing)
+            {
+                journal = op.first_block;
+                CHECK(journal > 2);
+            }
+            const bool marker = controls % 2;
+            CHECK(disk.pending.size() == 1 && op.first_block == (marker ? 2 : journal));
+            CHECK(op.kind == (writing ? Kind::write : Kind::read));
+            CHECK(!marker || (writing ? op.in.size() : op.out.size()) == 1024);
+            controls += writing;
+            writing = !writing;
+        }
+        // Every tag takes three polls. A broken waiter must fail the test.
+        for (usize polls = 0; !ticket.ready(ticket.mount, ticket.serial, ticket.request); ++polls)
+        {
+            CHECK(polls < 3 * block::Batch::capacity);
+        }
+        const auto status = ticket.poll();
+        CHECK(ticket.mount ? status.code() == StatusCode::would_block : status.ok());
+    }
+    CHECK(!writing && controls == 4);
+    CHECK(disk.pending.empty() && disk.attempts == disk.retired.size());
+
+    // A write-only submission companion has no read tags. Never poll it
+    // for a synchronous control transfer.
+    DelayedDisk legacy(base, true);
+    auto fallback = std::make_unique<fs::Ext4FileSystem>();
+    auto config = options(true);
+    config.submission = &legacy;
+    CHECK_OK(fallback->mount(legacy, config));
+    auto other = find(*fallback->root(), "bulk");
+    CHECK(other && other->write(0, bytes(data)));
+    {
+        const fs::SyncScope scope(other.node, ticket);
+        CHECK(other->sync().code() == StatusCode::would_block && ticket.mount);
+    }
+    while (ticket.mount)
+    {
+        CHECK(ticket.waiting && legacy.pending);
+        const auto status = ticket.poll();
+        CHECK(ticket.mount ? status.code() == StatusCode::would_block : status.ok());
+    }
+    CHECK(!legacy.pending && legacy.image() == disk.image());
+}
+
 void queued_io(const std::vector<std::byte>& original)
 {
     const auto data = pattern(16 * 4096, 73);
@@ -227,6 +296,7 @@ void queued_io(const std::vector<std::byte>& original)
         CHECK(volume->durable_report().written_back_pages == 16 && !volume->durable_report().dirty_pages);
         CHECK(stale.ready(stale.mount, stale.serial, stale.request) && stale.poll());
     }
+    queued_superblocks(seed.image(), data);
     queued_cuts(seed.image(), disk, data);
     sequential_reads(disk.image(), data);
 

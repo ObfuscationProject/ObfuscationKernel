@@ -767,6 +767,15 @@ recovery and the shutdown seal run to completion.
    error quarantines the mount and surfaces as EIO. The transport must
    preserve every barrier.
 
+On a tagged device the checkpoint submits each journal superblock and
+recovery marker read and write separately. These transfers use the
+ordered pass's bitmap buffer before descriptor construction or after
+home write-back. Only a completed read permits patching the image. The
+home marker write must complete before patching the staged copy, and
+only the corresponding flush publishes the durable state. A captured
+caller can release the provider gate and park at each transfer. Peers
+can poll or finish the same checkpoint without borrowing a caller's stack.
+
 When a rename replaces an open file, syncing the directory makes the new
 entry durable. The old file stays usable through its references. The
 journal can be empty with `needs_recovery` still set because the orphan
@@ -835,10 +844,9 @@ age checks at most once per second. If the tick joined another checkpoint
 before it could transfer mapped stores, it retries the hook on the pass
 that finishes the join. After eight joins it drains the next checkpoint
 under the gate. Admission resets the count for the next tick.
-Without a queue or submission companion the same
-cursor can yield between synchronous writes and flushes. The 2 ms slice
-target cannot bound synchronous device calls, including journal
-superblock reads and recovery marker writes.
+Without a tagged queue, superblock transfers remain synchronous even
+with a write-only submission companion. The cursor can yield between
+steps. The 2 ms slice target cannot bound a synchronous device call.
 
 After COMMIT, CPU 0 waits for native steps to leave, stops all age hooks
 and drains their tickets through the filesystem before storage revalidation.
@@ -898,13 +906,12 @@ The hosted model does not exercise the ObfuscationOS virtio-blk transport.
 
 - Allocation classification and metadata traversal still use synchronous
   reads. A queued page fill waits for its tags under the provider gate.
-- Splitting journal preparation and the explicit sync tail requires saving
-  the remaining journal and superblock images across turns.
 - Namespace walks, faults, mapped page transfers, orphan cleanup, reclaim and pressure commits
   still need safe suspension points. A path that has already mutated
   state cannot simply retry.
-- Measure peer latency with throttled guest disks and exercise IRQ delivery,
-  polling, migration, hotplug and device removal on the paired driver.
+- Exercise IRQ delivery, polling, migration, hotplug and device removal on
+  the paired driver. The [write latency gate](../qualification/WRITE_LATENCY.md)
+  measures frame and wake gaps with a throttled virtio disk.
 
 ## Validation
 
@@ -937,6 +944,9 @@ tail and the new bytes in the fresh block.
 `python3 scripts/test_ext4_durable.py` compares synchronous and
 submitted traces and images, injects faults at each request in a small
 growth transaction and includes a submitted batch in the recovery matrix.
+The queued model checks that the waiter sees both halves of all four
+superblock updates. It compares the result with a write-only companion
+that rejects polls without a pending request.
 The large and fragmented shrink matrices use delayed submissions under
 journal pressure. They also check recovery after another cut during
 cleanup and last release while a detached file's shrink is pending.
