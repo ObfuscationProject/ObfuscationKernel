@@ -56,7 +56,7 @@ def acceptance(arch, data, layout):
         if line.startswith(b'OBJECT_') and not line.endswith(b'\n'):
             raise ValueError('truncated object evidence')
     lines = data.decode('ascii', errors='strict').splitlines()
-    user_begin = 0x10000 if arch == 'x86_64' else 0x10000000 if arch in ('arm32', 'aarch64') else 0x40000000
+    user_begin = 0x10000 if arch in ('i386', 'x86_64', 'aarch64', 'rv64') else 0x10000000 if arch == 'arm32' else 0x40000000
     user_end = 0x40000000 if arch in ('arm32', 'aarch64') else 0x80000000
     word_limit = 1 << (32 if arch in ('i386', 'arm32', 'rv32', 'mips', 'ppc') else 64)
     range_lines = [line for line in lines if line.startswith('OBJECT_RANGE')]

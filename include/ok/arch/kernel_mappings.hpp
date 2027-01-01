@@ -15,7 +15,7 @@
 //   ppc          window 0x80000000,      WIMGE 0        I (cache-inhibited,     I|G (guarded)
 //                TLB0 entries, one per                  not guarded: the
 //                page (512 on e500v2)                   Linux "noncached_wc")
-//   i386         direct (identity)       RAM cached     uncached (fallback)     MTRR UC for MMIO
+//   i386         direct at 0x80000000    RAM cached     uncached (fallback)     MTRR UC for MMIO
 //   arm32        direct (MMU off)        all accesses are strongly ordered: uncached
 //   rv64, rv32   direct (M-mode, PMAs)   RAM cached     RAM cached, MMIO uncached; WC falls back
 //   loongarch64  direct (DA mode, CRMD.DATF/DATM = SUC): uncached

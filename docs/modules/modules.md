@@ -11,14 +11,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 110`;
+- `abi_version`, currently `kernel_module_abi_version == 111`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 110 with public UAPI 0.25.0 and SDK manifest
+The current contract is module ABI 111 with public UAPI 0.25.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer must check the generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -244,6 +244,12 @@ layouts. The [window service](window-service.md) uses version 3 and
 
 The entries below describe changes at each generation. Version checks
 and capacity values in older entries belong to that generation.
+
+ABI 111 changes [user address bounds](../design/LOW_USER_ADDRESSES.md)
+on i386, aarch64 and rv64. The i386 kernel and its modules use the high
+direct map. Obtain physical DMA addresses from the module memory service
+or the architecture helpers. Rebuild modules for the matching SDK.
+Public UAPI stays at 0.25.0.
 
 ABI 110 changes no exported layout or virtual function. The x86_64 kernel and
 its modules now lie [in the top 2 GiB](../design/LOW_USER_ADDRESSES.md), so an

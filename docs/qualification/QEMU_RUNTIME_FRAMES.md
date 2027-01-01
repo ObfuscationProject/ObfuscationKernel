@@ -12,7 +12,7 @@ that remain valid after the configured execution backend initializes:
 
 | Profile | Retained supervisor access |
 | --- | --- |
-| i386, x86_64 | Identity first 1 GiB. i386 entry's wider flat 4 GiB aperture is insufficient. |
+| i386, x86_64 | First GiB mapped at `0x80000000` on i386 and `0xffffffff80000000` on x86_64. |
 | AArch64 | The entry 512 MiB window lies inside the execution backend's 1 GiB supervisor RAM mapping. |
 | RV32, RV64 | M-mode remains physical; userspace uses separate Sv32/Sv39 translation. |
 | PowerPC | Intersection of captured ePAPR extent and the native 256 MiB supervisor mapping. |

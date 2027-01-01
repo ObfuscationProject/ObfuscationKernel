@@ -22,11 +22,7 @@ template <arch::Architecture A>
 [[nodiscard]] constexpr EntryWindow qemu_entry_window(u64 epapr_end)
 {
     using enum arch::Architecture;
-    if constexpr (A == i386)
-    {
-        return {0, 0x100000000ULL};
-    }
-    else if constexpr (A == x86_64)
+    if constexpr (A == i386 || A == x86_64)
     {
         return {0, 0x40000000};
     }

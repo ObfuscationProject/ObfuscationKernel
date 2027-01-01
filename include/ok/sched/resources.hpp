@@ -985,7 +985,11 @@ struct ExecVectors
 {
     uptr environment{};
     usize environment_bytes{}, auxiliary_bytes{};
+#if defined(__i386__)
+    std::array<u8, 32 * sizeof(uptr)> auxiliary{};
+#else
     std::array<u8, 30 * sizeof(uptr)> auxiliary{};
+#endif
 };
 
 struct ProcessResources

@@ -30,8 +30,9 @@ combining memory is Normal non-cacheable.
 
 - 4 KiB user pages, 39-bit virtual addressing, TTBR0 address-space switching,
   explicit MAIR/TCR setup and TLB invalidation.
-- User window `[0x10000000, 0x40000000)`, distinct from kernel RAM and device
-  MMIO. Kernel identity mappings remain supervisor-only. User pages enforce
+- User window `[0x10000, 0x40000000)` with automatic layout based at
+  0x10000000. Low MMIO blocks are non-global and private to kernel ASID 0.
+  Traps restore the kernel root before accessing devices. User pages enforce
   read-only and execute-never permissions; writable executable mappings fail.
 - Real EL0 entry using `eret` and synchronous return to the original kernel
   stack on `svc`, architectural physical timer IRQ 30, or CPU fault.

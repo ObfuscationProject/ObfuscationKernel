@@ -22,8 +22,7 @@ Status qemu_runtime_memory_plan(
         return status;
     }
     using enum arch::Architecture;
-    // i386 enables PAE with only PDPT[0] populated. x86_64 retains the same
-    // first-GiB supervisor aperture as boot. Never reuse the i386 entry 4GiB map.
+    // Both PC profiles retain their first-GiB direct map across root switches.
     if constexpr (A == i386 || A == x86_64)
     {
         candidate.policy.accessible = {0, 0x40000000};

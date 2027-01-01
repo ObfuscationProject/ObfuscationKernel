@@ -29,12 +29,13 @@ The [program checklist](../qualification/LINUX_PROGRAMS.md) separates
 source support from guest execution. The loader rejects writable executable
 segments. Hardware permission checks depend on the backend.
 
-The [x86_64 layout](../design/LOW_USER_ADDRESSES.md) admits fixed ELF
-segments from 0x10000 up to 0x80000000 exclusive, including a non-PIE
-executable at 0x400000. Native links, PIE biases and automatic mmap
-placement retain their bases. The same process CR3 reaches the high kernel
-through a supervisor branch. Copies validate user bounds and permissions
-and access the backing through its direct alias.
+The [low user address layouts](../design/LOW_USER_ADDRESSES.md) admit
+fixed ELF segments from 0x10000 on x86_64, i386, aarch64 and rv64.
+The exclusive upper bound is 0x40000000 on aarch64 and 0x80000000 on the
+other three. Native links, PIE biases and automatic mmap placement retain
+their bases. Both PC profiles reach the high kernel through a supervisor
+branch. Copies validate user bounds and permissions and access the backing
+through its direct alias.
 
 ## ELF personality
 

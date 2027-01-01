@@ -21,8 +21,10 @@ alignas(4096) u8 data_a[4096]{};
 alignas(4096) u8 data_b[4096]{};
 alignas(4096) u8 stack_a[4096]{};
 alignas(4096) u8 stack_b[4096]{};
-constexpr uptr code_va = native::user_begin;
-constexpr uptr data_va = native::user_begin + 8192;
+static_assert(native::user_begin == 0x10000 && native::layout_base == 0x40000000);
+// The same PTE index in opposite halves of the PAE user range.
+constexpr uptr code_va = 0x08048000;
+constexpr uptr data_va = 0x48048000;
 constexpr uptr stack_va = native::user_end - 4096;
 
 void out(u16 port, u8 value)
@@ -146,12 +148,14 @@ extern "C" [[noreturn]] void kernel_main()
         {data_va, reinterpret_cast<uptr>(data_b), native::page_read | native::page_write},
         {stack_va, reinterpret_cast<uptr>(stack_b), native::page_read | native::page_write},
     };
+    const native::PageMapping guard[] = {{0xf000, reinterpret_cast<uptr>(code), native::page_read}};
+    require(!native::create_space(guard), "reject the last page of the null guard");
     auto result_a = native::create_space(mappings_a);
     auto result_b = native::create_space(mappings_b);
     require(result_a.ok() && result_b.ok(), "create hardware address spaces");
     auto space_a = result_a.value();
     auto space_b = result_b.value();
-    require(!native::user_range(space_a, 0x100000, 1), "reject kernel pointer");
+    require(!native::user_range(space_a, 0x80100000, 1), "reject kernel pointer");
     require(!native::user_range(space_a, data_va + 4095, 2), "reject partially unmapped buffer");
     require(!native::user_range(space_a, native::user_end - 1, static_cast<usize>(-1)), "reject overflowed buffer");
     require(!native::user_range(space_a, code_va, 1, true), "reject write to code");
@@ -213,11 +217,11 @@ extern "C" [[noreturn]] void kernel_main()
     auto timer = native::enter(space_a, frame_a);
     require(
         timer.ok() && timer.value().kind == native::TrapKind::timer && timer.value().vector == 32,
-        "hardware PIT preempts non-cooperative user loop"
+        "hardware timer preempts non-cooperative user loop"
     );
     print("OK_NATIVE_TEST timer_preemption=pass\n");
 
-    check_fault(space_a, ok_native_user_kernel_read, native::TrapKind::page_fault, 0x100000, 5);
+    check_fault(space_a, ok_native_user_kernel_read, native::TrapKind::page_fault, 0x80100000, 5);
     check_fault(space_a, ok_native_user_readonly_write, native::TrapKind::page_fault, code_va, 7);
     check_fault(space_a, ok_native_user_nx, native::TrapKind::page_fault, data_va, 21);
     check_fault(space_a, ok_native_user_unmapped, native::TrapKind::page_fault, 0x60000000, 4);

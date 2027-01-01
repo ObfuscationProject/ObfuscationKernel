@@ -218,6 +218,12 @@ public:
             return Status::invalid_argument("Linux socketcall selector is out of range");
         }
         std::optional<UdpCall> selected{};
+        // SYS_SEND and SYS_RECV omit both address words.
+        const bool connected = selector == 9 || selector == 10;
+        if (connected)
+        {
+            selected = selector == 9 ? UdpCall::sendto : UdpCall::recvfrom;
+        }
         if (static_cast<u32>(selector) == udp_getsockname_subcall)
         {
             selected = UdpCall::getsockname;
@@ -242,7 +248,7 @@ public:
             return Status::unsupported("Linux socketcall operation is outside the UDP slice");
         }
         const UdpCall call = *selected;
-        const usize words = arguments(call);
+        const usize words = connected ? 4 : arguments(call);
         const usize bytes = words * Target::profile.word_bytes;
         const u64 address = raw.arguments[1];
         if (address > Target::word_mask - (bytes - 1))
@@ -254,7 +260,7 @@ public:
         {
             return status;
         }
-        Call decoded{*Constants::syscall_number(call), {}, words};
+        Call decoded{*Constants::syscall_number(call), {}, arguments(call)};
         for (usize index = 0; index < words; ++index)
         {
             decoded.arguments[index] = read_word(

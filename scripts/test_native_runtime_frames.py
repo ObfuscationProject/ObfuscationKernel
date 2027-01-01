@@ -109,7 +109,7 @@ def acceptance(arch,data,header_only=False,high=False,legacy_arm32=False):
     if sum(n for a,n in managed)!=pages*4096:raise ValueError('managed byte count mismatch')
     if arch in ('i386','x86_64'):
         expected_policy=(0,0x40000000,0x100000000)
-        physical=image[0]-(0xffffffff80000000 if arch=='x86_64' else 0)
+        physical=image[0]-(0xffffffff80000000 if arch=='x86_64' else 0x80000000)
         expected_loaded=[(0,0x100000,0),(physical,max(physical+image[1],0x500000)-physical,1)]
         raw=union([(a,a+n) for a,n,t,f in facts['e820_records'] if n and t==1 and f&1])
         reserved=[(a,a+n) for a,n,t,f in facts['e820_records'] if n and (t!=1 or not f&1)]
@@ -229,7 +229,7 @@ def main():
         row={'arch':arch,'status':'pass','scope':'actual-QEMU qualified frames, native userspace store, retirement and reclamation; process allocator unchanged','commands':commands,'qemu':command,'source_sha256':hashes,'tools_sha256':{str(path):digest(path) for path in tools.values()},'qemu_sha256':digest(qemu),'qemu_version':subprocess.check_output([str(qemu),'--version'],text=True).splitlines()[0],'artifact_sha256':{name:digest(out/name) for name in ['probe.elf','kernel.bin','serial.log','build.log']}}
         try:
             row['facts']=acceptance(arch,data,a.header_only,a.x86_high)
-            row['elf_load_extents']=loaded_elf_extents((out/'probe.elf').read_bytes(),kseg0_physical if arch in ('mips','mips64') else None,0xffffffff80000000 if arch=='x86_64' else 0)
+            row['elf_load_extents']=loaded_elf_extents((out/'probe.elf').read_bytes(),kseg0_physical if arch in ('mips','mips64') else None,0xffffffff80000000 if arch=='x86_64' else 0x80000000 if arch=='i386' else 0)
             match=re.search(rb'MEMORY_IMAGE base=(0x[0-9a-f]{16}) size=(0x[0-9a-f]{16})\n',data)
             if not match or tuple(int(value,16) for value in match.groups())!=row['elf_load_extents']['virtual']:raise ValueError('linker image omits ELF loaded/NOLOAD extent')
             if arch in supported and not row['elf_load_extents']['identity']:raise ValueError('qualified entry load address does not match the direct map')

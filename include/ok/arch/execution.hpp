@@ -11,12 +11,16 @@ namespace ok::arch::execution
 
 inline constexpr usize page_size = 4096;
 #if defined(__aarch64__) || defined(__arm__)
-// QEMU virt places kernel RAM at 1 GiB; keep user mappings below it and above
-// the platform's MMIO aperture. Each native backend owns its virtual layout.
-inline constexpr uptr user_begin = 0x10000000;
+// QEMU virt RAM starts at 1 GiB. Only ARM32 shares the low MMIO
+// aperture with user translations.
+inline constexpr uptr layout_base = 0x10000000;
+#if defined(__aarch64__)
+inline constexpr uptr user_begin = 0x10000;
+#else
+inline constexpr uptr user_begin = layout_base;
+#endif
 inline constexpr uptr user_end = 0x40000000;
-inline constexpr uptr layout_base = user_begin;
-#elif defined(__x86_64__)
+#elif defined(__i386__) || defined(__x86_64__) || (defined(__riscv) && __riscv_xlen == 64)
 inline constexpr uptr user_begin = 0x10000;
 inline constexpr uptr user_end = 0x80000000;
 // Keep automatic placements independent of the lowest fixed load address.

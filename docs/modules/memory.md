@@ -41,8 +41,8 @@ quota failure is distinct from exhaustion and leaves both unchanged.
 range for metadata and buffers that need a single span.
 
 `PhysicalFrame::address` and `PageMapping::physical_address` hold supervisor
-direct pointers. MIPS uses KSEG0 and x86_64 uses its [high direct
-map](../design/LOW_USER_ADDRESSES.md). Other profiles use physical addresses
+direct pointers. MIPS uses KSEG0 and both PC profiles use [high direct
+maps](../design/LOW_USER_ADDRESSES.md). Other profiles use physical addresses
 directly. Keep firmware ranges and DMA addresses physical.
 
 The allocator is immovable and must outlive its handles. Any CPU may call it
@@ -331,7 +331,9 @@ leaves added by mapping updates and device faults. Unmapping the last page keeps
 installed. Retirement visits these slots after translation users have left.
 ARM32 tracks a group of four coarse tables per backing page. On x86_64
 PML4 slot 511 shares the high supervisor branch, and slot zero links a
-private PDPT with two directories. Indexing all 1024 slots keeps user
+private PDPT with two directories. On i386 the first two PAE slots
+serve the same purpose. Sv39 on rv64 also has two private middle tables.
+Indexing all 1024 slots keeps user
 mappings a GiB apart independent through remap and retirement.
 
 Exec and exit validate exact frame tokens in runs of up to 64 before

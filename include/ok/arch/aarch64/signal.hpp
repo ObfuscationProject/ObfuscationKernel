@@ -355,11 +355,9 @@ struct Aarch64SignalFramePolicy
 {
     using Frame = Aarch64SignalFrame;
 
-    [[nodiscard]] static constexpr bool supported(const sched::SignalAction& action)
+    [[nodiscard]] static constexpr bool supported(const sched::SignalAction&)
     {
-        // This initial private profile requires an explicit userspace restorer.
-        // The fallback Kernel trampoline is a separate mapped-code contract.
-        return action.handler <= 1 || (action.flags & 0x04000000);
+        return true;
     }
 
     template <typename Write>
@@ -374,7 +372,7 @@ struct Aarch64SignalFramePolicy
         u32,
         Write&& write,
         Frame::Frame& out,
-        u64
+        u64 mapped_restorer
     )
     {
         Frame::Placement placement;
@@ -426,7 +424,7 @@ struct Aarch64SignalFramePolicy
                 placement,
                 sender,
                 action.handler,
-                action.restorer,
+                (action.flags & 0x04000000) ? action.restorer : mapped_restorer,
                 (action.flags & 4) != 0,
                 begin,
                 end,

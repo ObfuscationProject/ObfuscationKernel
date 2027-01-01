@@ -23,8 +23,8 @@ static unsigned checks;
 template <Profile P>
 concept Available = requires { typename SignalTrampoline<P>; };
 static_assert(static_cast<usize>(Profile::count) == 10);
-static_assert(!Available<Profile::i386> && !Available<Profile::x86_64> && !Available<Profile::aarch64>);
-static_assert(!Available<Profile::arm32> && !Available<Profile::ppc> && !Available<Profile::count>);
+static_assert(!Available<Profile::i386> && !Available<Profile::x86_64> && Available<Profile::aarch64>);
+static_assert(!Available<Profile::arm32> && Available<Profile::ppc> && !Available<Profile::count>);
 static_assert(Available<Profile::rv32> && Available<Profile::rv64> && Available<Profile::mips>);
 static_assert(Available<Profile::mips64> && Available<Profile::loongarch64>);
 
@@ -81,6 +81,26 @@ void verify(const std::array<std::byte, N>& assembled, u32 number)
 
 int main()
 {
+    // movz x8, #139; svc #0; brk #0; brk #0
+    verify<Profile::aarch64, 16>(
+        {std::byte{0x68},
+         std::byte{0x11},
+         std::byte{0x80},
+         std::byte{0xd2},
+         std::byte{0x01},
+         std::byte{0x00},
+         std::byte{0x00},
+         std::byte{0xd4},
+         std::byte{0x00},
+         std::byte{0x00},
+         std::byte{0x20},
+         std::byte{0xd4},
+         std::byte{0x00},
+         std::byte{0x00},
+         std::byte{0x20},
+         std::byte{0xd4}},
+        139
+    );
     verify<Profile::rv32>(trampoline_assembly::rv32, 139);
     verify<Profile::rv64>(trampoline_assembly::rv64, 139);
     verify<Profile::mips>(trampoline_assembly::mips, 4193);

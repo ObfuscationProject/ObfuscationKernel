@@ -80,7 +80,7 @@ void entry_policy_test()
         CHECK(!qemu_entry_memory_plan<A>(source, {image_start + 1, 0x180000}, {}, 1024, plan));
         CHECK(!qemu_entry_memory_plan<A>(source, {image_start, 0x180000}, {}, 0, plan));
         CHECK(plan.policy.maximum_pages == 1024);
-        if constexpr (A == x86_64)
+        if constexpr (A == i386 || A == x86_64)
         {
             CHECK(plan.policy.accessible.size == 0x40000000);
         }

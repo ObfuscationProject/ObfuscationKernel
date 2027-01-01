@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/abi/linux_auxv.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/arch/types.hpp"
 #include "user_clock.hpp"
@@ -109,6 +110,33 @@ inline bool image(u8* page, Architecture arch, const u8* code, usize length, usi
     put(16, 3, 2);
     put(18, names.machine, 2);
     put(20, 1, 4);
+    if (arch == Architecture::i386)
+    {
+        constexpr auto entry = abi::linux_user::i386_sysinfo_offset;
+        static_assert(definition + 28 <= entry && entry + 3 <= text_offset);
+        put(24, entry);
+        page[entry] = 0xcd; // int $0x80
+        page[entry + 1] = 0x80;
+        page[entry + 2] = 0xc3; // ret
+
+        using namespace abi::linux_user;
+        using I386 = Codec<Profile::i386>;
+        static_assert(
+            entry + 3 <= i386_sigreturn_offset && i386_sigreturn_offset + 8 <= i386_rt_sigreturn_offset
+            && i386_rt_sigreturn_offset + 7 <= text_offset
+        );
+        // Legacy sigreturn consumes the signal argument before the trap.
+        const auto restore = [&](usize at, Operation op)
+        {
+            page[at] = 0xb8; // mov imm32, %eax
+            put(at + 1, *I386::syscall_number(op), 4);
+            page[at + 5] = 0xcd;
+            page[at + 6] = 0x80;
+        };
+        page[i386_sigreturn_offset] = 0x58; // pop %eax
+        restore(i386_sigreturn_offset + 1, Operation::sigreturn);
+        restore(i386_rt_sigreturn_offset, Operation::rt_sigreturn);
+    }
     put(24 + word, header);
     put(header - 16, names.flags, 4);
     put(header - 12, header, 2);

@@ -24,16 +24,21 @@ struct alignas(page_size) Table
     std::array<u64, 512> entries{};
 };
 
-// Each space owns a root and a middle table and one leaf table per 2 MiB of
+// Each space owns a root, two middle tables and one leaf table per 2 MiB of
 // user window it maps, all from table storage the M-mode kernel reaches
 // untranslated.
 struct Space
 {
     Table* root{};
-    Table* middle{};
+    Table* middle[2]{};
     MappingView mappings{};
-    InstalledLeaves<> leaves{};
+    InstalledLeaves<0, 1024> leaves{};
     detail::TlbSpaceTag tlb{};
+
+    u64& directory(usize index) const
+    {
+        return middle[index >> 9]->entries[index & 511];
+    }
 };
 
 constinit SpaceTable<Space, fixed_space_slots> spaces;
@@ -55,7 +60,11 @@ Space* lookup(const AddressSpace& space)
 // The leaf word of a user page whose middle entry exists, else nullptr.
 u64* leaf_word(const Space& space, uptr address)
 {
-    const auto middle = load_directory_entry(space.middle->entries[(address >> 21) & 511u]);
+    if (address >= user_end)
+    {
+        return nullptr;
+    }
+    const auto middle = load_directory_entry(space.directory(address >> 21));
     if ((middle & pte_valid) == 0)
     {
         return nullptr;
@@ -118,12 +127,12 @@ Status release_tables(Space& space)
         }
         table = nullptr;
     };
-    if (space.middle)
+    if (space.middle[0] && space.middle[1])
     {
         space.leaves.visit(
             [&](usize index)
             {
-                if (auto& entry = space.middle->entries[index]; entry & pte_valid)
+                if (auto& entry = space.directory(index); entry & pte_valid)
                 {
                     auto* leaf = reinterpret_cast<Table*>((entry >> 10) << 12);
                     release(leaf);
@@ -132,7 +141,8 @@ Status release_tables(Space& space)
             }
         );
     }
-    release(space.middle);
+    release(space.middle[1]);
+    release(space.middle[0]);
     release(space.root);
     return result;
 }
@@ -286,9 +296,9 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& space, uptr root)
         {
             ++report.address_spaces;
-            report.table_pages += 2 + space.leaves.size();
-            if (!space.root || !space.middle || root != reinterpret_cast<uptr>(space.root) || space.mappings.empty()
-                || !space.mappings.valid())
+            report.table_pages += 3 + space.leaves.size();
+            if (!space.root || !space.middle[0] || !space.middle[1] || root != reinterpret_cast<uptr>(space.root)
+                || space.mappings.empty() || !space.mappings.valid())
             {
                 report.failure = Status::io_error("native backend has an inconsistent mapping owner");
             }
@@ -355,7 +365,7 @@ Result<AddressSpace> create_space(MappingView mappings)
         static_cast<void>(spaces.release(space));
         return status;
     };
-    for (Table** table : {&space.root, &space.middle})
+    for (Table** table : {&space.root, &space.middle[0], &space.middle[1]})
     {
         auto allocated = allocate_table();
         if (!allocated)
@@ -364,10 +374,11 @@ Result<AddressSpace> create_space(MappingView mappings)
         }
         *table = allocated.value();
     }
-    space.root->entries[1] = table_entry(*space.middle);
+    space.root->entries[0] = table_entry(*space.middle[0]);
+    space.root->entries[1] = table_entry(*space.middle[1]);
     auto open = [&](usize index) -> Result<u64*>
     {
-        auto& directory_entry = space.middle->entries[index];
+        auto& directory_entry = space.directory(index);
         if (directory_entry == 0)
         {
             auto table = allocate_table();
@@ -380,7 +391,7 @@ Result<AddressSpace> create_space(MappingView mappings)
         }
         return &reinterpret_cast<Table*>((directory_entry >> 10) << 12)->entries[0];
     };
-    if (auto status = build_leaves(mappings, open, leaf_entry); !status)
+    if (auto status = build_leaves<true, 1024>(mappings, open, leaf_entry); !status)
     {
         return fail(status);
     }
@@ -543,7 +554,7 @@ static void install_table(Space& value, usize index, Table* table)
 {
     asm volatile("fence rw,rw" ::: "memory");
     const SpacesGuard guard(spaces_lock);
-    std::atomic_ref<u64>{value.middle->entries[index]}.store(table_entry(*table), std::memory_order_release);
+    std::atomic_ref<u64>{value.directory(index)}.store(table_entry(*table), std::memory_order_release);
     value.leaves.add(index);
 }
 
@@ -587,7 +598,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             auto* entry = word(page.virtual_address);
             if (!entry)
             {
-                return staged.stage((page.virtual_address >> 21) & 511, allocate_table);
+                return staged.stage(page.virtual_address >> 21, allocate_table);
             }
             return !described && (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & pte_valid)
                        ? Status::already_exists("user page has a translation no record describes")
@@ -651,7 +662,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
         {
             return table.status();
         }
-        install_table(*stored, (page.virtual_address >> 21) & 511, table.value());
+        install_table(*stored, page.virtual_address >> 21, table.value());
     }
     auto* entry = leaf_word(*stored, page.virtual_address);
     if (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & pte_valid)

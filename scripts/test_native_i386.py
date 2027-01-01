@@ -29,11 +29,14 @@ def main() -> int:
     gcc, gxx, ld, objcopy = [str(prefix) + tool for tool in ("gcc", "g++", "ld", "objcopy")]
     flags = ["-std=c++23", "-O2", "-mno-sse", "-mno-sse2", "-ffreestanding", "-fno-builtin", "-fno-exceptions",
              "-fno-stack-protector", "-fno-use-cxa-atexit", "-fno-threadsafe-statics", "-fno-pic", "-fno-pie",
-             "-Wall", "-Wextra", "-Werror", "-I", str(project / "include")]
+             "-Wall", "-Wextra", "-Werror", "-I", str(project / "include"),
+             "-DOK_KERNEL_FREESTANDING", "-DOK_ARCH_TARGET_I386", "-DOK_ISOLATED_EXECUTION_PROBE"]
     if args.kernel_fault:
         flags.append("-DOK_NATIVE_TEST_KERNEL_FAULT=1")
     objects = []
     for name, source in (("boot", "src/arch/i386/boot.S"), ("handoff", "src/boot/raw_handoff.cpp"), ("execution", "src/arch/i386/execution.cpp"), ("irq", "src/interrupt/platform_irq.cpp"),
+                         ("ops", "src/arch/i386/ops.cpp"), ("clock", "src/arch/clock.cpp"),
+                         ("pci", "src/arch/pci_config.cpp"),
                          ("entry", "src/arch/i386/execution.S"), ("user", "tests/native/i386_execution_user.S"),
                          ("test", "tests/native/i386_execution_test.cpp")):
         target = out / (name + ".o")
