@@ -2183,8 +2183,8 @@ void polling_costs()
     std::memcpy(bytes, watched.data(), sizeof(watched));
     const auto outputs = mock::outputs;
     run("poll16", 16, 128, 1);
-    // Seven resident batches, then scalar copyout on the terminal capture.
-    CHECK(mock::outputs - outputs == 7 + watched.size());
+    // Every pass writes its results together, the terminal capture too.
+    CHECK(mock::outputs - outputs == 8);
     for (auto& item : watched)
     {
         item.revents = item.fd == last ? OK_POLLIN : 0;
