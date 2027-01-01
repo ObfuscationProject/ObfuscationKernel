@@ -186,3 +186,9 @@ jobs:
           xmake f -y -m debug -a ${{ matrix.arch }} --native_cow_fork=y --liblinux=y
           xmake -y -b okernel_image
           xmake run okernel_image
+      - name: Boot with two processors
+        if: contains(fromJSON('["i386", "x86_64", "aarch64", "arm32", "rv64", "rv32"]'), matrix.arch)
+        run: |
+          xmake f -y -m debug -a ${{ matrix.arch }} --native_cow_fork=y --liblinux=n --qemu_smp=2
+          xmake -y -b okernel_image
+          xmake run okernel_image

@@ -10,6 +10,7 @@
    personalities, ioctl with user copies, read/write with a parked read, poll and
    epoll, anonymous files with fget, dup, SCM_RIGHTS, close and exit. Mapping
    fork and rollback, descriptor reuse, seat retirement and /dev/windows waits.
+   Queue watches with a producer on another hosted CPU.
 3. tests/host/module_mappings_tests.cpp: driver-backed user mappings (row 15)
    with a recording page-table backend -- faults in two processes, a zap that
    clears both, a fault racing a zap, munmap trims and splits, fork, exit and exec
@@ -67,7 +68,8 @@ def main():
         subprocess.run([*cxx, *warnings, "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *flags,
                         "-DOK_ARCH_TARGET_X86_64", "-I", str(root / "include"),
                         *(str(path) for path in sources), *sorted((root / "src/window").glob("*.cpp")),
-                        str(root / "src/audio/node.cpp"), "-o", str(runtime)], check=True)
+                        str(root / "src/audio/node.cpp"), str(root / "src/user/runtime/event_queue.cpp"),
+                        "-pthread", "-o", str(runtime)], check=True)
         subprocess.run([str(runtime)], check=True)
         # The signal model compiles the same units with the signal runtime.
         signals = Path(directory) / "module-file-signals"

@@ -1466,6 +1466,18 @@ void udp_neighbours(Kernel& kernel)
     auto& nic = kernel.network_interface();
     CHECK(nic.arp().pending() == 2 && nic.neighbours().pending() == 1);
 
+    // Keep the first eight bytes of a fragmented datagram in reassembly.
+    std::array<std::byte, 60> fragment{};
+    auto ip = std::span{fragment}.subspan(14);
+    const std::array<std::byte, 8> payload{};
+    CHECK(wire::build_udp(ip, link.peer_ip, link.local_ip, 53, 40000, 7, 64, payload));
+    wire::be16(ip, 2, 28);
+    wire::be16(ip, 6, 0x2000);
+    wire::be16(ip, 10, 0);
+    wire::be16(ip, 10, wire::checksum(ip.first(20)));
+    CHECK(wire::build_ethernet(fragment, link.local_mac, link.peer_mac, wire::ethertype_ipv4, 28));
+    CHECK(nic.receive(fragment, nic.now()).family == net::Delivery::control);
+
     // One held packet reaches Ethernet between PREPARE and COMMIT.
     CHECK(prepare(kernel) == 1);
     std::array<std::byte, 60> reply{};
@@ -1479,6 +1491,8 @@ void udp_neighbours(Kernel& kernel)
     CHECK(commit(kernel) == 0 && native_shutdown_loss().frames == 2);
     advance(kernel);
     CHECK(boundary_status && storage_seals == 1 && !native_shutdown_loss().stages);
+    CHECK(!nic.up() && !nic.arp().pending() && !nic.neighbours().pending() && !nic.control_pending());
+    CHECK(kernel.network_deadline() == ~u64{0});
 }
 
 // TCP owners stay refused; a closed stream leaves only the network clock,
@@ -1494,6 +1508,160 @@ void tcp_owner(Kernel& kernel)
     CHECK(kernel.posix().close(stream.value()) && kernel.native_tcp().active_streams() == 0);
     CHECK(prepare(kernel) == 1);
     network_halt(kernel);
+}
+
+// Drive the real endpoint table with an independent peer. Keep the last
+// reference until the state is observable, then revoke it without polling.
+void tcp_closing(Kernel& kernel, std::string_view mode)
+{
+    namespace wire = net::wire;
+    using net::tcp::Endpoint;
+    using net::tcp::State;
+    using wire::tcp_ack;
+    using wire::tcp_fin;
+    using wire::tcp_syn;
+
+    constexpr usize pages = 128;
+    alignas(4096) static std::byte ram[pages * 4096];
+    static memory::FrameMetadataStorage<pages> metadata;
+    static memory::FrameAllocator frames;
+    static memory::SlabAllocator slab;
+    const memory::MemoryRegion region{reinterpret_cast<uptr>(ram), sizeof(ram), memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes) && slab.initialize(frames, pages, 0));
+    auto& table = kernel.native_tcp().endpoints();
+    CHECK(table.attach_storage(slab));
+    CHECK(kernel.activate_native_tcp());
+    constexpr Endpoint local{network.link.local_ip, 40000}, peer{network.link.peer_ip, 80};
+    std::array<std::byte, 1500> packet{};
+    const std::array data{std::byte{42}};
+    const auto receive = [&](u8 flags, u32 ack, wire::Bytes payload = {})
+    {
+        auto iss = [](Endpoint, Endpoint) -> Result<u32> { return 100; };
+        auto length = wire::build_tcp(
+            packet,
+            peer.address.ipv4(),
+            local.address.ipv4(),
+            1,
+            64,
+            {peer.port, local.port, flags & tcp_syn ? 200u : 201u, ack, flags, 4096},
+            {},
+            payload
+        );
+        CHECK(length);
+        auto result = table.ingest(std::span{packet}.first(length.value()), table.now(), iss);
+        CHECK(result && result.value().matched && !result.value().dropped);
+    };
+    const auto transmit = [&](u8 flags)
+    {
+        auto next = table.prepare(packet, table.now());
+        CHECK(next && next.value());
+        auto ip = wire::ipv4(std::span{packet}.first(next.value()->length));
+        CHECK(ip);
+        auto segment = wire::tcp(ip.value());
+        CHECK(segment && (segment.value().fields.flags & flags) == flags);
+        CHECK(table.complete(next.value()->ticket, true, table.now()));
+    };
+    if (mode == "tcp-listener")
+    {
+        auto listener = table.listen(local, 2);
+        CHECK(listener && prepare(kernel) == -95);
+        receive(tcp_syn, 0);
+        transmit(tcp_syn | tcp_ack);
+        receive(tcp_ack, 101);
+        auto child = table.prepare_accept(listener.value());
+        CHECK(child && table.release(listener.value(), table.now()));
+        CHECK(!table.pools().listeners && table.pools().retiring == 1);
+        CHECK(prepare(kernel) == -95);
+        CHECK(table.cancel_accept(child.value().ticket) && !table.pools().connections);
+    }
+    else
+    {
+        auto opened = table.connect(local, peer, 100, table.now());
+        CHECK(opened);
+        const auto handle = opened.value();
+        transmit(tcp_syn);
+        receive(tcp_syn | tcp_ack, 101);
+        transmit(tcp_ack);
+        const auto snapshot = [&]
+        {
+            auto state = table.state(handle);
+            CHECK(state);
+            return state.value().transport;
+        };
+        CHECK(snapshot().state == State::established);
+        if (mode == "tcp-retry")
+        {
+            CHECK(table.write(handle, data));
+            transmit(tcp_ack);
+            CHECK(table.tick(snapshot().retransmit_deadline));
+            transmit(tcp_ack);
+            CHECK(snapshot().retransmissions == 1 && snapshot().send_buffered == 1);
+        }
+        else if (mode == "tcp-reset")
+        {
+            receive(tcp_ack, 101, data);
+            CHECK(snapshot().receive_buffered == 1);
+        }
+        else if (mode == "tcp-close-wait" || mode == "tcp-last-ack")
+        {
+            receive(tcp_fin | tcp_ack, 101);
+            CHECK(snapshot().state == State::close_wait);
+            if (mode == "tcp-last-ack")
+            {
+                CHECK(table.shutdown_write(handle));
+                transmit(tcp_fin | tcp_ack);
+                CHECK(snapshot().state == State::last_ack);
+            }
+        }
+        else if (mode != "tcp-established")
+        {
+            CHECK(table.shutdown_write(handle));
+            transmit(tcp_fin | tcp_ack);
+            CHECK(snapshot().state == State::fin_wait_1);
+            if (mode == "tcp-fin-wait-2")
+            {
+                receive(tcp_ack, 102);
+                CHECK(snapshot().state == State::fin_wait_2);
+            }
+            else if (mode == "tcp-closing")
+            {
+                receive(tcp_fin | tcp_ack, 101);
+                CHECK(snapshot().state == State::closing);
+            }
+            else if (mode == "tcp-time-wait")
+            {
+                receive(tcp_fin | tcp_ack, 102);
+                CHECK(snapshot().state == State::time_wait);
+            }
+            else
+            {
+                CHECK(mode == "tcp-fin-wait-1");
+            }
+        }
+        CHECK(prepare(kernel) == -95);
+        CHECK(table.release(handle, table.now()) && table.pools().retiring == 1);
+        if (mode == "tcp-reset")
+        {
+            auto reset = table.prepare(packet, table.now());
+            CHECK(reset && reset.value() && prepare(kernel) == -95);
+            CHECK(table.complete(reset.value()->ticket, false, table.now()));
+        }
+        CHECK(table.pools().connections == 1);
+    }
+
+    const auto before = table.pools();
+    const auto submissions = network.submissions;
+    CHECK(prepare(kernel) == 1);
+    CHECK(table.pools().connections == before.connections && !table.pools().retired);
+    network_halt(kernel);
+    CHECK(!table.pools().connections && table.now() == before.monotonic_ms);
+    CHECK(kernel.network_deadline() == ~u64{0} && network.submissions == submissions);
+    const auto idle = slab.accounting();
+    CHECK(!idle.large_allocations && !idle.failures);
+    for (const auto& bucket : idle.classes)
+    {
+        CHECK(!bucket.live_objects);
+    }
 }
 
 // A retired link keeps refusing: its NIC owner is in an unknown state.
@@ -1904,6 +2072,10 @@ int main(int argc, char** argv)
     else if (mode == "tcp-owner")
     {
         tcp_owner(kernel);
+    }
+    else if (mode.starts_with("tcp-"))
+    {
+        tcp_closing(kernel, mode);
     }
     else if (mode == "link-retired")
     {

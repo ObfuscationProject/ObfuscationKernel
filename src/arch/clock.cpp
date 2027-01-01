@@ -12,6 +12,8 @@
 
 #if defined(OK_ARCH_TARGET_X86_64)
 #include "x86_64/cpu_local.hpp"
+#elif defined(OK_ARCH_TARGET_I386) && defined(OK_ARCH_SMP_START)
+#include "i386/cpu_local.hpp"
 #endif
 
 namespace ok::arch
@@ -19,10 +21,9 @@ namespace ok::arch
 namespace
 {
 
-// The profiles that start secondary CPUs read the clock on every CPU without
-// a lock: the conversion keeps no state above the shared floor. The others
-// keep the accumulating conversion their narrow counters need, under
-// clock_lock. Initialization takes clock_lock everywhere.
+// The shared floor needs lock-free 64-bit atomics. The 32-bit SMP builds
+// serialize conversion with clock_lock, including the hardware counter read.
+// Initialization takes clock_lock everywhere.
 #if defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_RV64)
 constexpr bool lock_free_samples = true;
 constinit detail::SharedCounterClock clock_state{};
@@ -75,7 +76,7 @@ struct PlatformClock
 
     static u64 read()
     {
-#if defined(OK_ARCH_TARGET_X86_64)
+#if defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_SMP_START)
         // This CPU's TSC, corrected to the boot CPU's at bring-up.
         return execution::x86::clock_counter();
 #else

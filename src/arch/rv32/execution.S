@@ -87,6 +87,11 @@ ok_rv32_enter_native:
 .Lfenced:
     fence.i
     li t0, 0x2004000
+#ifdef OK_ARCH_SMP_START
+    csrr t5, mhartid
+    slli t5, t5, 3
+    add t0, t0, t5
+#endif
     lw t1, 0(t0)
     lw t2, 4(t0)
     sw t1, 96(sp)
@@ -102,11 +107,20 @@ ok_rv32_enter_native:
     sltu t4, t3, t1
     add t2, t2, t4
     li t0, 0x2004000
+#ifdef OK_ARCH_SMP_START
+    csrr t5, mhartid
+    slli t5, t5, 3
+    add t0, t0, t5
+#endif
     li t1, -1
     sw t1, 0(t0)
     sw t2, 4(t0)
     sw t3, 0(t0)
+#ifdef OK_ARCH_SMP_START
+    addi t0, tp, 8
+#else
     la t0, ok_rv_user_deadline
+#endif
     sw t3, 0(t0)
     sw t2, 4(t0)
     lw t0, 60(sp)
@@ -116,8 +130,12 @@ ok_rv32_enter_native:
     li t1, 0x6080
     or t0, t0, t1
     csrw mstatus, t0
+#ifdef OK_ARCH_SMP_START
+    lw t0, 4(tp)
+#else
     la t0, ok_rv_user_mie
     lw t0, 0(t0)
+#endif
     csrw mie, t0
     lw t6, 104(sp)
     lw t0, 128(t6)
@@ -296,8 +314,7 @@ ok_rv32_native_trap:
     li t3, 3
     j 5f
 2:
-    // Machine timer (cause 7) is the tick; any other interrupt is a device
-    // line the C side claims from the PLIC (TrapKind::interrupt).
+    // Machine timer (cause 7) is the tick; C handles MSIP and PLIC claims.
     andi t4, t2, 0xff
     li t3, 7
     beq t4, t3, 6f
@@ -319,6 +336,11 @@ ok_rv32_native_trap:
     sw sp, 16(t1)
     csrw mie, zero
     li t0, 0x2004000
+#ifdef OK_ARCH_SMP_START
+    csrr t5, mhartid
+    slli t5, t5, 3
+    add t0, t0, t5
+#endif
     li t1, -1
     sw t1, 0(t0)
     lw t1, 100(sp)
@@ -385,6 +407,8 @@ ok_rv32_native_trap:
     csrw mstatus, t0
     lw sp, 240(sp)
     ret
+.balign 4
+.global ok_rv32_native_kernel_fault
 ok_rv32_native_kernel_fault:
     csrw mie, zero
     csrci mstatus, 8

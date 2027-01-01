@@ -74,10 +74,15 @@ void NativeInstructions<Architecture::rv32>::restore_interrupts(uptr saved) noex
 #endif
 }
 
-// Every profile reports the boot CPU until per-CPU registers are installed.
 u32 NativeInstructions<Architecture::rv32>::cpu_index() noexcept
 {
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START) && defined(__riscv)
+    const uptr* block;
+    asm("mv %0, tp" : "=r"(block));
+    return static_cast<u32>(*block);
+#else
     return 0;
+#endif
 }
 
 } // namespace ok::arch::detail

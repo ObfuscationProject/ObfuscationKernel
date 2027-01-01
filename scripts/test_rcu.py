@@ -17,9 +17,9 @@ def check_entry(root):
             if not found:
                 raise RuntimeError(f"{source}: missing or out-of-order {step}")
 
-    ordered("x86_64/smp.cpp", "void follow_tsc_sync(", "CpuState::starting", "channel.answer.store(",
+    ordered("x86_common/start.hpp", "void follow_tsc_sync(", "CpuState::starting", "channel.answer.store(",
             "ok::arch::smp::follow_tsc_sync(cpu)", "ok_smp_secondary_main(cpu)")
-    ordered("x86_64/smp.cpp", "Status start(", "send_icr(hardware_id, delivery_init_assert)",
+    ordered("x86_common/start.hpp", "Status start(", "send_icr(hardware_id, delivery_init_assert)",
             "send_icr(hardware_id, delivery_init_deassert)", "delay_ns(10'000'000)",
             "execution::x86::prepare_cpu(", "send_icr(hardware_id, delivery_startup")
     regs = "r15 r14 r13 r12 r11 r10 r9 r8 rbp rdi rsi rdx rcx rbx".split()
@@ -54,8 +54,14 @@ def check_entry(root):
     ordered("rv64/execution.S", "ok_rv64_native_trap:", "bnez t0, ok_rv64_native_kernel_fault",
             "ld tp, 112(sp)", "csrw mtvec, t0", "csrw mie, t0", "csrw mstatus, t0", "ret")
     ordered("rv64/execution.cpp", "ok_rv64_enter_native(&frame", "rcu_resume()", "complete_irq(trap, cpu)")
-    for arch in ("aarch64", "rv64"):
-        ordered(f"{arch}/smp.cpp", "void wait_local()", "wfi", "rcu_resume()", "receive_ipi()")
+    ordered("i386/execution.S", "ok_i386_trap_common:", "mov %ax, %gs", "fxsave FRAME_FP", "call ok_i386_execution_trap")
+    ordered("i386/execution.cpp", "void ok_i386_execution_trap(", "rcu_resume()", "complete_irq(")
+    ordered("rv32/execution.S", "csrw satp, t0", "sfence.vma zero, zero", "lw tp, 56(sp)", "ret")
+    ordered("rv32/execution.cpp", "ok_rv32_enter_native(&frame", "rcu_resume()", "complete_irq(trap)")
+    ordered("arm32/execution.S", "ok_arm32_capture:", "add r12, sp, #56", "ok_arm32_return:", "clrex", "c8, c7, 0", "isb")
+    ordered("arm32/execution.cpp", "ok_arm32_enter_native(&frame", "rcu_resume()", "complete_irq(trap)")
+    for path in ("arm_common/start.hpp", "riscv_common/start.hpp"):
+        ordered(path, "void wait_local()", "wfi", "rcu_resume()", "receive_ipi()")
 
 
 def check_link(root, out, cxx, flags):

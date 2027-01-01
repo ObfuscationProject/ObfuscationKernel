@@ -83,21 +83,33 @@ struct Ports
 #endif
 
 #if defined(OK_KERNEL_FREESTANDING) && defined(__arm__)
-// Cortex-A15 can have the virt ECAM above 4 GiB. The kernel normally runs
-// untranslated. Borrow an LPAE root for one cycle, keeping RAM at 1 GiB.
+// Cortex-A15 can have the virt ECAM above 4 GiB. Borrow an LPAE root
+// for one cycle under the IRQ-masking configuration lock. Keep the RAM
+// identity mapping and its shareability across the translation change.
 u32 high_cycle(u64 pa, u32* write)
 {
     alignas(4096) static u64 root[4]{};
+#if defined(OK_ARCH_SMP_START)
+    root[1] = 0x40000705;
+#else
     root[1] = 0x40000405;
+#endif
     root[2] = (pa & ~u64{0x3fffffff}) | 0x401;
     const uptr address = 0x80000000u | (static_cast<uptr>(pa) & 0x3fffffff);
     u32 control, ttbcr, low, high, mair;
     asm volatile("mrc p15,0,%0,c1,c0,0\n mrc p15,0,%1,c2,c0,2\n mrrc p15,0,%2,%3,c2\n mrc p15,0,%4,c10,c2,0"
                  : "=r"(control), "=r"(ttbcr), "=r"(low), "=r"(high), "=r"(mair)::"memory");
+#if defined(OK_ARCH_SMP_START)
+    // Change the descriptor format only with translation disabled.
+    const u32 disabled = control & ~1u;
+    asm volatile("dsb sy; mcr p15,0,%0,c1,c0,0; isb" : : "r"(disabled) : "memory");
+#else
     if (control & 1)
     {
         return ~u32{0};
     }
+    const u32 disabled = control;
+#endif
     const u32 zero = 0;
     asm volatile("dsb sy\n mcr p15,0,%0,c2,c0,2\n isb\n mcrr p15,0,%1,%2,c2\n mcr p15,0,%3,c10,c2,0\n"
                  "mcr p15,0,%2,c8,c7,0\n dsb sy\n isb\n mcr p15,0,%4,c1,c0,0\n isb" ::"r"(1u << 31),
@@ -117,13 +129,16 @@ u32 high_cycle(u64 pa, u32* write)
         result = reg;
     }
     asm volatile("dsb sy\n mcr p15,0,%0,c1,c0,0\n isb\n mcrr p15,0,%1,%2,c2\n mcr p15,0,%3,c10,c2,0\n"
-                 "mcr p15,0,%4,c2,c0,2\n isb\n mcr p15,0,%5,c8,c7,0\n dsb sy\n isb" ::"r"(control),
+                 "mcr p15,0,%4,c2,c0,2\n isb\n mcr p15,0,%5,c8,c7,0\n dsb sy\n isb" ::"r"(disabled),
                  "r"(low),
                  "r"(high),
                  "r"(mair),
                  "r"(ttbcr),
                  "r"(zero)
                  : "memory");
+#if defined(OK_ARCH_SMP_START)
+    asm volatile("mcr p15,0,%0,c1,c0,0; isb" : : "r"(control) : "memory");
+#endif
     return result;
 }
 #endif

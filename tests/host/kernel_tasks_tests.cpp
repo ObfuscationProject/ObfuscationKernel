@@ -693,12 +693,16 @@ void interruptions()
 void late_timer()
 {
     static u64 elapsed{};
+    static u64 jump{};
 
     struct Clock : ModelPlatform
     {
         static u64 now_ns()
         {
-            return elapsed;
+            const auto value = elapsed;
+            elapsed += jump;
+            jump = 0;
+            return value;
         }
     };
 
@@ -714,6 +718,28 @@ void late_timer()
     elapsed = 300 * ms;
     CHECK(loop.pending() && !fired);
     CHECK(loop.run_pending() && fired == elapsed && loop.statistics().timers_fired == 1);
+
+    // The CPU stalls between calculating the sleep deadline and checking
+    // it. Both deadlines pass without a timer dispatch.
+    struct Signal
+    {
+        decltype(loop)* tasks;
+        Completion done{};
+    } signal{&loop};
+
+    timer.data = &signal;
+    timer.callback = [](KernelTimer* t)
+    {
+        auto& event = *static_cast<Signal*>(t->data);
+        event.tasks->complete(event.done, false);
+    };
+    CHECK(!loop.arm_timer(timer, elapsed + 10 * ms, 2));
+    jump = 100 * ms;
+    CHECK(loop.sleep(30 * ms));
+    CHECK(loop.armed_timers(2) == 1 && !loop.try_wait(signal.done));
+    CHECK(loop.wait_for(signal.done, WaitMode::uninterruptible, 1000 * ms));
+    const auto cancelled = loop.cancel_timer_sync(timer);
+    CHECK(cancelled && !cancelled.value() && loop.statistics().timers_fired == 2);
 }
 
 void timers()

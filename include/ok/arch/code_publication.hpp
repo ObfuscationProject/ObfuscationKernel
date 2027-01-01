@@ -20,18 +20,18 @@ namespace ok::arch
 // and x86 keeps fetch coherent with stores, but a CPU that runs the new code
 // still needs a context-synchronizing event (AArch64 isb), a serializing
 // instruction (x86 cross-modifying code) or a local fence.i (RISC-V) after
-// the stores. On the profiles that start secondary CPUs (x86_64, aarch64,
-// rv64) publication therefore advances a code generation and sends every
-// other online CPU an IPI (ipi_kick, no wait); each CPU synchronizes in
+// the stores. On the profiles that start secondary CPUs publication advances
+// a code generation and sends every other online CPU an IPI (ipi_kick,
+// no wait). Each CPU synchronizes in
 // synchronize_published_code() before it can next reach module code (see
-// there). LoongArch, MIPS, PowerPC, i386, arm32 and rv32 are uniprocessor
-// profiles here.
+// there). The UP path needs no remote synchronization.
 void publish_kernel_code(uptr begin, usize size) noexcept;
 
 // The CPUs among the online ones that have not synchronized with the latest
 // generation yet; 0 on the uniprocessor profiles and in hosted builds.
 #if defined(OK_KERNEL_FREESTANDING)                                                                                    \
-    && (defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_RV64))
+    && (defined(OK_ARCH_SMP_START) || defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64)                \
+        || defined(OK_ARCH_TARGET_RV64))
 #define OK_CODE_PUBLICATION_SMP 1
 [[nodiscard]] u32 published_code_pending() noexcept;
 #else
@@ -44,8 +44,8 @@ void publish_kernel_code(uptr begin, usize size) noexcept;
 namespace detail
 {
 // The published code generation and the last one each CPU synchronized with.
-inline constinit std::atomic<u64> code_generation{0};
-inline constinit std::array<std::atomic<u64>, ::ok::smp::max_cpus> synchronized_generation{};
+inline constinit std::atomic<uptr> code_generation{0};
+inline constinit std::array<std::atomic<uptr>, ::ok::smp::max_cpus> synchronized_generation{};
 } // namespace detail
 
 // Synchronizes this CPU's instruction fetch with code published since it last
@@ -72,9 +72,9 @@ inline void synchronize_published_code_on([[maybe_unused]] ::ok::smp::CpuId cpu)
     {
         return;
     }
-#if defined(OK_ARCH_TARGET_RV64)
+#if defined(OK_ARCH_TARGET_RV64) || defined(OK_ARCH_TARGET_RV32)
     asm volatile("fence.i" ::: "memory");
-#elif defined(OK_ARCH_TARGET_AARCH64)
+#elif defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_ARM32)
     asm volatile("isb" ::: "memory");
 #else
     u32 eax = 0, ebx, ecx = 0, edx;

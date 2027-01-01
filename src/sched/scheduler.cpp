@@ -4528,6 +4528,14 @@ ThreadControlBlock* SchedulerState::current_thread()
     return find_thread(current_pid(cpu), current_tid(cpu));
 }
 
+// The boot CPU can go straight from parking a poll or queue reader to
+// the idle handshake. A completion before put_prev still ends the turn.
+static bool readiness_park(ThreadWaitReason reason, u64 key)
+{
+    return reason == ThreadWaitReason::poll
+           || (reason == ThreadWaitReason::device_read && (key >> 48) == (epoll_wait_key({}) >> 48));
+}
+
 Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason, u64 key, WaitClass initial)
 {
     if (!smp::rcu_check(smp::RcuCheck::block, __func__))
@@ -4560,24 +4568,25 @@ Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason
     {
         return Status::not_found("no current thread to block");
     }
-    // A refused second arm must leave the live ticket's channels intact.
+    // Only the owner unlinks. A refused second arm must leave a live
+    // ticket's channels intact. Most owners settled their links at pick.
+    if (current->wait_links.count)
+    {
+        {
+            TaskHold hold{task_slot(*process)};
+            if (current->state != ProcessState::running || current->wait_registration.active())
+            {
+                return Status::busy("wait owner is not running or already waiting");
+            }
+        }
+        release_wait_links(*process, *current);
+    }
+    WaitTicket armed{};
     {
         TaskHold hold{task_slot(*process)};
         if (current->state != ProcessState::running || current->wait_registration.active())
         {
             return Status::busy("wait owner is not running or already waiting");
-        }
-    }
-    // Owner unlink: entries the previous wait left go before this one links.
-    release_wait_links(*process, *current);
-    WaitTicket armed{};
-    {
-        // Armed under the task lock (spec 4.2): a completion either finds the
-        // wait registered or has not started.
-        TaskHold hold{task_slot(*process)};
-        if (current->state != ProcessState::running)
-        {
-            return Status::busy("wait owner is not running");
         }
         const bool replacing_cancelled = current->wait_registration.completion() == WaitCompletion::cancelled;
         auto ticket = current->wait_registration.arm(process->pid(), current->tid, process->thread_index(*current));
@@ -4596,7 +4605,10 @@ Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason
         current->wait_key = key;
         current->probe = false;
         current->wait_class = initial;
-        smp::return_work[cpu].post();
+        if (cpu || !readiness_park(reason, key))
+        {
+            smp::return_work[cpu].post();
+        }
     }
     // Spec 4.3 A1: linked on its channel after the arm, before the caller
     // releases the lock of the condition it checked.
@@ -4880,7 +4892,8 @@ bool SchedulerState::arm_wait_deadline(WaitTicket ticket, u64 deadline, Deadline
     {
         auto& slot = slots_[ticket.index / max_threads_per_process];
         TaskHold hold{slot};
-        if (!pending_wait_locked(slot, ticket))
+        const auto* owner = pending_wait_locked(slot, ticket);
+        if (!owner)
         {
             return false;
         }
@@ -4904,7 +4917,18 @@ bool SchedulerState::arm_wait_deadline(WaitTicket ticket, u64 deadline, Deadline
         earlier = deadline < first_deadline();
         deadlines_.set(node, armed, deadline);
         indexed_thread(ticket.index).deadline_armed = true;
-        publish_earliest_locked();
+        if (earlier && smp::current_cpu() == 0 && owner->on_cpu == 0
+            && readiness_park(owner->wait_reason, owner->wait_key) && !idle_window.valid())
+        {
+            // The timer owner itself is parking. It samples the published
+            // head before halt. An open idle window still needs a post.
+            smp::count_shared_writes(1);
+            earliest_.store(deadline, std::memory_order_release);
+        }
+        else
+        {
+            publish_earliest_locked();
+        }
     }
     wake_timer_owner(earlier);
     return true;
@@ -4973,6 +4997,12 @@ u64 SchedulerState::deadline_of(u32 key)
 
 usize SchedulerState::expire_batch(u64 now, std::span<u16> processes)
 {
+    // Earlier arms publish their head and notify the timer owner. A
+    // quiet pass needs neither the deadline lock nor the expiry batch.
+    if (earliest_deadline() > now)
+    {
+        return 0;
+    }
     static_assert(expiry_budget <= max_processes);
     usize written = 0;
     usize budget = expiry_budget;
@@ -5264,6 +5294,10 @@ SchedulerState::WaitClaim SchedulerState::claim_wait(
         thread->wait_key = 0;
         thread->probe = false;
         thread->state = ProcessState::runnable;
+        if (thread->on_cpu == 0 && readiness_park(thread->completed_reason, thread->completed_key))
+        {
+            smp::return_work[0].post();
+        }
         // A parked waiter is queued now; an armed one by its put_prev.
         if (thread->on_cpu == no_cpu)
         {

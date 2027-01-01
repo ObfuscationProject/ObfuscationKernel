@@ -310,7 +310,7 @@ Status initialize()
     }
     // The virt kernel remains in M-mode. U-mode uses Sv39 and returns directly
     // to the machine trap vector; no supervisor kernel mapping is exposed.
-    // Started harts set up their own part (ok_rv64_secondary_execution).
+    // Started harts set up their own part (ok_riscv_secondary_execution).
     if (riscv::Clint::hart_id() != 0)
     {
         return Status::unsupported("native virt execution initializes on boot hart 0");
@@ -1004,7 +1004,7 @@ Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
 
 // Secondary-hart start (smp.cpp): the block a started hart's tp points at,
 // and that hart's own part of initialize(), which it runs first.
-extern "C" ok::uptr ok_rv64_cpu_block(ok::u32 cpu, ok::uptr hart) noexcept
+extern "C" ok::uptr ok_riscv_cpu_block(ok::u32 cpu, ok::uptr hart) noexcept
 {
     auto& block = ok_rv64_cpu_blocks[cpu];
     block.logical = cpu;
@@ -1103,7 +1103,7 @@ extern "C" [[noreturn]] void ok_rv64_kernel_fault_report(
     }
 }
 
-extern "C" void ok_rv64_secondary_execution() noexcept
+extern "C" void ok_riscv_secondary_execution() noexcept
 {
     using namespace ok::arch;
     asm volatile("csrw mie, zero" : : : "memory");

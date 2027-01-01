@@ -95,7 +95,13 @@ inline Status launch_secondary(CpuId cpu)
 {
     auto& record = cpu_record(cpu);
     record.state.store(static_cast<u8>(CpuState::starting), std::memory_order_release);
-    auto status = arch::smp::start(cpu, record.hardware_id, record.stack_lower, record.stack_top);
+    // Withhold the hardware release but exercise admission and its real timeout.
+#if defined(OK_SMP_MISSING_TEST) && defined(OK_ENABLE_TEST_POINTS)
+    const bool withheld = cpu == 1;
+#else
+    constexpr bool withheld = false;
+#endif
+    auto status = withheld ? Status{} : arch::smp::start(cpu, record.hardware_id, record.stack_lower, record.stack_top);
     if (status)
     {
         record.state.store(static_cast<u8>(CpuState::admitted), std::memory_order_release);

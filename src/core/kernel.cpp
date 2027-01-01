@@ -2686,9 +2686,11 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
     {
         return Status::unsupported("a retired network link is not shutdown-qualified");
     }
+    // Last release marks the slot closing even before its FIN reaches the wire.
+    // A socket can still own a connection in TIME_WAIT after shutdown(SHUT_WR).
     const auto tcp = native_tcp_.endpoints().pools();
-    if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections || tcp.listeners || tcp.prepared
-        || tcp.retired)
+    if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections != tcp.retiring || tcp.listeners
+        || tcp.prepared || tcp.retired)
     {
         return Status::unsupported("active TCP owners are not shutdown-qualified");
     }
@@ -2809,6 +2811,22 @@ Status Kernel::shutdown_stop_producers()
         return Status::denied("kernel producer retirement is not admitted");
     }
     shutdown_stop_started_ = true;
+    {
+        // COMMIT stopped the poller and accounted for held packets. Only
+        // ownerless TCP slots survived revalidation. Retire without sending.
+        const net::ServiceScope net_service;
+        if (network_interface_.configured())
+        {
+            if (auto status = network_interface_.set_up(false); !status)
+            {
+                return status;
+            }
+        }
+        if (auto status = native_tcp_.endpoints().retire(); !status)
+        {
+            return status;
+        }
+    }
     if (audio::lifecycle)
     {
         // An output touches only its own buffers, which stay allocated. One that
@@ -2870,6 +2888,10 @@ Status Kernel::shutdown_verify_producers_stopped() const
         if (native_udp_.active_sockets())
         {
             return Status::busy("UDP endpoints outlived resource drain");
+        }
+        if (native_tcp_.endpoints().pools().connections)
+        {
+            return Status::busy("TCP connections outlived resource drain");
         }
     }
     if (!scheduler_.shutdown_admission_closed())

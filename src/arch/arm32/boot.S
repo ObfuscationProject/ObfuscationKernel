@@ -33,6 +33,30 @@ arm32_entry:
     str r2, [r0], #4
     b 1b
 2:
+#ifdef OK_ARCH_SMP_START
+    // All CPUs must use shareable Normal memory for exclusive accesses.
+    // Identity-map the virt MMIO apertures as privileged Device/XN, and
+    // its 256 MiB RAM window as privileged Normal shareable noncacheable.
+    ldr r0, =ok_arm32_kernel_root
+    mov r1, #0
+    ldr r2, =0x10416
+    ldr r3, =0x11402
+4:
+    cmp r1, #0x40000000
+    blo 5f
+    cmp r1, #0x50000000
+    bhs 5f
+    orr r12, r1, r3
+    b 6f
+5:
+    orr r12, r1, r2
+6:
+    str r12, [r0], #4
+    adds r1, r1, #0x100000
+    bne 4b
+    mov r0, #0
+    bl ok_arm32_enable_mmu
+#endif
     mov r0, r4
     mov r1, r5
     mov r2, r6

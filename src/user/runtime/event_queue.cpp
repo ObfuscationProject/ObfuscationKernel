@@ -11,6 +11,7 @@
 #include "ok/event/queue.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "private.hpp"
+#include "step_lock.hpp"
 
 namespace ok::user::native
 {
@@ -59,8 +60,8 @@ struct Queue
     const sched::ProcessResources* owner{};
     sched::DesktopHandle set{};
     u16 interest{sched::invalid_description};
-    bool timers{};      // A timerfd was watched: its set needs sampling.
-    bool accept_owed{}; // The last reader left with an accept due but untried.
+    std::atomic<bool> timers{}; // A timerfd was watched: its set needs sampling.
+    bool accept_owed{};         // The last reader left with an accept due but untried.
 
     [[nodiscard]] u64 key() const
     {
@@ -197,6 +198,8 @@ struct Turn
     Queue& queue;
     const hw::AddressSpace& space;
     u64 now{};
+    bool timed_out{};
+    bool linked{};
     usize attempts{turn_attempts};
     usize bytes{turn_bytes};
 
@@ -209,7 +212,7 @@ struct Turn
     // Nothing to do yet: the provider's next announcement brings the operation
     // back. A new link starts out announced, which gives the attempt that
     // closes the gap between the last look and the link.
-    void park(Operation& item, const sched::PinnedDescription& pin, u32 events) const
+    void park(Operation& item, const sched::PinnedDescription& pin, u32 events)
     {
         u64 channel{}, retry{};
         if (pin->native_tcp_handle)
@@ -220,14 +223,15 @@ struct Turn
         }
         if (!item.watched)
         {
-            const auto linked =
+            const auto registration =
                 kernel.scheduler()
                     .epoll_control(queue.interest, 1, pin.id(), item.index, events, item.request.id, channel);
-            if (!linked)
+            if (!registration)
             {
                 return settle(item, -OK_ENOMEM);
             }
             item.watched = true;
+            linked = true;
         }
         const QueueGuard guard(queue.lock);
         queue.table.park(item, now, retry);
@@ -395,13 +399,49 @@ bool watchable(const sched::OpenFileDescription& open)
     if (open.module_file)
     {
         const auto device = open.node ? open.node->module_device() : fs::ModuleDevice{};
-        return device.major == fs::window_major && device.minor == fs::window_minor;
+        return (device.major == fs::window_major && device.minor == fs::window_minor)
+               || (device.major == fs::audio_major && device.minor == fs::audio_minor);
+    }
+    if (open.child_events || (open.node && display_node_wait_key(open.node->display_node())))
+    {
+        return true;
     }
     return open.native_tcp_handle || open.native_udp_handle || open.pty_endpoint || open.route.socket
            || open.unix_endpoint || open.unix_write_pipe != sched::invalid_description
            || open.pipe != sched::invalid_description || open.desktop.kind == Kind::eventfd
            || open.desktop.kind == Kind::timerfd || open.desktop.kind == Kind::mqueue
            || open.desktop.kind == Kind::inotify;
+}
+
+// Queue ioctls run in a driver call window. Only the seat and the child
+// list need the kernel lock, never the queue lock or a provider gate.
+Result<posix::DescriptorReadiness> sample_watch(Turn& turn, u16 id, const sched::PollSource& source, u32 events)
+{
+    // Native Unix streams report a broken write side even on an input watch.
+    if ((source.unix_endpoint || source.unix_write_pipe != sched::invalid_description)
+        && turn.process.resources().personality == sched::UserPersonality::native)
+    {
+        return turn.kernel.posix().poll_description<posix::ReadinessPolicy::native>(
+            id,
+            static_cast<posix::ReadyEvents>(events)
+        );
+    }
+    StepLock lock;
+    if (source.child_events || source.display.kind != fs::DisplayNodeKind::none)
+    {
+        lock.take();
+        if (turn.timed_out && source.display.kind == fs::DisplayNodeKind::display)
+        {
+            display_poll_timeout(turn.kernel, turn.now);
+        }
+    }
+    return watched_description_readiness(
+        turn.kernel,
+        turn.process.pid(),
+        id,
+        source,
+        static_cast<posix::ReadyEvents>(events)
+    );
 }
 
 void attempt_watch(Turn& turn, Operation& item, const sched::PinnedDescription& pin)
@@ -420,8 +460,12 @@ void attempt_watch(Turn& turn, Operation& item, const sched::PinnedDescription& 
     const auto wanted = item.request.aux;
     const auto events =
         (wanted & EQ_IN ? epoll_in : 0) | (wanted & EQ_OUT ? epoll_out : 0) | (wanted & EQ_RDHUP ? epoll_rdhup : 0);
-    const auto ready =
-        watched_description_readiness(turn.kernel, turn.process.pid(), pin.id(), static_cast<Events>(events));
+    const auto source = turn.kernel.scheduler().poll_source(pin.id());
+    if (!source)
+    {
+        return turn.settle(item, -OK_EBADF);
+    }
+    const auto ready = sample_watch(turn, pin.id(), *source, events);
     if (!ready)
     {
         return turn.settle(item, error(ready.status()));
@@ -443,8 +487,7 @@ void attempt_watch(Turn& turn, Operation& item, const sched::PinnedDescription& 
     }
     if (pin->desktop.kind == sched::DesktopKind::timerfd)
     {
-        const QueueGuard guard(turn.queue.lock);
-        turn.queue.timers = true;
+        turn.queue.timers.store(true, std::memory_order_release);
     }
     turn.park(item, pin, events);
 }
@@ -454,9 +497,9 @@ void attempt_watch(Turn& turn, Operation& item, const sched::PinnedDescription& 
 std::optional<sched::PinnedDescription> target_of(Turn& turn, Operation& item)
 {
     u64 installation{};
-    auto pin =
-        turn.kernel.scheduler().pin_descriptor(turn.process.resources(), item.request.fd, true, {}, &installation);
-    if (!pin || pin.id() != item.description || installation != item.installation)
+    auto pin = turn.kernel.scheduler()
+                   .pin_descriptor(turn.process.resources(), item.request.fd, true, item.description, &installation);
+    if (!pin || installation != item.installation)
     {
         turn.settle(item, -OK_EBADF);
         return {};
@@ -616,6 +659,11 @@ std::optional<u32> deliver(Turn& turn, uptr output, u32 capacity)
     u32 answers{};
     {
         const QueueGuard guard(queue.lock);
+        if (!queue.table.has_answers() && !queue.table.has_accepts())
+        {
+            queue.accept_owed = false;
+            return 0;
+        }
         answers = capacity - (queue.accept_owed && queue.table.has_accepts());
     }
     while (count < answers)
@@ -738,14 +786,17 @@ i64 submit(Turn& turn, uptr input, u32 count)
             item.result = -OK_EFAULT;
             continue;
         }
-        const auto pin = turn.kernel.scheduler()
-                             .pin_descriptor(turn.process.resources(), item.request.fd, true, {}, &item.installation);
-        if (!pin)
+        // Admission records identity only. The attempt pins and validates it.
+        const auto& resources = turn.process.resources();
+        const sched::FilesLock::Lock::Guard files(resources.files_lock.lock());
+        const auto* slot = resources.files.entry(item.request.fd);
+        if (!slot || !slot->used)
         {
             item.result = -OK_EBADF;
             continue;
         }
-        item.description = pin.id();
+        item.description = slot->description;
+        item.installation = slot->installation;
     }
     const QueueGuard guard(queue.lock);
     if (!refused)
@@ -764,13 +815,45 @@ i64 submit(Turn& turn, uptr input, u32 count)
 
 // ---- Waiting ---------------------------------------------------------------
 
+// Epoll keeps caller-dependent providers on its scan list. Link the
+// reader directly, then sample the level. A concurrent ADD wakes the set.
+Result<bool> scan_watch(Turn& turn, const sched::EpollEntry& entry, sched::EpollTicket watch, sched::WaitTicket reader)
+{
+    auto& scheduler = turn.kernel.scheduler();
+    const auto source = scheduler.poll_source(entry.description, watch);
+    if (!source)
+    {
+        return false;
+    }
+    if (source->native_tcp_handle)
+    {
+        // On losing its endpoint a stream needs one attempt to set its retry.
+        const QueueGuard guard(turn.queue.lock);
+        return !turn.queue.table.retries(static_cast<u16>(entry.fd));
+    }
+    if (reader.generation)
+    {
+        using Reason = sched::ThreadWaitReason;
+        const auto key = source->child_events  ? child_wait_key({.selector = -1})
+                         : source->module_file ? module_file_wait_key(source->module_file)
+                                               : display_node_wait_key(source->display);
+        if (!scheduler.watch_channel(reader, source->child_events ? Reason::child : Reason::device_read, key))
+        {
+            return Status::no_memory("event queue wait channel");
+        }
+    }
+    const auto ready = sample_watch(turn, entry.description, *source, entry.events);
+    return !ready || (static_cast<u16>(ready.value().events) & (entry.events | OK_POLLERR | OK_POLLHUP));
+}
+
 // Turns the interest set's announcements into due operations. Returns the next
 // expiry of a watched timerfd.
-u64 collect(Queue& queue)
+std::optional<u64> collect(Turn& turn, sched::WaitTicket reader = {})
 {
+    auto& queue = turn.queue;
     auto& scheduler = *queue.scheduler;
     u64 timer = never;
-    if (queue.timers)
+    if (queue.timers.load(std::memory_order_acquire))
     {
         if (const auto next = sample_epoll_timers(scheduler, queue.interest, queue.set.generation);
             next && next.value())
@@ -787,24 +870,32 @@ u64 collect(Queue& queue)
         {
             break;
         }
-        {
-            const QueueGuard guard(queue.lock);
-            for (usize i = 0; i < listed.value(); ++i)
-            {
-                // A registration without a channel stays announced. Its operation
-                // comes back by its retry time, which it has from its first
-                // attempt after the channel went.
-                const auto slot = static_cast<u16>(entries[i].fd);
-                if (!entries.ticket(i).scan || !queue.table.retries(slot))
-                {
-                    static_cast<void>(queue.table.announce(slot, entries[i].data));
-                }
-            }
-        }
         for (usize i = 0; i < listed.value(); ++i)
         {
-            // Rests until the next announcement; one that came meanwhile stays.
-            scheduler.epoll_finish(queue.interest, entries.ticket(i), entries[i].edge, false, false, 0);
+            const auto& entry = entries[i];
+            const auto ticket = entries.ticket(i);
+            const auto slot = static_cast<u16>(entry.fd);
+            if (ticket.scan)
+            {
+                const auto ready = scan_watch(turn, entry, ticket, reader);
+                if (!ready)
+                {
+                    return {};
+                }
+                if (!ready.value())
+                {
+                    continue;
+                }
+            }
+            {
+                const QueueGuard guard(queue.lock);
+                static_cast<void>(queue.table.announce(slot, entry.data));
+            }
+            if (!ticket.scan)
+            {
+                // A racing announcement changes the edge and stays queued.
+                scheduler.epoll_finish(queue.interest, ticket, entry.edge, false, false, 0);
+            }
         }
     } while (cursor.more);
     return timer;
@@ -830,7 +921,9 @@ bool sleep(Turn& turn, sched::ThreadControlBlock& thread, sched::ModuleFileHandl
         queue.reader.deadline = never; // Any new time wakes it until its own is known.
     }
     // Everything announced from here on completes the wait.
-    const auto timer = collect(queue);
+    const auto expiry = collect(turn, ticket.value());
+    refused = !expiry;
+    const auto timer = expiry.value_or(never);
     bool wanted{};
     {
         const QueueGuard guard(queue.lock);
@@ -839,7 +932,7 @@ bool sleep(Turn& turn, sched::ThreadControlBlock& thread, sched::ModuleFileHandl
         queue.reader.deadline = deadline;
         wanted = queue.due();
     }
-    if (!wanted && deadline != never
+    if (!wanted && !refused && deadline != never
         && !scheduler.arm_wait_deadline(ticket.value(), deadline, sched::DeadlineAction::retry)
         && scheduler.wait_pending(ticket.value()))
     {
@@ -1123,7 +1216,8 @@ i64 enter(const Request& request, Queue& queue, bool& complete)
             const QueueGuard guard(queue.lock);
             queue.table.expire(turn.now);
         }
-        static_cast<void>(collect(queue));
+        turn.timed_out = reader.ticket.generation && turn.now >= reader.until;
+        static_cast<void>(collect(turn));
         bool again = drive(turn, reader.capacity != 0);
         if (!reader.capacity)
         {
@@ -1150,6 +1244,13 @@ i64 enter(const Request& request, Queue& queue, bool& complete)
         if (result || again || turn.now >= reader.until)
         {
             return result | (again ? EQ_AGAIN : 0);
+        }
+        // A fresh registration starts announced. Drain it before arming a
+        // ticket. The final check after linking the reader is still required.
+        if (turn.linked)
+        {
+            turn.linked = false;
+            continue;
         }
         bool refused{};
         if (sleep(turn, *thread, request.handle, request.fd, refused))

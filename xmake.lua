@@ -104,6 +104,18 @@ option("qemu_binary")
     set_description("Explicit QEMU system executable for the configured architecture")
 option_end()
 
+option("smp_missing_test")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Debug only: withhold CPU 1 after discovery to exercise startup cancellation")
+option_end()
+
+option("smp32")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Enable secondary processors on supported 32-bit profiles (also selected by qemu_smp > 1)")
+option_end()
+
 option("qemu_smp")
     set_default("1")
     set_showmenu(true)
@@ -232,6 +244,9 @@ local function qemu_test_argv(target)
         table.insert(argv, "--smp")
         table.insert(argv, tostring(math.floor(cpus)))
     end
+    if get_config("smp_missing_test") then
+        table.insert(argv, "--missing-secondary")
+    end
     -- The skewed CPU must then be found and corrected, not reported in sync.
     if get_config("x86_tsc_skew_test") then
         table.insert(argv, "--tsc-skew-test")
@@ -275,6 +290,9 @@ function add_ok_kernel_sources(include_kernel_main)
     add_files("src/posix/*.cpp")
     add_files("src/sched/*.cpp")
     add_files("src/smp/*.cpp")
+    if is_mode("debug") and has_config("smp_missing_test") then
+        add_files("src/smp/bringup.cpp", {defines = "OK_SMP_MISSING_TEST"})
+    end
     add_files("src/syscall/*.cpp")
     add_files("src/user/*.cpp")
     add_files("src/user/runtime/*.cpp")

@@ -171,11 +171,12 @@ void cancelled_item(WorkItem*)
 
 u64 timer_armed_at = 0;
 
-void timer_fired(KernelTimer*)
+void timer_fired(KernelTimer* timer)
 {
     report->timer_ns = now() - timer_armed_at;
     // Callbacks are atomic: a wait is refused.
     report->callback_wait_denied = native_module_msleep(1).code() == StatusCode::denied && !native_module_may_wait();
+    native_module_complete(*static_cast<Completion*>(timer->data));
 }
 
 bool cancelled_timer_ran = false;
@@ -338,7 +339,9 @@ public:
         out.cancelled_work_ran = cancelled_ran;
 
         // Row 9: a timer fires; a cancelled one does not.
+        Completion fired{};
         KernelTimer timer{}, disarmed{};
+        timer.data = &fired;
         timer.callback = &timer_fired;
         disarmed.callback = &cancelled_timer;
         timer_armed_at = now();
@@ -348,9 +351,16 @@ public:
         {
             return Status::fault("an armed timer was not cancelled");
         }
-        static_cast<void>(native_module_msleep(3 * timer_ms));
-        out.cancelled_timer_ran = cancelled_timer_ran;
+        // Keep the observation window for the cancelled timer. A clock jump
+        // can end the sleep before the task CPU dispatches pending callbacks.
+        const auto slept = native_module_msleep(3 * timer_ms);
+        const auto completed = native_module_wait_for_completion(fired, WaitMode::uninterruptible, 1000 * ms);
         auto sync = native_module_timer_cancel_sync(timer);
+        out.cancelled_timer_ran = cancelled_timer_ran;
+        if (!slept || !completed)
+        {
+            return Status::fault("timer callback did not complete after sleep");
+        }
         if (!sync || sync.value())
         {
             return Status::fault("a fired timer reported pending");

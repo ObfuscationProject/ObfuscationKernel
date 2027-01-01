@@ -17,10 +17,12 @@ from pathlib import Path
 
 # name, QEMU binary, machine options, extra arguments, flavor, CPUs, expected method
 QEMU_CASES = [
+    ('arm32-smp4', 'qemu-system-arm', 'virt', ['-cpu', 'cortex-a15', '-smp', '4'], 'arm32', 4, 'psci_hvc'),
     ('aarch64-smp4', 'qemu-system-aarch64', 'virt', ['-cpu', 'cortex-a57', '-smp', '4'], 'arm', 4, 'psci_hvc'),
     ('aarch64-el2-smp4', 'qemu-system-aarch64', 'virt,virtualization=on', ['-cpu', 'cortex-a57', '-smp', '4'],
      'arm', 4, 'psci_smc'),
     ('aarch64-smp1', 'qemu-system-aarch64', 'virt', ['-cpu', 'cortex-a57', '-smp', '1'], 'arm', 1, 'none'),
+    ('rv32-smp4', 'qemu-system-riscv32', 'virt', ['-smp', '4', '-bios', 'none'], 'riscv', 4, 'riscv_msip'),
     ('rv64-smp4', 'qemu-system-riscv64', 'virt', ['-smp', '4', '-bios', 'none'], 'riscv', 4, 'riscv_msip'),
 ]
 
@@ -39,7 +41,7 @@ def main():
     parser.add_argument("--sanitize", action="store_true")
     parser.add_argument("--output", type=Path, help="Directory for the binary and dumped DTBs (default: temporary)")
     parser.add_argument("--qemu-dir", type=Path, action="append", default=[],
-                        help="Directory holding qemu-system-aarch64 and/or qemu-system-riscv64 (repeatable)")
+                        help="Directory holding Arm or RISC-V QEMU system binaries (repeatable)")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix="ok-cpu-topology-") as directory:

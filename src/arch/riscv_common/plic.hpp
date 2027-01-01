@@ -11,8 +11,8 @@ namespace ok::arch::riscv
 {
 
 // QEMU virt's PLIC at 0x0c000000. The kernel runs in M-mode and QEMU gives
-// each hart an M-mode and an S-mode context, so hart h uses context 2h; rv32
-// runs hart 0 alone, through context 0. Lines are PLIC source IDs 1..127;
+// each hart an M-mode and an S-mode context, so hart h uses context 2h.
+// Lines are PLIC source IDs 1..127 and
 // source 0 means "none". The gateway owns edge/level handling, so configure()
 // only admits the source. A source is enabled in one context only, the one
 // its route() target uses: the trap path or the idle wait of that hart claims
@@ -28,7 +28,7 @@ public:
 
     [[nodiscard]] static constexpr u8 hart_context(uptr hart)
     {
-#if __riscv_xlen == 32
+#if __riscv_xlen == 32 && !defined(OK_ARCH_SMP_START)
         static_cast<void>(hart);
         return 0;
 #else
@@ -194,7 +194,7 @@ private:
 
     [[nodiscard]] static u8 current_context()
     {
-#if __riscv_xlen == 32
+#if __riscv_xlen == 32 && !defined(OK_ARCH_SMP_START)
         return 0;
 #else
         uptr hart;

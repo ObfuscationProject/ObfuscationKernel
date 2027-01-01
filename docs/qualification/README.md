@@ -107,4 +107,5 @@ live in the separate ObfuscationEvidence repository.
 | [TYPED_FIRMWARE_HANDOFF.md](TYPED_FIRMWARE_HANDOFF.md) | Typed firmware memory discovery |
 | [UDP_ZERO_DESTINATION_SEND.md](UDP_ZERO_DESTINATION_SEND.md) | Connected UDP zero-destination send successor |
 | [USER_RUNTIME_SPLIT.md](USER_RUNTIME_SPLIT.md) | Native runtime split, signal headers and rescue gate |
+| [WAIT_COST.md](WAIT_COST.md) | Desktop event watches and the cost of poll, epoll and queue waits |
 | [WAIT_REGISTRATION.md](WAIT_REGISTRATION.md) | Serialized wait registration prototype |

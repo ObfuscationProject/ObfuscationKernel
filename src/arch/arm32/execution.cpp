@@ -1,5 +1,11 @@
 #include "../installed_leaves.hpp"
+#if defined(OK_ARCH_SMP_START)
+#include "../arm_common/gicv2.hpp"
+#include "ok/smp/rcu.hpp"
+#endif
 #include "../single_user_tlb.hpp"
+#include "../untagged_spaces.hpp"
+#include "../user_walk.hpp"
 #include "ok/arch/arm32/fp_state.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
@@ -39,12 +45,19 @@ struct Space
     LeafPages leaf_pages{};
 };
 
-constinit SpaceTable<Space> spaces;
+constinit UntaggedSpaces<Space> spaces;
+#if !defined(OK_ARCH_SMP_START)
 constinit arch::detail::SingleUserTlb user_tlb;
 // Driver-backed pages (execution.hpp), keyed by their space's root table: the
 // leaves hold their translations and user copies find them here.
 constinit DevicePageCache<device_page_cache_entries> device_pages;
-bool initialized{false}, entering{false};
+#endif
+bool initialized{};
+#if defined(OK_ARCH_SMP_START)
+constinit std::array<bool, smp::max_cpus> active{};
+#else
+bool entering{};
+#endif
 
 volatile u32& mmio(uptr address)
 {
@@ -65,6 +78,7 @@ TimerState arm_timer()
     asm volatile("mrs %0, cpsr\ncpsid if" : "=r"(old.cpsr)::"memory");
     asm volatile("mrc p15, 0, %0, c14, c2, 1" : "=r"(old.control));
     asm volatile("mrrc p15, 2, %0, %1, c14" : "=r"(old.compare_low), "=r"(old.compare_high));
+#if !defined(OK_ARCH_SMP_START)
     old.distributor_control = mmio(distributor);
     old.cpu_control = mmio(cpu_interface);
     old.mask = mmio(cpu_interface + 4);
@@ -76,6 +90,7 @@ TimerState arm_timer()
     mmio(distributor) = old.distributor_control | 1u;
     mmio(cpu_interface + 4) = 0xff;
     mmio(cpu_interface) = old.cpu_control | 1u;
+#endif
     u32 frequency;
     asm volatile("mrc p15, 0, %0, c14, c0, 0" : "=r"(frequency));
     const u32 ticks = frequency / 100, enable = 1;
@@ -100,12 +115,28 @@ void complete_irq(const Trap& trap)
 {
     if (trap.kind == TrapKind::timer)
     {
+#if defined(OK_ARCH_SMP_START)
+        if (smp::current_cpu())
+        {
+            smp::local_tick();
+            return;
+        }
+#endif
         ok_interrupt_tick();
     }
     if (trap.kind != TrapKind::interrupt || trap.vector >= 1020)
     {
         return;
     }
+#if defined(OK_ARCH_SMP_START)
+    if (trap.vector < 16)
+    {
+        asm volatile("dmb ish" : : : "memory");
+        arm::GicV2::complete(trap.error_code);
+        static_cast<void>(smp::receive_ipi());
+        return;
+    }
+#endif
     if (interrupt::platform_irqs_started())
     {
         ok_interrupt_top_half(static_cast<interrupt::IrqLine>(trap.vector));
@@ -120,6 +151,7 @@ void restore_timer(const TimerState& old)
 {
     const u32 disable = 0;
     asm volatile("mcr p15, 0, %0, c14, c2, 1" ::"r"(disable) : "memory");
+#if !defined(OK_ARCH_SMP_START)
     mmio(distributor + 0x180) = 1u << 30;
     mmio(distributor + 0x280) = 1u << 30;
     mmio(distributor + 0x41c) = old.priority;
@@ -130,6 +162,7 @@ void restore_timer(const TimerState& old)
     mmio(cpu_interface + 4) = old.mask;
     mmio(cpu_interface) = old.cpu_control;
     mmio(distributor) = old.distributor_control;
+#endif
     asm volatile("mcrr p15, 2, %0, %1, c14\nmcr p15, 0, %2, c14, c2, 1\nisb" ::"r"(old.compare_low),
                  "r"(old.compare_high),
                  "r"(old.control)
@@ -142,6 +175,7 @@ Space* lookup(const AddressSpace& space)
     return spaces.find(space);
 }
 
+#if !defined(OK_ARCH_SMP_START)
 const PageMapping* mapping(const Space& space, uptr address)
 {
     const auto* page = space.mappings.find(address);
@@ -151,6 +185,7 @@ const PageMapping* mapping(const Space& space, uptr address)
     }
     return page ? nullptr : device_pages.find(reinterpret_cast<uptr>(space.root), address);
 }
+#endif
 
 Result<uptr> allocate_table(usize pages, usize alignment)
 {
@@ -221,6 +256,9 @@ bool admissible(const PageMapping& page)
 u32 leaf_entry(const PageMapping& page)
 {
     u32 flags = 0x72u; // User R/W, normal noncacheable small page.
+#if defined(OK_ARCH_SMP_START)
+    flags |= 1u << 10; // Shareability matches the privileged RAM alias.
+#endif
     if (!(page.flags & page_write))
     {
         flags |= 1u << 9;
@@ -249,7 +287,6 @@ bool supported() noexcept
     return true;
 }
 
-// A growable table already went back with its last space.
 Status release_idle_tables() noexcept
 {
     return spaces.release_idle();
@@ -258,7 +295,14 @@ Status release_idle_tables() noexcept
 OwnershipReport ownership_report() noexcept
 {
     OwnershipReport report{};
+#if defined(OK_ARCH_SMP_START)
+    for (bool executing : active)
+    {
+        report.executing |= executing;
+    }
+#else
     report.executing = entering;
+#endif
     spaces.each(
         [&](const Space& space, uptr root)
         {
@@ -288,10 +332,19 @@ Status initialize()
     uptr mode, sctlr, mpidr;
     asm volatile("mrs %0, cpsr\nmrc p15, 0, %1, c1, c0, 0\nmrc p15, 0, %2, c0, c0, 5"
                  : "=r"(mode), "=r"(sctlr), "=r"(mpidr));
-    if ((mode & 31) != 0x13 || (mpidr & 0xff) != 0 || (sctlr & 5))
+#if defined(OK_ARCH_SMP_START)
+    constexpr u32 translation = 1;
+#else
+    constexpr u32 translation = 0;
+#endif
+    if ((mode & 31) != 0x13 || (mpidr & 0xff) != 0 || (sctlr & 5) != translation)
     {
-        return Status::unsupported("native virt ARM32 requires boot CPU in SVC with MMU/data cache disabled");
+        return Status::unsupported("native virt ARM32 requires the boot SVC translation and cache state");
     }
+#if defined(OK_ARCH_SMP_START)
+    arm::GicV2::enable_distributor();
+    arm::GicV2::reset_cpu_lines();
+#endif
     initialized = true;
     return Status::success();
 }
@@ -324,14 +377,19 @@ Result<AddressSpace> create_space(MappingView mappings)
         return fail(root.status());
     }
     space.root = reinterpret_cast<RootTable*>(root.value());
+#if defined(OK_ARCH_SMP_START)
+    constexpr u32 shareable = 1u << 16;
+#else
+    constexpr u32 shareable = 0;
+#endif
     // Identity-map platform MMIO and kernel RAM as privileged-only sections.
     for (usize i = 0; i < 256; ++i)
     {
-        space.root->entries[i] = static_cast<u32>(i << 20) | 0x416u;
+        space.root->entries[i] = static_cast<u32>(i << 20) | shareable | 0x416u;
     }
     for (usize i = 1024; i < 1280; ++i)
     {
-        space.root->entries[i] = static_cast<u32>(i << 20) | 0x1402u;
+        space.root->entries[i] = static_cast<u32>(i << 20) | shareable | 0x1402u;
     }
     for (const auto& page : mappings)
     {
@@ -341,7 +399,7 @@ Result<AddressSpace> create_space(MappingView mappings)
         }
         const usize section = page.virtual_address >> 20;
         auto& root_entry = space.root->entries[section];
-        if (root_entry == 0)
+        if (load_descriptor(root_entry) == 0)
         {
             const usize group = section & ~(leaves_per_page - 1);
             uptr leaf_page = 0;
@@ -362,7 +420,7 @@ Result<AddressSpace> create_space(MappingView mappings)
                 leaf_page = allocated.value();
                 space.leaf_pages.add(group / leaves_per_page);
             }
-            root_entry = static_cast<u32>(leaf_page + (section - group) * sizeof(LeafTable)) | 1u;
+            store_descriptor(root_entry, static_cast<u32>(leaf_page + (section - group) * sizeof(LeafTable)) | 1u);
         }
         if ((root_entry & 3u) != 1u)
         {
@@ -377,11 +435,10 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     space.mappings = mappings;
     asm volatile("dsb sy\nisb" ::: "memory");
-    entry.value()->root = reinterpret_cast<uptr>(space.root);
+    spaces.publish(*entry.value(), reinterpret_cast<uptr>(space.root));
     return spaces.handle(*entry.value());
 }
 
-// One CPU runs this profile, so each record simply goes through remap().
 Status protect(const AddressSpace& space, MappingView mappings)
 {
     for (const auto& mapping : mappings)
@@ -404,6 +461,9 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::invalid_argument("stale native address space");
     }
+#if defined(OK_ARCH_SMP_START)
+    auto& entering = active[smp::current_cpu()];
+#endif
     if (entering)
     {
         return Status::busy("cannot remap an executing address space");
@@ -423,8 +483,14 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::not_found("native user page has no translation");
     }
+#if defined(OK_ARCH_SMP_START)
+    store_descriptor(entry, 0);
+    drain_translation(space.root);
+    store_descriptor(entry, leaf_entry(mapping));
+#else
     user_tlb.changed();
     entry = leaf_entry(mapping);
+#endif
     asm volatile("dsb sy\nisb" ::: "memory");
     return Status::success();
 }
@@ -447,7 +513,7 @@ static u32* leaf_slot(RootTable& root, uptr address, LeafPages* leaf_pages)
 {
     const usize section = address >> 20;
     auto& root_entry = root.entries[section];
-    if (root_entry == 0)
+    if (load_descriptor(root_entry) == 0)
     {
         if (!leaf_pages)
         {
@@ -465,17 +531,15 @@ static u32* leaf_slot(RootTable& root, uptr address, LeafPages* leaf_pages)
             leaf_page = allocated.value();
             leaf_pages->add(group / leaves_per_page);
         }
-        root_entry = static_cast<u32>(leaf_page + (section - group) * sizeof(LeafTable)) | 1u;
+        store_descriptor(root_entry, static_cast<u32>(leaf_page + (section - group) * sizeof(LeafTable)) | 1u);
     }
-    if ((root_entry & 3u) != 1u)
+    if ((load_descriptor(root_entry) & 3u) != 1u)
     {
         return nullptr;
     }
-    return &reinterpret_cast<LeafTable*>(root_entry & ~uptr{1023})->entries[(address >> 12) & 255u];
+    return &reinterpret_cast<LeafTable*>(load_descriptor(root_entry) & ~uptr{1023})->entries[(address >> 12) & 255u];
 }
 
-// Pages that appear, go or change (execution.hpp). One CPU
-// runs this profile and the next entry invalidates after edits.
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
 {
     auto* stored = lookup(space);
@@ -483,6 +547,9 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     {
         return Status::invalid_argument("stale native address space");
     }
+#if defined(OK_ARCH_SMP_START)
+    auto& entering = active[smp::current_cpu()];
+#endif
     if (entering)
     {
         return Status::busy("cannot update an executing address space");
@@ -505,7 +572,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         {
             for (usize index = 0; index < leaves_per_page; ++index)
             {
-                value.root->entries[group + index] = reinterpret_cast<uptr>(page + index) | 1u;
+                store_descriptor(value.root->entries[group + index], reinterpret_cast<uptr>(page + index) | 1u);
             }
             value.leaf_pages.add(group / leaves_per_page);
             cursor.installed();
@@ -559,18 +626,19 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 const usize group = section & ~(leaves_per_page - 1);
                 const uptr base = coarse_page(*value.root, group);
-                value.root->entries[section] = (base + (section - group) * sizeof(LeafTable)) | 1u;
+                store_descriptor(value.root->entries[section], (base + (section - group) * sizeof(LeafTable)) | 1u);
             }
-            *word(page.virtual_address) = leaf_entry(page);
+            store_descriptor(*word(page.virtual_address), leaf_entry(page));
         }
 
         void clear(uptr address)
         {
-            *word(address) = 0;
+            store_descriptor(*word(address), 0);
         }
 
         void settle()
         {
+            drain_translation(reinterpret_cast<uptr>(value.root));
             changed = true;
         }
 
@@ -581,19 +649,26 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     };
 
     Tables tables{*stored};
+#if defined(OK_ARCH_SMP_START)
+    auto status = update_tables<true>(previous, next, tables);
+#else
     auto status = update_tables(previous, next, tables);
+#endif
     if (status)
     {
+#if !defined(OK_ARCH_SMP_START)
         if (tables.changed)
         {
             user_tlb.changed(space);
         }
+#endif
         stored->mappings = next;
         asm volatile("dsb sy\nisb" ::: "memory");
     }
     return status;
 }
 
+#if !defined(OK_ARCH_SMP_START)
 static void clear_device_leaf(const DevicePageCache<device_page_cache_entries>::Entry& entry)
 {
     if (auto* leaf = leaf_slot(*reinterpret_cast<RootTable*>(entry.key), entry.page.virtual_address, nullptr))
@@ -605,6 +680,7 @@ static void clear_device_leaf(const DevicePageCache<device_page_cache_entries>::
 // Driver-backed pages (execution.hpp). The leaf takes the translation and the
 // cache the record user copies read; the next entry invalidates after edits.
 // Every access is strongly ordered here, so the attribute changes nothing.
+#endif
 Status insert_device_page(const AddressSpace& space, const PageMapping& page)
 {
     auto* stored = lookup(space);
@@ -620,15 +696,24 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::already_exists("a record describes this user page");
     }
+#if !defined(OK_ARCH_SMP_START)
     if (device_pages.find(reinterpret_cast<uptr>(stored->root), page.virtual_address))
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
+#endif
     auto* leaf = leaf_slot(*stored->root, page.virtual_address, &stored->leaf_pages);
     if (leaf == nullptr)
     {
         return Status::no_memory("driver-backed user page has no leaf table");
     }
+#if defined(OK_ARCH_SMP_START)
+    if (load_descriptor(*leaf))
+    {
+        return Status::already_exists("driver-backed user page already has a translation");
+    }
+    store_descriptor(*leaf, leaf_entry(page));
+#else
     user_tlb.changed();
     const auto displaced = device_pages.insert(reinterpret_cast<uptr>(stored->root), page);
     if (displaced.key)
@@ -636,6 +721,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
         clear_device_leaf(displaced);
     }
     *leaf = leaf_entry(page);
+#endif
     asm volatile("dsb sy\nisb" ::: "memory");
     return Status::success();
 }
@@ -647,14 +733,34 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     {
         return usize{0};
     }
+#if defined(OK_ARCH_SMP_START)
+    if (address < user_begin || address >= user_end || pages > (user_end - address) / page_size)
+    {
+        return usize{0};
+    }
+    usize cleared = 0;
+    for (usize i = 0; i < pages; ++i)
+    {
+        auto* leaf = leaf_slot(*stored->root, address + i * page_size, nullptr);
+        if (leaf && load_descriptor(*leaf))
+        {
+            store_descriptor(*leaf, 0);
+            ++cleared;
+        }
+    }
+#else
     user_tlb.changed();
     const auto cleared = device_pages.clear(reinterpret_cast<uptr>(stored->root), address, pages, clear_device_leaf);
+#endif
     asm volatile("dsb sy\nisb" ::: "memory");
     return cleared;
 }
 
 Status destroy_space(AddressSpace& space)
 {
+#if defined(OK_ARCH_SMP_START)
+    auto& entering = active[smp::current_cpu()];
+#endif
     if (entering)
     {
         return Status::busy("cannot destroy an executing address space");
@@ -664,8 +770,16 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::invalid_argument("stale native address space");
     }
+#if defined(OK_ARCH_SMP_START)
+    if (auto status = spaces.retire(*stored); !status)
+    {
+        return status;
+    }
+    drain_translation(space.root);
+#else
     user_tlb.changed(space);
     device_pages.clear(reinterpret_cast<uptr>(stored->root), 0, 0, [](const auto&) {});
+#endif
     const auto released = release_tables(*stored);
     const auto retired = spaces.release(*stored);
     space = {};
@@ -690,6 +804,9 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     {
         return Status::not_initialized("native address space is unavailable");
     }
+#if defined(OK_ARCH_SMP_START)
+    auto& entering = active[smp::current_cpu()];
+#endif
     if (entering)
     {
         return Status::busy("nested native entry is unsupported");
@@ -698,11 +815,16 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     {
         return Status::unsupported("ARM32 pending VFP exception state is not supported");
     }
+#if defined(OK_ARCH_SMP_START)
+    const bool executable = (translation(space, frame.pc).flags & page_execute) != 0;
+#else
     const auto* entry = mapping(*stored, frame.pc);
+    const bool executable = entry && (entry->flags & page_execute);
+#endif
     // Like Linux, the stack need not be mapped; only an access to it faults (a
     // detached musl thread unmaps its own stack before its exit syscall).
-    if (entry == nullptr || !(entry->flags & page_execute) || (frame.pc & ((frame.flags & 0x20) ? 1u : 3u)) != 0
-        || frame.sp <= user_begin || frame.sp > user_end)
+    if (!executable || (frame.pc & ((frame.flags & 0x20) ? 1u : 3u)) != 0 || frame.sp <= user_begin
+        || frame.sp > user_end)
     {
         return Status::invalid_argument("invalid user entry frame");
     }
@@ -712,13 +834,18 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     Trap trap{};
     frame.registers[13] = frame.sp;
     const auto timer = arm_timer();
+#if !defined(OK_ARCH_SMP_START)
     // SVC runs with translation off. No kernel TLB entries can intervene.
     if (user_tlb.select(space))
     {
         asm volatile("dsb sy; mcr p15, 0, %0, c8, c7, 0; dsb sy; isb" : : "r"(uptr{0}) : "memory");
     }
+#endif
     ok_arm32_enter_native(&frame, space.root, &trap, stack_top);
-    if (trap.kind == TrapKind::timer)
+#if defined(OK_ARCH_SMP_START)
+    smp::rcu_resume();
+#endif
+    if (trap.kind == TrapKind::timer && (!smp::concurrent_locks || smp::current_cpu() == 0))
     {
         interrupt::record_timer_latency(interrupt::TimerWake::user, timer_late(), arch::clock_frequency());
     }
@@ -764,6 +891,29 @@ void set_return_value(UserFrame& frame, i64 value)
     frame.registers[0] = static_cast<uptr>(value);
 }
 
+#if defined(OK_ARCH_SMP_START)
+static bool live_space(const AddressSpace& space)
+{
+    return spaces.find(space) != nullptr;
+}
+
+static Translation translation(const AddressSpace& space, uptr address)
+{
+    auto* stored = lookup(space);
+    if (!stored || address < user_begin || address >= user_end)
+    {
+        return {};
+    }
+    auto* leaf = leaf_slot(*stored->root, address, nullptr);
+    const auto entry = leaf ? load_descriptor(*leaf) : 0;
+    if ((entry & 0x32u) != 0x32u)
+    {
+        return {};
+    }
+    const unsigned flags = page_read | ((entry & (1u << 9)) ? 0 : page_write) | ((entry & 1) ? 0 : page_execute);
+    return {entry & ~uptr{page_size - 1}, flags};
+}
+#else
 bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
 {
     const auto* stored = lookup(space);
@@ -844,4 +994,5 @@ Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
     }
     return reinterpret_cast<u32*>(mapping(*lookup(space), address)->physical_address + (address & (page_size - 1)));
 }
+#endif
 } // namespace ok::arch::execution

@@ -183,12 +183,14 @@ def make_smp_output(arch: str, smp_line: str | None, tlb_line: "str | None | obj
         tlb_line = QEMU_TLB_LINES.get(arch)
     match = re.search(r"\bcpus=(\d+)", smp_line or "")
     output = make_output(arch, cpus=int(match[1]) if match else 1)
+    if arch in qemu_test.SMP32_QEMU_ARCHES and match and int(match[1]) > 1:
+        output += f"OK_SMP_USER scope=hardware cpus={match[1]} timer=pass shootdown=pass remap=pass\n"
     output += "OK_SMP scope=model topology=pass per_cpu=pass ap_start=unsupported\n"
     return output + "".join(line + "\n" for line in (smp_line, tlb_line, smp_module_line(arch, smp_line),
                                                      smp_files_line(arch, smp_line)) if line)
 
 
-SMP_MODULE_SHOOTDOWN = {"x86_64": "ipi", "aarch64": "broadcast", "rv64": "none"}
+SMP_MODULE_SHOOTDOWN = {**dict.fromkeys(qemu_test.SMP32_QEMU_ARCHES, "none"), "x86_64": "ipi", "aarch64": "broadcast", "rv64": "none"}
 
 
 def smp_files_line(arch: str, smp_line: str | None, **overrides: str) -> str | None:
@@ -213,6 +215,7 @@ def smp_module_line(arch: str, smp_line: str | None, **overrides: str) -> str | 
 
 # The TLB line each SMP profile prints under its QEMU CPU model.
 QEMU_TLB_LINES = {
+    **dict.fromkeys(qemu_test.SMP32_QEMU_ARCHES, "OK_SMP_TLB scope=hardware asid=none pcid=off"),
     "x86_64": "OK_SMP_TLB scope=hardware asid=none pcid=off",
     "aarch64": "OK_SMP_TLB scope=hardware asid=16 pcid=off",
     "rv64": "OK_SMP_TLB scope=hardware asid=16 pcid=off",
@@ -329,6 +332,7 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
     pass_line = "OK_TEST_PASS " + " ".join(f"{key}={value}" for key, value in merged.items())
     lines = [
         "OK_MODE debug",
+        "OK_PCI config=virtio-blk bar=assigned master=off",
         "OK_DEBUG boot=complete",
         "OK_MODULES count=12 failed=0",
     ]
@@ -720,14 +724,31 @@ class QemuRunnerValidationTests(unittest.TestCase):
                 fields = QEMU_TLB_LINES[arch].split()[2:]
                 self.assertIn(f"tlb_{fields[0]} {fields[1]}", stdout)
 
+    def test_secondary_user_execution_and_start_timeout(self) -> None:
+        for arch in qemu_test.SMP32_QEMU_ARCHES:
+            line = "OK_SMP scope=hardware cpus=2 online=2 ap_start=sipi ipi=pass"
+            if arch in qemu_test.TSC_SYNC_QEMU_ARCHES:
+                line = tsc_lines(1) + line + " tsc=sync"
+            good = make_smp_output(arch, line)
+            for field in ("timer", "shootdown", "remap"):
+                broken = good.replace(f"{field}=pass", f"{field}=fail")
+                self.assertEqual(self.validate_smp(arch, broken, 2)[0], 14)
+            timeout = make_output(arch) + ("OK_SMP scope=hardware cpus=2 online=1 ap_start=sipi ipi=fail "
+                                           "reason=secondary-start-failed\n")
+            self.assertEqual(qemu_test.validate_output(arch, timeout, 0, False, 2, missing_secondary=True), 0)
+            self.assertEqual(self.validate_smp(arch, timeout, 2)[0], 14)
+            self.assertEqual(qemu_test.validate_output(arch, good, 0, False, 2, missing_secondary=True), 14)
+
     def test_smp_profiles_require_a_consistent_tlb_report(self) -> None:
         base = "OK_SMP scope=hardware cpus=2 online=2 ap_start=sipi ipi=pass"
         accepted = {
+            **dict.fromkeys(qemu_test.SMP32_QEMU_ARCHES, ("asid=none pcid=off",)),
             "x86_64": ("asid=none pcid=off", "asid=12 pcid=on"),
             "aarch64": ("asid=8 pcid=off", "asid=16 pcid=off"),
             "rv64": ("asid=none pcid=off", "asid=9 pcid=off", "asid=16 pcid=off"),
         }
         rejected = {
+            **dict.fromkeys(qemu_test.SMP32_QEMU_ARCHES, ("asid=1 pcid=off", "asid=none pcid=on")),
             "x86_64": ("asid=none pcid=on", "asid=12 pcid=off", "asid=16 pcid=off", "pcid=off", "asid=none"),
             "aarch64": ("asid=none pcid=off", "asid=12 pcid=on", "asid=16 pcid=on", "asid=16"),
             "rv64": ("asid=17 pcid=off", "asid=16 pcid=on", "asid=0 pcid=off", "pcid=off"),
@@ -755,7 +776,7 @@ class QemuRunnerValidationTests(unittest.TestCase):
                     self.assertNotIn("OK_QEMU_SMP_TEST", stdout)
 
     def test_x86_64_smp_report_names_its_tsc_synchronization(self) -> None:
-        self.assertEqual(qemu_test.TSC_SYNC_QEMU_ARCHES, ("x86_64",))
+        self.assertEqual(qemu_test.TSC_SYNC_QEMU_ARCHES, ("x86_64", "i386"))
         base = "OK_SMP scope=hardware cpus=2 online=2 ap_start=sipi ipi=pass"
         code, stdout, stderr = self.validate_smp("x86_64", make_smp_output("x86_64", tsc_lines(1) + base + " tsc=sync"),
                                                  2)
@@ -908,7 +929,7 @@ class QemuRunnerValidationTests(unittest.TestCase):
                     self.assertNotIn("OK_QEMU_SMP_TEST", stdout)
         # A UP profile never stops a CPU.
         honest = "OK_SMP scope=hardware cpus=2 online=1 ap_start=unsupported ipi=unsupported reason=no_ap_start"
-        code, _, stderr = self.validate_smp("arm32", make_smp_output("arm32", honest) + boot + "\n", 2)
+        code, _, stderr = self.validate_smp("mips", make_smp_output("mips", honest) + boot + "\n", 2)
         self.assertEqual(code, 14)
         self.assertIn("starts no secondary CPU", stderr)
 
@@ -932,7 +953,7 @@ class QemuRunnerValidationTests(unittest.TestCase):
 
     def test_up_profiles_must_report_up_honestly(self) -> None:
         up_arches = [arch for arch in qemu_test.BOOTABLE_QEMU_ARCHES if arch not in qemu_test.SMP_QEMU_ARCHES]
-        self.assertEqual(len(up_arches), 7)
+        self.assertEqual(len(up_arches), 7 - len(qemu_test.SMP32_QEMU_ARCHES))
         honest = "OK_SMP scope=hardware cpus=2 online=1 ap_start=unsupported ipi=unsupported reason=no_ap_start"
         claimed = (
             "OK_SMP scope=hardware cpus=2 online=2 ap_start=psci ipi=pass",
@@ -1001,7 +1022,8 @@ class QemuRunnerValidationTests(unittest.TestCase):
                 args = (arch, systoolchain_qemu(arch), Path("kernel.bin"), "none", arch in ("i386", "x86_64"),
                         Path("disk.img"))
                 command = qemu_test.qemu_command(*args, 4)
-                self.assertEqual(command, single_cpu_qemu_command(*args) + ["-smp", "4"])
+                model = ["-cpu", "max"] if arch == "i386" else []
+                self.assertEqual(command, single_cpu_qemu_command(*args) + model + ["-smp", "4"])
 
     def test_qemu_command_rejects_unsupported_cpu_counts(self) -> None:
         for cpus in (0, -1, qemu_test.MAX_QEMU_CPUS + 1):

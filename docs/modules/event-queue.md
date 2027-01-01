@@ -58,9 +58,26 @@ A transfer on another kind of socket answers `-EOPNOTSUPP` and leaves it alone:
 watch it and use the ordinary call. One on anything else answers `-ENOTSOCK`.
 
 `EQ_WATCH` takes TCP, UDP, Unix and route sockets, pipes, PTYs, eventfds,
-timerfds, message queues, inotify instances and `/dev/windows`. It answers
-`-EOPNOTSUPP` for files, other devices, consoles, epoll instances and other
-queues, whose changes nothing announces. `EQ_HUP` and `EQ_ERR` need no request.
+timerfds, message queues and inotify instances. Unix streams use the caller's
+`poll` rules. Native callers see an error when the peer stops reading.
+The following watches also use the same levels as `poll` for the queue
+owner. A watch consumes no data.
+
+| Descriptor | Readiness |
+| --- | --- |
+| `/dev/windows` | Events for this connection. An ended connection can report both input and hangup. |
+| `/dev/displayN` | Display events, including a pending revocation. |
+| `/dev/input/eventN` | Queued input under the seat lease. Loss of the lease reports an error. |
+| `/dev/audio0` | The audio provider's status, output space, error and hangup bits. Only unit 0 is registered. |
+| Native child events (`OK_SYS_CHILD_EVENTS`) | A child exit the caller could collect. Reaping is still the caller's job. |
+
+Only requested input, output and read hangup bits are returned. `EQ_HUP` and
+`EQ_ERR` need no request. Closing the submitted fd ends a pending watch with
+`-EBADF` even if a duplicate keeps the open description alive.
+
+The seat control node has no data readiness. Other devices and consoles
+lack a queue wake contract, and regular files, epoll instances and queues
+are outside the watch set. These targets answer `-EOPNOTSUPP`.
 
 The other opcodes in the header are reserved. A batch that uses one, or one of
 the flags other than `EQ_NOSIGNAL`, is refused with `EOPNOTSUPP`.
@@ -135,8 +152,12 @@ descriptor. TCP, pipes and the rest announce a change to it exactly as they do
 to `epoll`, so no provider knows about event queues. An announcement only makes
 the operation due. The next attempt decides.
 
-A new registration starts out announced. That gives one more attempt after the
-link, so a change between the first attempt and the link is not lost.
+A reader collects initial announcements before arming a wait. The second
+look after registration covers changes since the first attempt. Windows
+use the file's indexed channel. For a provider on epoll's scan list the
+reader links directly to the audio file, seat node or parent's any-child
+channel before sampling the level again. A concurrent registration wakes
+the set. Seat and child checks take the kernel lock outside the queue lock.
 
 The sleeping reader waits on the set's channel. It registers its wait, collects
 the announcements once more and looks for due work, answers and kicks under the
@@ -171,7 +192,7 @@ without them. See the [lock table](locking.md).
 
 ## Not yet
 
-- Connect, reads, writes, datagrams, Unix streams, timers, children, repeated
+- Connect, reads, writes, datagrams, Unix streams, timers, `EQ_CHILD`, repeated
   operations, linked operations and registered buffers. The design is in the
   branch `astra/event-queue-design`.
 - Polling a queue's own descriptor. It reports `POLLERR`.
@@ -181,6 +202,9 @@ without them. See the [lock table](locking.md).
 
 `scripts/test_event_queue.py` runs the operation table against random schedules
 with an oracle, and checks the record layout in C (scope=model).
+`tests/host/module_files_runtime_tests.cpp` compares desktop and native child
+watches with poll, including a producer and a closing thread on a second
+modeled CPU.
 `tests/linux/event_queue.c` is a guest program: admission, streams, watches,
 deadlines, closing, wakes from other threads, signals, fork, kills and an echo
 server for 24 clients.

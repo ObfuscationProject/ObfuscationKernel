@@ -3,6 +3,7 @@
 // The native step's use of the big kernel lock (spec 1, 4.8 and 4.10), kept
 // apart from the runtime so the hosted models (tests/host/step_lock_tests.cpp,
 // tests/host/group_transition_tests.cpp) run the same code.
+#include "ok/interrupt/platform.hpp"
 #include "ok/smp/kernel_lock.hpp"
 
 #include <concepts>
@@ -105,6 +106,17 @@ private:
     bool taken_{};
     bool ever_{};
 };
+
+// The step's kernel-lock hold (step_lock.hpp), taken with the serving acquire.
+struct ServingAcquire
+{
+    static void take()
+    {
+        interrupt::lock_kernel_serving_interrupts();
+    }
+};
+
+using StepLock = BasicStepLock<ServingAcquire>;
 
 // One CPU's turn at the housekeeping sweeps (spec 4.10): the kernel lock
 // first (`wait` for CPU 0), then the

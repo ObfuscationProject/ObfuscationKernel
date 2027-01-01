@@ -15,6 +15,7 @@
 #include "mqueue_abi.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/event/node.hpp"
+#include "ok/fs/module_file_table.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/memory/task_runs.hpp"
@@ -755,6 +756,15 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         if (number == N::power_prepare)
         {
             auto issued = prepare_native_power(kernel, static_cast<u32>(a[0]));
+#if defined(OK_LOCK_DEBUG)
+            // PID1 maps several independent preflight failures to the same reply.
+            if (!issued)
+            {
+                emit("OK_POWER_PREPARE result=refused reason=");
+                emit(issued.status().message());
+                emit("\n");
+            }
+#endif
             return issued ? static_cast<i64>(issued.value()) : power_error(issued.status());
         }
         const auto status = commit_native_power(kernel, static_cast<u32>(a[0]));
@@ -2530,17 +2540,6 @@ usize audit_signal_probes([[maybe_unused]] Kernel& kernel)
 constinit u32 audit_countdown{};
 constinit u32 poll_audit_countdown{};
 
-// The step's kernel-lock hold (step_lock.hpp), taken with the serving acquire.
-struct ServingAcquire
-{
-    static void take()
-    {
-        interrupt::lock_kernel_serving_interrupts();
-    }
-};
-
-using StepLock = BasicStepLock<ServingAcquire>;
-
 // Job snapshots seal under task_table. Deliver outside it under the signal
 // gate, with a fixed budget even when every member is parked.
 void service_job_signals(Kernel& kernel)
@@ -4018,6 +4017,7 @@ struct ReturnBudget
     std::optional<i64> committed{};
     bool file_pending{};
     StepLock* step_lock{};
+    bool wait_return{};
     bool committed_locked{};
     bool handled_fault{};
     u32 translations{};
@@ -4042,7 +4042,7 @@ struct ReturnBudget
         if (
             smp::return_work[0].pending() || !scheduler.limit_turn(0, thread, start, deadline)
             || interrupt::platform_irq_pending() || interrupt::events_posted() || smp::hotplug::pending()
-            || sched::kernel_tasks_pending() || display_service_due() || scheduler.job_work_pending()
+            || sched::kernel_tasks_pending() || (!wait_return && display_service_due()) || scheduler.job_work_pending()
             || mapped_files_pending() || file_io::poll_pending.load(std::memory_order_acquire)
             || sched::terminal_outbox_pending.load(std::memory_order_acquire)
 #ifdef OK_KERNEL_FREESTANDING
@@ -4075,6 +4075,24 @@ struct ReturnBudget
             {
                 deadline = network;
             }
+        }
+        if (display_service_due())
+        {
+            // An active seat needs service between entries. A completed
+            // wait can do that work here without putting its owner back
+            // on the run queue. The next trap ends this turn.
+            if (!wait_return || !step_lock || !step_lock->try_take())
+            {
+                return false;
+            }
+            const bool served = !step_lock->take_for(process.pid()) && display_service(kernel);
+            step_lock->release();
+            if (!served)
+            {
+                return false;
+            }
+            sample = scheduler.accounting_now();
+            entries = max_entries - 1;
         }
         const auto timer = sched::kernel_timer_deadline();
         if (timer < deadline)
@@ -4984,6 +5002,11 @@ bool runtime_detail::RepeatContext::repeat_immediate(const hw::Trap& trap, u64& 
         {
             return false;
         }
+    }
+    if (family == F::poll && !cpu && display_service_due())
+    {
+        // Service the seat after dispatch, outside the live backend view.
+        return false;
     }
     if (!checked_io
         && (family == F::file_io || family == F::pipe || family == F::poll || family == F::fd || family == F::net
@@ -5923,6 +5946,8 @@ user_entry:
     OK_RETURN_POINT(resume);
 #endif
     bool completed = false;
+    bool queue_resume = false;
+    budget.wait_return = false;
     if (!running->syscall_pending)
     {
         // Resolve an interrupted section before a signal can save its return PC.
@@ -6442,6 +6467,13 @@ user_entry:
             );
         }
         recheck_socket_route(kernel, *process, route);
+        const auto* target = route.pinned ? route.pinned->get() : nullptr;
+        const auto device =
+            target && target->module_file && target->node ? target->node->module_device() : fs::ModuleDevice{};
+        const bool queue = device.major == fs::events_major && device.minor == fs::events_minor;
+        queue_resume = direct && module_retry && !module_closed && queue && !trapped_this_step;
+        budget.wait_return = route.family == smp::KernelFamily::poll || queue
+                             || (linux && ImmediatePoll::epoll_number(classified.number()));
         std::optional<posix::PosixService::FileBinding> file_binding;
         if (binds_route_pin(route))
         {
@@ -6876,8 +6908,8 @@ user_entry:
             }
             else
             {
-                completed = (retained.held || signal_frame) && fresh && after == process && resumed == running
-                            && resumed->state == sched::ProcessState::running
+                completed = (((retained.held || signal_frame) && fresh) || queue_resume) && after == process
+                            && resumed == running && resumed->state == sched::ProcessState::running
                             && resumed->slot_state == sched::ThreadSlotState::live
                             && resumed->entry_stack == retained.lease && !resumed->syscall_deferred
                             && !resumed->wait_registration.active()
@@ -6906,9 +6938,19 @@ user_entry:
     }
     if (completed && runtime_failure && started)
     {
+        // Like a resumed poll, a completed queue read has yet to make
+        // its first user entry. Keep the normal signal and rseq checks.
+        // Expiry at pick may itself have posted work. The post stays
+        // pending and vetoes a repeat, just as for other first entries.
+        if (queue_resume && lock.held() && !smp::bkl_thread_frozen(chosen.pid) && !native_shutdown_pending()
+            && !steps_closed.load(std::memory_order_acquire)
+            && !file_io::stops[process->process_slot()].load(std::memory_order_acquire))
+        {
+            goto user_entry;
+        }
         // Every dispatch scope has ended. A post still vetoes the return.
         lock.release();
-        if (budget.available(kernel, *process, *running))
+        if (!queue_resume && budget.available(kernel, *process, *running))
         {
 #ifdef OK_RETURN_POINT
             OK_RETURN_POINT(admitted);
@@ -6920,7 +6962,17 @@ user_entry:
     }
     retained.end();
     settle_park(kernel, lock, cpu);
+    const bool parked = !cpu && direct && budget.wait_return && running->syscall_pending;
     put_prev();
+    if (parked && !smp::return_work[0].pending())
+    {
+        // Publish idle before checking all queues, as on an empty pick.
+        // The outer loop checks posts and deadlines again before halt.
+        if (kernel.scheduler().enter_idle(cpu) != sched::SchedulerState::IdleCheck::halt)
+        {
+            kernel.scheduler().leave_idle(cpu);
+        }
+    }
     if (!lock.used())
     {
         smp::detail::owner_add(smp::free_cpus[cpu].free_steps);

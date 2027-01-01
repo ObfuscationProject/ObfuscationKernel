@@ -1398,7 +1398,7 @@ static int dumped(int argc, char** argv)
 {
     if (argc % 4 != 1)
     {
-        std::fputs("usage: cpu-topology [arm|riscv DTB COUNT METHOD]...\n", stderr);
+        std::fputs("usage: cpu-topology [arm|arm32|riscv DTB COUNT METHOD]...\n", stderr);
         return 2;
     }
     for (int i = 1; i < argc; i += 4)
@@ -1450,8 +1450,9 @@ static int dumped(int argc, char** argv)
             );
             return 1;
         }
+        const u32 expected_cpu_on = flavor_name == "arm32" ? 0x84000003 : 0xc4000003;
         if ((map.method == CpuStartMethod::psci_hvc || map.method == CpuStartMethod::psci_smc)
-            && map.psci_cpu_on != 0xC4000003)
+            && map.psci_cpu_on != expected_cpu_on)
         {
             return 1;
         }

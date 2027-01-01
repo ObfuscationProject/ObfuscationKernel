@@ -20,8 +20,6 @@ ok_arm32_enter_native:
     str r0, [sp, #124]
     str r1, [sp, #132]
     str r2, [sp, #128]
-    ldr r3, =ok_arm32_kernel_sp
-    str sp, [r3]
     mrc p15, 0, r3, c1, c0, 0
     str r3, [sp, #40]
     mrc p15, 0, r3, c2, c0, 0
@@ -83,7 +81,19 @@ ok_arm32_enter_native:
     mcr p15, 0, r3, c2, c0, 2
     mcr p15, 0, r3, c2, c0, 1
     ldr r3, [sp, #132]
+#ifdef OK_ARCH_SMP_START
+    orr r3, r3, #2
+    dsb ishst
+#endif
     mcr p15, 0, r3, c2, c0, 0
+#ifdef OK_ARCH_SMP_START
+    clrex
+    isb
+    mov r3, #0
+    mcr p15, 0, r3, c8, c7, 0
+    dsb ish
+    isb
+#endif
     mov r3, #1
     mcr p15, 0, r3, c3, c0, 0
     mov r3, #0
@@ -175,8 +185,8 @@ ok_arm32_capture:
     and r4, r3, #31
     cmp r4, #0x10
     bne ok_arm32_kernel_fault
-    ldr r12, =ok_arm32_kernel_sp
-    ldr r12, [r12]
+    // All four banked stacks started at this CPU's saved kernel frame.
+    add r12, sp, #56
     ldr r4, [r12, #124]
     str r3, [r4, #136]
     ldr r5, [sp, #0]
@@ -248,10 +258,12 @@ ok_arm32_capture:
     bne 2f
     ldr r5, =0x08010000
     ldr r6, [r5, #12]
+#ifdef OK_ARCH_SMP_START
+    str r6, [r7, #8] // Preserve the SGI source for GICC_EOIR.
+#endif
     ubfx r1, r6, #0, #10
     str r1, [r7, #4]
-    // The timer PPI completes here; any other ID is a device line
-    // (TrapKind::interrupt) whose top half masks and completes it in C.
+    // Only the timer PPI completes here. C handles SGIs and device lines.
     cmp r1, #30
     movne r0, #4
     strb r0, [r7]
@@ -271,6 +283,14 @@ ok_arm32_return:
     isb
     ldr r3, [sp, #44]
     mcr p15, 0, r3, c2, c0, 0
+#ifdef OK_ARCH_SMP_START
+    clrex
+    isb
+    mov r3, #0
+    mcr p15, 0, r3, c8, c7, 0
+    dsb ish
+    isb
+#endif
     ldr r3, [sp, #48]
     mcr p15, 0, r3, c2, c0, 1
     ldr r3, [sp, #52]
@@ -320,9 +340,6 @@ ok_arm32_return:
     ldmia sp, {r4-r11}
     msr cpsr_cxsf, r3
     ldr sp, [sp, #208]
-    ldr r12, =ok_arm32_kernel_sp
-    mov r3, #0
-    str r3, [r12]
     bx lr
 ok_arm32_kernel_fault:
     cpsid if
@@ -341,12 +358,4 @@ ok_arm32_kernel_fault:
 .section .rodata
 ok_arm32_fault_text:
     .asciz "ARM32_NATIVE_KERNEL_FAULT\n"
-.section .bss
-.align 3
-ok_arm32_kernel_sp:
-    .space 4
-.align 3
-ok_arm32_trap_stack:
-    .space 4096
-ok_arm32_trap_stack_top:
 .section .note.GNU-stack,"",%progbits

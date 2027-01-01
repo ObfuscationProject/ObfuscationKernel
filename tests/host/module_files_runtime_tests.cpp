@@ -15,6 +15,7 @@
 #include "ok/fs/devfs.hpp"
 #include "ok/fs/sysfs.hpp"
 #include "ok/uapi/audio.h"
+#include "ok/uapi/event_queue.h"
 #include "ok/uapi/window.h"
 #include "ok/user/linux_bootstrap.hpp"
 #include "ok/window/node.hpp"
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 
 using namespace ok;
 namespace native = ok::user::native;
@@ -548,6 +550,107 @@ struct Device final : ModuleFileOperations
 } device;
 
 // A failed exit flush belongs to seat housekeeping, even with no lease left.
+// The producer runs on a second hosted CPU after the waiter has parked.
+// No deadline or audit can rescue a missing notification.
+void watch_level(Kernel& kernel, i32 fd, u32 interest, i64 expected, auto produce)
+{
+    using N = syscall::Number;
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(pid);
+    auto& thread = process.leader();
+    auto& posix = kernel.posix();
+    const auto queue = posix.open("/dev/events", posix::o_RDWR);
+    CHECK(queue);
+    put(512, eq_setup{{sizeof(eq_setup), EQ_VERSION, 0}, 1, 0});
+    CHECK(!native_call(N::ioctl, queue.value(), EQ_COMMAND + EQ_SETUP, ua(512)));
+    const auto enter = [&] { return native_call(N::ioctl, queue.value(), EQ_COMMAND + EQ_ENTER, ua(512)); };
+    const auto check = [&](u64 id, i32 target, i64 answer, auto wake)
+    {
+        eq_op op{};
+        op.op = EQ_WATCH;
+        op.fd = target;
+        op.id = id;
+        op.aux = interest;
+        put(576, op);
+        put(512, eq_batch{sizeof(eq_batch), EQ_VERSION, 0, 1, 1, ua(576), ua(640), ~u64{0}});
+        if constexpr (!std::is_same_v<decltype(wake), std::nullptr_t>)
+        {
+            CHECK(enter() == -OK_EAGAIN && !done && thread.wait_registration.active());
+            scheduler.put_prev(0);
+            std::thread remote(
+                [&]
+                {
+                    const smp::ScopedHostedCpu cpu{1};
+                    wake();
+                }
+            );
+            remote.join();
+            CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+            CHECK(posix.activate(pid));
+            scheduler.settle_wait_links(0);
+        }
+        CHECK(enter() == 1 && done);
+        thread.module_read = {};
+        const auto result = get<eq_result>(640);
+        CHECK(result.id == id && result.result == answer);
+    };
+    const auto alias = posix.duplicate(fd);
+    CHECK(alias);
+    const auto description = process.fd_table().entry(fd)->description;
+    check(
+        1,
+        alias.value(),
+        -OK_EBADF,
+        [&]
+        {
+            CHECK(scheduler.close_descriptor(process.resources(), alias.value()));
+            CHECK(scheduler.install_descriptor(process.resources(), alias.value(), description));
+        }
+    );
+    CHECK(posix.close(alias.value()));
+    check(2, fd, expected, produce);
+    check(3, fd, expected, nullptr);
+    put(512, ok_pollfd{fd, static_cast<i16>(interest == EQ_OUT ? OK_POLLOUT : OK_POLLIN), 0});
+    CHECK(native_call(N::poll, ua(512), 1, 0) == 1 && done);
+    CHECK(
+        static_cast<u16>(get<ok_pollfd>(512).revents)
+        == ((expected & EQ_IN ? OK_POLLIN : 0) | (expected & EQ_OUT ? OK_POLLOUT : 0)
+            | (expected & EQ_HUP ? OK_POLLHUP : 0) | (expected & EQ_ERR ? OK_POLLERR : 0))
+    );
+    CHECK(posix.close(queue.value()));
+}
+
+void child_watch(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    const auto parent = scheduler.create_user_process(
+        "child-watch",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
+    );
+    CHECK(parent && kernel.posix().activate(parent.value()));
+    pid = parent.value();
+    scheduler.find(pid)->leader().native_active = true;
+    const auto child = scheduler.fork_process(pid);
+    const auto events = native_call(syscall::Number::child_events);
+    CHECK(child && events >= 0);
+    watch_level(kernel, events, EQ_IN, EQ_IN, [&] { CHECK(scheduler.exit_process(child.value(), 7)); });
+    CHECK(scheduler.wait_process(pid, child.value()));
+    CHECK(kernel.posix().close(events));
+    const auto pair = kernel.posix().unix_socketpair(0);
+    CHECK(pair);
+    auto& resources = scheduler.find(pid)->resources();
+    watch_level(
+        kernel,
+        pair.value()[0],
+        EQ_IN,
+        EQ_IN | EQ_HUP | EQ_ERR,
+        [&] { CHECK(scheduler.close_descriptor(resources, pair.value()[1])); }
+    );
+    CHECK(kernel.posix().close(pair.value()[0]));
+    native::finish(kernel, pid, 0);
+    std::puts("PASS hosted child event and native Unix peer close watches");
+}
+
 struct ExitScreen final : display::ScanoutDevice
 {
     u32 pixel{};
@@ -613,6 +716,7 @@ void display_exit(Kernel& kernel)
     );
     CHECK(created);
     const auto owner = created.value();
+    pid = owner;
     static ExitScreen screen;
     auto& seat = display::seat();
     static TestKeyboard keyboard;
@@ -644,6 +748,22 @@ void display_exit(Kernel& kernel)
     lease(OK_SEAT_IOC_ACQUIRE);
     native::runtime_kernel = &kernel;
     native::started = true;
+    process.leader().native_active = true;
+    const auto input = kernel.posix().open("/dev/input/event0", posix::o_RDONLY);
+    CHECK(input);
+    watch_level(
+        kernel,
+        input.value(),
+        EQ_IN,
+        EQ_IN,
+        [&]
+        {
+            keyboard.pending = true;
+            CHECK(native::display_service(kernel));
+        }
+    );
+    ok_input_event first{};
+    CHECK(seat.read_input(owner, 0, mock::now, {&first, 1}) && kernel.posix().close(input.value()));
     // The step sampled its deadline clock before another CPU read input.
     const auto deadline_sample = mock::now;
     ok_input_event key{};
@@ -660,7 +780,17 @@ void display_exit(Kernel& kernel)
     const auto fd = kernel.posix().open("/dev/display0", posix::o_RDWR);
     CHECK(fd);
     const auto id = kernel.scheduler().find(owner)->fd_table().entry(fd.value())->description;
-    CHECK(seat.revoke(mock::now) == owner && seat.take_revocation() == owner);
+    watch_level(
+        kernel,
+        fd.value(),
+        EQ_IN,
+        EQ_IN,
+        [&]
+        {
+            CHECK(seat.revoke(mock::now) == owner && seat.take_revocation() == owner);
+            CHECK(native::display_service(kernel));
+        }
+    );
     const auto alive = [](display::SeatPid) { return true; };
     CHECK(seat.acquire(owner + 1, alive));
     u16 ready{};
@@ -776,8 +906,9 @@ void window_waits(Kernel& kernel)
     auto& thread = process.leader();
     CHECK(process.process_slot() != 0);
     thread.native_active = true;
-    for (bool epoll : {false, true})
+    for (int kind : {0, 1, 2})
     {
+        const bool epoll = kind == 1;
         put(0, ok_window_desktop{sizeof(ok_window_desktop), process.credentials().euid, 0, 0});
         CHECK(native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_CREATE_DESKTOP, ua(0)) == 0);
         const auto number = get<ok_window_desktop>(0).desktop;
@@ -832,6 +963,27 @@ void window_waits(Kernel& kernel)
         put(0,
             ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_PROGRAM, number, {}});
         CHECK(native_call(syscall::Number::ioctl, fd, OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+        if (kind == 2)
+        {
+            watch_level(
+                kernel,
+                fd,
+                EQ_IN,
+                EQ_IN | EQ_HUP,
+                [&]
+                {
+                    pid = manager.value();
+                    CHECK(posix.activate(pid));
+                    CHECK(!native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_END_DESKTOP, number));
+                    scheduler.put_prev(1);
+                    pid = client.value();
+                }
+            );
+            CHECK(posix.close(fd));
+            pid = manager.value();
+            CHECK(posix.activate(pid));
+            continue;
+        }
         std::mt19937 orders(number);
         for (unsigned trial = 0; trial < 12; ++trial)
         {
@@ -1046,6 +1198,21 @@ void audio_waits(Kernel& kernel)
         CHECK(get<ok_audio_status>(64).queued_periods == depth);
         return fd;
     };
+
+    const auto watched = play();
+    watch_level(
+        kernel,
+        watched,
+        EQ_OUT,
+        EQ_OUT,
+        [&]
+        {
+            CHECK(output.consume() && output.consume());
+            CHECK(audio::poll_device());
+        }
+    );
+    CHECK(posix.close(watched));
+    activate(manager.value());
 
     // A full prefill cannot drain. The parked poll holds the description alive.
     auto fd = play(false);
@@ -1566,7 +1733,11 @@ int main()
     std::puts(
         "PASS hosted module file lifetime: busy region and unload, exit releases each file once, nodes withdrawn"
     );
+    CHECK(event::start_service());
+    CHECK(kernel.scheduler().configure_cpus(2) && kernel.scheduler().set_online_cpus(3));
+    child_watch(kernel);
     display_exit(kernel);
     window_waits(kernel);
     audio_waits(kernel);
+    std::puts("PASS hosted event queue: child, input, display, window, audio, remote wake, close and reuse");
 }
