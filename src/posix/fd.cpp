@@ -1444,6 +1444,10 @@ Result<usize> PosixService::write_shared(FileDescriptor& entry, std::span<const 
     {
         return usize{0};
     }
+    if (auto status = service->check_write(entry.native_shared_file, in.size()); !status)
+    {
+        return status;
+    }
     if (append)
     {
         auto appended = service->append(entry.native_shared_file, in);
@@ -1884,6 +1888,10 @@ Result<usize> PosixService::pwrite_held(
         if (in.empty())
         {
             return usize{0};
+        }
+        if (auto status = service->check_write(entry.native_shared_file, in.size()); !status)
+        {
+            return status;
         }
         if constexpr (Policy == PositionedWritePolicy::linux_append)
         {

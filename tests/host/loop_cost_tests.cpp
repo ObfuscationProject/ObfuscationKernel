@@ -621,6 +621,69 @@ void ordinary()
     number = 228;
 }
 
+void counter_turns()
+{
+    const auto pid = create(kernel);
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(pid);
+    auto& t = process.leader();
+    CHECK(kernel.posix().activate(pid));
+    pipe_fd = native::desktop_eventfd(kernel, pid, 0, false, true, false);
+    CHECK(pipe_fd >= 0 && kernel.posix().activate(0));
+    const auto id = process.resources().files.entry(pipe_fd)->description;
+    const auto locked = smp::free_cpus[0].bkl_syscalls.load();
+    const auto dispatched = services.dispatches;
+    const u64 value = 37;
+    auto* bytes = mock::memory.data() + info_address - hw::user_begin;
+    std::memcpy(bytes, &value, sizeof(value));
+    sockets = {pipe_fd, pipe_fd};
+    pipe_bytes = pipe_width = sizeof(value);
+    pipe_round = true;
+    number = 1;
+    calls = captures = 0;
+    post = [] { mock::withdraw_output = calls == 2; };
+    measure("eventfd", 8, true);
+    post = nullptr;
+    pipe_round = false;
+    CHECK(captures == 1 && services.dispatches == dispatched + 1);
+    CHECK(smp::free_cpus[0].bkl_syscalls.load() == locked + 8);
+    const auto io = t.io.read();
+    CHECK(io.syscr == 4 && io.syscw == 4 && io.rchar == 32 && io.wchar == 32);
+    CHECK(!std::memcmp(bytes, &value, sizeof(value)) && !scheduler.eventfd_readiness(id).value().readable);
+
+    // A wake after the input copy must not add the same value twice.
+    mock::input_hook = [](uptr address, usize size)
+    {
+        if (address != info_address || size != sizeof(u64))
+        {
+            return;
+        }
+        CHECK(smp::kernel_lock.owned_by_current_cpu());
+        smp::return_work[0].post();
+    };
+    calls = 0;
+    pass();
+    mock::input_hook = nullptr;
+    CHECK(calls == 1 && t.native_frame.registers[14] == sizeof(value));
+    CHECK(scheduler.eventfd_read(id, false).value() == value);
+    CHECK(!scheduler.eventfd_readiness(id).value().readable);
+
+    // Every unsuccessful transfer must reach ordinary dispatch, even
+    // when the step retains the entry stack for another user return.
+    number = 0;
+    calls = captures = 0;
+    measure("eventfd-empty", 8, true);
+    CHECK(captures == 8 && t.native_frame.registers[14] == static_cast<u64>(-11));
+    number = 1;
+    pipe_width = pipe_bytes = 1;
+    calls = captures = 0;
+    measure("eventfd-short", 8, true);
+    CHECK(captures == 8 && t.native_frame.registers[14] == static_cast<u64>(-22));
+    CHECK(!scheduler.eventfd_readiness(id).value().readable);
+    release(kernel, pid);
+    number = 228;
+}
+
 // CPU 0 ages a result page between its range check and the copy of a repeated
 // call. The transfer is already committed, so the copy has to recover.
 void aged_outputs()
@@ -3538,6 +3601,7 @@ int main(int argc, char** argv)
     if (direct)
     {
         ordinary();
+        counter_turns();
         aged_outputs();
         timed_mismatch();
         futex_handoff();

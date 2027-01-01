@@ -2860,6 +2860,58 @@ void fork_resources(sched::ProcessResources& parent, sched::ProcessResources& ch
 }
 
 #ifdef OK_ARCH_TARGET_X86_64
+void check_image_fault_turns()
+{
+    static FileNode file;
+    Fixture fixture;
+    auto& r = fixture.resources;
+    r.personality = sched::UserPersonality::linux;
+    for (const auto mode : {1, 5})
+    {
+        const auto alias = native::native_mmap(
+            r,
+            0,
+            hw::page_size,
+            mode,
+            posix::map_PRIVATE,
+            4,
+            0,
+            &file,
+            file.bytes.size(),
+            {},
+            false,
+            file.bytes
+        );
+        CHECK(alias);
+        hw::Trap trap{hw::TrapKind::page_fault, 14, 4, alias.value()};
+        const auto attempt = [&] { return native::fault_once(r, trap, 0, nullptr, true); };
+        const auto before = r.mm.translation_sequence.load();
+        for (auto code : {0, 5, 6, 7, 12, 21, 22, 36})
+        {
+            trap.error_code = code;
+            CHECK(!attempt().value());
+        }
+        trap.error_code = 20;
+        if (mode == 1)
+        {
+            CHECK(!attempt().value());
+            trap.error_code = 4;
+        }
+        const auto reserved = native::page_pool.reserved_count();
+        mock::fail_update = true;
+        CHECK(!attempt());
+        mock::fail_update = false;
+        CHECK(r.mm.translation_sequence.load() == before && native::page_pool.reserved_count() == reserved);
+        native::process_cost = {};
+        CHECK(attempt().value());
+        CHECK(native::process_cost.lookups == 1 && native::process_cost.fault_holds == 1);
+        const auto* page = mock::page(r.native_space, alias.value());
+        CHECK(page && page->flags == mode && *reinterpret_cast<std::byte*>(page->physical_address) == file.bytes[0]);
+        CHECK(!file.reads && r.mm.translation_sequence.load() == before + 1 && !attempt().value());
+        CHECK(native::native_munmap(r, alias.value(), hw::page_size));
+    }
+}
+
 void check_private_fault_turns()
 {
     Fixture fixture;
@@ -3941,6 +3993,7 @@ int main(int argc, char** argv)
     check_alias_slots();
 #ifdef OK_NATIVE_COW_FORK
 #ifdef OK_ARCH_TARGET_X86_64
+    check_image_fault_turns();
     check_private_fault_turns();
 #endif
     check_copy_on_write_fork();

@@ -12,6 +12,215 @@ snapshot. The caller's one-vCPU x86_64 icount run at `968292c4` measured
 entry, canary, FP and translation descriptions in §1 for the current tree.
 It separates hosted operation counts and projected costs from measurements.
 
+## Common operations on 2026-12-31
+
+The largest weighted gaps on main were a first read from a mapped archive
+page and two readiness cycles. Both cycles write and drain an eventfd.
+The new paths keep that counter transfer and the immutable page fault
+inside a bounded return to the current caller.
+
+### Counting instructions
+
+These are x86_64 release builds with module ABI 110 and liblinux enabled,
+paired separately with Debian Linux 6.12.117+deb13-cloud-amd64. Both use
+QEMU 8.2.2, PC, max CPU, one TCG thread and vCPU, 512 MiB, no NIC and
+`-icount shift=0,align=off,sleep=off`. The same musl init runs as PID 1
+from OKAR or a tmpfs initramfs. The archives, static and dynamic children
+and interpreter were byte-identical across revisions. Init SHA-256 was
+`742710d31874edd2cab7603d55b1fddcf147b0826906b1e4609887c9c86e44e7`.
+
+The [count plugin](../tests/linux/bench/count.c) counts guest instruction
+callbacks between marker NOPs. They include user code, kernel work, loop
+overhead, faulting instructions and intervening interrupts. Clock reads,
+setup, cleanup and the markers are outside the count. This avoids charging
+virtual-clock advances during idle periods. These are TCG execution
+attempts, with no hardware retirement or latency claim. After a two-second
+guest startup delay and one warm-up batch per case, take the median of
+five counts divided by the batch size in [bench.c](../tests/linux/bench/bench.c).
+Counts are rounded to whole instructions. Ratios and changes use the
+unrounded medians. The older tables below use a different counter.
+
+- `fork_wait` includes exit and reap. Each exec row adds exec and startup
+  of the same short C program, linked statically or with PT_INTERP
+  `/lib/ld-musl-x86_64.so.1`. The parent checks the child's exit status.
+- Each fault gets a fresh one-page mapping outside the markers. Anonymous
+  means first write. File means a private read of the ELF magic byte in
+  warm `/init`. For COW, a child writes a page dirtied before fork while
+  its parent retains the original and checks its byte afterward. Only the
+  child's store and check are marked. No cold storage I/O is measured.
+- `pread4k` reads an already populated RAM file. Open includes close.
+  Stat walks `/work/src/include/project/header`. Pipe and UNIX stream
+  cycles write then read 1 or 4,096 bytes in one caller. TCP uses a
+  connected loopback stream, a 64-byte write, poll and receive.
+- Each readiness cycle writes one, checks one ready result and drains
+  the counter. Epoll keeps its registration. The native queue submits a
+  fresh `EQ_WATCH` ID with `EQ_ENTER` at depth one and checks the ID and
+  mask. **† Linux has no /dev/events** (unsupported, errno 95). Its full
+  epoll cycle is a functional proxy in both tables. Registration work
+  differs. `epoll16` just waits on an already-ready set and serves as a control.
+- Futex wakes one with no waiter. Thread creation includes joining the
+  empty thread. Signal delivery includes sending SIGUSR1 to self, running
+  the handler and returning.
+
+### Before on main at `94845cb9`
+
+The score is `weight × max(OK/Linux − 1, 0)`. It ranks relative gaps.
+Weights model a desktop launch and editing
+session using the final family counters in the supplied one-CPU debug
+desktop run (`high/out-one/serial-boot.log`, 31 load frames and 354 key
+events). The counters are coarse and from an earlier kernel. The allocation
+below estimates the per-operation mix.
+
+- Split 5,296 poll opportunities equally between the two readiness APIs.
+  Split 6,632 VFS calls equally between open and stat. Use the 3,726 file
+  I/O, 2,164 futex and 1,365 signal calls as proxies for their respective
+  cases. Exclude the two controls.
+- Pair 136 pipe, 6,132 UNIX and 1,085 network transfers, splitting pipe
+  and UNIX evenly by size. Divide 803 process calls equally across the
+  four launch and thread cases. Round weights to the nearest integer.
+- Use 446 copied plus 554 reused COW pages. Assign 10% of the remaining
+  59,397 faults to warm image reads and the balance to anonymous memory.
+  This allocation also approximates unrelated faults. Holding the other
+  scores fixed, just 185 file reads, 126 epoll cycles or 94 native cycles
+  would each beat fourth-place open. A workload with no native client
+  would exclude the queue and promote open.
+
+| Operation | OK | Linux | OK/Linux | Weight | Score |
+|---|---:|---:|---:|---:|---:|
+| `getpid` | 761 | 360 | 2.11 | 0 | 0 |
+| `fork_wait` | 228,705 | 214,296 | 1.07 | 201 | 14 |
+| `exec_static` | 334,955 | 422,503 | 0.79 | 201 | 0 |
+| `exec_dynamic` | 1,148,717 | 725,470 | 1.58 | 201 | 117 |
+| `fault_anon` | 3,879 | 7,756 | 0.50 | 53,457 | 0 |
+| `fault_file` | 14,825 | 2,084 | 7.11 | 5,940 | 36,316 |
+| `fault_cow` | 4,706 | 12,751 | 0.37 | 1,000 | 0 |
+| `pread4k` | 4,032 | 5,398 | 0.75 | 3,726 | 0 |
+| `open_close` | 12,487 | 9,324 | 1.34 | 3,316 | 1,125 |
+| `stat_deep` | 10,592 | 8,407 | 1.26 | 3,316 | 862 |
+| `pipe1` | 3,926 | 2,307 | 1.70 | 34 | 24 |
+| `pipe4k` | 6,148 | 10,439 | 0.59 | 34 | 0 |
+| `unix1` | 4,074 | 4,925 | 0.83 | 1,533 | 0 |
+| `unix4k` | 6,296 | 18,100 | 0.35 | 1,533 | 0 |
+| `epoll16` | 2,041 | 887 | 2.30 | 0 | 0 |
+| `epoll_cycle` | 27,532 | 2,768 | 9.95 | 2,648 | 23,689 |
+| `queue_cycle` | 36,026 | 2,768† | 13.01 | 2,648 | 31,815 |
+| `futex_wake_empty` | 819 | 563 | 1.45 | 2,164 | 984 |
+| `thread_join` | 155,388 | 91,191 | 1.70 | 201 | 142 |
+| `signal_self` | 7,472 | 4,402 | 1.70 | 1,365 | 952 |
+| `tcp64` | 11,879 | 19,204 | 0.62 | 543 | 0 |
+
+### After on the same base
+
+| Operation | OK | Linux | OK/Linux | Change in OK |
+|---|---:|---:|---:|---:|
+| `getpid` | 761 | 360 | 2.11 | +0.00% |
+| `fork_wait` | 228,657 | 215,084 | 1.06 | -0.02% |
+| `exec_static` | 334,919 | 424,064 | 0.79 | -0.01% |
+| `exec_dynamic` | 1,146,864 | 736,802 | 1.56 | -0.16% |
+| `fault_anon` | 3,888 | 7,756 | 0.50 | +0.23% |
+| `fault_file` | 3,991 | 2,084 | 1.92 | -73.08% |
+| `fault_cow` | 4,714 | 12,751 | 0.37 | +0.17% |
+| `pread4k` | 4,039 | 5,398 | 0.75 | +0.17% |
+| `open_close` | 12,502 | 9,324 | 1.34 | +0.12% |
+| `stat_deep` | 10,606 | 8,407 | 1.26 | +0.13% |
+| `pipe1` | 3,935 | 2,307 | 1.71 | +0.23% |
+| `pipe4k` | 6,155 | 10,439 | 0.59 | +0.11% |
+| `unix1` | 4,087 | 4,925 | 0.83 | +0.32% |
+| `unix4k` | 6,307 | 18,100 | 0.35 | +0.17% |
+| `epoll16` | 2,042 | 887 | 2.30 | +0.05% |
+| `epoll_cycle` | 7,203 | 2,768 | 2.60 | -73.84% |
+| `queue_cycle` | 15,905 | 2,768† | 5.75 | -55.85% |
+| `futex_wake_empty` | 819 | 563 | 1.45 | +0.00% |
+| `thread_join` | 155,351 | 91,186 | 1.70 | -0.02% |
+| `signal_self` | 7,482 | 4,402 | 1.70 | +0.13% |
+| `tcp64` | 11,898 | 19,203 | 0.62 | +0.16% |
+
+File first touch saves 10,834 instructions. The two readiness cycles save
+20,329 and 20,121 instructions respectively. The slowest patched batches
+(8,449 and 17,139 per operation) still beat the fastest baseline batches
+(27,532 and 36,026). All five file samples agreed in each run. Other OK
+medians move by at most 0.32%, including small increases on the common
+I/O path. Linux dynamic exec spans 690,610 to 755,185 in the second run,
+so the small ratio shift there is inconclusive.
+
+Subtracting the paired fork median gives an approximate incremental exec
+cost. Static goes from 106,250 to 106,262 on OK and 208,207 to 208,980
+on Linux. Dynamic goes from 920,012 to 918,207 on OK and 511,174 to
+521,718 on Linux. These differences include startup and exit effects.
+
+### Where the instructions went
+
+The plugin also records counts by kernel PC in `ok.pcs`. Group by the
+nearest preceding text symbol from `nm -nC kernel.elf` and divide totals
+from batches 1 through 5 by the number of operations. These are approximate
+exclusive means, subject to inlining and symbol boundaries.
+
+**File fault.** A pinned attempt rejected every image, so a warm read
+repeated fault handling through the outer step. Before, `run_step` alone
+accounted for 1,030 instructions, deadline expiry 443 and vacating and
+occupying the CPU slot 554. After, these fall out of the marked fault.
+Image population itself still costs 648 instructions per operation in
+both runs.
+The x86_64 path accepts only an exact deferred, reserved R or RX immutable
+slice and a non-present user read (error 4) or RX instruction fetch (20).
+The sole caller still owns the live image and cannot be borrowing a VM.
+The mm gate covers lookup, generation validation, reference and quota
+accounting, page-table publication and rollback in the original population
+code. Shared, attributed, sampled, aged and provider pages, incompatible
+access and failed admission go back through ordinary handling.
+
+**Epoll and native queue.** The same two eventfd calls per cycle ran
+through general descriptor routing and capture. Even the TCP classifier
+(1,088 instructions), socket-provider lookup (812), UNIX path classifier
+(670) and UNIX socket lookup (560) together cost 3,130 per cycle. The
+readiness algorithms themselves are unchanged. The queue still pays for
+submission, result validation and the ioctl dispatch.
+
+A sole Linux caller without a continuation can identify an eight-byte
+eventfd transfer from the pinned descriptor. The full descriptor argument,
+type, access and conflicting device fields rule out other routes. Entry
+ownership, CPU, stack, deadline, pending work and return budget checks still
+apply. After spilling FP, the step tries the kernel lock and checks for a
+frozen group. It reacquires a counted pin for the same description in
+files then open-description lock order. The wait-class check and resident
+range check precede any change. The input copy checks readability again
+before the write. The read uses the normal recoverable output copy.
+The existing scheduler methods preserve overflow, semaphore, readiness
+and wake accounting under the same locks. Trying without parking cannot
+miss a wait because a failed transfer has no effect and normal dispatch
+rechecks and links under the same lock. A committed operation with pending
+work or an output error leaves through capture exactly once. It is charged
+as a locked syscall. No entry limit or lock rank changes.
+
+The program gate also exposed a failure on the unmodified base at
+`tests/linux/programs.c:333`. Scalar shared-file writes now apply the
+existing seal check before nonempty write and pwrite, including append.
+This adds one locked admission check for those transfers. FUTURE_WRITE
+rejects a new transfer while an existing writable mapping remains valid.
+Zero-length writes leave the offset unchanged.
+
+### Reproduction
+
+Use a new directory below TMPDIR per run. Supply the OS checkout,
+toolchain bin directory and pinned Linux image in `OK_BENCH_OS`,
+`OK_BENCH_TOOLS` and `OK_BENCH_LINUX`. Use the same harness with each
+exported release SDK. The two musl prefixes supply the static init
+and the matching static and shared child libraries respectively.
+
+```sh
+nice -n 10 cc -O2 -Wall -Wextra -Werror -fPIC -shared \
+    tests/linux/bench/count.c -o "$TMPDIR/count.so"
+nice -n 10 python3 -B tests/linux/bench/run.py --case common --mode icount \
+    --qemu /usr/bin/qemu-system-x86_64 --plugin "$TMPDIR/count.so" \
+    --sdk "$SDK" --musl "$M" --shared-musl "$SHARED" \
+    --output "$TMPDIR/$RUN" --timeout 600
+```
+
+The runner records both guest commands and all six batch counts. Each
+profile row contains the one-based case index, zero-based batch, hexadecimal
+PC and hit count. Only the kernel text range is profiled. Totals include
+both privilege levels. The plugin needs QEMU's v1 instruction callback ABI.
+
 ## Follow-up measurements on 2026-12-29
 
 Kernel `f977283b` (module ABI 107), x86_64 release, one CPU, QEMU icount,

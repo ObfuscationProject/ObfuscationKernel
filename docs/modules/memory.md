@@ -301,6 +301,13 @@ Private snapshots clear the partial page past EOF. Full pages are filled
 before publication and need no preliminary clear. A failed read discards
 the unpublished snapshot.
 
+On x86_64 a sole Linux caller can populate a deferred archive reservation
+within the pinned return budget. The fault must be a non-present user read
+on R or RX memory, or an instruction fetch on RX memory. The mm hold covers
+the lookup and the same population and publication transaction used by
+ordinary dispatch. Borrowed address spaces, provider mappings, aging and
+sampling still require ordinary dispatch.
+
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
 `user_range`, `user_word`) a kernel window, before it validates its space in

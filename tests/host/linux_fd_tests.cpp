@@ -563,6 +563,24 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
     );
     CHECK(native::shared_files.release_alias(frame));
     CHECK(!native::shared_files.ledger().files && native::page_pool.user_count() == 0);
+    // FUTURE_WRITE alone refuses new transfers but preserves the existing alias.
+    CHECK(raw(Memfd::number, {name, 2, 0, 0}) == 3);
+    CHECK(call(lu::Operation::write, {3, name, 1, 0}) == 1);
+    const auto shared = kernel.scheduler().find(pid)->fd_table().entry(3)->open->native_shared_file;
+    const auto alias = native::shared_files.page(shared, 0).value();
+    CHECK(native::shared_files.retain_alias(alias));
+    CHECK(!fcntl(Memfd::f_add_seals, Memfd::f_seal_future_write));
+    CHECK(native::shared_files.check_mapping_write(alias));
+    CHECK(call(lu::Operation::write, {3, name, 1, 0}) == -1);
+    CHECK(
+        kernel.posix().pwrite(3, {reinterpret_cast<const std::byte*>("x"), 1}, 0).status().code()
+        == StatusCode::permission
+    );
+    CHECK(kernel.posix().pwrite(3, {}, 0).value() == 0);
+    CHECK(kernel.posix().seek(3, 0, posix::SeekWhence::current).value() == 1);
+    CHECK(native::shared_files.release_alias(alias));
+    CHECK(kernel.posix().close(3));
+    CHECK(!native::shared_files.ledger().files && native::page_pool.user_count() == 0);
     std::printf(
         "PASS Linux memfd adapter: profile=%s hosted=1 actual_native_alias=0 guest=0\n",
         lu::Codec<P>::profile.name
