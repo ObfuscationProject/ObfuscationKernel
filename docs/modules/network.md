@@ -372,6 +372,15 @@ Layers:
   a configured link whose owner passes `shutdown_capability`, even if the
   hardware queue is full. It leaves the frames in place. The poller's own
   pass still refuses with EBUSY, TCP owners and retired links with EOPNOTSUPP.
+  Both inspections admit TCP slots marked closing on last release. A live
+  stream, wait, listener, non-closing connection, prepared packet or accept
+  still refuses shutdown. The TCP state alone cannot decide ownership.
+  A socket can retain a TIME-WAIT tuple after shutting down writes.
+  PREPARE leaves close processing intact while services stop. After COMMIT
+  and final revalidation, producer stop takes the interface down, discards
+  queued controls, neighbour packets and partial IPv4 datagrams, and retires
+  the endpoint table without emitting packets. This releases the remaining
+  TCP rings and control blocks. The drained check requires zero connections.
   Final revalidation requires an empty FIFO and a successful distribution
   `shutdown_preflight`. One hold of the service gate covers the
   owner checks and the module and extension inspection. PREPARE only tries the
