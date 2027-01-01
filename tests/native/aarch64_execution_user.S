@@ -14,7 +14,7 @@ ok_native_user_begin:
     mrs x2, tpidr_el0
     mov x8, #0x1234
     svc #0
-    ldr x2, =0x10002000
+    ldr x2, =0x08010000
     str x0, [x2]
     str q0, [x2, #16]
     str q31, [x2, #32]
@@ -27,11 +27,11 @@ ok_native_user_kernel_read:
     ldr x1, [x0]
     udf #0
 ok_native_user_readonly_write:
-    mov x0, #0x10000000
+    mov x0, #0x10000
     str x1, [x0]
     udf #0
 ok_native_user_nx:
-    ldr x0, =0x10002000
+    ldr x0, =0x08010000
     br x0
 ok_native_user_unmapped:
     mov x0, #0x30000000

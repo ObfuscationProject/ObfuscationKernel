@@ -52,7 +52,7 @@ be supplied as additional loaded reservations; the isolated probe loads none.
 | Profile | Actual entry mapping restriction | Additional reserved extent |
 | --- | --- | --- |
 | x86_64 | Boot page tables map the first 1 GiB at 0xffffffff80000000 | Low 1 MiB; complete fixed BIOS payload through 5 MiB |
-| i386 | BIOS flat protected mode, paging off; explicit 4 GiB ceiling | Low 1 MiB; complete fixed BIOS payload through 5 MiB |
+| i386 | PAE direct map at `0x80000000` covering the first physical GiB | Low 1 MiB; complete fixed BIOS payload through 5 MiB |
 | aarch64 | Linux Image entry at EL1, MMU off; qualified QEMU RAM window 0x40000000–0x60000000 | Prefix before image at 0x40080000 |
 | rv64/rv32 | `-bios none`, bare `satp`, MPRV clear; qualified QEMU RAM window 0x80000000–0xa0000000 | Complete loaded image |
 | ppc | Captured ePAPR `r7` initial mapping extent | Prefix before image at 0x01000000 |

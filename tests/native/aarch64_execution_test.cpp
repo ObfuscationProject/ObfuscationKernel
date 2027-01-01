@@ -34,8 +34,10 @@ alignas(4096) u8 data_a[4096]{};
 alignas(4096) u8 data_b[4096]{};
 alignas(4096) u8 stack_a[4096]{};
 alignas(4096) u8 stack_b[4096]{};
-constexpr uptr code_va = native::user_begin;
-constexpr uptr data_va = native::user_begin + 8192;
+static_assert(native::user_begin == 0x10000 && native::layout_base == 0x10000000);
+// The kernel uses this data VA for its GIC CPU interface.
+constexpr uptr code_va = 0x10000;
+constexpr uptr data_va = 0x08010000;
 constexpr uptr stack_va = native::user_end - 4096;
 
 void print(std::string_view text)
@@ -1049,6 +1051,8 @@ extern "C" [[noreturn]] void kernel_main()
         {data_va, reinterpret_cast<uptr>(data_b), native::page_read | native::page_write},
         {stack_va, reinterpret_cast<uptr>(stack_b), native::page_read | native::page_write},
     };
+    const native::PageMapping guard[] = {{0xf000, reinterpret_cast<uptr>(code), native::page_read}};
+    require(!native::create_space(guard), "reject the last page of the null guard");
     auto result_a = native::create_space(mappings_a);
     auto result_b = native::create_space(mappings_b);
     require(result_a.ok() && result_b.ok(), "create hardware address spaces");

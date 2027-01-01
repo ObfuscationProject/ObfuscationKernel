@@ -1,6 +1,6 @@
 # Low user addresses
 
-An x86_64 ET_EXEC linked at 0x400000 needs its actual virtual addresses.
+An ET_EXEC linked at 0x400000 needs its actual virtual addresses.
 Moving its load segments would leave absolute references in the program.
 The distinction between PIE and fixed linkage belongs to the executable,
 independently of its syscall personality.
@@ -13,12 +13,61 @@ directory. They are policy within each backend's translation constraints.
 | Profiles | User interval (end excluded) | What occupies the surrounding address space |
 | --- | --- | --- |
 | x86_64 | 0x00010000–0x80000000 | Two private user directories and a shared high supervisor branch. |
-| i386 | 0x40000000–0x80000000 | The first GiB is the supervisor identity window. Each CR3 shares its directory. The next PDPT entry owns the user directory. High slots include device windows. i386 uses PAE. |
-| aarch64, arm32 | 0x10000000–0x40000000 | The virt board has low MMIO and RAM beginning at 1 GiB. The user tables fit between privileged identity mappings. AArch64 uses TTBR0 with TTBR1 disabled. |
-| rv64, rv32 | 0x40000000–0x80000000 | The window fits below virt RAM. Sv39 dedicates a root slot to it and Sv32 bounds the set of leaf tables. Traps enter M-mode with physical access. There is no shared low kernel directory imposing this floor. |
+| i386 | 0x00010000–0x80000000 | PAE slots 0 and 1 belong to the process. Slots 2 and 3 hold supervisor RAM and devices. |
+| aarch64 | 0x00010000–0x40000000 | TTBR0 root slot 0 is private. Low MMIO belongs exclusively to kernel ASID 0. RAM starts at 1 GiB. |
+| arm32 | 0x10000000–0x40000000 | The user tables fit between privileged identity mappings for low MMIO and RAM. |
+| rv64 | 0x00010000–0x80000000 | Two private Sv39 middle tables cover the low 2 GiB. Traps enter M-mode with physical access. |
+| rv32 | 0x40000000–0x80000000 | Sv32 bounds the set of leaf tables below virt RAM. Traps enter M-mode with physical access. |
 | loongarch64 | 0x40000000–0x80000000 | PLV0 has direct access through DMW0. PLV3 TLB refill uses the bounded user records. The floor is a software choice. |
 | mips, mips64 | 0x40000000–0x80000000 | The kernel runs in unmapped KSEG0. The window uses the upper GiB of the low 2 GiB user segment. Software refill could cover more of that segment. |
 | ppc | 0x40000000–0x80000000 | Book E retains the supervisor's 256 MiB identity mapping at zero. User refill uses a separate bounded directory above that mapping. The gap up to 1 GiB is policy. |
+
+## Fixed loads and automatic placement
+
+On the four profiles with a 64 KiB guard, fixed loads and explicit mappings
+can begin at 0x10000. The automatic layout base remains 0x10000000 on
+aarch64 and 0x40000000 on i386, x86_64 and rv64. The loader adds 32 MiB
+for a PIE and 512 MiB for the interpreter. Automatic mmap starts its
+search 16 MiB above that base.
+
+## AArch64 translations
+
+The kernel and processes use TTBR0 with TTBR1 disabled. Only the kernel
+root maps the first 256 MiB as supervisor device blocks. These entries
+must be non-global, even though the devices have fixed physical addresses.
+Otherwise a cached block could override a user page at the same address.
+Every CPU reserves ASID 0 for the kernel and invalidates a user ASID
+before assigning it to another space.
+
+Process roots share the supervisor RAM block at 1 GiB, the mapping window
+at 2 GiB and the optional PCI configuration directory at 3 GiB. Entry
+runs with interrupts masked and accesses only shared RAM after switching
+to a user root. The exception bridge saves the frame there and restores
+the kernel root before the first interrupt claim, callback or diagnostic.
+This also lets early boot, driver modules and secondary CPUs keep the
+same MMIO pointers.
+
+## i386 PAE
+
+The BIOS loads the image at physical 1 MiB. The bootstrap enters at
+0x101000, maps the first 2 MiB temporarily and jumps to the high image.
+The high GDT and stack survive removal of the low branch and a CR3
+reload. INIT/SIPI uses a separate temporary root for the trampoline at
+physical 0x8000. The AP jumps to its direct alias before loading the
+permanent kernel CR3. Neither permanent kernel root nor process roots
+inherit the low identity mapping.
+
+PDPT slot 2 maps physical 0–1 GiB at 0x80000000–0xc0000000. The kernel
+and modules use that alias for RAM, including page tables, backing pages,
+the VGA console and E820 reads. CR3, task-gate roots, PAE entries and DMA
+use physical addresses. Slot 3 keeps the PCI windows and APIC registers
+at their physical addresses. The managed RAM limit remains 1 GiB.
+
+Each process allocates two private page directories. The full 2 MiB
+region number selects a slot throughout the mapping lifetime. In
+particular, pages at 0x08048000 and 0x48048000 may have unrelated
+permissions and backing. The native probe executes at the former and
+writes to the latter.
 
 ## x86_64 virtual addresses
 
@@ -47,7 +96,7 @@ Firmware tables above physical 3 GiB are out of reach. A PC with more low
 RAM than that (QEMU's i440FX with 3 to 3.5 GiB) therefore runs without
 ACPI: one processor and no soft power-off.
 
-## Boot and restart
+## x86_64 boot and restart
 
 The raw BIOS payload still loads at physical 1 MiB and enters at
 0x101000. The Multiboot address fields and ELF load addresses are
@@ -70,7 +119,7 @@ execute the halt loop of the trampoline, and nothing else loads that
 root. A restart repeats this work without inserting any low mapping into
 a running root.
 
-## Address ownership
+## x86_64 address ownership
 
 * The boot reader translates bounded firmware reads. The physical map,
   reservations, APIC identifiers, PCI resources and MSI destinations
@@ -93,12 +142,12 @@ a running root.
   pointer can still coincide with user memory while on a process CR3.
 * Build x86_64 kernel and module C++ with the kernel code model.
   The small model can emit unsigned absolute R_X86_64_32 references
-  which cannot represent high addresses. ABI 110 requires rebuilt
-  modules. The loader already checks R_X86_64_32S and PC-relative
+  which cannot represent high addresses. Rebuild modules with the matching
+  SDK. The loader already checks R_X86_64_32S and PC-relative
   reach. No relocation truncation or change to exported layouts is
   needed. External drivers must also use physical DMA addresses.
 
-## Roots and access
+## x86_64 roots and access
 
 A process has one root. PML4[0] links its own PDPT and two user page
 directories. The full 2 MiB region number selects one of 1024 slots

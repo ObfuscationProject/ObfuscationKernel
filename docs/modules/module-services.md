@@ -135,7 +135,7 @@ time):
 | x86_64 | window `0xffffffffd0000000`, 64 MiB of global 4 KiB entries under the shared device directory (`boot_pd_high` entries 128..159) | PAT WB | PAT entry 4, programmed WC on every CPU (`load_cpu`) | PCD\|PWT |
 | aarch64 | window `0x80000000`, 64 MiB: a level-2 table at root entry 2, linked into the kernel root and every address space's root; the first mapping turns the kernel's translation on if the native backend has not | Normal WB (MAIR 1) | Normal non-cacheable (MAIR 2, `0x44`) | Device-nGnRE (MAIR 3, `0x04`) |
 | ppc | window `0x80000000`: one TLB0 entry per page, page i in set i mod sets and way i / sets, so all 512 stay resident (TLB0 is otherwise unused) | WIMGE 0 | I (cache-inhibited, not guarded, as Linux's `pgprot_noncached_wc`) | I\|G |
-| i386 | direct: identity (paging is off in the default lane; with the native backend's paging only the first GiB is reachable) | RAM cached | falls back: RAM cached, devices uncached | MTRR UC |
+| i386 | first GiB at `0x80000000`, PCI and APIC windows at their physical addresses | RAM cached | falls back: RAM cached, devices uncached | MTRR UC |
 | arm32 | direct: identity, MMU and caches off | every access is strongly ordered | uncached | uncached |
 | rv64, rv32 | direct: identity, M-mode under the PMAs | RAM cached | falls back: RAM cached, devices uncached | PMA I/O |
 | loongarch64 | direct: identity in DA mode (CRMD.DATF/DATM = SUC) | uncached | uncached | uncached |

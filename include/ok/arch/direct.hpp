@@ -8,8 +8,10 @@ namespace ok::arch
 {
 template <Architecture A>
 inline constexpr uptr direct_offset =
-    A == Architecture::x86_64 || A == Architecture::mips || A == Architecture::mips64 ? static_cast<uptr>(-2147483648LL)
-                                                                                      : 0;
+    A == Architecture::i386 ? 0x80000000U
+    : A == Architecture::x86_64 || A == Architecture::mips || A == Architecture::mips64
+        ? static_cast<uptr>(-2147483648LL)
+        : 0;
 
 // The offsets that shared code applies. They are zero in hosted models, which
 // use their own storage, and on the profiles that run untranslated or identity
@@ -18,6 +20,9 @@ inline constexpr uptr direct_offset =
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
 inline constexpr uptr ram_base = direct_offset<Architecture::x86_64>;
 inline constexpr uptr pc_device_offset = 0xffffffff00000000ULL;
+#elif defined(OK_KERNEL_FREESTANDING) && defined(__i386__)
+inline constexpr uptr ram_base = direct_offset<Architecture::i386>;
+inline constexpr uptr pc_device_offset = 0;
 #else
 inline constexpr uptr ram_base = 0;
 inline constexpr uptr pc_device_offset = 0;
@@ -38,8 +43,8 @@ namespace x86
 {
 inline constexpr uptr ram_size = 0x40000000;
 inline constexpr uptr device_slot = pc_device_offset ? 511 : 3;
-inline constexpr uptr kernel_slot = ram_base ? 511 : 0;
-inline constexpr uptr firmware_limit = ram_base ? 0xc0000000 : ram_size;
+inline constexpr uptr kernel_slot = pc_device_offset ? 511 : ram_base >> 30;
+inline constexpr uptr firmware_limit = pc_device_offset ? 0xc0000000 : ram_size;
 
 [[nodiscard]] constexpr uptr firmware_address(uptr physical)
 {

@@ -12,7 +12,7 @@ ok_object_user_load:
     syscall
 1:  jmp 1b
 #elif defined(OK_ARCH_TARGET_I386)
-    mov $0x40001000, %edi
+    mov $0x11000, %edi
     mov (%edi), %esi
 ok_object_user_load:
     mov (%esi), %eax
@@ -35,7 +35,7 @@ ok_object_user_load:
     svc #0
 1:  b 1b
 #elif defined(OK_ARCH_TARGET_AARCH64)
-    mov x1, #0x10000000
+    mov x1, #0x10000
     add x1, x1, #0x1000
     ldr x2, [x1]
 ok_object_user_load:
@@ -50,7 +50,11 @@ ok_object_user_load:
     .option push
     .option norvc
     .option norelax
+#if defined(OK_ARCH_TARGET_RV64)
+    li t0, 0x11000
+#else
     li t0, 0x40001000
+#endif
 #if defined(OK_ARCH_TARGET_RV64)
     ld t1, 0(t0)
 #else

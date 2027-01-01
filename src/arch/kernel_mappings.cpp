@@ -321,20 +321,19 @@ Result<uptr> Ops::direct(
 {
     const u64 size = static_cast<u64>(pages) * page;
 #if defined(__i386__)
-    uptr cr0;
-    asm volatile("mov %%cr0, %0" : "=r"(cr0));
-    // With paging on (the native backend), only the first GiB and the PCI
-    // driver windows are mapped.
-    const u64 reach = (cr0 & (uptr{1} << 31)) != 0 ? 0x40000000ULL : 0x100000000ULL;
-    const auto inside = [pa, size](PciDriverWindow pci) { return pa >= pci.base && pa + size <= pci.base + pci.size; };
-    const bool driver =
-        kind == MappingKind::device
-        && (inside(pci_driver_window<Architecture::i386>()) || inside(pci_driver_spare_window<Architecture::i386>()));
-    if (pa + size > reach && !driver)
+    if (pa < x86::ram_size && size <= x86::ram_size - pa)
     {
-        return Status::unsupported("range lies outside the kernel's identity mapping");
+        return ram_base + static_cast<uptr>(pa);
     }
-    return static_cast<uptr>(pa);
+    const auto inside = [pa, size](PciDriverWindow window)
+    { return pa >= window.base && pa - window.base < window.size && size <= window.size - (pa - window.base); };
+    if (kind == MappingKind::device
+        && (inside(pci_driver_window<Architecture::i386>()) || inside(pci_driver_spare_window<Architecture::i386>())
+            || inside({0xfee00000, 0x200000})))
+    {
+        return static_cast<uptr>(pa);
+    }
+    return Status::unsupported("range lies outside the kernel direct map and device windows");
 #elif defined(__arm__) || (defined(__riscv) && __riscv_xlen == 32)
     if (pa + size > 0x100000000ULL)
     {

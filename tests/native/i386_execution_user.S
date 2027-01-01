@@ -16,7 +16,7 @@ ok_native_user_begin:
     mov $42, %ecx
     mov $0x1234, %eax
     int $0x80
-    mov $0x40002000, %edx
+    mov $0x48048000, %edx
     mov %eax, (%edx)
     movdqu %xmm0, 16(%edx)
     fistpl 32(%edx)
@@ -29,15 +29,15 @@ ok_native_user_begin:
 1:
     jmp 1b
 ok_native_user_kernel_read:
-    mov $0x00100000, %eax
+    mov $0x80100000, %eax
     mov (%eax), %ebx
     ud2
 ok_native_user_readonly_write:
-    mov $0x40000000, %eax
+    mov $0x08048000, %eax
     movb $1, (%eax)
     ud2
 ok_native_user_nx:
-    mov $0x40002000, %eax
+    mov $0x48048000, %eax
     jmp *%eax
 ok_native_user_unmapped:
     mov $0x60000000, %eax

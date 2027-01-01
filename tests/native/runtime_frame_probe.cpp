@@ -202,11 +202,7 @@ static bool entry_mode()
 #if defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_I386)
     word control;
     asm volatile("mov %%cr0,%0" : "=r"(control));
-#ifdef OK_ARCH_TARGET_X86_64
     return (control & (word{1} << 31)) != 0;
-#else
-    return (control & (word{1} << 31)) == 0;
-#endif
 #elif defined(OK_ARCH_TARGET_AARCH64)
     word control, level;
     asm volatile("mrs %0,sctlr_el1" : "=r"(control));

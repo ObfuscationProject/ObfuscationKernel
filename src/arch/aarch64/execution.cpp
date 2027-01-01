@@ -62,7 +62,7 @@ constexpr uptr ram_begin = 0x40000000;
 constexpr uptr ram_end = 0x80000000;
 constexpr u32 timer_irq = arm::GicV2::timer_ppi;
 // 39-bit VA, 4 KiB granule, inner-shareable WBWA tables, 40-bit physical
-// addresses, and TTBR1 disabled. QEMU virt RAM and MMIO stay identity mapped.
+// addresses, and TTBR1 disabled. The kernel identity maps QEMU virt RAM and MMIO.
 // TTBR0 holds the ASID (A1 clear). Each CPU sets TCR.AS (16-bit ASIDs) from
 // its own ID_AA64MMFR0_EL1, so a CPU never sets a RES0 bit or reports a width
 // it does not use.
@@ -104,7 +104,7 @@ constinit SpaceTable<Space, fixed_space_slots> spaces;
 constinit smp::RankedSpinLock<smp::LockRank::arch_spaces> spaces_lock{};
 using SpacesGuard = smp::RankedSpinLock<smp::LockRank::arch_spaces>::Guard;
 constinit detail::TlbSpaceIds space_ids{};
-// The kernel translation is ASID 0 and maps only global entries.
+// Kernel-only low MMIO uses ASID 0. RAM and the mapping windows are global.
 Table kernel_root{};
 Table kernel_directory{};
 // The kernel mapping window (ok/arch/kernel_mappings.hpp): root entry 2,
@@ -191,15 +191,17 @@ void select_kernel_root()
     asm volatile("msr ttbr0_el1, %0; isb" : : "r"(reinterpret_cast<uptr>(&kernel_root)) : "memory");
 }
 
-void populate_kernel(Table& root, Table& directory)
+void populate_kernel()
 {
+    auto& root = kernel_root;
+    auto& directory = kernel_directory;
     root.entries[0] = reinterpret_cast<uptr>(&directory) | table_or_page;
     root.entries[1] = ram_begin | valid | normal_memory | accessed | user_xn;
-    // Only the low 256 MiB is platform MMIO. The remainder of this 1 GiB
-    // directory is exclusively user space and starts completely unmapped.
-    for (usize i = 0; i < user_begin / (2 * 1024 * 1024); ++i)
+    // Never let a cached device block match the same VA under a user ASID.
+    constexpr usize mmio_end = 0x10000000;
+    for (usize i = 0; i < mmio_end / (2 * 1024 * 1024); ++i)
     {
-        directory.entries[i] = i * 2 * 1024 * 1024 | valid | accessed | privileged_xn | user_xn;
+        directory.entries[i] = i * 2 * 1024 * 1024 | valid | accessed | not_global | privileged_xn | user_xn;
     }
     // The kernel mapping window's shared directory, in every root.
     for (usize i = 0; i < window_tables; ++i)
@@ -285,8 +287,7 @@ u64 leaf_entry(const PageMapping& mapping)
     return entry;
 }
 
-// The kernel runs with the MMU off, so table storage must be RAM the walker
-// reaches at the same address.
+// The table walker uses physical addresses. Keep its tables in identity-mapped RAM.
 Result<Table*> allocate_table()
 {
     auto page = allocate_table_pages(1);
@@ -315,8 +316,7 @@ void release_table(Table*& table, Status& result)
     table = nullptr;
 }
 
-// User leaves first (the low directory holds MMIO blocks), then the fixed
-// tables; the first refused release is reported.
+// Release user leaves before the fixed tables and report the first failure.
 Status release_tables(Space& value)
 {
     Status result{};
@@ -425,7 +425,7 @@ Status initialize()
     // Runners without boot.S's kernel path still enter on CPU 0's block.
     auto& boot_cpu = ok_aarch64_cpu_blocks[0];
     asm volatile("msr tpidr_el1, %0" : : "r"(&boot_cpu) : "memory");
-    populate_kernel(kernel_root, kernel_directory);
+    populate_kernel();
     boot_cpu.stack_top = reinterpret_cast<uptr>(interrupt_stack + sizeof(interrupt_stack));
     const u64 vectors = reinterpret_cast<uptr>(ok_arm_execution_vectors);
     const auto bits = asid_bits();
@@ -498,7 +498,11 @@ Result<AddressSpace> create_space(MappingView mappings)
         }
         *table = allocated.value();
     }
-    populate_kernel(*value.root, *value.directory);
+    value.root->entries[0] = reinterpret_cast<uptr>(value.directory) | table_or_page;
+    for (usize i = 1; i <= 3; ++i)
+    {
+        value.root->entries[i] = kernel_root.entries[i];
+    }
     auto open = [&](usize index) -> Result<u64*>
     {
         auto& directory_entry = value.directory->entries[index];
@@ -1094,7 +1098,6 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     asm volatile("msr cntp_tval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(timer_period), "r"(u64{1}) : "memory");
     ok_arm_execution_enter(&frame, resident);
     asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
-    select_kernel_root();
     // Records this CPU's synchronization with module code published meanwhile.
     arch::synchronize_published_code();
     cpu.executing = false;
@@ -1134,6 +1137,8 @@ Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEn
 
 extern "C" void ok_arm_execution_trap(u64 vector, uptr capture_sp)
 {
+    // GIC and driver MMIO are reachable only on the kernel translation.
+    select_kernel_root();
     ok::smp::rcu_resume();
     u64 syndrome, fault_address;
     asm volatile("mrs %0, esr_el1; mrs %1, far_el1" : "=r"(syndrome), "=r"(fault_address));
@@ -1200,6 +1205,7 @@ extern "C" void ok_arm_execution_trap(u64 vector, uptr capture_sp)
 
 extern "C" [[noreturn]] void ok_arm_execution_kernel_fault(u64 vector)
 {
+    select_kernel_root();
     u64 syndrome, pc, address;
     asm volatile("mrs %0, esr_el1; mrs %1, elr_el1; mrs %2, far_el1" : "=r"(syndrome), "=r"(pc), "=r"(address));
     console("OK_NATIVE_KERNEL_FAULT vector=");
@@ -1250,7 +1256,7 @@ Status enable_kernel_translation()
         return Status::unsupported("AArch64 translation is already on under another table");
     }
     asm volatile("mrs %0, daif; msr daifset, #0xf" : "=r"(saved_mask) : : "memory");
-    populate_kernel(kernel_root, kernel_directory);
+    populate_kernel();
     const auto bits = asid_bits();
     asm volatile("msr mair_el1, %0; msr tcr_el1, %1; isb" : : "r"(mair), "r"(translation_control(bits)) : "memory");
     select_root(reinterpret_cast<uptr>(&kernel_root));

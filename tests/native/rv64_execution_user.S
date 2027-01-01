@@ -24,7 +24,7 @@ ok_rv64_probe_timer:
     addi s0, s0, 1
     j ok_rv64_probe_timer
 ok_rv64_probe_write_fault:
-    lui t0, 0x40000
+    lui t0, 0x10
     sw zero, 0(t0)
     ecall
 ok_rv64_probe_kernel_fault:
@@ -40,7 +40,7 @@ ok_rv64_probe_float:
     li a7, 68
     ecall
 ok_rv64_probe_memory:
-    lui t0, 0x40001
+    lui t0, 0x11
     ld a0, 0(t0)
     addi a0, a0, 1
     sd a0, 0(t0)

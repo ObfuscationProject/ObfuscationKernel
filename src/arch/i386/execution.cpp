@@ -9,6 +9,7 @@
 #include "../x86_common/entry_pic.hpp"
 #include "../x86_common/timer.hpp"
 #include "ok/arch/bytes.hpp"
+#include "ok/arch/direct.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/arch/pci_window.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -43,12 +44,18 @@ struct alignas(page_size) Table
 struct Space
 {
     Table* pdpt{};
-    Table* directory{};
-    InstalledLeaves<> tables{};
+    Table* directories[2]{};
+    InstalledLeaves<0, 1024> tables{};
+
+    u64& entry(usize index) const
+    {
+        return directories[index >> 9]->entries[index & 511];
+    }
 };
 
 constinit UntaggedSpaces<Space> spaces;
-Table kernel_directory{};
+namespace pc = arch::x86;
+static_assert(pc::kernel_slot == 2 && pc::device_slot == 3);
 // Device memory every address space reaches: the PCI driver windows and local APIC.
 Table device_directory{};
 constexpr auto pci_window = pci_driver_window<Architecture::i386>();
@@ -310,12 +317,12 @@ u64 lookup(const AddressSpace& space, uptr address)
     {
         return 0;
     }
-    const auto directory_entry = read_entry(value->directory->entries[(address >> 21) & 511]);
+    const auto directory_entry = read_entry(value->entry(address >> 21));
     if ((directory_entry & (present | user)) != (present | user))
     {
         return 0;
     }
-    auto* table = reinterpret_cast<Table*>(directory_entry & address_mask);
+    auto* table = direct_pointer<Table>(directory_entry & address_mask);
     return read_entry(table->entries[(address >> 12) & 511]);
 }
 
@@ -331,8 +338,8 @@ bool admissible(const PageMapping& mapping)
         return mapping.reservation();
     }
     return mapping.virtual_address >= user_begin && mapping.virtual_address < user_end
-           && (mapping.virtual_address & (page_size - 1)) == 0 && mapping.physical_address >= page_size
-           && mapping.physical_address < user_begin && (mapping.physical_address & (page_size - 1)) == 0
+           && (mapping.virtual_address & (page_size - 1)) == 0 && mapping.physical_address - ram_base >= page_size
+           && mapping.physical_address - ram_base < pc::ram_size && (mapping.physical_address & (page_size - 1)) == 0
            && (mapping.flags == 0 || (mapping.flags & page_read) != 0)
            && (mapping.flags & ~(page_read | page_write | page_execute)) == 0
            && (mapping.flags & (page_write | page_execute)) != (page_write | page_execute);
@@ -340,7 +347,7 @@ bool admissible(const PageMapping& mapping)
 
 u64 leaf_entry(const PageMapping& mapping)
 {
-    u64 entry = mapping.physical_address | present | user;
+    u64 entry = (mapping.physical_address - ram_base) | present | user;
     if ((mapping.flags & page_write) != 0)
     {
         entry |= writable;
@@ -352,8 +359,6 @@ u64 leaf_entry(const PageMapping& mapping)
     return entry;
 }
 
-// Table storage is reached through the kernel's identity window, which ends
-// where the user window begins.
 Result<Table*> allocate_table()
 {
     auto page = allocate_table_pages(1);
@@ -361,10 +366,10 @@ Result<Table*> allocate_table()
     {
         return page.status();
     }
-    if (page.value() >= user_begin)
+    if (page.value() - ram_base >= pc::ram_size)
     {
         static_cast<void>(release_table_pages(page.value(), 1));
-        return Status::unsupported("native table storage lies outside the identity window");
+        return Status::unsupported("native table storage lies outside the direct map");
     }
     return reinterpret_cast<Table*>(page.value());
 }
@@ -386,22 +391,23 @@ void release_table(Table*& table, Status& result)
 Status release_tables(Space& value)
 {
     Status result{};
-    if (value.directory)
+    if (value.directories[0] && value.directories[1])
     {
         value.tables.visit(
             [&](usize index)
             {
-                auto& entry = value.directory->entries[index];
+                auto& entry = value.entry(index);
                 if (entry & present)
                 {
-                    auto* leaf = reinterpret_cast<Table*>(entry & address_mask);
+                    auto* leaf = direct_pointer<Table>(entry & address_mask);
                     release_table(leaf, result);
                     entry = 0;
                 }
             }
         );
     }
-    release_table(value.directory, result);
+    release_table(value.directories[1], result);
+    release_table(value.directories[0], result);
     release_table(value.pdpt, result);
     return result;
 }
@@ -447,7 +453,7 @@ void prepare_cpu(ok::smp::CpuId cpu, u32 apic)
         auto& fault = state.faults[i];
         auto& stack = fault_stacks[cpu][i];
         fault.esp = reinterpret_cast<uptr>(stack + sizeof(stack)) - (fatal_vectors[i] == 8 ? 8 : 12);
-        fault.cr3 = reinterpret_cast<uptr>(kernel_pdpt);
+        fault.cr3 = physical_address(kernel_pdpt);
         fault.eip = reinterpret_cast<uptr>(ok_i386_fatal_task);
         fault.eax = fatal_vectors[i];
         fault.gs = 0x40;
@@ -515,8 +521,8 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& value, uptr root)
         {
             ++report.address_spaces;
-            report.table_pages += 2 + value.tables.size();
-            if (!value.pdpt || !value.directory || root != reinterpret_cast<uptr>(value.pdpt))
+            report.table_pages += 3 + value.tables.size();
+            if (!value.pdpt || !value.directories[0] || !value.directories[1] || root != physical_address(value.pdpt))
             {
                 report.failure = Status::io_error("native backend has an inconsistent table owner");
             }
@@ -556,17 +562,14 @@ Status initialize()
 
     uptr cr0, cr4;
     asm volatile("mov %%cr0, %0; mov %%cr4, %1" : "=r"(cr0), "=r"(cr4));
-    if ((cr0 & (1u << 31)) != 0)
+    const auto* boot = direct_pointer<const u64>(read_cr3());
+    if (!(cr0 & (1u << 31)) || !(cr4 & (1u << 5)) || boot[0] || boot[1] || !(boot[pc::kernel_slot] & present))
     {
-        return Status::unsupported("i386 native initialization expects the paging-disabled bootstrap");
+        return Status::unsupported("i386 native initialization requires the supervisor PAE bootstrap");
     }
     uptr saved_flags;
     asm volatile("pushfl; pop %0; cli" : "=r"(saved_flags) : : "memory");
-    for (usize i = 0; i < 512; ++i)
-    {
-        kernel_directory.entries[i] = (u64{i} << 21) | present | writable | 0x80;
-    }
-    kernel_pdpt[0] = reinterpret_cast<uptr>(&kernel_directory) | present;
+    kernel_pdpt[pc::kernel_slot] = boot[pc::kernel_slot];
     for (const auto window : {pci_window, pci_spare_window})
     {
         for (u64 at = window.base; at < window.base + window.size; at += u64{1} << 21)
@@ -581,12 +584,12 @@ Status initialize()
     constexpr auto io = arch::x86::IoApic::window_begin;
     device_directory.entries[(io >> 21) & 511] = io | present | writable | uncached | 0x80 | no_execute;
 #endif
-    kernel_pdpt[pci_window.base >> 30] = reinterpret_cast<uptr>(&device_directory) | present;
-    cr4 |= (1u << 5) | (1u << 9) | (1u << 10);
+    kernel_pdpt[pci_window.base >> 30] = physical_address(&device_directory) | present;
+    cr4 |= (1u << 9) | (1u << 10);
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
     write_msr(0xc0000080, read_msr(0xc0000080) | 0x800);
-    write_cr3(reinterpret_cast<uptr>(kernel_pdpt));
-    cr0 = (cr0 | (1u << 31) | (1u << 16) | (1u << 1)) & ~((1u << 2) | (1u << 3));
+    write_cr3(physical_address(kernel_pdpt));
+    cr0 = (cr0 | (1u << 1)) & ~((1u << 2) | (1u << 3));
     asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
 
 #if !defined(OK_ARCH_SMP_START)
@@ -677,7 +680,7 @@ Result<AddressSpace> create_space(MappingView mappings)
         static_cast<void>(spaces.release(value));
         return status;
     };
-    for (Table** table : {&value.pdpt, &value.directory})
+    for (Table** table : {&value.pdpt, &value.directories[0], &value.directories[1]})
     {
         auto allocated = allocate_table();
         if (!allocated)
@@ -686,12 +689,15 @@ Result<AddressSpace> create_space(MappingView mappings)
         }
         *table = allocated.value();
     }
-    value.pdpt->entries[0] = kernel_pdpt[0];
-    value.pdpt->entries[pci_window.base >> 30] = kernel_pdpt[pci_window.base >> 30];
-    value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present;
+    for (usize i = 0; i < 2; ++i)
+    {
+        value.pdpt->entries[i] = physical_address(value.directories[i]) | present;
+    }
+    value.pdpt->entries[pc::kernel_slot] = kernel_pdpt[pc::kernel_slot];
+    value.pdpt->entries[pc::device_slot] = kernel_pdpt[pc::device_slot];
     auto open = [&](usize index) -> Result<u64*>
     {
-        auto& directory_entry = value.directory->entries[index];
+        auto& directory_entry = value.entry(index);
         if ((directory_entry & present) == 0)
         {
             auto table = allocate_table();
@@ -699,16 +705,16 @@ Result<AddressSpace> create_space(MappingView mappings)
             {
                 return table.status();
             }
-            write_entry(directory_entry, reinterpret_cast<uptr>(table.value()) | present | writable | user);
+            write_entry(directory_entry, physical_address(table.value()) | present | writable | user);
             value.tables.add(index);
         }
-        return &reinterpret_cast<Table*>(directory_entry & address_mask)->entries[0];
+        return &direct_pointer<Table>(directory_entry & address_mask)->entries[0];
     };
-    if (auto status = build_leaves<false>(mappings, open, leaf_entry); !status)
+    if (auto status = build_leaves<false, 1024>(mappings, open, leaf_entry); !status)
     {
         return fail(status);
     }
-    spaces.publish(*entry.value(), reinterpret_cast<uptr>(value.pdpt));
+    spaces.publish(*entry.value(), physical_address(value.pdpt));
     return spaces.handle(*entry.value());
 }
 
@@ -731,16 +737,16 @@ Status protect(const AddressSpace& space, MappingView mappings)
 Reference sample_reference(const AddressSpace& space, uptr address)
 {
     auto* value = storage(space);
-    if (!value)
+    if (!value || address < user_begin || address >= user_end)
     {
         return Reference::recent;
     }
-    const auto directory = read_entry(value->directory->entries[(address >> 21) & 511]);
+    const auto directory = read_entry(value->entry(address >> 21));
     if (!(directory & present))
     {
         return Reference::recent;
     }
-    auto* leaf = &reinterpret_cast<Table*>(directory & address_mask)->entries[(address >> 12) & 511];
+    auto* leaf = &direct_pointer<Table>(directory & address_mask)->entries[(address >> 12) & 511];
     const auto old = read_entry(*leaf);
     if (!(old & 1))
     {
@@ -775,13 +781,12 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::invalid_argument("invalid native user-page remap");
     }
-    const auto directory_entry = read_entry(value->directory->entries[(mapping.virtual_address >> 21) & 511]);
+    const auto directory_entry = read_entry(value->entry(mapping.virtual_address >> 21));
     if ((directory_entry & present) == 0)
     {
         return Status::not_found("native user page has no translation");
     }
-    auto& entry =
-        reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511];
+    auto& entry = direct_pointer<Table>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511];
     if ((entry & present) == 0)
     {
         return Status::not_found("native user page has no translation");
@@ -817,7 +822,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
 
         void install(usize index, Table* table)
         {
-            write_entry(value.directory->entries[index], reinterpret_cast<uptr>(table) | present | writable | user);
+            write_entry(value.entry(index), physical_address(table) | present | writable | user);
             value.tables.add(index);
             cursor.installed();
         }
@@ -830,8 +835,8 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
                 address,
                 [&](uptr base) -> u64*
                 {
-                    const auto entry = read_entry(value.directory->entries[(base >> 21) & 511]);
-                    return (entry & present) ? reinterpret_cast<Table*>(entry & address_mask)->entries : nullptr;
+                    const auto entry = read_entry(value.entry(base >> 21));
+                    return (entry & present) ? direct_pointer<Table>(entry & address_mask)->entries : nullptr;
                 }
             );
         }
@@ -846,7 +851,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }
-            const usize index = (page.virtual_address >> 21) & 511;
+            const usize index = page.virtual_address >> 21;
             auto* entry = leaf(page.virtual_address);
             if (!entry)
             {
@@ -892,7 +897,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::invalid_argument("invalid driver-backed user page");
     }
-    auto& directory_entry = value->directory->entries[(page.virtual_address >> 21) & 511];
+    auto& directory_entry = value->entry(page.virtual_address >> 21);
     if ((directory_entry & present) == 0)
     {
         auto table = allocate_table();
@@ -900,10 +905,10 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
         {
             return table.status();
         }
-        write_entry(directory_entry, reinterpret_cast<uptr>(table.value()) | present | writable | user);
-        value->tables.add((page.virtual_address >> 21) & 511);
+        write_entry(directory_entry, physical_address(table.value()) | present | writable | user);
+        value->tables.add(page.virtual_address >> 21);
     }
-    auto& entry = reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(page.virtual_address >> 12) & 511];
+    auto& entry = direct_pointer<Table>(directory_entry & address_mask)->entries[(page.virtual_address >> 12) & 511];
     if (entry & present)
     {
         return Status::already_exists("driver-backed user page already has a translation");
@@ -923,12 +928,12 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     for (usize index = 0; index < pages; ++index)
     {
         const uptr page = address + index * page_size;
-        const auto directory_entry = read_entry(value->directory->entries[(page >> 21) & 511]);
+        const auto directory_entry = read_entry(value->entry(page >> 21));
         if ((directory_entry & present) == 0)
         {
             continue;
         }
-        auto& entry = reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(page >> 12) & 511];
+        auto& entry = direct_pointer<Table>(directory_entry & address_mask)->entries[(page >> 12) & 511];
         if ((entry & present) == 0)
         {
             continue;
@@ -1011,7 +1016,7 @@ static bool live_space(const AddressSpace& space)
 static Translation translation(const AddressSpace& space, uptr address)
 {
     const auto entry = lookup(space, address);
-    return {static_cast<uptr>(entry & address_mask), permits(entry, false) ? unsigned(entry & 3) : 0u};
+    return {ram_base + static_cast<uptr>(entry & address_mask), permits(entry, false) ? unsigned(entry & 3) : 0u};
 }
 
 #else
@@ -1051,7 +1056,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
     {
         const auto offset = source & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
-        const auto* in = reinterpret_cast<const u8*>((lookup(space, source) & address_mask) + offset);
+        const auto* in = direct_pointer<const u8>((lookup(space, source) & address_mask) + offset);
         bulk::move(out, in, length);
         out += length;
         source += length;
@@ -1071,7 +1076,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
     {
         const auto offset = destination & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
-        auto* out = reinterpret_cast<u8*>((lookup(space, destination) & address_mask) + offset);
+        auto* out = direct_pointer<u8>((lookup(space, destination) & address_mask) + offset);
         bulk::move(out, in, length);
         in += length;
         destination += length;
@@ -1090,7 +1095,7 @@ Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
     {
         return Status::fault("user word is not mapped with the requested access");
     }
-    return reinterpret_cast<u32*>((lookup(space, address) & address_mask) + (address & (page_size - 1)));
+    return direct_pointer<u32>((lookup(space, address) & address_mask) + (address & (page_size - 1)));
 }
 #endif
 

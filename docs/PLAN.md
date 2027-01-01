@@ -46,7 +46,7 @@ receipts for the tests run on any particular revision.
 
 ## Joined batch 5
 
-The SDK has module ABI 110, public UAPI 0.25.0 and manifest schema 1.
+The SDK has module ABI 111, public UAPI 0.25.0 and manifest schema 1.
 Build all consumers against the same export. A version number alone
 cannot distinguish intermediate builds from the joined headers.
 

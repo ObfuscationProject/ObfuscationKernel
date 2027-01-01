@@ -343,7 +343,7 @@ dispatches. The page pool has no blocking allocation or reclaim service.
 
 ## ABI
 
-Use module ABI 110 and UAPI 0.25.0. See [module history](modules.md#abi-history)
+Use module ABI 111 and UAPI 0.25.0. See [module history](modules.md#abi-history)
 for earlier changes. `DesktopKind` includes inotify and POSIX queues.
 Route sockets keep separate state on the open description. Select, poll
 and epoll consult the corresponding readiness sources in

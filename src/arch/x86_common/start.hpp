@@ -635,7 +635,14 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
     // CR4.PCIDE faults outside long mode; load_cpu sets it on the new CPU.
     parameters.cr4 = cr4 & ~(uptr{1} << 17);
 #else
-    parameters.cr3 = cr3;
+    // Keep the SIPI page out of both user and permanent kernel roots.
+    alignas(4096) static u64 directory[512]{};
+    alignas(32) static u64 startup[4]{};
+    directory[0] = 0x83;
+    startup[0] = physical_address(directory) | 1;
+    startup[x86::kernel_slot] = direct_pointer<const u64>(cr3)[x86::kernel_slot];
+    parameters.cr3 = physical_address(startup);
+    parameters.kernel_root = cr3;
     parameters.cr4 = cr4;
 #endif
     parameters.entry = reinterpret_cast<uptr>(&ok_x86_smp_secondary_entry);

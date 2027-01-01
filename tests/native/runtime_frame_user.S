@@ -8,7 +8,7 @@ ok_frame_user_begin:
     syscall
 1:  jmp 1b
 #elif defined(OK_ARCH_TARGET_I386)
-    mov $0x40001000, %edi
+    mov $0x11000, %edi
     movl $0x12345678, (%edi)
     mov $65, %eax
     int $0x80
@@ -24,7 +24,7 @@ ok_frame_user_begin:
     svc #0
 1:  b 1b
 #elif defined(OK_ARCH_TARGET_AARCH64)
-    mov x1, #0x10000000
+    mov x1, #0x10000
     add x1, x1, #0x1000
     mov w0, #0x5678
     movk w0, #0x1234, lsl #16
@@ -36,7 +36,11 @@ ok_frame_user_begin:
     .option push
     .option norvc
     .option norelax
+#if defined(OK_ARCH_TARGET_RV64)
+    li t0, 0x11000
+#else
     li t0, 0x40001000
+#endif
     li t1, 0x12345678
     sw t1, 0(t0)
     li a7, 65

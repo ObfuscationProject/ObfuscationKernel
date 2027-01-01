@@ -45,7 +45,7 @@ Status qemu_entry_memory_plan(
         {
             return Status::invalid_argument("entry does not match BIOS image contract");
         }
-        policy.accessible = {0, A == x86_64 ? 0x40000000ULL : 0x100000000ULL};
+        policy.accessible = {0, 0x40000000ULL};
         policy.address_ceiling = 0x100000000ULL;
         // Preserve the fixed BIOS payload allocation, including trailing pad.
         if (end(linked_image) < 0x500000)
