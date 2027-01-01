@@ -1,5 +1,11 @@
 #include "../entry_fp.hpp"
+#include "../untagged_spaces.hpp"
+#if defined(OK_ARCH_SMP_START)
+#include "../x86_64/ioapic.hpp"
+#include "cpu_local.hpp"
+#endif
 #include "../installed_leaves.hpp"
+#include "../user_walk.hpp"
 #include "../x86_common/entry_pic.hpp"
 #include "../x86_common/timer.hpp"
 #include "ok/arch/bytes.hpp"
@@ -41,7 +47,7 @@ struct Space
     InstalledLeaves<> tables{};
 };
 
-constinit SpaceTable<Space> spaces;
+constinit UntaggedSpaces<Space> spaces;
 Table kernel_directory{};
 // Device memory every address space reaches: the PCI driver windows and local APIC.
 Table device_directory{};
@@ -50,8 +56,10 @@ constexpr auto pci_spare_window = pci_driver_spare_window<Architecture::i386>();
 static_assert(pci_window.base >> 30 == pci_spare_window.base >> 30, "both PCI windows share one page directory");
 alignas(32) u64 kernel_pdpt[4]{};
 bool initialized = false;
+#if !defined(OK_ARCH_SMP_START)
 bool executing = false;
 Trap last_trap{};
+#endif
 
 struct [[gnu::packed]] DescriptorPointer
 {
@@ -59,6 +67,7 @@ struct [[gnu::packed]] DescriptorPointer
     uptr base;
 };
 
+#if !defined(OK_ARCH_SMP_START)
 struct [[gnu::packed]] TaskState
 {
     u32 previous{};
@@ -68,6 +77,9 @@ struct [[gnu::packed]] TaskState
     u16 trap{};
     u16 io_bitmap_offset{sizeof(TaskState)};
 };
+
+static_assert(sizeof(TaskState) == 104);
+#endif
 
 struct [[gnu::packed]] InterruptGate
 {
@@ -90,7 +102,6 @@ struct SavedTrap
     uptr ss;
 };
 
-static_assert(sizeof(TaskState) == 104);
 static_assert(sizeof(InterruptGate) == 8);
 static_assert(offsetof(SavedTrap, vector) == 48);
 static_assert(offsetof(SavedTrap, cs) == 60);
@@ -100,8 +111,15 @@ static_assert(offsetof(UserFrame, flags) == 136);
 static_assert(offsetof(UserFrame, fp_state) == 160);
 static_assert(alignof(UserFrame) >= 16);
 
+#if defined(OK_ARCH_SMP_START)
+extern "C" void ok_i386_trap_240();
+extern "C" void ok_i386_fatal_task();
+alignas(16) u8 fault_stacks[ok::smp::max_cpus][3][8192]{};
+alignas(16) u8 secondary_interrupt_stacks[ok::smp::max_cpus - 1][16384]{};
+#else
 alignas(16) u64 gdt[8]{};
 TaskState tss{};
+#endif
 alignas(16) InterruptGate idt[256]{};
 alignas(16) u8 interrupt_stack[64 * 1024]{};
 
@@ -185,44 +203,55 @@ void acknowledge_irq(uptr vector)
 namespace lapic = arch::x86::lapic;
 using arch::x86::pc_timer;
 
-// Vector 32 is the PIT tick; 33..47 are platform lines whose top half the
-// interrupt service runs once it has started. Before that, only acknowledge.
-// The kernel takes interrupts only in the idle wait.
+u32 tick_vector()
+{
+#if defined(OK_ARCH_SMP_START)
+    return arch::x86::ioapic::tick_vector();
+#else
+    return 32;
+#endif
+}
+
 void complete_irq(uptr vector, interrupt::TimerWake wake = interrupt::TimerWake::idle)
 {
+#if defined(OK_ARCH_SMP_START)
+    if (vector == lapic::ipi_vector)
+    {
+        lapic::end_of_interrupt();
+        static_cast<void>(smp::receive_ipi());
+        return;
+    }
+#endif
     if (vector == lapic::timer_vector)
     {
         lapic::end_of_interrupt();
         pc_timer().fired(wake);
         return;
     }
-    if (vector >= 64 && vector < 96)
-    {
-        if (interrupt::platform_irqs_started())
-        {
-            ok_interrupt_top_half(static_cast<interrupt::IrqLine>(vector - 32));
-        }
-        else
-        {
-            lapic::end_of_interrupt();
-        }
-        return;
-    }
-    if (vector < 32 || vector >= 48)
+    if (vector < 32 || vector >= 96)
     {
         return;
     }
-    if (vector == 32)
+    if (vector == tick_vector())
     {
         pc_timer().fired(wake);
     }
-    if (vector == 32 || !interrupt::platform_irqs_started())
+    else if (interrupt::platform_irqs_started())
     {
-        acknowledge_irq(vector);
+        ok_interrupt_top_half(static_cast<interrupt::IrqLine>(vector - 32));
+        return;
+    }
+#if defined(OK_ARCH_SMP_START)
+    if (arch::x86::ioapic::active() || vector >= 64)
+#else
+    if (vector >= 64)
+#endif
+    {
+        lapic::end_of_interrupt();
     }
     else
     {
-        ok_interrupt_top_half(static_cast<interrupt::IrqLine>(vector - 32));
+        acknowledge_irq(vector);
     }
 }
 
@@ -234,6 +263,35 @@ void install_gate(usize vector, uptr entry, u8 attributes = 0x8e)
 u64 data_descriptor(uptr base)
 {
     return 0x00cff2000000ffffULL | (u64{base & 0xffffff} << 16) | (u64{base >> 24} << 56);
+}
+
+// A PAE walker can race a writer on a different CPU. CMPXCHG8B keeps
+// the frame, present bit and NX bit together without borrowing the FPU.
+u64 read_entry(u64& word)
+{
+#if defined(OK_ARCH_SMP_START)
+    return __sync_val_compare_and_swap(&word, u64{0}, u64{0});
+#else
+    return word;
+#endif
+}
+
+void write_entry(u64& word, u64 next)
+{
+#if defined(OK_ARCH_SMP_START)
+    u64 old = read_entry(word);
+    for (;;)
+    {
+        const u64 observed = __sync_val_compare_and_swap(&word, old, next);
+        if (observed == old)
+        {
+            return;
+        }
+        old = observed;
+    }
+#else
+    word = next;
+#endif
 }
 
 Space* storage(const AddressSpace& space)
@@ -252,13 +310,13 @@ u64 lookup(const AddressSpace& space, uptr address)
     {
         return 0;
     }
-    const auto directory_entry = value->directory->entries[(address >> 21) & 511];
+    const auto directory_entry = read_entry(value->directory->entries[(address >> 21) & 511]);
     if ((directory_entry & (present | user)) != (present | user))
     {
         return 0;
     }
-    const auto* table = reinterpret_cast<const Table*>(directory_entry & address_mask);
-    return table->entries[(address >> 12) & 511];
+    auto* table = reinterpret_cast<Table*>(directory_entry & address_mask);
+    return read_entry(table->entries[(address >> 12) & 511]);
 }
 
 bool permits(u64 entry, bool write)
@@ -350,6 +408,78 @@ Status release_tables(Space& value)
 
 } // namespace
 
+#if defined(OK_ARCH_SMP_START)
+namespace x86
+{
+constinit CpuLocal ok_x86_cpu_locals[ok::smp::max_cpus]{};
+static_assert(offsetof(CpuLocal, resume) == 8 && offsetof(CpuLocal, frame) == 12);
+static_assert(offsetof(CpuLocal, fp) == 16 && offsetof(CpuLocal, kernel_fs) == 528);
+constexpr u32 fatal_vectors[]{2, 8, 18};
+
+void prepare_cpu(ok::smp::CpuId cpu, u32 apic)
+{
+    auto& state = ok_x86_cpu_locals[cpu];
+    state = CpuLocal{};
+    state.self = &state;
+    state.logical = cpu;
+    state.apic_id = apic;
+    auto& gdt = state.gdt;
+    auto& tss = state.tss;
+    gdt[0] = 0;
+    gdt[1] = 0x00cf9a000000ffffULL;
+    gdt[2] = 0x00cf92000000ffffULL;
+    gdt[3] = data_descriptor(0);
+    gdt[4] = 0x00cffa000000ffffULL;
+    const auto tss_address = reinterpret_cast<uptr>(&tss);
+    gdt[5] =
+        (sizeof(tss) - 1) | (u64{tss_address & 0xffffff} << 16) | (u64{0x89} << 40) | (u64{tss_address >> 24} << 56);
+    gdt[6] = data_descriptor(0);
+    gdt[7] = data_descriptor(0);
+    tss.esp0 = reinterpret_cast<uptr>(interrupt_stack + sizeof(interrupt_stack));
+    if (cpu)
+    {
+        auto& stack = secondary_interrupt_stacks[cpu - 1];
+        tss.esp0 = reinterpret_cast<uptr>(stack + sizeof(stack));
+    }
+    gdt[8] = data_descriptor(reinterpret_cast<uptr>(&state)) & ~(u64{3} << 45);
+    for (usize i = 0; i < 3; ++i)
+    {
+        auto& fault = state.faults[i];
+        auto& stack = fault_stacks[cpu][i];
+        fault.esp = reinterpret_cast<uptr>(stack + sizeof(stack)) - (fatal_vectors[i] == 8 ? 8 : 12);
+        fault.cr3 = reinterpret_cast<uptr>(kernel_pdpt);
+        fault.eip = reinterpret_cast<uptr>(ok_i386_fatal_task);
+        fault.eax = fatal_vectors[i];
+        fault.gs = 0x40;
+        const auto base = reinterpret_cast<uptr>(&fault);
+        gdt[9 + i] = (sizeof(fault) - 1) | (u64{base & 0xffffff} << 16) | (u64{0x89} << 40) | (u64{base >> 24} << 56);
+    }
+}
+
+void load_cpu(ok::smp::CpuId cpu)
+{
+    auto& gdt = ok_x86_cpu_locals[cpu].gdt;
+    const DescriptorPointer gdtr{sizeof(gdt) - 1, reinterpret_cast<uptr>(gdt)};
+    const DescriptorPointer idtr{sizeof(idt) - 1, reinterpret_cast<uptr>(idt)};
+    asm volatile("lgdt %0; mov $0x28, %%ax; ltr %%ax; mov $0x40, %%ax; mov %%ax, %%gs; lidt %1"
+                 :
+                 : "m"(gdtr), "m"(idtr)
+                 : "eax", "memory");
+}
+} // namespace x86
+
+extern "C" [[noreturn]] void ok_i386_fatal(u32 vector)
+{
+    console("OK_NATIVE_KERNEL_FAULT vector=");
+    console_hex(vector);
+    console("\n");
+    outb(0xf4, 0x11);
+    for (;;)
+    {
+        asm volatile("cli; hlt");
+    }
+}
+#else
 extern "C"
 {
     uptr ok_i386_execution_resume_esp = 0;
@@ -358,13 +488,13 @@ extern "C"
     u16 ok_i386_execution_kernel_fs = 0;
     u16 ok_i386_execution_kernel_gs = 0;
 }
+#endif
 
 bool supported() noexcept
 {
     return true;
 }
 
-// A growable table already went back with its last space.
 Status release_idle_tables() noexcept
 {
     return spaces.release_idle();
@@ -373,7 +503,14 @@ Status release_idle_tables() noexcept
 OwnershipReport ownership_report() noexcept
 {
     OwnershipReport report{};
+#if defined(OK_ARCH_SMP_START)
+    for (const auto& state : x86::ok_x86_cpu_locals)
+    {
+        report.executing |= state.executing || state.frame || state.resume;
+    }
+#else
     report.executing = executing || ok_i386_execution_active_frame != nullptr || ok_i386_execution_resume_esp != 0;
+#endif
     spaces.each(
         [&](const Space& value, uptr root)
         {
@@ -440,6 +577,10 @@ Status initialize()
     static_assert(lapic::base >> 30 == pci_window.base >> 30);
     device_directory.entries[(lapic::base >> 21) & 511] =
         lapic::base | present | writable | uncached | 0x80 | no_execute;
+#if defined(OK_ARCH_SMP_START)
+    constexpr auto io = arch::x86::IoApic::window_begin;
+    device_directory.entries[(io >> 21) & 511] = io | present | writable | uncached | 0x80 | no_execute;
+#endif
     kernel_pdpt[pci_window.base >> 30] = reinterpret_cast<uptr>(&device_directory) | present;
     cr4 |= (1u << 5) | (1u << 9) | (1u << 10);
     asm volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
@@ -448,6 +589,7 @@ Status initialize()
     cr0 = (cr0 | (1u << 31) | (1u << 16) | (1u << 1)) & ~((1u << 2) | (1u << 3));
     asm volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
 
+#if !defined(OK_ARCH_SMP_START)
     gdt[0] = 0;
     gdt[1] = 0x00cf9a000000ffffULL;
     gdt[2] = 0x00cf92000000ffffULL;
@@ -462,6 +604,7 @@ Status initialize()
     const DescriptorPointer gdtr{sizeof(gdt) - 1, reinterpret_cast<uptr>(gdt)};
     asm volatile("lgdt %0; mov $0x28, %%ax; ltr %%ax" : : "m"(gdtr) : "eax", "memory");
 
+#endif
     for (usize i = 0; i < 256; ++i)
     {
         install_gate(i, reinterpret_cast<uptr>(ok_i386_trap_255));
@@ -472,8 +615,19 @@ Status initialize()
     }
     install_gate(lapic::timer_vector, reinterpret_cast<uptr>(ok_i386_trap_239));
     install_gate(128, reinterpret_cast<uptr>(ok_i386_syscall_entry), 0xee);
+#if defined(OK_ARCH_SMP_START)
+    install_gate(lapic::ipi_vector, reinterpret_cast<uptr>(ok_i386_trap_240));
+    for (usize i = 0; i < 3; ++i)
+    {
+        idt[x86::fatal_vectors[i]] = {0, static_cast<u16>((9 + i) * 8), 0, 0x85, 0};
+    }
+    x86::prepare_cpu(0, 0);
+    x86::load_cpu(0);
+    x86::gs_ready = true;
+#else
     const DescriptorPointer idtr{sizeof(idt) - 1, reinterpret_cast<uptr>(idt)};
     asm volatile("lidt %0" : : "m"(idtr) : "memory");
+#endif
 
     const auto master_mask = inb(0x21);
     const auto slave_mask = inb(0xa1);
@@ -545,7 +699,7 @@ Result<AddressSpace> create_space(MappingView mappings)
             {
                 return table.status();
             }
-            directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
+            write_entry(directory_entry, reinterpret_cast<uptr>(table.value()) | present | writable | user);
             value.tables.add(index);
         }
         return &reinterpret_cast<Table*>(directory_entry & address_mask)->entries[0];
@@ -554,11 +708,10 @@ Result<AddressSpace> create_space(MappingView mappings)
     {
         return fail(status);
     }
-    entry.value()->root = reinterpret_cast<uptr>(value.pdpt);
+    spaces.publish(*entry.value(), reinterpret_cast<uptr>(value.pdpt));
     return spaces.handle(*entry.value());
 }
 
-// One CPU runs this profile, so each record simply goes through remap().
 Status protect(const AddressSpace& space, MappingView mappings)
 {
     for (const auto& mapping : mappings)
@@ -582,21 +735,23 @@ Reference sample_reference(const AddressSpace& space, uptr address)
     {
         return Reference::recent;
     }
-    const auto directory = value->directory->entries[(address >> 21) & 511];
+    const auto directory = read_entry(value->directory->entries[(address >> 21) & 511]);
     if (!(directory & present))
     {
         return Reference::recent;
     }
     auto* leaf = &reinterpret_cast<Table*>(directory & address_mask)->entries[(address >> 12) & 511];
-    if (!leaf || !(*leaf & 1))
+    const auto old = read_entry(*leaf);
+    if (!(old & 1))
     {
         return Reference::recent;
     }
-    if (!(*leaf & u64{32}))
+    if (!(old & u64{32}))
     {
         return Reference::cold;
     }
-    *leaf &= ~u64{32};
+    write_entry(*leaf, old & ~u64{32});
+    drain_translation(space.root);
 
     return Reference::recent;
 }
@@ -609,6 +764,9 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::not_found("native address-space handle is stale");
     }
+#if defined(OK_ARCH_SMP_START)
+    auto& executing = x86::this_cpu().executing;
+#endif
     if (executing)
     {
         return Status::busy("cannot remap an address space during native execution");
@@ -617,7 +775,7 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::invalid_argument("invalid native user-page remap");
     }
-    const auto directory_entry = value->directory->entries[(mapping.virtual_address >> 21) & 511];
+    const auto directory_entry = read_entry(value->directory->entries[(mapping.virtual_address >> 21) & 511]);
     if ((directory_entry & present) == 0)
     {
         return Status::not_found("native user page has no translation");
@@ -628,13 +786,14 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     {
         return Status::not_found("native user page has no translation");
     }
-    // The next entry reloads CR3, which drops these non-global translations.
-    entry = leaf_entry(mapping);
+#if defined(OK_ARCH_SMP_START)
+    write_entry(entry, 0);
+    drain_translation(space.root);
+#endif
+    write_entry(entry, leaf_entry(mapping));
     return Status::success();
 }
 
-// Pages that appear, go or change (execution.hpp). One CPU runs this profile
-// and the next entry reloads CR3, so no written leaf needs a flush.
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
 {
     auto* value = storage(space);
@@ -642,6 +801,9 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     {
         return Status::not_found("native address-space handle is stale");
     }
+#if defined(OK_ARCH_SMP_START)
+    auto& executing = x86::this_cpu().executing;
+#endif
     if (executing)
     {
         return Status::busy("cannot update an address space during native execution");
@@ -649,12 +811,13 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
 
     struct Tables
     {
+        uptr root;
         Space& value;
         StagedTables<Table> staged{};
 
         void install(usize index, Table* table)
         {
-            value.directory->entries[index] = reinterpret_cast<uptr>(table) | present | writable | user;
+            write_entry(value.directory->entries[index], reinterpret_cast<uptr>(table) | present | writable | user);
             value.tables.add(index);
             cursor.installed();
         }
@@ -667,7 +830,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
                 address,
                 [&](uptr base) -> u64*
                 {
-                    const auto entry = value.directory->entries[(base >> 21) & 511];
+                    const auto entry = read_entry(value.directory->entries[(base >> 21) & 511]);
                     return (entry & present) ? reinterpret_cast<Table*>(entry & address_mask)->entries : nullptr;
                 }
             );
@@ -689,23 +852,24 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return staged.stage(index, allocate_table);
             }
-            return !described && (*entry & present)
+            return !described && (read_entry(*entry) & present)
                        ? Status::already_exists("user page has a translation no record describes")
                        : Status{};
         }
 
         void write(const PageMapping& page)
         {
-            *leaf(page.virtual_address) = leaf_entry(page);
+            write_entry(*leaf(page.virtual_address), leaf_entry(page));
         }
 
         void clear(uptr address)
         {
-            *leaf(address) = 0;
+            write_entry(*leaf(address), 0);
         }
 
         void settle()
         {
+            drain_translation(root);
         }
 
         void publish()
@@ -713,12 +877,10 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         }
     };
 
-    return update_tables(previous, next, Tables{*value});
+    return update_tables(previous, next, Tables{space.root, *value});
 }
 
-// Driver-backed pages (execution.hpp). One CPU runs this profile and the
-// next entry reloads CR3, so a written or cleared leaf needs no flush. RAM
-// pages are cached here (device_page_attribute grants 0).
+// The device mapping owner drains readers after dropping its mapping lock.
 Status insert_device_page(const AddressSpace& space, const PageMapping& page)
 {
     auto* value = storage(space);
@@ -738,7 +900,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
         {
             return table.status();
         }
-        directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
+        write_entry(directory_entry, reinterpret_cast<uptr>(table.value()) | present | writable | user);
         value->tables.add((page.virtual_address >> 21) & 511);
     }
     auto& entry = reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(page.virtual_address >> 12) & 511];
@@ -746,7 +908,7 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
-    entry = leaf_entry(page);
+    write_entry(entry, leaf_entry(page));
     return Status::success();
 }
 
@@ -761,7 +923,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     for (usize index = 0; index < pages; ++index)
     {
         const uptr page = address + index * page_size;
-        const auto directory_entry = value->directory->entries[(page >> 21) & 511];
+        const auto directory_entry = read_entry(value->directory->entries[(page >> 21) & 511]);
         if ((directory_entry & present) == 0)
         {
             continue;
@@ -771,7 +933,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
         {
             continue;
         }
-        entry = 0;
+        write_entry(entry, 0);
         ++cleared;
     }
     return cleared;
@@ -784,10 +946,20 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::not_found("native address-space handle is stale");
     }
+#if defined(OK_ARCH_SMP_START)
+    auto& executing = x86::this_cpu().executing;
+#endif
     if (executing)
     {
         return Status::busy("cannot destroy an address space during native execution");
     }
+#if defined(OK_ARCH_SMP_START)
+    if (auto status = spaces.retire(*value); !status)
+    {
+        return status;
+    }
+    drain_translation(space.root);
+#endif
     const auto released = release_tables(*value);
     const auto retired = spaces.release(*value);
     space = {};
@@ -830,6 +1002,19 @@ void set_return_value(UserFrame& frame, i64 value)
     frame.registers[eax_slot] = static_cast<uptr>(value);
 }
 
+#if defined(OK_ARCH_SMP_START)
+static bool live_space(const AddressSpace& space)
+{
+    return spaces.find(space) != nullptr;
+}
+
+static Translation translation(const AddressSpace& space, uptr address)
+{
+    const auto entry = lookup(space, address);
+    return {static_cast<uptr>(entry & address_mask), permits(entry, false) ? unsigned(entry & 3) : 0u};
+}
+
+#else
 bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
 {
     if (storage(space) == nullptr)
@@ -907,6 +1092,7 @@ Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
     }
     return reinterpret_cast<u32*>((lookup(space, address) & address_mask) + (address & (page_size - 1)));
 }
+#endif
 
 static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top, u32* resident = nullptr)
 {
@@ -914,9 +1100,12 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     {
         return Status::not_initialized("native address space is unavailable");
     }
+#if defined(OK_ARCH_SMP_START)
+    auto& executing = x86::this_cpu().executing;
+#endif
     if (executing)
     {
-        return Status::busy("native backend currently supports one executing CPU");
+        return Status::busy("this CPU is already executing native code");
     }
     const auto code = lookup(space, frame.pc);
     if (!permits(code, false) || (code & no_execute) != 0)
@@ -952,15 +1141,29 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     frame.flags = (frame.flags & 0x250fd5u) | 0x202u;
     uptr saved_mask;
     asm volatile("pushfl; pop %0; cli" : "=r"(saved_mask) : : "memory");
+#if defined(OK_ARCH_SMP_START)
+    auto& state = x86::this_cpu();
+    auto& gdt = state.gdt;
+    auto& tss = state.tss;
+    auto& last_trap = state.last_trap;
+#endif
     const auto old_stack_top = tss.esp0;
     if (stack_top)
     {
         tss.esp0 = stack_top;
     }
     const auto old_root = read_cr3();
+#if defined(OK_ARCH_SMP_START)
+    asm volatile("mov %%fs, %0" : "=m"(state.kernel_fs));
+#else
     asm volatile("mov %%fs, %0; mov %%gs, %1" : "=m"(ok_i386_execution_kernel_fs), "=m"(ok_i386_execution_kernel_gs));
+#endif
     executing = true;
+#if defined(OK_ARCH_SMP_START)
+    const bool routed = state.logical != 0 || interrupt::platform_irqs_started();
+#else
     const bool routed = interrupt::platform_irqs_started();
+#endif
     const arch::x86::EntryPicMasks masks{routed, inb, outb};
     pc_timer().arm(pc_timer().user, false, !stack_top);
     gdt[6] = data_descriptor(frame.fs_base);
@@ -974,9 +1177,14 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     }
     masks.restore(outb);
     executing = false;
-    ok_i386_execution_active_frame = nullptr;
     tss.esp0 = old_stack_top;
+#if defined(OK_ARCH_SMP_START)
+    state.frame = nullptr;
+    state.resume = 0;
+#else
+    ok_i386_execution_active_frame = nullptr;
     ok_i386_execution_resume_esp = 0;
+#endif
     asm volatile("push %0; popfl" : : "r"(saved_mask) : "memory", "cc");
     return last_trap;
 }
@@ -1008,7 +1216,13 @@ Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEn
 
 extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
 {
+#if defined(OK_ARCH_SMP_START)
+    smp::rcu_resume();
+    auto& frame = *x86::this_cpu().frame;
+    auto& last_trap = x86::this_cpu().last_trap;
+#else
     auto& frame = *ok_i386_execution_active_frame;
+#endif
     for (usize i = 0; i < 12; ++i)
     {
         frame.registers[i] = saved->registers[i];
@@ -1023,11 +1237,13 @@ extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
         asm volatile("mov %%cr2, %0" : "=r"(fault_address));
     }
     last_trap = {
-        saved->vector == 128                                                                    ? TrapKind::syscall
-        : saved->vector == 32 || saved->vector == lapic::timer_vector                           ? TrapKind::timer
-        : saved->vector == 14                                                                   ? TrapKind::page_fault
-        : (saved->vector > 32 && saved->vector < 96) || saved->vector == lapic::spurious_vector ? TrapKind::interrupt
-                                                                                                : TrapKind::exception,
+        saved->vector == 128                                                     ? TrapKind::syscall
+        : saved->vector == tick_vector() || saved->vector == lapic::timer_vector ? TrapKind::timer
+        : saved->vector == 14                                                    ? TrapKind::page_fault
+        : (saved->vector >= 32 && saved->vector < 96) || saved->vector == lapic::ipi_vector
+                || saved->vector == lapic::spurious_vector
+            ? TrapKind::interrupt
+            : TrapKind::exception,
         static_cast<u32>(saved->vector),
         saved->error,
         fault_address,
@@ -1038,11 +1254,15 @@ extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
 
 extern "C" void ok_i386_execution_kernel_trap(const SavedTrap* saved)
 {
+#if defined(OK_ARCH_SMP_START)
+    smp::rcu_resume();
+#endif
     if (saved->vector == lapic::spurious_vector && arch::x86::local_hz)
     {
         return;
     }
-    if ((saved->vector >= 32 && saved->vector < 96) || saved->vector == lapic::timer_vector)
+    if ((saved->vector >= 32 && saved->vector < 96) || saved->vector == lapic::timer_vector
+        || saved->vector == lapic::ipi_vector)
     {
         ok_interrupt_wake();
         complete_irq(saved->vector);

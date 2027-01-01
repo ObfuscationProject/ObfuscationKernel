@@ -69,10 +69,15 @@ void NativeInstructions<Architecture::arm32>::restore_interrupts(uptr saved) noe
 #endif
 }
 
-// Every profile reports the boot CPU until per-CPU registers are installed.
 u32 NativeInstructions<Architecture::arm32>::cpu_index() noexcept
 {
+#if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START) && defined(__arm__)
+    u32 cpu;
+    asm("mrc p15, 0, %0, c13, c0, 4" : "=r"(cpu));
+    return cpu;
+#else
     return 0;
+#endif
 }
 
 } // namespace ok::arch::detail

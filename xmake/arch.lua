@@ -217,13 +217,26 @@ function ok_require_arch(arch)
     return normalized, spec
 end
 
+function ok_smp_enabled(spec)
+    if spec.source == "i386" or spec.source == "rv32" or spec.source == "arm32" then
+        if not get_config("smp32") and (tonumber(get_config("qemu_smp")) or 1) <= 1 then
+            return false
+        end
+    end
+    return os.isfile(path.join(os.projectdir(), "src/arch", spec.source, "smp.cpp"))
+end
+
 function add_ok_arch_profile()
     local _, spec = ok_require_arch(ok_current_arch())
     add_defines(spec.define)
     -- Every kernel unit and every unit built with the SDK sees it: the type of
     -- a FineLock, and with it the layout of exported objects, depends on it.
-    if os.isfile(path.join(os.projectdir(), "src/arch", spec.source, "smp.cpp")) then
+    if ok_smp_enabled(spec) then
         add_defines("OK_ARCH_SMP_START")
+        if spec.source == "i386" then
+            -- CMPXCHG and CMPXCHG8B for futex words and aligned PAE entries.
+            add_cxxflags("-march=i686", {force = true})
+        end
     end
 end
 
@@ -250,7 +263,7 @@ function add_ok_arch_files()
     -- Profiles that start secondary CPUs link their own smp.cpp (and smp.S).
     -- OK_ARCH_SMP_START (add_ok_arch_profile) lets code that relies on a UP
     -- profile refuse to build.
-    if os.isfile(path.join(os.projectdir(), "src/arch", spec.source, "smp.cpp")) then
+    if ok_smp_enabled(spec) then
         add_files(path.join(os.projectdir(), "src/arch", spec.source, "smp.cpp"))
         if os.isfile(path.join(os.projectdir(), "src/arch", spec.source, "smp.S")) then
             add_files(path.join(os.projectdir(), "src/arch", spec.source, "smp.S"))

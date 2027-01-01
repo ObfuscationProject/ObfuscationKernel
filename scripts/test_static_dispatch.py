@@ -19,10 +19,9 @@ ARCHITECTURES = (
     "i386", "x86_64", "aarch64", "arm32", "rv64", "rv32", "loongarch64",
     "mips", "mips64", "ppc",
 )
-# Profiles that start secondary CPUs, so their fine locks are spin locks. Kept
-# by hand: the define itself follows src/arch/<arch>/smp.cpp, as in
-# xmake/arch.lua, and the test checks the two agree.
-SMP_START = ("x86_64", "aarch64", "rv64")
+# Model the SMP-enabled build of each capable profile. Keep the expected
+# lock selection independent of backend source discovery.
+SMP_START = ("x86_64", "aarch64", "rv64", "i386", "rv32", "arm32")
 
 
 def main() -> None:

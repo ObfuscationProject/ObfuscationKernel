@@ -1,4 +1,7 @@
 #include "../ops_private.hpp"
+#if defined(OK_ARCH_SMP_START) && defined(__i386__)
+#include "cpu_local.hpp"
+#endif
 
 namespace ok::arch::detail
 {
@@ -72,10 +75,13 @@ void NativeInstructions<Architecture::i386>::restore_interrupts(uptr saved) noex
 #endif
 }
 
-// Every profile reports the boot CPU until per-CPU registers are installed.
 u32 NativeInstructions<Architecture::i386>::cpu_index() noexcept
 {
+#if defined(OK_ARCH_SMP_START) && defined(__i386__)
+    return execution::x86::this_cpu().logical;
+#else
     return 0;
+#endif
 }
 
 } // namespace ok::arch::detail

@@ -51,10 +51,11 @@ CAPABILITIES_BY_ARCH = {
 # Profiles whose kernel must start every QEMU vCPU; the rest report UP.
 # The hardware OK_SMP line must precede OK_TEST_PASS: run_until_marker stops
 # reading there on every profile without a debug exit device.
-SMP_QEMU_ARCHES = ("x86_64", "aarch64", "rv64")
+SMP32_QEMU_ARCHES = ("i386", "rv32", "arm32")
+SMP_QEMU_ARCHES = ("x86_64", "aarch64", "rv64", *SMP32_QEMU_ARCHES)
 # Profiles whose OK_SMP line names the TSC synchronization result (tsc=),
 # with one OK_TSC_SYNC line per started secondary before it.
-TSC_SYNC_QEMU_ARCHES = ("x86_64",)
+TSC_SYNC_QEMU_ARCHES = ("x86_64", "i386")
 TSC_SYNC_RESULTS = ("sync", "adjusted", "offset", "unsynced")
 # The kernel admits only a verified CPU, so an online one is never unsynced.
 TSC_SYNC_VERIFIED = ("sync", "adjusted", "offset")
@@ -62,6 +63,7 @@ MAX_QEMU_CPUS = 8
 # What OK_SMP_TLB may report on each SMP profile: ASID widths (none: every
 # entry flushes the user TLB) and whether x86 PCIDs carry the tags.
 SMP_TLB_MODES = {
+    **{arch: {("none", "off")} for arch in SMP32_QEMU_ARCHES},
     "x86_64": {("none", "off"), ("12", "on")},
     "aarch64": {("8", "off"), ("16", "off")},
     "rv64": {("none", "off"), *((str(bits), "off") for bits in range(1, 17))},
@@ -242,6 +244,9 @@ def qemu_command(
         raise QemuConfigurationError(f"qemu -smp must be between 1 and {MAX_QEMU_CPUS}, got {cpus}")
     command = profile_command(arch, str(qemu), kernel, display, debug_exit, disk)
     if cpus > 1:
+        if arch == "i386":
+            # The native PAE execution backend needs NX and SSE2.
+            command += ["-cpu", "max"]
         command += ["-smp", str(cpus)]
     return command
 
@@ -390,8 +395,7 @@ def run_kernel(
     liblinux: bool = False,
     card: tuple[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    with tempfile.TemporaryDirectory(prefix="okernel-qemu-") as tmp, \
-         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+    with tempfile.TemporaryDirectory(prefix="okernel-qemu-") as tmp:
         runnable_kernel = Path(tmp) / "kernel.bin"
         scratch_disk = Path(tmp) / "fs.img"
         shutil.copyfile(kernel, runnable_kernel)
@@ -402,18 +406,19 @@ def run_kernel(
         if liblinux and arch in ("x86_64", "aarch64") and serves_graphics(card):
             domain_network(arch, command, 0, card)
         elif liblinux and arch in ("x86_64", "aarch64"):
-            peer.bind(("127.0.0.1", 0))
-            domain_network(arch, command, peer.getsockname()[1], card)
-            echo = domain_peer.EchoPeer(peer)
-            echo.start()
-            try:
-                result = run_guest(command, debug_exit, timeout)
-            finally:
-                echo.stop()
-            result.stdout += f"OK_LIBLINUX_PEER echoes={len(echo.verified)} wrong={echo.wrong}\n"
-            if (len(echo.verified) < 64 or echo.wrong) and result.returncode in (0, QEMU_DEBUG_EXIT_SUCCESS):
-                result.returncode = 13
-            return result
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+                peer.bind(("127.0.0.1", 0))
+                domain_network(arch, command, peer.getsockname()[1], card)
+                echo = domain_peer.EchoPeer(peer)
+                echo.start()
+                try:
+                    result = run_guest(command, debug_exit, timeout)
+                finally:
+                    echo.stop()
+                result.stdout += f"OK_LIBLINUX_PEER echoes={len(echo.verified)} wrong={echo.wrong}\n"
+                if (len(echo.verified) < 64 or echo.wrong) and result.returncode in (0, QEMU_DEBUG_EXIT_SUCCESS):
+                    result.returncode = 13
+                return result
         return run_guest(command, debug_exit, timeout)
 
 
@@ -646,14 +651,20 @@ def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = F
         wanted = " ".join(f"{key}={value}" for key, value in expected.items())
         print(f"debug kernel SMP report mismatch for -smp {cpus}: expected {wanted}, got {reported}", file=sys.stderr)
         return 14
+    if arch in SMP32_QEMU_ARCHES:
+        user = [parse_fields(line) for line in lines if line.startswith("OK_SMP_USER ")]
+        expected = {"scope": "hardware", "cpus": str(cpus), "timer": "pass", "shootdown": "pass", "remap": "pass"}
+        if user != [expected]:
+            print(f"failed secondary user test for -smp {cpus}: {user}", file=sys.stderr)
+            return 14
     if arch in SMP_QEMU_ARCHES:
         problem = (smp_module_services_problem(arch, lines, cpus) or smp_module_files_problem(lines, cpus)
                    or smp_rcu_stress_problem(lines, cpus))
         if problem:
             print(f"debug kernel module services for -smp {cpus}: {problem}", file=sys.stderr)
             return 14
-    # How the started CPUs' TSCs agree with the boot CPU's; x86_64 reports it
-    # once a secondary started, other profiles read one shared counter.
+    # Both x86 profiles report TSC synchronization once a secondary starts.
+    # Arm and RISC-V read one shared counter.
     tsc = fields.get("tsc")
     if (tsc is None and arch in TSC_SYNC_QEMU_ARCHES and int(fields.get("online", "1")) > 1) or (
             tsc is not None and tsc not in TSC_SYNC_VERIFIED):
@@ -874,7 +885,7 @@ def module_loader_problem(arch: str, lines: list[str]) -> str | None:
 
 
 def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: bool, cpus: int = 1,
-                    tsc_skew_test: bool = False) -> int:
+                    tsc_skew_test: bool = False, missing_secondary: bool = False) -> int:
     lines = output.splitlines()
     fail_lines = [line for line in lines if line.startswith("OK_TEST_FAIL ")]
     if fail_lines:
@@ -949,8 +960,21 @@ def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: 
         print("display driver did not report boot text", file=sys.stderr)
         return 10
     print(f"OK_QEMU_NET_TEST arch={arch} udp=pass tcp=pass")
+    hardware = hardware_smp_fields(lines) or {}
+    if missing_secondary:
+        expected = {"cpus": "2", "online": "1", "ipi": "fail", "reason": "secondary-start-failed"}
+        if (cpus != 2 or arch not in SMP_QEMU_ARCHES or
+                any(hardware.get(k) != v for k, v in expected.items()) or
+                any(line.startswith(("OK_SMP_HOTPLUG_BOOT ", "OK_SMP_USER ")) for line in lines) or
+                smp_rcu_stress_problem(lines, 1)):
+            print(f"expected one absent secondary, got {hardware}", file=sys.stderr)
+            return 14
+        print(f"OK_QEMU_SMP_TIMEOUT arch={arch} online=1")
+        return 0
     if cpus > 1:
         return validate_smp(arch, lines, cpus, tsc_skew_test)
+    if arch in SMP32_QEMU_ARCHES and (not hardware or hardware.get("reason") == "profile-up"):
+        return 0
     if arch in SMP_QEMU_ARCHES and (problem := smp_rcu_stress_problem(lines, cpus)):
         print(f"debug kernel {problem}", file=sys.stderr)
         return 14
@@ -1079,6 +1103,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=DEFAULT_QEMU_TIMEOUT_SECONDS)
     parser.add_argument("--smp", type=smp_cpu_count, default=1,
                         help=f"QEMU vCPU count (1..{MAX_QEMU_CPUS}); above 1 requires the hardware OK_SMP marker")
+    parser.add_argument("--missing-secondary", action="store_true", help="expect CPU 1 startup timeout on -smp 2")
     parser.add_argument("--tsc-skew-test", action="store_true",
                         help="the x86_64 kernel was built with x86_tsc_skew_test: CPU 1 must be found skewed "
                              "and corrected")
@@ -1127,7 +1152,7 @@ def main() -> int:
     if result.stderr:
         print(result.stderr, end="", file=sys.stderr)
     validation_code = validate_output(arch, result.stdout, result.returncode, use_debug_exit, args.smp,
-                                      args.tsc_skew_test)
+                                      args.tsc_skew_test, args.missing_secondary)
     if args.liblinux and not domain_passed(arch, result.stdout, card):
         print("missing or unexpected liblinux boot result", file=sys.stderr)
         validation_code = validation_code or 13

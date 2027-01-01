@@ -80,7 +80,8 @@ inline Status check_ranked_lock_order()
 // so freestanding compile-only users of this header still build.
 inline Status check_fine_lock_selection()
 {
-#if defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_RV64)
+#if defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_RV64)                  \
+    || defined(OK_ARCH_SMP_START)
     constexpr bool smp_profile = true;
 #else
     constexpr bool smp_profile = false;

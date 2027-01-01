@@ -42,7 +42,7 @@ _start:
     csrw mie, t1
     li t1, 16
     bgeu t0, t1, .Lpark_forever
-    la t1, ok_rv64_hart_mailbox
+    la t1, ok_riscv_hart_mailbox
     slli t2, t0, 5
     add t1, t1, t2
 .Lpark_wait:
@@ -73,28 +73,28 @@ _start:
 # with interrupts off, its timer at its maximum and its stack no longer used.
 # Clearing its entry tells the requester it parked; a later start fills it
 # again. Nothing here uses the stack.
-.global ok_rv64_hart_park
-.type ok_rv64_hart_park, @function
-ok_rv64_hart_park:
+.global ok_riscv_hart_park
+.type ok_riscv_hart_park, @function
+ok_riscv_hart_park:
     csrr t0, mhartid
     li t1, 8
     csrw mie, t1
     li t1, 16
     bgeu t0, t1, .Lpark_forever
-    la t1, ok_rv64_hart_mailbox
+    la t1, ok_riscv_hart_mailbox
     slli t2, t0, 5
     add t1, t1, t2
     fence rw, w
     sd zero, 0(t1)
     j .Lpark_wait
-.size ok_rv64_hart_park, . - ok_rv64_hart_park
+.size ok_riscv_hart_park, . - ok_riscv_hart_park
     .option pop
 
 # Not BSS: hart 0 clears BSS while parked harts may already read their entry.
 .section .data
 .align 6
-.global ok_rv64_hart_mailbox
-ok_rv64_hart_mailbox:
+.global ok_riscv_hart_mailbox
+ok_riscv_hart_mailbox:
     .zero 16 * 32
 .weak ok_rv64_cpu_blocks
 boot_cpu_block:

@@ -5,16 +5,18 @@ halted and offline CPUs. Hotplug follows the atomic `CpuRecord::state`,
 which also distinguishes `admitted`, `joining` and `stopping`. The kernel
 starts with the boot CPU online. Secondary bring-up
 publishes the CPUs it discovered and the ones that came online
-(`Kernel::publish_cpu_topology`). x86_64, aarch64 and rv64 start secondaries,
-run native threads and kernel work without the big kernel lock on them,
-route device lines to them and can stop and restart them; the other seven
-profiles report UP. `docs/qualification/SMP_BRINGUP.md` records the bring-up
-results and limits; `docs/qualification/SMP_SCALING_WP*.md` record how
-`feat/smp-scaling` took kernel work off the big kernel lock, and
-[locking](locking.md) is the lock order that resulted.
+(`Kernel::publish_cpu_topology`). x86_64, aarch64 and rv64 include
+secondary startup in every kernel. i386, rv32 and arm32 opt in with
+`--smp32=y` or a `--qemu_smp` value above one. The default 32-bit
+build keeps the UP lock and execution paths. The other four profiles
+remain UP. `max_cpus` is 16. Xmake accepts `--qemu_smp` values from
+1 through 8 and defaults to 1.
 
-`max_cpus` is 16 in `include/ok/smp/smp.hpp`. Xmake accepts
-`--qemu_smp` values from 1 through 8. The default is 1.
+All six SMP backends use the same admission, IPI, user-window and
+shutdown protocols. The architecture-specific details are in
+[i386](../arch/i386.md), [rv32](../arch/rv32.md), [arm32](../arch/arm32.md)
+and the sections below. See [32-bit checks](../qualification/SMP32.md),
+[bring-up](../qualification/SMP_BRINGUP.md) and [lock order](locking.md).
 
 `TopologyMode` describes the CPU topology policy:
 
@@ -115,7 +117,7 @@ model suite; with `--qemu-dir` it also checks DTBs dumped by QEMU virt.
 
 ## AArch64 secondary CPUs
 
-`src/arch/aarch64/smp.cpp` discovers CPUs from the device tree the boot
+`src/arch/arm_common/start.hpp` discovers CPUs from the device tree the boot
 handoff kept (it must lie in the identity-mapped RAM 0x40000000-0x80000000),
 with the PSCI conduit `/psci` names: `hvc` on plain QEMU virt, `smc` with
 `virtualization=on`. With two or more CPUs it requires PSCI_VERSION 0.2 or
@@ -179,9 +181,9 @@ A failure of the execution backend (`execution-backend`), the clock
 (`boot-clock`) or the topology publication (`cpu-topology`) ends the boot
 after the line and `OK_SMP_FAILED status=<message>`.
 
-`tsc=` appears on x86_64 once a secondary started: the worst TSC
-synchronization result over the online secondaries (below). When the three
-SMP profiles discovered more than one CPU, `OK_SMP_TLB` follows: the
+`tsc=` appears on x86 once a secondary started: the worst TSC
+synchronization result over the online secondaries (below). When an SMP
+build discovered more than one CPU, `OK_SMP_TLB` follows: the
 narrowest user TLB tag width among the started CPUs (`none`: every user entry
 flushes the user TLB) and whether x86 PCIDs carry the tags. A debug kernel
 with CPU 1 online then runs the hotplug test point (`OK_SMP_HOTPLUG_BOOT`, see
@@ -225,7 +227,7 @@ keeps the 8259 and PIT (LINT0 ExtINT, LINT1 NMI).
 ### TSC synchronization
 
 Before a started AP enters `ok_smp_secondary_main` it runs a handshake with
-the boot CPU over its own cache-line channel (`src/arch/x86_64/smp.cpp`, with
+the boot CPU over its own cache-line channel (`src/arch/x86_common/start.hpp`, with
 the pure decision logic in `tsc_sync.hpp`). Both sides read the TSC behind an
 MFENCE. The boot CPU measures in 64-round ping-pong batches, up to 16 batches,
 until the tightest round bounds the offset within 50 us; the estimate is that
@@ -252,7 +254,7 @@ stack or per-CPU block. A failed x86 clock handshake or a start cancelled
 while still `starting` or `admitted` permits INIT through
 `arch::smp::abandon()`. Once the target claims `joining` it may hold the
 RCU coordinator lock. No requester resets it then.
-On aarch64 and rv64 only the target can park itself.
+On Arm and RISC-V only the target can park itself.
 
 Each AP prints one line before `OK_SMP`:
 
@@ -263,7 +265,9 @@ OK_TSC_SYNC scope=hardware cpu=<n> result=<sync|adjusted|offset|unsynced> invari
 The x86_64, aarch64 and rv64 monotonic clocks convert the counter without a
 lock and never return less than a shared floor (`SharedCounterClock`), the
 highest value returned so far on any CPU: a CPU whose counter trails reads
-the floor until it catches up.
+the floor until it catches up. The 32-bit backends serialize reads and
+conversion with the clock lock. The i386 SMP path applies each CPU's
+TSC correction before conversion.
 
 The debug-only option `x86_tsc_skew_test` makes CPU 1 rewind its TSC before
 the handshake (`skew_test=tsc|software` in its line; QEMU TCG ignores the
@@ -277,11 +281,19 @@ the correction decision.
 `docs/arch/rv64.md` describes the M-mode hart start: under `-bios none` every
 hart enters `_start`; harts other than 0 park without a stack and are released
 through their CLINT MSIP (`ap_start=clint-msip`), which also carries IPIs. tp
-names the per-CPU block. rv32 keeps its secondary harts parked.
+names the per-CPU block. rv32 SMP uses the same startup path with
+four 32-bit mailbox fields per hart.
 
 ## User TLB tags
 
-On the three SMP backends each CPU tags the user translations it caches.
+The 32-bit SMP backends use untagged translations. On entry and return
+i386 reloads CR3, rv32 issues a full local `sfence.vma`, and arm32
+invalidates the local TLB around TTBR0 switches. Writers clear an old
+leaf and wait for the affected CPUs to close their windows, using IPIs
+to interrupt user execution. Kernel copies hold a window over validation
+and transfer. They recheck the current descriptor on each page.
+
+On the 64-bit SMP backends each CPU can tag the user translations it caches.
 Tag 0 is the kernel translation. The cache probes the last selected slot
 first and compares both space ID and generation on a hit. A miss uses the
 same search and rollover protocol. The [single-CPU backends](../qualification/SYSCALL_RETURN.md)
@@ -335,7 +347,7 @@ must see the new frame (`remote_remap=pass`).
 
 ## Device interrupts on several CPUs
 
-aarch64 (GICv2), rv64 (PLIC) and x86_64 (I/O APIC) route each bound device
+SMP Arm (GICv2), RISC-V (PLIC) and x86 (I/O APIC) route each bound device
 line to the (line mod N)-th online CPU, and a line follows a device waiter on
 another CPU. Any CPU runs top halves from its user trap path, its idle wait and
 while it spins for the kernel lock (`lock_kernel_serving_interrupts()`).
@@ -353,7 +365,7 @@ protocol and `OK_SMP_IRQS`. All republished IRQ work posts CPU 0 and
 wakes remote line and any-line subscribers, even if the drain ran no
 handlers. A retry leaves affinity unchanged.
 
-Secondary idle on all three SMP profiles leaves the local timer disabled.
+Secondary idle on all SMP profiles leaves the local timer disabled.
 A routed interrupt or an IPI for runnable work, RCU, shootdown, hotplug
 or shutdown ends the wait. RV64 enables external wakes even if a hart
 enters WFI before the PLIC starts. CPU 0 owns the shared scheduler
@@ -703,9 +715,9 @@ Requeue prepares destination pins before waking anyone, counts successful
 wakes and moves under each waiter's task lock, and fills positions lost to
 expiry in queue order.
 
-i386 has no CMPXCHG and starts no secondary CPU,
-so it uses plain aligned accesses; the build refuses that fallback on a
-profile that defines `OK_ARCH_SMP_START`. The SDK profiles
+UP i386 uses plain aligned accesses. The SMP build targets i686 with
+CMPXCHG and CMPXCHG8B. The build refuses the plain fallback when
+`OK_ARCH_SMP_START` is defined. The SDK profiles
 `kernel-lock-atomic-word-...-v2` (wake-op) and
 `kernel-lock-atomic-compare-...-v2` (requeue) export `smp_atomic = 1`: atomic
 with respect to every CPU that can run user code on the profile.
@@ -715,8 +727,8 @@ with respect to every CPU that can run user code on the profile.
 ## CPU hotplug
 
 `smp::stop_secondary_cpu(kernel, cpu)` and `smp::restart_secondary_cpu(kernel,
-cpu)` take a started secondary CPU offline and back (x86_64, aarch64, rv64;
-the other profiles return `unsupported`). CPU 0 never leaves and runs both
+cpu)` take a started secondary CPU offline and back. UP builds return
+`unsupported`. CPU 0 never leaves and runs both
 calls; one request runs at a time (the `hotplug_turn` try-only token). Since
 smp-scaling WP7b the calls take no kernel lock; a caller that holds it (the
 `smp_hotplug_test` knob, the boot check) has it released while the call
@@ -753,10 +765,10 @@ At its next loop pass, outside user code and holding nothing, the CPU:
 - serves what its controller already accepted, stops its local timer and
   clears `ipi_pending`;
 - reports its final RCU pass at zero depth and retires its membership;
-- parks: x86 halts with interrupts masked (`cli; hlt`) until INIT; aarch64
+- parks: x86 halts with interrupts masked (`cli; hlt`) until INIT. Arm
   turns its GIC CPU interface off and calls PSCI CPU_OFF, which the requester
-  confirms with AFFINITY_INFO; rv64 returns to the `boot.S` park loop through
-  `ok_rv64_hart_park`, which clears its mailbox entry.
+  confirms with AFFINITY_INFO. RISC-V returns to the `boot.S` park loop through
+  `ok_riscv_hart_park`, which clears its mailbox entry.
 
 If RCU refuses the final departure the target publishes `halted` and traps
 with its obligation intact. It cannot be restarted as an offline CPU.
@@ -826,4 +838,4 @@ The step and most syscalls run without the kernel lock
     halts;
   - the global tick, `ok_interrupt_tick()` and the timer latency histogram
     stay on CPU 0;
-  - the seven UP profiles take the same locks uncontended (`UpLock`).
+  - UP builds take the same locks uncontended (`UpLock`).

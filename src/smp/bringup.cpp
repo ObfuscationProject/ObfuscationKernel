@@ -18,6 +18,10 @@
 #include "ok/smp/return_work.hpp"
 #if defined(OK_ARCH_SMP_START)
 #include "rcu_lifecycle.hpp"
+#if defined(OK_ENABLE_TEST_POINTS) && (defined(__i386__) || defined(__arm__) || defined(__riscv) && __riscv_xlen == 32)
+#define OK_SMP32_CHECK
+#include "../../tests/kernel/points/smp32.hpp"
+#endif
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_LOCK_DEBUG)
 #include "../../tests/kernel/points/rcu_stress.hpp"
 #endif
@@ -357,7 +361,7 @@ void boot_hotplug_check(Kernel& kernel)
                          && (kernel.scheduler().online_cpus() & bit) == 0 && state_of(cpu) == CpuState::offline
                          && !rcu_participating(cpu);
     // Parked: send_ipi() skips it, and an IPI raised at its hardware anyway
-    // is not taken (x86 halts with interrupts off, aarch64 is off, the rv64
+    // is not taken (x86 halts with interrupts off, Arm is off, the RISC-V
     // park loop only rereads its mailbox). The restart discards what stayed
     // pending (INIT, GicV2::reset_cpu_lines, the park loop's MSIP clear).
     bool quiet = false;
@@ -543,6 +547,13 @@ Status start_secondary_cpus(Kernel& kernel)
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_ARCH_SMP_START)
     boot_hotplug_check(kernel);
     code_sync_check();
+#if defined(OK_SMP32_CHECK)
+    const auto wait = [](auto done) { return wait_for(done, start_timeout_ns); };
+    if (auto status = ok::test::smp32::run(kernel, wait, console, console_number); !status)
+    {
+        return status;
+    }
+#endif
     ok::test::module_services_smp_check();
     ok::test::module_files_smp_check();
 #if defined(OK_LOCK_DEBUG)
@@ -826,6 +837,12 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
             continue;
         }
 #endif
+#if defined(OK_SMP32_CHECK)
+        if (ok::test::smp32::work(cpu))
+        {
+            continue;
+        }
+#endif
         if (ok::test::secondary_test_work(cpu))
         {
             continue;
@@ -844,7 +861,7 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         }
     }
 #else
-    // UP profiles never start a secondary and i386 has no byte CAS.
+    // UP builds never start a secondary and may lack byte CAS.
     static_cast<void>(cpu);
     __builtin_trap();
 #endif

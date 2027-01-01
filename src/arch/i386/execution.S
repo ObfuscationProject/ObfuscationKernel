@@ -4,6 +4,22 @@
 .set FRAME_SP, 132
 .set FRAME_FLAGS, 136
 .set FRAME_FP, 160
+#ifdef OK_ARCH_SMP_START
+#define ok_i386_execution_resume_esp %gs:8
+#define ok_i386_execution_active_frame %gs:12
+#define ok_i386_execution_kernel_fp %gs:16
+#define ok_i386_execution_kernel_fs %gs:528
+// Task gates select a fresh TSS and stack even when the interrupted
+// kernel stack or segment registers cannot be used.
+.global ok_i386_fatal_task
+ok_i386_fatal_task:
+    cli
+    cld
+    push %eax
+    call ok_i386_fatal
+1:  hlt
+    jmp 1b
+#endif
 
 .global ok_spill_user_fp
 .type ok_spill_user_fp, @function
@@ -120,6 +136,9 @@ TRAP_NO_ERROR 47
     TRAP_NO_ERROR \vector
 .endr
 TRAP_NO_ERROR 239
+#ifdef OK_ARCH_SMP_START
+TRAP_NO_ERROR 240
+#endif
 TRAP_NO_ERROR 255
 .global ok_i386_syscall_entry
 ok_i386_syscall_entry:
@@ -137,6 +156,10 @@ ok_i386_trap_common:
     mov %ax, %es
     testb $3, 60(%esp)
     jz 1f
+#ifdef OK_ARCH_SMP_START
+    mov $0x40, %ax
+    mov %ax, %gs
+#endif
     mov ok_i386_execution_resume_esp, %edx
     mov 28(%edx), %edx
     test %edx, %edx
@@ -153,8 +176,10 @@ ok_i386_trap_common:
 .Lfp_saved:
     mov ok_i386_execution_kernel_fs, %ax
     mov %ax, %fs
+#ifndef OK_ARCH_SMP_START
     mov ok_i386_execution_kernel_gs, %ax
     mov %ax, %gs
+#endif
     mov %esp, %eax
     and $-16, %esp
     sub $12, %esp

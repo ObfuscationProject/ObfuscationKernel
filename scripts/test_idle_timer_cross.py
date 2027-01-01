@@ -47,6 +47,8 @@ def main():
             options = [*flags, *TARGET_FLAGS[arch], '-DOK_ARCH_TARGET_' + arch.upper()]
             if (root / 'src/arch' / arch / 'smp.cpp').is_file():
                 options.append('-DOK_ARCH_SMP_START')
+                if arch == 'i386':
+                    options.append('-march=i686')
             units = ['tests/host/idle_timer_compile.cpp', 'src/arch/clock.cpp', 'src/interrupt/platform_irq.cpp',
                      'src/arch/user_clock_code.cpp']
             if arch == 'loongarch64':

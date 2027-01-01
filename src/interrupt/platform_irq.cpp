@@ -22,7 +22,7 @@
 #include "../arch/x86_common/pci_irq.hpp"
 #include "../arch/x86_common/timer.hpp"
 #endif
-#if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
+#if defined(OK_KERNEL_FREESTANDING) && (defined(__x86_64__) || (defined(__i386__) && defined(OK_ARCH_SMP_START)))
 #include "../arch/x86_64/ioapic.hpp"
 #define OK_PLATFORM_IRQ_WAIT 1
 #elif defined(OK_KERNEL_FREESTANDING) && defined(__i386__)
@@ -54,7 +54,8 @@ namespace ok::interrupt
 {
 // Standalone SMP execution probes may omit the kernel lock configuration.
 #if defined(OK_ISOLATED_EXECUTION_PROBE)                                                                               \
-    && (defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64))
+    && (defined(__x86_64__) || defined(__aarch64__)                                                                    \
+        || (defined(__riscv) && (__riscv_xlen == 64 || defined(OK_ARCH_SMP_START))))
 constexpr bool shared_events = true;
 #else
 constexpr bool shared_events = smp::concurrent_locks || __STDC_HOSTED__;
@@ -127,7 +128,7 @@ struct HaltDeadline : IdleDeadline
 
 // Static dispatch: each profile names its controller here. Profiles without a
 // controller driver keep the model chip and never idle on interrupts.
-#if defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
+#if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || (defined(__i386__) && defined(OK_ARCH_SMP_START)))
 // The I/O APIC, or the 8259 pair when the MADT describes none.
 using PlatformIrqChip = arch::x86::PcMessages<arch::x86::PcIrqChip>;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__i386__)
@@ -183,13 +184,15 @@ using PlatformIrqChip = ModelIrqChip;
 #endif
 
 // Whether device lines reach secondary CPUs, which therefore wait for devices
-// there too: on aarch64 and rv64 always, on x86_64 once the interrupt service
+// there too: on SMP Arm and RISC-V always, on x86 once the interrupt service
 // routes through the I/O APIC (not with the 8259 fallback).
 [[nodiscard]] bool secondary_device_lines()
 {
-#if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64))
+#if defined(OK_PLATFORM_IRQ_WAIT)                                                                                      \
+    && (defined(__aarch64__) || (defined(__arm__) && defined(OK_ARCH_SMP_START))                                       \
+        || (defined(__riscv) && (__riscv_xlen == 64 || defined(OK_ARCH_SMP_START))))
     return true;
-#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
+#elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || (defined(__i386__) && defined(OK_ARCH_SMP_START)))
     return arch::x86::ioapic::active();
 #elif defined(OK_IRQ_WAIT_TIME_MODEL)
     return model_routed;
@@ -1222,14 +1225,18 @@ namespace
     {
         return false;
     }
-#if defined(OK_PLATFORM_IRQ_WAIT) && defined(__aarch64__)
+#if defined(OK_PLATFORM_IRQ_WAIT) && defined(__arm__) && defined(OK_ARCH_SMP_START)
+    u32 status;
+    asm volatile("mrc p15, 0, %0, c12, c1, 0" : "=r"(status));
+    return (status & 0x80) != 0;
+#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__aarch64__)
     u64 status;
     asm volatile("mrs %0, isr_el1" : "=r"(status));
     return (status & 0x80) != 0;
-#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
+#elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || (defined(__i386__) && defined(OK_ARCH_SMP_START)))
     return arch::x86::lapic::reg(arch::x86::lapic::request_32_63) != 0
            || arch::x86::lapic::reg(arch::x86::lapic::request_64_95) != 0;
-#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv) && __riscv_xlen == 64
+#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv) && (__riscv_xlen == 64 || defined(OK_ARCH_SMP_START))
     uptr pending;
     asm volatile("csrr %0, mip" : "=r"(pending));
     return (pending & mie_meie) != 0;
@@ -1263,13 +1270,18 @@ void serve_local_interrupts()
     {
         return;
     }
-#if defined(OK_PLATFORM_IRQ_WAIT) && defined(__aarch64__)
-    // ISR_EL1.I shows a pending IRQ whatever the mask, without touching the
+#if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__aarch64__) || (defined(__arm__) && defined(OK_ARCH_SMP_START)))
+    // The interrupt status register shows a pending IRQ whatever the mask, without touching the
     // GIC; only then is the interrupt claimed. A few claims per call bound it.
     for (usize claims = 0; claims < 4; ++claims)
     {
+#if defined(__arm__)
+        u32 status;
+        asm volatile("mrc p15, 0, %0, c12, c1, 0" : "=r"(status));
+#else
         u64 status;
         asm volatile("mrs %0, isr_el1" : "=r"(status));
+#endif
         if ((status & 0x80) == 0)
         {
             return;
@@ -1301,12 +1313,12 @@ void serve_local_interrupts()
             PlatformIrqChip::complete(acknowledge);
         }
     }
-#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
+#elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || (defined(__i386__) && defined(OK_ARCH_SMP_START)))
     // The local APIC holds what is pending for this CPU; a one-instruction
     // interrupt window (STI's shadow covers the NOP) lets the kernel trap
     // take it: device lines, IPIs, the local timer, the tick on CPU 0.
     asm volatile("sti; nop; cli" : : : "memory");
-#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv) && __riscv_xlen == 64
+#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv) && (__riscv_xlen == 64 || defined(OK_ARCH_SMP_START))
     // mip shows the pending lines whatever mie and mstatus.MIE say.
     uptr pending;
     asm volatile("csrr %0, mip" : "=r"(pending));
@@ -1636,7 +1648,7 @@ Result<PlatformLine> pci_intx_line(u8 device, u8 pin, u8 interrupt_line)
     {
         return Status::not_found("firmware left the PCI interrupt line unrouted");
     }
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(OK_ARCH_SMP_START)
     if (arch::x86::ioapic::active())
     {
         // A PCI interrupt is level-triggered unless an override says the bus
@@ -1705,7 +1717,7 @@ Result<PlatformLine> isa_irq_line(u8 irq, IrqTrigger trigger)
     {
         return Status::invalid_argument("ISA IRQ is the tick, the cascade or out of range");
     }
-#if defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
+#if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || (defined(__i386__) && defined(OK_ARCH_SMP_START)))
     if (arch::x86::ioapic::active())
     {
         const auto& firmware = arch::x86::ioapic::firmware;

@@ -206,7 +206,7 @@ struct alignas(64) PcTimer
     void fired(interrupt::TimerWake wake)
     {
         retained.live = false;
-#if defined(OK_ARCH_TARGET_X86_64)
+#if defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_SMP_START)
         if (ok::smp::current_cpu() != 0)
         {
             ok::smp::local_tick();
