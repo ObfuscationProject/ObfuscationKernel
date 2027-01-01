@@ -2690,6 +2690,11 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
     if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections || tcp.listeners || tcp.prepared
         || tcp.retired)
     {
+        if (tcp.connections && tcp.connections == tcp.retiring && !tcp.listeners && !tcp.prepared && !tcp.retired
+            && !native_tcp_.active_streams() && !native_tcp_waits_.records())
+        {
+            return Status::unsupported("only closing TCP connections remain at shutdown");
+        }
         return Status::unsupported("active TCP owners are not shutdown-qualified");
     }
     {

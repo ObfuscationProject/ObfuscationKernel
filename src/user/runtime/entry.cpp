@@ -756,6 +756,15 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         if (number == N::power_prepare)
         {
             auto issued = prepare_native_power(kernel, static_cast<u32>(a[0]));
+#if defined(OK_LOCK_DEBUG)
+            // PID1 maps several independent preflight failures to the same reply.
+            if (!issued)
+            {
+                emit("OK_POWER_PREPARE result=refused reason=");
+                emit(issued.status().message());
+                emit("\n");
+            }
+#endif
             return issued ? static_cast<i64>(issued.value()) : power_error(issued.status());
         }
         const auto status = commit_native_power(kernel, static_cast<u32>(a[0]));
