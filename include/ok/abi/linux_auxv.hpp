@@ -6,6 +6,9 @@
 
 namespace ok::abi::linux_user
 {
+// i386 AT_SYSINFO is the callable entry inside the RX vDSO.
+inline constexpr usize i386_sysinfo_offset = 704, i386_sigreturn_offset = 720, i386_rt_sigreturn_offset = 736;
+
 // Only advertise extensions covered by the user register save/restore paths.
 // In particular FXSAVE does not preserve AVX, and e500 SPE is not classic FP.
 template <Profile P>

@@ -314,7 +314,7 @@ void auxv_tests()
     output.fill(0xa5);
     const auto result = B::encode_auxv(output, metadata, parameters);
     require(
-        result.ok() && result.value() == B::max_auxv_bytes - 4 * B::profile.word_bytes,
+        result.ok() && result.value() == B::max_auxv_bytes - (P == Profile::i386 ? 6 : 4) * B::profile.word_bytes,
         "static auxv without optional platform or clock page"
     );
     auto word = [&](usize index)
@@ -368,6 +368,10 @@ void auxv_tests()
             && word(29) == 0x70001000,
         "AT_BASE is encoded in target word order before AT_ENTRY"
     );
+    if constexpr (P == Profile::i386)
+    {
+        require(word(30) == 32 && word(31) == 0x70001000 + i386_sysinfo_offset, "AT_SYSINFO callable entry");
+    }
     require(!B::encode_auxv(output, metadata, parameters, B::word_mask), "platform string cannot wrap");
     require(!B::encode_auxv(output, metadata, parameters, {}, 0x70000001), "clock page must be aligned");
     auto bad = [&](auto mutation, const char* message)

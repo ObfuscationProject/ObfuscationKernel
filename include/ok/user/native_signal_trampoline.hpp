@@ -7,9 +7,10 @@ namespace ok::user::native
 
 template <abi::linux_user::Profile Selected>
 concept KernelSignalTrampolineProfile =
-    Selected == abi::linux_user::Profile::rv32 || Selected == abi::linux_user::Profile::rv64
-    || Selected == abi::linux_user::Profile::mips || Selected == abi::linux_user::Profile::mips64
-    || Selected == abi::linux_user::Profile::loongarch64 || Selected == abi::linux_user::Profile::ppc;
+    Selected == abi::linux_user::Profile::aarch64 || Selected == abi::linux_user::Profile::rv32
+    || Selected == abi::linux_user::Profile::rv64 || Selected == abi::linux_user::Profile::mips
+    || Selected == abi::linux_user::Profile::mips64 || Selected == abi::linux_user::Profile::loongarch64
+    || Selected == abi::linux_user::Profile::ppc;
 
 enum class SignalTrampolineEntry : u8
 {
@@ -29,6 +30,7 @@ struct SignalTrampoline
         Selected == abi::linux_user::Profile::mips || Selected == abi::linux_user::Profile::mips64;
     static constexpr bool riscv =
         Selected == abi::linux_user::Profile::rv32 || Selected == abi::linux_user::Profile::rv64;
+    static constexpr bool aarch64 = Selected == abi::linux_user::Profile::aarch64;
     static constexpr bool ppc = Selected == abi::linux_user::Profile::ppc;
     static constexpr bool has_legacy = Selected == abi::linux_user::Profile::mips || ppc;
     static constexpr usize entry_bytes = 16, alignment = 4, realtime_offset = 0;
@@ -41,7 +43,7 @@ struct SignalTrampoline
     static_assert(*realtime_number <= (mips || ppc ? 32767U : 2047U));
     static_assert(!has_legacy || *legacy_number <= 32767U);
     static_assert(Codec::profile.big_endian == (mips || ppc));
-    static_assert(Codec::profile.number_register == (mips ? 2 : riscv ? 17 : ppc ? 0 : 11));
+    static_assert(Codec::profile.number_register == (mips ? 2 : riscv ? 17 : ppc ? 0 : aarch64 ? 8 : 11));
 
     [[nodiscard]] static constexpr std::optional<usize> entry_offset(SignalTrampolineEntry entry)
     {
@@ -71,6 +73,14 @@ struct SignalTrampoline
         };
         const auto emit = [&put](usize offset, u32 number)
         {
+            if constexpr (aarch64)
+            {
+                put(offset, 0xd2800008U | (number << 5));            // movz x8, #number
+                put(offset + syscall_offset, 0xd4000001U);           // svc #0
+                put(offset + unexpected_return_offset, 0xd4200000U); // brk #0
+                put(offset + unexpected_return_offset + 4, 0xd4200000U);
+                return;
+            }
             const u32 load = mips    ? (0x24020000U | number)
                              : ppc   ? (0x38000000U | number)
                              : riscv ? ((number << 20) | (17U << 7) | 0x13U)

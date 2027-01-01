@@ -277,6 +277,20 @@ void run()
                 D::decode_socketcall(frame<P>(multiplex, stack), copy).value() == result.value(),
                 "socketcall register parity"
             );
+            if (index >= 2)
+            {
+                auto connected = multiplex;
+                connected.arguments[0] = index == 2 ? 9 : 10;
+                raw.arguments[4] = raw.arguments[5] = 0;
+                copy.available = 4 * Codec<P>::profile.word_bytes;
+                const auto short_call = D::decode_socketcall(connected, copy);
+                check(
+                    short_call && short_call.value() == D::decode_direct(raw).value() && copy.copied == copy.available,
+                    "connected socketcall has four words"
+                );
+                --copy.available;
+                error(D::decode_socketcall(connected, copy), StatusCode::fault, "short connected socketcall");
+            }
             for (usize missing = 0; missing < bytes; ++missing)
             {
                 copy.available = missing;

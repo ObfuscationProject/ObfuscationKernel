@@ -16,7 +16,7 @@ inline constexpr usize page_size = 4096;
 inline constexpr uptr user_begin = 0x10000000;
 inline constexpr uptr user_end = 0x40000000;
 inline constexpr uptr layout_base = user_begin;
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) || (defined(__riscv) && __riscv_xlen == 64)
 inline constexpr uptr user_begin = 0x10000;
 inline constexpr uptr user_end = 0x80000000;
 // Keep automatic placements independent of the lowest fixed load address.

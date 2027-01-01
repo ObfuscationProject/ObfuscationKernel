@@ -1,5 +1,8 @@
 // Private signal delivery, frames, waits and per-architecture signal state.
 #include "private.hpp"
+#if defined(__i386__) && defined(OK_KERNEL_FREESTANDING)
+#include "../../arch/user_clock.hpp"
+#endif
 
 namespace ok::user::native
 {
@@ -1273,6 +1276,12 @@ bool private_signal_restorer(const sched::ProcessControlBlock& process, u64& add
     );
 #else
     static_cast<void>(process);
+#if defined(__i386__) && defined(OK_KERNEL_FREESTANDING)
+    if (clock_pages_ready())
+    {
+        address = arch::vclock::code_address;
+    }
+#endif
     return true;
 #endif
 }

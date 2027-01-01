@@ -46,6 +46,8 @@
 #include "ok/arch/arm32/signal.hpp"
 #elif defined(__aarch64__)
 #include "ok/arch/aarch64/signal.hpp"
+#include "ok/user/native_signal_trampoline.hpp"
+#define OK_PRIVATE_SIGNAL_HAS_TRAMPOLINE 1
 #elif defined(__powerpc__) || defined(__PPC__)
 #include "ok/arch/ppc/signal.hpp"
 #define OK_PRIVATE_SIGNAL_HAS_TRAMPOLINE 1

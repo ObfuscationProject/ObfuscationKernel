@@ -63,7 +63,7 @@ struct Fixture
         CHECK(pending.enqueue({sig, -6, 1, 2}) == Queue::Enqueue::queued);
     }
 
-    auto deliver()
+    auto deliver(u64 mapped_restorer = 0)
     {
         return Delivery::deliver(
             pending,
@@ -82,7 +82,8 @@ struct Fixture
                 std::copy_n(data.begin(), fail ? 1 : data.size(), memory.begin() + at - begin);
                 return !fail;
             },
-            signal
+            signal,
+            mapped_restorer
         );
     }
 
@@ -118,6 +119,21 @@ void exercise()
 {
     using F = Fixture<Engine, Aarch64>;
     using R = typename Engine::Result;
+    if constexpr (Aarch64)
+    {
+        for (bool explicit_restorer : {false, true})
+        {
+            F f;
+            if (!explicit_restorer)
+            {
+                f.actions.find(10)->flags = Engine::onstack;
+            }
+            f.queue();
+            CHECK(f.deliver(begin + 1024) == R::handler);
+            CHECK(f.frame.registers[30] == begin + (explicit_restorer ? 512 : 1024));
+            CHECK(f.stack.physically_contains(f.frame.sp));
+        }
+    }
     for (bool automatic : {false, true})
     {
         for (bool selected : {false, true})

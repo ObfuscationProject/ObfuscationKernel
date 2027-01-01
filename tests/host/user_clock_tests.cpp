@@ -118,6 +118,16 @@ static void layout()
         {
             assert(get(entry + table(11) + word) == vc::text_offset + 2);
         }
+        if (arch == A::i386)
+        {
+            const auto at = get(24);
+            assert(at == abi::linux_user::i386_sysinfo_offset);
+            const auto legacy = abi::linux_user::i386_sigreturn_offset;
+            const auto realtime = abi::linux_user::i386_rt_sigreturn_offset;
+            assert(page[legacy] == 0x58 && page[legacy + 1] == 0xb8 && get(legacy + 2, 4) == 119);
+            assert(page[realtime] == 0xb8 && get(realtime + 1, 4) == 173);
+            assert(page[at] == 0xcd && page[at + 1] == 0x80 && page[at + 2] == 0xc3);
+        }
         assert(std::memcmp(page + vc::text_offset, code, 4) == 0);
         assert((!vc::image<word, big>(page, arch, code, size, 2)));
     };

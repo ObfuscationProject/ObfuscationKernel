@@ -57,7 +57,8 @@ public:
     static constexpr usize max_prefix_bytes = 64 * 1024;
     using Aux = AuxvProfile<Selected>;
     static constexpr usize suffix_bytes = Aux::suffix.size() * profile.word_bytes;
-    static constexpr usize max_auxv_bytes = 15 * 2 * profile.word_bytes + suffix_bytes;
+    static constexpr usize vdso_pairs = Selected == Profile::i386 ? 2 : 1;
+    static constexpr usize max_auxv_bytes = (14 + vdso_pairs) * 2 * profile.word_bytes + suffix_bytes;
     static constexpr usize elf_header_bytes = profile.word_bytes == 8 ? 64 : 52;
     static constexpr usize program_header_bytes = profile.word_bytes == 8 ? 56 : 32;
     static constexpr arch::Architecture architecture = []
@@ -250,8 +251,8 @@ public:
         std::optional<u64> sysinfo = {}
     )
     {
-        const usize pairs =
-            11 + (parameters.execfn ? 1 : 0) + (parameters.random ? 1 : 0) + (platform ? 1 : 0) + (sysinfo ? 1 : 0);
+        const usize pairs = 11 + (parameters.execfn ? 1 : 0) + (parameters.random ? 1 : 0) + (platform ? 1 : 0)
+                            + (sysinfo ? vdso_pairs : 0);
         const usize bytes = pairs * 2 * profile.word_bytes + suffix_bytes;
         if (destination.size() < bytes)
         {
@@ -289,7 +290,9 @@ public:
         if ((parameters.execfn && !user_pointer(*parameters.execfn, 1))
             || (parameters.random && !user_pointer(*parameters.random, 16))
             || (platform && !user_pointer(*platform, Aux::platform.size() + 1))
-            || (sysinfo && (!user_pointer(*sysinfo, parameters.page_size) || *sysinfo % parameters.page_size)))
+            || (sysinfo
+                && (!user_pointer(*sysinfo, parameters.page_size) || *sysinfo % parameters.page_size
+                    || (Selected == Profile::i386 && parameters.page_size < i386_sysinfo_offset + 3))))
         {
             return Status::invalid_argument("Linux auxiliary vector optional pointer range");
         }
@@ -327,6 +330,10 @@ public:
         if (sysinfo)
         {
             append(33, *sysinfo);
+            if constexpr (Selected == Profile::i386)
+            {
+                append(32, *sysinfo + i386_sysinfo_offset);
+            }
         }
         for (usize i = 0; i < Aux::suffix.size(); i += 2)
         {

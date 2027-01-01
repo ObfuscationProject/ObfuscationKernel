@@ -1,5 +1,6 @@
 #pragma once
 // i386 native signal frames, delivery and return decoding.
+#include "ok/abi/linux_auxv.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/user/native_signal_altstack.hpp"
 #include "ok/user/native_signal_delivery.hpp"
@@ -573,9 +574,9 @@ struct I386SignalFramePolicy
 {
     using Frame = I386RtSignalFrame;
 
-    [[nodiscard]] static constexpr bool supported(const sched::SignalAction& action)
+    [[nodiscard]] static constexpr bool supported(const sched::SignalAction&)
     {
-        return action.handler <= 1 || (action.flags & 0x04000000);
+        return true;
     }
 
     template <I386SignalKind Kind, typename Write>
@@ -588,12 +589,12 @@ struct I386SignalFramePolicy
         u64 begin,
         u64 end,
         Write&& write,
-        arch::execution::UserFrame& out
+        arch::execution::UserFrame& out,
+        u64 vdso
     )
     {
         using Codec = I386SignalFrame<Kind>;
-        // Linux get_sigframe uses architectural ESP, not SS.base + ESP. The
-        // historical restorer-as-stack branch is excluded by SA_RESTORER.
+        // Linux signal frames use architectural ESP.
         const bool nested = altstack.on_stack(frame.sp);
         const bool entering = (action.flags & 0x08000000) && altstack.status(frame.sp) == 0;
         u64 top = frame.sp;
@@ -612,7 +613,10 @@ struct I386SignalFramePolicy
             return false;
         }
         u64 restorer{};
-        if (!(action.flags & 0x04000000) || !Codec::select_restorer(true, action.restorer, 0, begin, end, restorer))
+        constexpr auto offset =
+            Codec::realtime ? abi::linux_user::i386_rt_sigreturn_offset : abi::linux_user::i386_sigreturn_offset;
+        const u64 fallback = vdso ? vdso + offset : 0;
+        if (!Codec::select_restorer(action.flags & 0x04000000, action.restorer, fallback, begin, end, restorer))
         {
             return false;
         }
@@ -664,15 +668,16 @@ struct I386SignalFramePolicy
         u32,
         Write&& write,
         arch::execution::UserFrame& out,
-        u64
+        u64 vdso
     )
     {
         if (action.flags & 4)
         {
             return prepare_kind<
-                I386SignalKind::realtime>(frame, blocked, info, action, altstack, begin, end, write, out);
+                I386SignalKind::realtime>(frame, blocked, info, action, altstack, begin, end, write, out, vdso);
         }
-        return prepare_kind<I386SignalKind::legacy>(frame, blocked, info, action, altstack, begin, end, write, out);
+        return prepare_kind<
+            I386SignalKind::legacy>(frame, blocked, info, action, altstack, begin, end, write, out, vdso);
     }
 };
 
