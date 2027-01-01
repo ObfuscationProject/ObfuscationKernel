@@ -623,16 +623,19 @@ void exercise()
             }
             const auto captured = reads;
             auto request = native::linux_udp::decode_captured<P>(f.thread().native_frame, access.value());
-            if (selector == 3 || selector == 6 || selector == 7)
+            if (selector == 3 || selector == 6 || selector == 7 || selector == 9 || selector == 10)
             {
-                // Three-word association/name calls preserve the copied-array contract.
+                // Association and name calls take three words. SYS_SEND and SYS_RECV take four and no address.
                 const auto expected = selector == 3   ? lu::UdpCall::connect
                                       : selector == 6 ? lu::UdpCall::getsockname
-                                                      : lu::UdpCall::getpeername;
+                                      : selector == 7 ? lu::UdpCall::getpeername
+                                      : selector == 9 ? lu::UdpCall::sendto
+                                                      : lu::UdpCall::recvfrom;
+                const usize words = selector < 8 ? 3 : 4;
                 CHECK(request && request.value().call == expected && reads == captured + 1 && access.value().live());
                 CHECK(
                     model::context.last_address == hw::user_begin + 128
-                    && model::context.last_size == 3 * lu::Codec<P>::profile.word_bytes
+                    && model::context.last_size == words * lu::Codec<P>::profile.word_bytes
                 );
             }
             else
