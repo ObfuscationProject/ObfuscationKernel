@@ -892,8 +892,8 @@ struct PollWait
     u32 console_epoch{}, continue_generation{};
     uptr output{};
     usize count{};
-    sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 8> fds{};
-    sched::FileBuffer<u16, sched::descriptor_ceiling, 8> descriptions{};
+    sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 16> fds{};
+    sched::FileBuffer<u16, sched::descriptor_ceiling, 16> descriptions{};
     sched::DeadlineWait timeout{};
     PollTimeoutOutput timeout_output{};
     bool big_endian{std::endian::native == std::endian::big};
@@ -923,6 +923,7 @@ struct PollWait
     union
     {
         TcpTransfer transfer;
+        SelectSets sets;
     };
 
     bool reserve(usize n)
@@ -943,11 +944,6 @@ struct PollWait
     // The outermost wait's.
     NestedResults results{};
     NestedResults* nested{};
-
-    union
-    {
-        SelectSets sets;
-    };
 
     union
     {
@@ -1951,6 +1947,7 @@ Result<posix::DescriptorReadiness> watched_description_readiness(
     Kernel& kernel,
     sched::ProcessId pid,
     u16 id,
+    const sched::PollSource& source,
     posix::ReadyEvents requested
 );
 Result<sched::TimerfdTime> timerfd_sample(sched::SchedulerState& scheduler, u16 id, bool require_wall = false);

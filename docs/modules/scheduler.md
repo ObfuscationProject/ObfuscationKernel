@@ -323,8 +323,19 @@ queue makes the network deadline immediate, or 10 ms ahead without NIC credit. A
 shutdown stops every repeat. Each repeat checks a
 fresh clock sample against the earliest limit. An active display lease
 requires a pass between entries so poll sees serviced vblank events.
+For a completed poll, epoll or event queue call CPU 0 can service the seat
+after dispatch under a try-acquired kernel lock. The next trap ends that
+turn. A resumed queue reader completing on its owner's CPU can make its
+first user entry in the same step, like a resumed poll.
 Subsequent decisions use time and entry bounds and a final word load.
 Consumers still inspect each source under its own synchronization.
+
+When CPU 0 parks its own poll or queue read, it publishes the deadline
+and can enter the normal idle handshake directly. An earlier deadline
+still interrupts an open idle window. A completion before the owner leaves
+its CPU posts to the owner. Later completions enqueue the waiter normally.
+Remote deadline changes retain their notification. No post is cleared on
+the way to idle.
 
 - Producers publish state first. Queue placement posts to the destination.
   A remote entry that CPU 0 can steal also posts to CPU 0 after both the

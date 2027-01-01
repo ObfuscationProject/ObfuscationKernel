@@ -676,6 +676,34 @@ void return_notifications()
     CHECK(s.claim_transition(pid, claimer, GroupTransition::exec).kick == 1 && work.pending());
     s.unfreeze(pid, claimer);
     work.begin();
+    // A local poll arms without vetoing idle. A wake before put_prev
+    // still ends the turn, and a wake after it queues the waiter.
+    const auto poll = s.register_current_wait(ThreadWaitReason::poll, 0);
+    CHECK(poll && s.arm_wait_deadline(poll.value(), 40) && !work.pending());
+    CHECK(s.earliest_deadline() == 40);
+    {
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(s.complete_wait(poll.value(), WaitCompletion::ready));
+    }
+    CHECK(work.pending() && s.resume_current(0));
+    work.begin();
+    const auto queue = s.register_current_wait(ThreadWaitReason::device_read, epoll_wait_key({}));
+    CHECK(queue && s.arm_wait_deadline(queue.value(), 60) && !work.pending());
+    s.put_prev(0);
+    CHECK(s.enter_idle(0) == SchedulerState::IdleCheck::halt && !work.pending());
+    {
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(s.arm_wait_deadline(queue.value(), 35) && work.pending());
+    }
+    work.begin();
+    {
+        const smp::ScopedHostedCpu remote{1};
+        s.expire_wait_deadlines(35);
+    }
+    CHECK(work.pending() && s.pick(0));
+    s.leave_idle(0);
+    s.settle_wait_links(0);
+    work.begin();
     s.set_process_deadline(process.process_slot(), 55);
     CHECK(s.earliest_deadline() == 55 && work.pending());
     work.begin();
